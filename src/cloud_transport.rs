@@ -79,18 +79,33 @@ fn bounded_prefix_result(result: Value, arguments: &Value, byte_limit: usize, li
 
 async fn call_route_once(route: &Route, tool: &str, mut arguments: Value, limit: usize, timeout_ms: u64) -> Result<Value> {
     let url = reqwest::Url::parse(&route.url).context("invalid signed cloud endpoint")?;
-    anyhow::ensure!(url.scheme() == "http" && url.host_str() == Some("127.0.0.1")
-        && url.username().is_empty() && url.password().is_none()
-        && url.path() == "/mcp" && url.query().is_none() && url.fragment().is_none(),
-        "signed cloud endpoint must be an explicit loopback MCP route");
-    let args = arguments.as_object_mut().context("cloud arguments must be an object")?;
-    let policy = args.remove("filesystem_acl");
+    anyhow::ensure!(
+        url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/mcp"
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "signed cloud endpoint must be an explicit loopback MCP route"
+    );
+    let args = arguments
+        .as_object_mut()
+        .context("cloud arguments must be an object")?;
+    let policy = args.remove("filesystem_acl").filter(|value| !value.is_null());
     // Only the mesh's already validated read policy may authorize content access.
     // Metadata authenticates the existing relay, without inventing a read policy.
     match tool {
         "search" | "search_text" | "read_text" | "find_paths" => {
-            crate::mcp::validate_filesystem_acl_value(policy.as_ref()
-                .ok_or_else(|| anyhow!("cloud read requires verified filesystem ACL"))?)?;
+            crate::mcp::validate_filesystem_acl_value(
+                policy.as_ref().ok_or_else(|| {
+                    if tool == "find_paths" {
+                        anyhow!("cloud read requires verified filesystem ACL. find_paths cannot forward a delegated ACL. Use search_text with a known literal and path_globs through a GPTAdmin client with explicit read_roots.")
+                    } else {
+                        anyhow!("The signed cloud reader requires a verified filesystem ACL. Retry search_text or read_text through a GPTAdmin GrepMesh connection whose profile has explicit read_roots for the requested cloud directory.")
+                    }
+                })?,
+            )?;
         }
         "list_locations" | "search_status" => {}
         _ => return Err(anyhow!("unsupported signed cloud operation")),

@@ -429,12 +429,19 @@ fn with_search_paths_alias<T: Serialize>(
     Ok(value)
 }
 
+#[derive(Deserialize)]
+struct OwnerPeerRoute {
+    url: String,
+    token_env: String,
+}
+
 #[derive(Clone)]
 pub struct MeshService {
     pub local: LocalBackend,
     pub topology: Arc<RwLock<Topology>>,
     pub client: Client,
-    native_full_access: bool,
+    pub(crate) native_full_access: bool,
+    owner_routes: Arc<BTreeMap<String, OwnerPeerRoute>>,
     peer_auth_token: Option<String>,
     gptadmin_client: Option<crate::gptadmin::GptAdminTopologyClient>,
     seen_requests: Arc<std::sync::Mutex<BTreeMap<String, Instant>>>,
@@ -452,6 +459,7 @@ impl MeshService {
                 .build()
                 .expect("build direct peer HTTP client"),
             native_full_access: false,
+            owner_routes: Arc::new(BTreeMap::new()),
             peer_auth_token: None,
             gptadmin_client: None,
             seen_requests: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
@@ -459,10 +467,27 @@ impl MeshService {
     }
 
     /// This service instance is mounted only behind the full-access key.
-    pub(crate) fn for_native_owner(&self) -> Self {
+    pub(crate) fn for_native_owner(&self) -> Result<Self> {
         let mut service = self.clone();
         service.native_full_access = true;
-        service
+        if let Ok(raw) = std::env::var("GREPMESH_OWNER_PEERS") {
+            let routes: BTreeMap<String, OwnerPeerRoute> = serde_json::from_str(&raw)?;
+            for route in routes.values() {
+                let url = reqwest::Url::parse(&route.url)?;
+                anyhow::ensure!(
+                    url.scheme() == "http" && url.host_str() == Some("127.0.0.1")
+                        && url.port().is_some() && url.username().is_empty()
+                        && url.password().is_none() && url.path() == "/mcp/full"
+                        && url.query().is_none() && url.fragment().is_none(),
+                    "owner peers must use a pinned loopback tunnel to /mcp/full"
+                );
+                anyhow::ensure!(std::env::var(&route.token_env).is_ok_and(|key| key.len() >= 32),
+                    "owner peer key is unavailable; load the configured token_env before starting GrepMesh");
+            }
+            service.owner_routes = Arc::new(routes);
+            service.client = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build()?;
+        }
+        Ok(service)
     }
 
     pub fn with_peer_auth_token(mut self, token: Option<String>) -> Self {
@@ -1575,8 +1600,22 @@ impl MeshService {
         tool: &str,
         arguments: Value,
     ) -> Result<Value> {
-        if let Some(value) = crate::cloud_transport::call(&peer.host_id, tool, arguments.clone(),
-            self.local.limits.max_response_bytes, self.local.limits.peer_timeout_ms).await? {
+        if let Some(route) = self.owner_routes.get(&peer.host_id) {
+            let key = std::env::var(&route.token_env)?;
+            return PeerTransport {
+                peer_auth_token: Some(&key),
+                ..self.peer_transport()
+            }.call_remote_direct(&route.url, tool, arguments).await;
+        }
+        if let Some(value) = crate::cloud_transport::call(
+            &peer.host_id,
+            tool,
+            arguments.clone(),
+            self.local.limits.max_response_bytes,
+            self.local.limits.peer_timeout_ms,
+        )
+        .await?
+        {
             return Ok(value);
         }
         if peer.gptadmin_relay_url.as_deref() == Some(peer.routable_url.as_str()) {

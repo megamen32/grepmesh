@@ -277,7 +277,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
             Router::new().route("/mcp/full", post(handle_rpc))
                 .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
                 .with_state(AppState {
-                    service: Arc::new(service.for_native_owner()),
+                    service: Arc::new(service.for_native_owner()?),
                     compute: Arc::clone(&compute),
                     jobs: owner_jobs,
                     peer_auth_token: Some(key),
@@ -819,7 +819,12 @@ async fn call_tool(service: &MeshService, jobs: &SearchJobs, params: Value) -> R
     let delegated_acl = params
         .pointer("/_meta/io.gptadmin~1filesystem-acl")
         .cloned();
-    apply_filesystem_acl_metadata(name, &mut arguments, delegated_acl)?;
+    if service.native_full_access {
+        anyhow::ensure!(delegated_acl.is_none() && arguments.get("filesystem_acl").is_none_or(Value::is_null),
+            "native owner calls use the authenticated connection; omit filesystem_acl");
+    } else {
+        apply_filesystem_acl_metadata(name, &mut arguments, delegated_acl)?;
+    }
     let tool_result = match name {
         "search" | "search_text" => {
             let mut arguments = arguments;
