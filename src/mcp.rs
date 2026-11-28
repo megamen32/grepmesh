@@ -134,6 +134,9 @@ pub struct FindPathsArgs {
     pub roots: Vec<String>,
 }
 
+pub(crate) const ACL_NEXT_ACTION: &str = "Run mcp.call('hub','access_clients',{action:'whoami'}) in GPTAdmin. For owner-superuser, use the profile-bound GrepMesh full-access MCP connection. For a restricted profile, verify its read_roots cover the requested directory.";
+
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct FindDuplicatesArgs {
     #[serde(default)]
@@ -431,6 +434,7 @@ pub struct MeshService {
     pub local: LocalBackend,
     pub topology: Arc<RwLock<Topology>>,
     pub client: Client,
+    native_full_access: bool,
     peer_auth_token: Option<String>,
     gptadmin_client: Option<crate::gptadmin::GptAdminTopologyClient>,
     seen_requests: Arc<std::sync::Mutex<BTreeMap<String, Instant>>>,
@@ -447,10 +451,18 @@ impl MeshService {
                 .no_proxy()
                 .build()
                 .expect("build direct peer HTTP client"),
+            native_full_access: false,
             peer_auth_token: None,
             gptadmin_client: None,
             seen_requests: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         }
+    }
+
+    /// This service instance is mounted only behind the full-access key.
+    pub(crate) fn for_native_owner(&self) -> Self {
+        let mut service = self.clone();
+        service.native_full_access = true;
+        service
     }
 
     pub fn with_peer_auth_token(mut self, token: Option<String>) -> Self {
@@ -924,8 +936,8 @@ impl MeshService {
             .first()
             .cloned()
             .unwrap_or_else(|| self.local.host_id.clone());
-        if target != self.local.host_id && filesystem_acl.is_none() {
-            anyhow::bail!("remote read requires a verified GPTAdmin filesystem ACL")
+        if target != self.local.host_id && filesystem_acl.is_none() && !self.native_full_access {
+            anyhow::bail!("remote read requires a verified GPTAdmin filesystem ACL. {ACL_NEXT_ACTION}")
         }
         let response = if target == self.local.host_id {
             anyhow::ensure!(source_host.as_deref().is_none_or(|source| source == self.local.host_id),
@@ -1281,7 +1293,7 @@ impl MeshService {
                         truncated,
                     ))
                 } else {
-                    if filesystem_acl.is_none() {
+                    if filesystem_acl.is_none() && !service.native_full_access {
                         return Ok((
                             Vec::new(),
                             vec![PerHostStatus::partial(

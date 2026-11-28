@@ -268,6 +268,26 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
         }
         crate::userio::spawn_poller(config.userio.clone());
     }
+    // Personal client keys are accepted only at the dedicated loopback route.
+    // Peers still authenticate and authorize forwarded calls on their own route.
+    let owner_router = match env::var("GREPMESH_FULL_ACCESS_KEY") {
+        Ok(key) => {
+            anyhow::ensure!(key.trim() == key && key.len() >= 32, "invalid full-access key");
+            let owner_jobs = SearchJobs::persistent(config.job_store_root().join(".grepmesh-jobs-owner"), &service.local.limits)?;
+            Router::new().route("/mcp/full", post(handle_rpc))
+                .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+                .with_state(AppState {
+                    service: Arc::new(service.for_native_owner()),
+                    compute: Arc::clone(&compute),
+                    jobs: owner_jobs,
+                    peer_auth_token: Some(key),
+                    remote_index_auth_token: None,
+                    require_peer_auth: true,
+                })
+        }
+        Err(env::VarError::NotPresent) => Router::new(),
+        Err(e) => return Err(e.into()),
+    };
     let mut remote_app = build_app(AppState {
         service: Arc::clone(&service),
         compute: Arc::clone(&compute),
@@ -287,6 +307,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
             remote_index_auth_token,
             require_peer_auth: false,
         })
+        .merge(owner_router)
         .merge(crate::console::router(
             console_service,
             console_jobs,
@@ -299,7 +320,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
         )?;
     } else {
         if remote_bind.ip().is_loopback() {
-            remote_app = remote_app.merge(crate::console::router(
+            remote_app = remote_app.merge(owner_router).merge(crate::console::router(
                 console_service,
                 console_jobs,
                 backup_catalog,
