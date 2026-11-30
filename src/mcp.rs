@@ -621,7 +621,14 @@ impl MeshService {
         let context_lines = context_lines.unwrap_or(self.local.limits.context_lines);
         // Rank a bounded candidate pool before taking the requested top-k.
         // Exhausted source/deadline budgets remain explicitly truncated/partial.
-        let candidate_limit = if rank && limit > 0 { self.local.limits.max_results } else { limit };
+        let mode = if !rank && matches!(mode, SearchMode::Ranked) {
+            SearchMode::Literal
+        } else { mode };
+        let candidate_limit = if rank && limit > 0 {
+            self.local.limits.max_results
+        } else {
+            limit
+        };
         let (mut results, host_status, partial, mut truncated) = self
             .search_across(
                 &normalized,
@@ -681,6 +688,10 @@ impl MeshService {
     }
 
     pub async fn call_find_paths(&self, args: FindPathsArgs) -> Result<ToolResult> {
+        self.call_find_paths_scoped(args, None).await
+    }
+
+    pub(crate) async fn call_find_paths_scoped(&self, args: FindPathsArgs, filesystem_acl: Option<FilesystemAcl>) -> Result<ToolResult> {
         let FindPathsArgs {
             query,
             hosts,
@@ -703,7 +714,7 @@ impl MeshService {
             .unwrap_or(self.local.limits.max_results)
             .min(self.local.limits.max_results);
         let (mut results, host_status, partial, mut truncated) = self
-            .find_paths_across(&normalized, &query, limit, roots)
+            .find_paths_across(&normalized, &query, limit, roots, filesystem_acl)
             .await?;
         results.sort_by(|a, b| {
             a.host_id
@@ -1399,6 +1410,7 @@ impl MeshService {
         query: &str,
         limit: usize,
         roots: Vec<String>,
+        filesystem_acl: Option<FilesystemAcl>,
     ) -> Result<(Vec<SearchHit>, Vec<PerHostStatus>, bool, bool)> {
         let mut futures = Vec::new();
         for target in unique_hosts(&normalized.hosts) {
@@ -1408,11 +1420,28 @@ impl MeshService {
             let origin_host = normalized.origin_host.clone();
             let query = query.to_string();
             let roots = roots.clone();
+            let filesystem_acl = filesystem_acl.clone();
             let hop_count = hop_count_for(&service.local.host_id, &target, normalized.hop_count)?;
             futures.push((target.clone(), async move {
                 let result: Result<(Vec<SearchHit>, Vec<PerHostStatus>, bool, bool)> = if target
                     == service.local.host_id
                 {
+                    let roots = if let Some(acl) = &filesystem_acl {
+                        let allowed = acl.validate_read()?;
+                        let mut narrowed = BTreeSet::new();
+                        for root in service.local.selected_ranked_roots(&roots)? {
+                            for path in allowed.iter().map(PathBuf::from) {
+                                let selected = if root.starts_with(&path) { &root }
+                                    else if path.starts_with(&root) { &path }
+                                    else { continue };
+                                if std::fs::canonicalize(selected).ok().as_ref() == Some(selected) {
+                                    narrowed.insert(selected.to_string_lossy().into_owned());
+                                }
+                            }
+                        }
+                        anyhow::ensure!(!narrowed.is_empty(), "requested directories are outside the delegated read roots");
+                        narrowed.into_iter().collect()
+                    } else { roots };
                     let outcome = service
                         .local
                         .find_paths_bounded(&query, limit, roots.clone())
@@ -1448,6 +1477,7 @@ impl MeshService {
                                 "hop_count": hop_count,
                                 "limit": limit,
                                 "roots": roots,
+                                "filesystem_acl": filesystem_acl,
                             }),
                         )
                         .await?;
@@ -1600,6 +1630,11 @@ impl MeshService {
         tool: &str,
         arguments: Value,
     ) -> Result<Value> {
+        let mut arguments = arguments;
+        // Older and metadata-only peers negotiate their own default matching mode.
+        if arguments.get("mode").and_then(Value::as_str) == Some("ranked") {
+            if let Some(fields) = arguments.as_object_mut() { fields.remove("mode"); }
+        }
         if let Some(route) = self.owner_routes.get(&peer.host_id) {
             let key = std::env::var(&route.token_env)?;
             return PeerTransport {

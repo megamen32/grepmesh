@@ -664,7 +664,7 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
                 "protocolVersion": protocol_version,
                 "serverInfo": {"name": "grepmesh", "version": env!("CARGO_PKG_VERSION")},
                 "capabilities": {"tools": {"listChanged": false}},
-                "instructions": "Use GrepMesh when the location is unknown, the search may span multiple mesh hosts, or its configured cross-host scopes are needed. For a known local checkout or explicitly named local path, prefer bounded shell rg/find; it is faster and avoids unnecessary mesh fan-out. Use search for literal or regex matching, relevance-ranked by default. Set rank=false for deterministic host/path/line order without changing matching or coverage. For multi-host search, set a small wait_ms and use read_text only for an exact result path and host. If a search returns state=running, call search_status with its job_id. Surface partial host_status failures rather than treating partial results as complete.",
+                "instructions": "Use GrepMesh when the location is unknown, the search may span multiple mesh hosts, or its configured cross-host scopes are needed. For a known local checkout or explicitly named local path, prefer bounded shell rg/find; it is faster and avoids unnecessary mesh fan-out. Search uses ranked indexed passages by default and falls back to literal matching when there is no indexed hit. Set mode=literal or mode=regex for exact matching. Set rank=false for deterministic host/path/line order without changing matching or coverage. For multi-host search, set a small wait_ms and use read_text only for an exact result path and host. If a search returns state=running, call search_status with its job_id. Surface partial host_status failures rather than treating partial results as complete.",
             })
         }
         "tools/list" => json!({
@@ -742,7 +742,7 @@ fn tool_meta(name: &str, description: &str) -> Value {
                 "rank": {"type": "boolean", "default": true, "description": "Rank authorized matches by relevance. False preserves host/path/line order. Matching, OCR, history and ACL are unchanged."},
                 "verbose": {"type": "boolean", "description": "Return legacy per-line search hits instead of compact ranges."},
                 "roots": {"type": "array", "items": {"type": "string"}},
-                "mode": {"type": "string", "enum": ["literal", "regex", "case_insensitive_literal"]},
+                "mode": {"type": "string", "default": "ranked", "enum": ["ranked", "literal", "regex", "case_insensitive_literal"]},
                 "path_globs": {"type": "array", "items": {"type": "string"}},
                 "context_lines": {"type": "integer", "minimum": 0},
                 "max_matches": {"type": "integer", "minimum": 1},
@@ -865,8 +865,9 @@ async fn call_tool(service: &MeshService, jobs: &SearchJobs, params: Value) -> R
             }
         }
         "find_paths" => {
+            let acl = arguments.get("filesystem_acl").cloned().map(serde_json::from_value).transpose()?;
             service
-                .call_find_paths(serde_json::from_value(arguments)?)
+                .call_find_paths_scoped(serde_json::from_value(arguments)?, acl)
                 .await?
         }
         "find_duplicates" => {
@@ -920,10 +921,7 @@ fn apply_filesystem_acl_metadata(
     arguments: &mut Value,
     delegated_acl: Option<Value>,
 ) -> Result<()> {
-    let supported = matches!(
-        name,
-        "search" | "search_text" | "read_text"
-    );
+    let supported = matches!(name, "search" | "search_text" | "read_text" | "find_paths");
     if delegated_acl.is_some() && !supported {
         anyhow::bail!(
             "GPTAdmin filesystem ACL is valid only for GrepMesh search/read_text"
@@ -946,6 +944,7 @@ fn apply_filesystem_acl_metadata(
     let peer_acl = if delegated_acl.is_none() && supported && peer_hop {
         match object.get("filesystem_acl") {
             Some(acl) if !acl.is_null() => Some(acl.clone()),
+            _ if name == "find_paths" => None,
             _ => anyhow::bail!("peer read requires a verified GPTAdmin filesystem ACL"),
         }
     } else {

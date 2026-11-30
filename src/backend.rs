@@ -111,6 +111,7 @@ pub struct DuplicateScan {
 #[serde(rename_all = "snake_case")]
 pub enum SearchMode {
     #[default]
+    Ranked,
     Literal,
     Regex,
     CaseInsensitiveLiteral,
@@ -357,7 +358,9 @@ impl LocalBackend {
         excludes.dedup();
         let index = match index_path {
             Some(index_path) => IndexManager::start(
-                root_paths.clone(),
+                root_paths.iter().filter(|(name, _)| limits.index_activity.indexed_roots.is_empty()
+                    || limits.index_activity.indexed_roots.contains(name))
+                    .map(|(name, paths)| (name.clone(), paths.clone())).collect(),
                 excludes.clone(),
                 limits.max_file_bytes,
                 limits.full_rebuild_min_interval_ms,
@@ -656,6 +659,37 @@ impl LocalBackend {
         overall_timeout: Duration,
         read_roots: Option<Vec<String>>,
     ) -> Result<SearchOutcome> {
+        let mode = if matches!(mode, SearchMode::Ranked) {
+            if self.index.is_enabled() && self.remote_index.is_none()
+                && crate::ranked::query_terms(query).is_ok()
+            {
+                let allowed = match &read_roots {
+                    Some(allowed) => allowed.clone(),
+                    None => self.selected_ranked_roots(&root_names)?.iter()
+                        .map(|root| root.to_string_lossy().into_owned()).collect(),
+                };
+                if !allowed.is_empty() {
+                    let ranked = self.ranked_search_bounded(crate::ranked::RankedRequest {
+                        query: query.to_owned(), roots: root_names.clone(), read_roots: allowed,
+                        path_globs: path_globs.clone(), limit, context_lines,
+                        overall_timeout,
+                    }).await?;
+                    if !ranked.hits.is_empty() {
+                        let hits = ranked.hits.into_iter().map(|hit| SearchHit {
+                            host_id: hit.host_id, path: hit.path, line_number: hit.line_number,
+                            context: hit.text.lines().enumerate().map(|(offset, text)| MatchLine {
+                                line_number: hit.start_line + offset, text: text.to_owned(),
+                            }).collect(),
+                            text: hit.text, score: Some(hit.score),
+                            column: 1, size: None, modified_ms: None, created_ms: None, source_host: None,
+                        }).collect();
+                        return Ok(SearchOutcome { hits, truncated: ranked.truncated,
+                            partial: ranked.partial, partial_error: ranked.warnings.into_iter().next() });
+                    }
+                }
+            }
+            SearchMode::Literal
+        } else { mode };
         let host_id = self.host_id.clone();
         // A source root authorized by this host's remote index lives on the
         // source machine. Scanning unrelated local roots first can use the
@@ -1313,7 +1347,7 @@ async fn search_text_impl(
             .arg("--binary-files=without-match");
     }
     match mode {
-        SearchMode::Literal => {
+        SearchMode::Ranked | SearchMode::Literal => {
             command.arg("-F");
         }
         SearchMode::Regex => {}
@@ -1646,7 +1680,7 @@ async fn search_hit_from_rg_line(
         text: text.to_string(),
         column: match mode {
             SearchMode::Regex => 1,
-            SearchMode::Literal => text.find(query).map(|index| index + 1).unwrap_or(1),
+            SearchMode::Ranked | SearchMode::Literal => text.find(query).map(|index| index + 1).unwrap_or(1),
             SearchMode::CaseInsensitiveLiteral => text
                 .to_ascii_lowercase()
                 .find(&query.to_ascii_lowercase())

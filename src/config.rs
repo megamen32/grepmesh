@@ -158,6 +158,9 @@ pub struct LimitsConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct IndexActivityConfig {
+    /// Optional subset of named search roots to watch and index locally.
+    #[serde(default)]
+    pub indexed_roots: Vec<String>,
     /// Positive source-only allowlist: JSON {"version":1,"files":[absolute paths]}.
     /// Loaded at startup; invalid/missing manifests fail closed.
     #[serde(default)]
@@ -203,6 +206,7 @@ impl Default for IndexActivityConfig {
         Self {
             window_ms: default_activity_window_ms(),
             source_manifest: None,
+            indexed_roots: Vec::new(),
             hot_event_threshold: default_hot_event_threshold(),
             hot_changed_bytes_threshold: default_hot_changed_bytes_threshold(),
             hot_debounce_ms: default_hot_debounce_ms(),
@@ -779,6 +783,9 @@ impl AppConfig {
                 .map_or(true, |name| name.trim().is_empty())
         {
             anyhow::bail!("remote index requires remote_index_auth_token_env");
+        }
+        for name in &cfg.limits.index_activity.indexed_roots {
+            anyhow::ensure!(cfg.roots.contains_key(name), "unknown local index root {name}");
         }
         if !cfg.index_enabled {
             cfg.index_path = None;

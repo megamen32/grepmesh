@@ -99,11 +99,7 @@ async fn call_route_once(route: &Route, tool: &str, mut arguments: Value, limit:
         "search" | "search_text" | "read_text" | "find_paths" => {
             crate::mcp::validate_filesystem_acl_value(
                 policy.as_ref().ok_or_else(|| {
-                    if tool == "find_paths" {
-                        anyhow!("cloud read requires verified filesystem ACL. find_paths cannot forward a delegated ACL. Use search_text with a known literal and path_globs through a GPTAdmin client with explicit read_roots.")
-                    } else {
-                        anyhow!("The signed cloud reader requires a verified filesystem ACL. Retry search_text or read_text through a GPTAdmin GrepMesh connection whose profile has explicit read_roots for the requested cloud directory.")
-                    }
+                    anyhow!("The signed cloud reader requires a verified filesystem ACL. Retry {tool} through a GPTAdmin GrepMesh connection whose profile has explicit read_roots for the requested cloud directory.")
                 })?,
             )?;
         }
