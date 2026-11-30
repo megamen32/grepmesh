@@ -1,5 +1,12 @@
+mod files;
+mod github;
+mod hindsight;
+mod transcripts;
+
+use crate::mcp::MeshService;
 use anyhow::Result;
 use futures::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
+use reqwest::{RequestBuilder, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -30,7 +37,7 @@ impl Capabilities {
     };
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct Hit {
     source: &'static str,
     id: String,
@@ -45,7 +52,7 @@ struct Hit {
     locator: Value,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Page {
     hits: Vec<Hit>,
     partial: bool,
@@ -55,7 +62,7 @@ struct Page {
 trait SourceAdapter: Sync {
     fn id(&self) -> &'static str;
     fn capabilities(&self) -> Capabilities;
-    fn search<'a>(&'a self, request: &'a Search) -> BoxFuture<'a, Result<Page>>;
+    fn search<'a>(&'a self, request: &'a Search, budget: Duration) -> BoxFuture<'a, Result<Page>>;
 }
 
 #[derive(Deserialize)]
@@ -76,6 +83,72 @@ impl Search {
     fn limit(&self) -> usize {
         self.limit.unwrap_or(20).clamp(1, 100)
     }
+}
+
+const SOURCE_IDS: [&str; 4] = ["transcripts", "hindsight", "github", "files"];
+
+fn adapters(
+    service: &MeshService,
+) -> (
+    transcripts::Transcripts,
+    hindsight::Hindsight<'_>,
+    github::Github<'_>,
+    files::Files<'_>,
+) {
+    (
+        transcripts::Transcripts::from_env(),
+        hindsight::Hindsight(&service.client),
+        github::Github(&service.client),
+        files::Files(service),
+    )
+}
+
+pub(super) fn list(service: &MeshService) -> Value {
+    let (transcripts, hindsight, github, files) = adapters(service);
+    let sources: [&dyn SourceAdapter; 4] = [&transcripts, &hindsight, &github, &files];
+    json!({"sources":sources.iter().map(|source| json!({
+        "id":source.id(),"capabilities":source.capabilities()
+    })).collect::<Vec<_>>()})
+}
+
+pub(super) fn search_schema() -> Value {
+    json!({
+        "type":"object","required":["query"],"additionalProperties":false,
+        "properties":{
+            "query":{"type":"string","description":"Literal phrase for transcripts; interpreted by each other backend."},
+            "sources":{"type":"array","uniqueItems":true,"items":{"type":"string","enum":SOURCE_IDS},
+                "description":"Defaults to all sources. Select local sources for an offline query."},
+            "limit":{"type":"integer","minimum":1,"maximum":100,"default":20},
+            "budget_ms":{"type":"integer","minimum":1,"maximum":10000,"default":1500},
+            "source_budget_ms":{"type":"object","additionalProperties":{"type":"integer","minimum":1},
+                "description":"Shorter per-source deadlines in milliseconds keyed by source ID."},
+            "file_roots":{"type":"array","items":{"type":"string"}},
+            "file_hosts":{"anyOf":[{"type":"string","enum":["local","*"]},{"type":"array","items":{"type":"string"}}]}
+        }
+    })
+}
+
+pub(super) async fn call(service: &MeshService, arguments: Value) -> Result<Value> {
+    let request = serde_json::from_value(arguments)?;
+    let (transcripts, hindsight, github, files) = adapters(service);
+    search(&[&transcripts, &hindsight, &github, &files], &request).await
+}
+
+fn excerpt(text: &str) -> String {
+    text.chars().take(400).collect()
+}
+
+async fn send(request: RequestBuilder) -> Result<Response> {
+    let retry = request.try_clone();
+    let result = request.send().await;
+    let transient = match &result {
+        Ok(response) => response.status().is_server_error(),
+        Err(error) => error.is_connect() || error.is_timeout() || error.is_request(),
+    };
+    if let Some(retry) = retry.filter(|_| transient) {
+        return Ok(retry.send().await.map_err(reqwest::Error::without_url)?);
+    }
+    Ok(result.map_err(reqwest::Error::without_url)?)
 }
 
 async fn search(sources: &[&dyn SourceAdapter], request: &Search) -> Result<Value> {
@@ -111,9 +184,11 @@ async fn search(sources: &[&dyn SourceAdapter], request: &Search) -> Result<Valu
             .unwrap_or(budget)
             .min(budget);
         pending.push(async move {
-            let result =
-                tokio::time::timeout(Duration::from_millis(timeout_ms), source.search(request))
-                    .await;
+            let result = tokio::time::timeout(
+                Duration::from_millis(timeout_ms),
+                source.search(request, Duration::from_millis(timeout_ms)),
+            )
+            .await;
             (id, result)
         });
     }
@@ -213,7 +288,7 @@ mod tests {
                 ..Capabilities::SEARCH
             }
         }
-        fn search<'a>(&'a self, _: &'a Search) -> BoxFuture<'a, Result<Page>> {
+        fn search<'a>(&'a self, _: &'a Search, _: Duration) -> BoxFuture<'a, Result<Page>> {
             Box::pin(async move {
                 match self.0 {
                     "disabled" => panic!("disabled adapter dispatched"),
