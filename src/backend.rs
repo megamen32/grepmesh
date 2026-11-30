@@ -886,7 +886,7 @@ impl LocalBackend {
         for root in &roots {
             // A slow root must not consume the whole mesh search budget while
             // other configured roots still have useful indexed/live results.
-            let root_deadline = deadline.min(Instant::now() + Duration::from_millis(600));
+            let root_deadline = deadline.min(Instant::now() + Duration::from_millis(250));
             pending_scans.push(search_text_impl(
                 &self.host_id,
                 root,
