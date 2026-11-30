@@ -9,6 +9,7 @@ pub(crate) mod placement_client;
 mod compute_load;
 pub mod config;
 pub mod console;
+mod federation;
 pub mod gptadmin;
 pub mod index;
 pub mod jobs;

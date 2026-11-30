@@ -155,3 +155,35 @@ For local STT, GrepMesh downloads the model into `~/.cache/grepmesh/models/` on 
 - [Verification notes](docs/VERIFICATION.md) — checked-in test and release evidence, plus limits.
 
 GrepMesh searches only configured roots and reachable peers. It is licensed under [MIT](LICENSE).
+
+### Federated source search
+
+Use the existing authenticated owner MCP endpoint (`/mcp/full`). Call
+`federated_sources` to discover capabilities and `federated_search` to opt in.
+The ordinary `search` tool keeps its file-search behavior.
+
+```json
+{
+  "query": "consumer readback",
+  "sources": ["transcripts", "files"],
+  "file_hosts": "local",
+  "budget_ms": 1500,
+  "source_budget_ms": {"transcripts": 1000},
+  "limit": 20
+}
+```
+
+Omitting `sources` selects every adapter. Choose `transcripts` and `files`
+with `file_hosts: "local"` for offline search. Results carry a source, stable
+identity, bounded snippet, RRF score and native locator. Source timestamps
+are optional and retain their original representation. Per-source status
+reports partial coverage, truncation, timeout, errors and unknown IDs.
+Read capability means the locator can be opened using the source's native
+reader. The federated tools expose search and discovery.
+
+| Source | Backend and configuration |
+| --- | --- |
+| `transcripts` | Uses local ripgrep to search literal phrases in Codex and Claude user/assistant messages, newest paths first. Defaults to `~/.codex/sessions`, `~/.claude/projects` and `~/.agent-herder/transcripts` for the process user. Set `GREPMESH_TRANSCRIPT_ROOTS` to a platform-separated path list (colon on Unix), including project-local Herder export directories as needed. A large archive can return partial results at the deadline. |
+| `files` | Uses the existing owner search, including live ripgrep and shared indexes. Accepts `file_hosts` and `file_roots`. Open returned locators with `read_text`. |
+| `hindsight` | Filters memory text and context in an existing Hindsight bank through its read-only list API, without model inference. Set `GREPMESH_HINDSIGHT_BANK_URL` to the full bank URL ending in `/v1/default/banks/<bank>` and provide `GREPMESH_HINDSIGHT_TOKEN` when required. |
+| `github` | Searches repositories, issues and pull requests through GitHub REST. Set `GREPMESH_GITHUB_TOKEN` for the owner's private results and authenticated quota. Without a token, GitHub returns public results. Successful searches are cached in memory for one minute per query and endpoint. Rate-limit responses suspend cache misses until the reset or retry time. |

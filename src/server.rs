@@ -667,8 +667,8 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
                 "instructions": "Use GrepMesh when the location is unknown, the search may span multiple mesh hosts, or its configured cross-host scopes are needed. For a known local checkout or explicitly named local path, prefer bounded shell rg/find; it is faster and avoids unnecessary mesh fan-out. Search returns indexed passages first and scans authorized roots with live ripgrep in parallel. Set mode=literal or mode=regex for exact matching. Set rank=false for host/path/line order within the indexed and live groups. For multi-host search, set a small wait_ms and use read_text only for an exact result path and host. If a search returns state=running, call search_status with its job_id. Surface partial host_status failures rather than treating partial results as complete.",
             })
         }
-        "tools/list" => json!({
-            "tools": [
+        "tools/list" => {
+            let mut tools = vec![
                 tool_meta("search", "Search file names and indexed content across hosts, ranked by relevance by default; set rank=false to disable ranking."),
                 tool_meta("find_paths", "Find file paths across one or more hosts."),
                 tool_meta("find_duplicates", "Hash a bounded sample from configured roots or validated subpaths and report duplicate paths and reclaimable bytes without deleting files."),
@@ -678,8 +678,16 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
                 tool_meta("search_status", "Report search/status metadata for one or more hosts."),
                 tool_meta("compute_status", "Report OCR performance, fresh host/GPU load and bounded worker admission without inference."),
                 tool_meta("ocr_extract", "Extract bounded image/PDF bytes with this host's explicit CPU, CUDA or Apple CoreML worker."),
-            ]
-        }),
+            ];
+            if state.service.native_full_access {
+                tools.extend([
+                    tool_meta("federated_sources", "List federated source IDs and their search, read, write, history and supersede capabilities."),
+                    tool_meta("federated_search", "Search selected sources in parallel and merge by reciprocal rank. Use federated_sources to discover capabilities. A failed source does not discard other hits."),
+                ]);
+            }
+            json!({"tools":tools})
+        }
+
         "tools/call" => match params.get("name").and_then(Value::as_str) {
             Some("compute_status") => {
                 tool_content(state.compute.status().await, state.service.as_ref())?
@@ -723,7 +731,8 @@ fn tool_meta(name: &str, description: &str) -> Value {
         ]
     });
     let schema = match name {
-        "compute_status" => json!({"type": "object", "properties": {}}),
+        "federated_search" => crate::federation::search_schema(),
+        "federated_sources" | "compute_status" => json!({"type": "object", "properties": {}}),
         "ocr_extract" => json!({
             "type": "object", "required": ["content_base64", "input_type"], "additionalProperties": false,
             "properties": {
@@ -806,7 +815,7 @@ fn tool_meta(name: &str, description: &str) -> Value {
         "description": description,
         "inputSchema": schema
     });
-    if matches!(name, "search" | "search_text" | "read_text" | "find_paths" | "list_locations" | "list_directory" | "search_status") {
+    if matches!(name, "federated_search" | "federated_sources" | "search" | "search_text" | "read_text" | "find_paths" | "list_locations" | "list_directory" | "search_status") {
         metadata["annotations"] = json!({"readOnlyHint": true, "destructiveHint": false});
     }
     metadata
@@ -826,6 +835,16 @@ async fn call_tool(service: &MeshService, jobs: &SearchJobs, params: Value) -> R
             "native owner calls use the authenticated connection; omit filesystem_acl");
     } else {
         apply_filesystem_acl_metadata(name, &mut arguments, delegated_acl)?;
+    }
+    if service.native_full_access {
+        match name {
+            "federated_sources" => return tool_content(crate::federation::list(service), service),
+            "federated_search" => {
+                let result = crate::federation::call(service, arguments).await?;
+                return tool_content(result, service);
+            }
+            _ => {}
+        }
     }
     let tool_result = match name {
         "search" | "search_text" => {
@@ -1076,7 +1095,7 @@ fn bound_tool_data(mut data: Value, max_bytes: usize) -> anyhow::Result<Value> {
         }
         let mut removed = false;
         if let Some(object) = data.as_object_mut() {
-            for key in ["matches", "results", "paths"] {
+            for key in ["matches", "results", "paths", "hits"] {
                 if let Some(items) = object.get_mut(key).and_then(Value::as_array_mut) {
                     removed |= items.pop().is_some();
                 }
