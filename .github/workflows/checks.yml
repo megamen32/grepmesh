@@ -45,7 +45,20 @@ jobs:
           key: ${{ matrix.check }}
       - if: matrix.check == 'clippy'
         run: cargo clippy --locked --no-default-features --lib --bins --tests
-      - if: matrix.check == 'unit'
+      - name: Install unit test prerequisites
+        if: matrix.check == 'unit'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ripgrep ffmpeg
+          mkdir -p .tmp
+      - name: Run core unit tests
+        if: matrix.check == 'unit'
         run: |
           python3 tests/test_paired_resource_guard.py
-          cargo test --locked --no-default-features --lib --bins
+          # These four tests instantiate the native OCR engine. The Linux
+          # release matrix runs the complete library suite with OCR enabled.
+          cargo test --locked --no-default-features --lib --bins -- \
+            --skip compute::tests::busy_native_slot_rejects_input_before_decode_and_hash \
+            --skip index::tests::empty_result_cannot_acknowledge_a_newer_file_version \
+            --skip index::tests::energy_recovery_metadata_scan_waits_for_document_commit \
+            --skip index::tests::mesh_discovery_queues_durably_and_excludes_never_enter_ocr
