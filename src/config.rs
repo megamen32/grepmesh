@@ -136,6 +136,8 @@ pub struct LimitsConfig {
     pub peer_timeout_ms: u64,
     #[serde(default = "default_overall_timeout_ms")]
     pub overall_timeout_ms: u64,
+    #[serde(default = "default_search_budget_ms")]
+    pub search_budget_ms: u64,
     /// Signed loopback cloud bridges serve historical corpora whose bounded
     /// scan can exceed a LAN peer's interactive budget. This deadline is
     /// independent of peer_timeout_ms so a slow corpus is reported as a slow
@@ -236,6 +238,9 @@ fn default_max_response_bytes() -> usize {
 fn default_peer_timeout_ms() -> u64 {
     2_000
 }
+fn default_search_budget_ms() -> u64 {
+    1_500
+}
 fn default_overall_timeout_ms() -> u64 {
     5_000
 }
@@ -269,6 +274,7 @@ impl Default for LimitsConfig {
             max_response_bytes: default_max_response_bytes(),
             peer_timeout_ms: default_peer_timeout_ms(),
             overall_timeout_ms: default_overall_timeout_ms(),
+            search_budget_ms: default_search_budget_ms(),
             cloud_timeout_ms: default_cloud_timeout_ms(),
             max_file_bytes: default_max_file_bytes(),
             search_job_timeout_ms: default_search_job_timeout_ms(),

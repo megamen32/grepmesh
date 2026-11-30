@@ -1,6 +1,7 @@
 use crate::config::{default_exclude_globs, LimitsConfig};
 use crate::index::IndexManager;
 use anyhow::{anyhow, Context, Result};
+use futures::{stream, FutureExt, StreamExt};
 use globset::Glob;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,6 +22,10 @@ use tokio::{
 const MAX_BOUNDED_TEXT_READ_BYTES: usize = 1024 * 1024;
 
 fn rg_command() -> Option<TokioCommand> {
+    #[cfg(test)]
+    if let Some(path) = std::env::var_os("GREPMESH_TEST_RG_PATH") {
+        return Path::new(&path).is_file().then(|| TokioCommand::new(path));
+    }
     let sibling = std::env::current_exe().ok().and_then(|exe| {
         let name = if cfg!(windows) { "rg.exe" } else { "rg" };
         exe.parent().map(|parent| parent.join(name))
@@ -43,10 +48,6 @@ fn executable_on_path(name: &str) -> Option<PathBuf> {
     })
 }
 
-fn grep_command() -> TokioCommand {
-    TokioCommand::new("grep")
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MatchLine {
     pub line_number: usize,
@@ -55,6 +56,9 @@ pub struct MatchLine {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SearchHit {
+    /// Set only for live ripgrep matches. Older peers and snapshots are index-first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live_rg: bool,
     /// Query-relative score over already-authorized match text; not corpus statistics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
@@ -77,7 +81,17 @@ pub struct SearchHit {
     pub column: usize,
 }
 
-#[derive(Debug)]
+impl SearchHit {
+    pub(crate) fn location(&self) -> (String, String, usize) {
+        (
+            self.source_host.as_ref().unwrap_or(&self.host_id).clone(),
+            self.path.clone(),
+            self.line_number,
+        )
+    }
+}
+
+#[derive(Debug, Default)]
 pub struct SearchOutcome {
     pub hits: Vec<SearchHit>,
     pub truncated: bool,
@@ -632,8 +646,9 @@ impl LocalBackend {
         path_globs: Vec<String>,
         root_names: Vec<String>,
     ) -> Result<SearchOutcome> {
-        self.search_text_with_overall_timeout(
+        self.search_text_parallel(
             query,
+            limit,
             limit,
             context_lines,
             mode,
@@ -645,13 +660,11 @@ impl LocalBackend {
         .await
     }
 
-    /// Keep the interactive default separate from an already-admitted finite
-    /// background job's deadline. No new caller-controlled timeout is exposed.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn search_text_with_overall_timeout(
+    pub(crate) async fn search_text_parallel(
         &self,
         query: &str,
         limit: usize,
+        live_limit: usize,
         context_lines: usize,
         mode: SearchMode,
         path_globs: Vec<String>,
@@ -659,54 +672,22 @@ impl LocalBackend {
         overall_timeout: Duration,
         read_roots: Option<Vec<String>>,
     ) -> Result<SearchOutcome> {
-        let mode = if matches!(mode, SearchMode::Ranked) {
-            if self.index.is_enabled() && self.remote_index.is_none()
-                && crate::ranked::query_terms(query).is_ok()
-            {
-                let allowed = match &read_roots {
-                    Some(allowed) => allowed.clone(),
-                    None => self.selected_ranked_roots(&root_names)?.iter()
-                        .map(|root| root.to_string_lossy().into_owned()).collect(),
-                };
-                if !allowed.is_empty() {
-                    let ranked = self.ranked_search_bounded(crate::ranked::RankedRequest {
-                        query: query.to_owned(), roots: root_names.clone(), read_roots: allowed,
-                        path_globs: path_globs.clone(), limit, context_lines,
-                        overall_timeout,
-                    }).await?;
-                    if !ranked.hits.is_empty() {
-                        let hits = ranked.hits.into_iter().map(|hit| SearchHit {
-                            host_id: hit.host_id, path: hit.path, line_number: hit.line_number,
-                            context: hit.text.lines().enumerate().map(|(offset, text)| MatchLine {
-                                line_number: hit.start_line + offset, text: text.to_owned(),
-                            }).collect(),
-                            text: hit.text, score: Some(hit.score),
-                            column: 1, size: None, modified_ms: None, created_ms: None, source_host: None,
-                        }).collect();
-                        return Ok(SearchOutcome { hits, truncated: ranked.truncated,
-                            partial: ranked.partial, partial_error: ranked.warnings.into_iter().next() });
-                    }
-                }
-            }
-            SearchMode::Literal
-        } else { mode };
-        let host_id = self.host_id.clone();
-        // A source root authorized by this host's remote index lives on the
-        // source machine. Scanning unrelated local roots first can use the
-        // entire peer deadline before the remote SQLite result is read.
+        let budget = overall_timeout.min(Duration::from_millis(self.limits.search_budget_ms));
+        let deadline = Instant::now() + budget;
+        let snapshot_mode = match mode {
+            SearchMode::Ranked => SearchMode::Literal,
+            ref other => other.clone(),
+        };
         let remote_index_only = query.chars().count() >= 3
-            && matches!(
-                mode,
-                SearchMode::Literal | SearchMode::CaseInsensitiveLiteral
-            )
+            && !matches!(mode, SearchMode::Regex)
             && self
                 .remote_index
                 .as_ref()
-                .is_some_and(|index| index.owns_requested_roots(&root_names));
-        let mut roots = if remote_index_only {
-            Vec::new()
-        } else {
-            self.selected_roots(&root_names)?
+                .is_some_and(|store| store.owns_requested_roots(&root_names));
+        let mut roots = match self.selected_roots(&root_names) {
+            Ok(roots) => roots,
+            Err(_) if remote_index_only => Vec::new(),
+            Err(error) => return Err(error),
         };
         if let Some(allowed) = read_roots.as_ref() {
             let allowed = allowed.iter().map(PathBuf::from).collect::<Vec<_>>();
@@ -728,235 +709,271 @@ impl LocalBackend {
                 })
                 .collect();
         }
-        let query = query.to_string();
-        let exclude_globs = self.exclude_globs.clone();
-        let max_file_bytes = self.limits.max_file_bytes;
-        let max_response_bytes = self.limits.max_response_bytes;
-        let deadline = Instant::now() + overall_timeout;
-        let total_roots = roots.len();
-        let mut hits = Vec::new();
-        let mut truncated = false;
-        let mut partial = false;
-        let mut partial_error = None;
-        let mut successful_roots = 0usize;
-        let mut failed_roots = 0usize;
-        let mut first_root_error = None;
-        for root in roots {
-            let mut index_miss = false;
-            let remaining = limit.saturating_sub(hits.len());
-            if remaining == 0 {
-                truncated = true;
-                break;
-            }
-            let remaining_time = deadline.saturating_duration_since(Instant::now());
-            if remaining_time.is_zero() {
-                failed_roots += 1;
-                first_root_error.get_or_insert_with(|| "local rg search timed out".to_string());
-                partial = true;
-                break;
-            }
-            if matches!(
-                mode,
-                SearchMode::Literal | SearchMode::CaseInsensitiveLiteral
-            ) {
-                let index = self.index.clone();
-                let reader_query = query.clone();
-                let reader_root = root.clone();
-                let reader_globs = path_globs.clone();
-                let reader_excludes = exclude_globs.clone();
-                let case_sensitive = matches!(mode, SearchMode::Literal);
-                // Indexed reads run in spawn_blocking and already have the
-                // bounded request deadline. A separate two-second cap makes
-                // large but valid FTS lookups surface as SQLITE_INTERRUPT.
-                let reader_deadline = deadline.into_std();
-                // SQLite and cached document parsing must never occupy the async HTTP worker.
-                let indexed = tokio::task::spawn_blocking(move || {
-                    index.search_text_hits_filtered_until(
-                        &reader_query,
-                        &reader_root,
-                        remaining,
-                        context_lines,
-                        case_sensitive,
-                        &reader_globs,
-                        &reader_excludes,
-                        reader_deadline,
-                    )
-                })
-                .await;
-                let index_page = match indexed {
-                    Ok(Ok(page)) => page,
-                    failure => {
-                        failed_roots += 1;
-                        first_root_error.get_or_insert_with(|| match failure {
-                            Ok(Err(message)) => format!("indexed search unavailable: {message}"),
-                            _ => "indexed reader failed".to_string(),
-                        });
-                        partial = true;
-                        // Cached OCR/PDF cannot be honestly replaced by raw binary file scanning.
-                        continue;
-                    }
-                };
-                if let Some(index_page) = index_page.filter(|page| {
-                    index_miss = page.hits.is_empty() && !page.truncated;
-                    !index_miss
-                }) {
-                    truncated |= index_page.truncated;
-                    let index_hits = index_page.hits;
-                    successful_roots += 1;
-                    hits.extend(index_hits.into_iter().map(|hit| {
-                        SearchHit {
-                            score: None,
-                            host_id: host_id.clone(),
-                            path: hit.path.display().to_string(),
-                            line_number: hit.line_number,
-                            text: hit
-                                .context
-                                .iter()
-                                .find(|(line, _)| *line == hit.line_number)
-                                .map(|(_, text)| text.clone())
-                                .unwrap_or_default(),
-                            context: hit
-                                .context
-                                .into_iter()
-                                .map(|(line_number, text)| MatchLine { line_number, text })
-                                .collect(),
-                            column: 0,
-                            ..Default::default()
-                        }
-                    }));
-                    continue;
+        // A delegated subroot must never follow a symlink outside the caller's ACL.
+        if read_roots.is_some() {
+            for root in &roots {
+                if let Ok(canonical) = fs::canonicalize(root) {
+                    anyhow::ensure!(
+                        canonical == *root,
+                        "delegated search root resolves through a symlink"
+                    );
                 }
             }
-            // The persistent index is eventually consistent: an empty page must
-            // not suppress a real file omitted by an older reconciliation. Do
-            // not feed the same empty index candidates back into the live scan.
-            let candidate_paths = if !index_miss
-                && path_globs.is_empty()
-                && matches!(
-                    mode,
-                    SearchMode::Literal | SearchMode::CaseInsensitiveLiteral
-                ) {
-                let index = self.index.clone();
-                let candidate_query = query.clone();
-                let candidate_root = root.clone();
-                tokio::task::spawn_blocking(move || {
-                    index.candidate_paths(&candidate_query, &candidate_root)
-                })
-                .await
-                .map_err(|_| anyhow!("indexed candidate reader failed"))?
-            } else {
-                None
+        }
+        let configured = self.default_search_roots();
+        roots.retain(|root| !excluded_path(root, &configured, &self.exclude_globs));
+        roots.sort();
+        roots.dedup();
+        let mut pages = stream::FuturesUnordered::new();
+        let ranked = matches!(mode, SearchMode::Ranked)
+            && self.index.has_search_index()
+            && crate::ranked::query_terms(query).is_ok();
+        let mut ranked_page = if ranked && !roots.is_empty() {
+            let request = crate::ranked::RankedRequest {
+                query: query.into(),
+                roots: root_names,
+                read_roots: roots
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect(),
+                path_globs: path_globs.clone(),
+                limit,
+                context_lines,
+                overall_timeout: budget,
             };
-            let outcome = search_text_impl(
-                &host_id,
-                &root,
-                &query,
-                remaining,
+            Some(
+                async move {
+                    let ranked = self.ranked_search_bounded(request).await?;
+                    let hits = ranked
+                        .hits
+                        .into_iter()
+                        .map(|hit| SearchHit {
+                            host_id: hit.host_id,
+                            path: hit.path,
+                            line_number: hit.line_number,
+                            context: hit
+                                .text
+                                .lines()
+                                .enumerate()
+                                .map(|(offset, text)| MatchLine {
+                                    line_number: hit.start_line + offset,
+                                    text: text.to_owned(),
+                                })
+                                .collect(),
+                            text: hit.text,
+                            score: Some(hit.score),
+                            column: 1,
+                            ..Default::default()
+                        })
+                        .collect();
+                    Ok::<_, anyhow::Error>(SearchOutcome {
+                        hits,
+                        truncated: ranked.truncated,
+                        partial: ranked.partial,
+                        partial_error: ranked
+                            .warnings
+                            .into_iter()
+                            .next()
+                            .filter(|_| ranked.partial),
+                    })
+                }
+                .boxed(),
+            )
+        } else {
+            None
+        };
+        let mut literal_pages = Vec::new();
+        if self.index.has_search_index() && !matches!(mode, SearchMode::Regex) {
+            for root in &roots {
+                let backend = self.clone();
+                let root = root.clone();
+                let query = query.to_owned();
+                let globs = path_globs.clone();
+                let case_sensitive = !matches!(mode, SearchMode::CaseInsensitiveLiteral);
+                literal_pages.push(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let page = backend
+                                .index
+                                .search_text_hits_filtered_until(
+                                    &query,
+                                    &root,
+                                    limit,
+                                    context_lines,
+                                    case_sensitive,
+                                    &globs,
+                                    &backend.exclude_globs,
+                                    deadline.into_std(),
+                                )
+                                .map_err(|e| anyhow!("indexed search unavailable: {e}"))?;
+                            let Some(page) = page else {
+                                return Ok(SearchOutcome::default());
+                            };
+                            let hits = page
+                                .hits
+                                .into_iter()
+                                .map(|hit| SearchHit {
+                                    host_id: backend.host_id.clone(),
+                                    path: hit.path.display().to_string(),
+                                    line_number: hit.line_number,
+                                    text: hit
+                                        .context
+                                        .iter()
+                                        .find(|(line, _)| *line == hit.line_number)
+                                        .map(|(_, text)| text.clone())
+                                        .unwrap_or_default(),
+                                    context: hit
+                                        .context
+                                        .into_iter()
+                                        .map(|(line_number, text)| MatchLine { line_number, text })
+                                        .collect(),
+                                    ..Default::default()
+                                })
+                                .collect();
+                            Ok(SearchOutcome {
+                                hits,
+                                truncated: page.truncated,
+                                ..Default::default()
+                            })
+                        })
+                        .await?
+                    }
+                    .boxed(),
+                );
+            }
+        }
+        if ranked_page.is_none() {
+            pages.extend(literal_pages.drain(..));
+        }
+        if let Some(store) = self
+            .remote_index
+            .clone()
+            .filter(|_| !matches!(mode, SearchMode::Regex))
+        {
+            let query = query.to_owned();
+            let globs = path_globs.clone();
+            pages.push(
+                async move {
+                    let hits = tokio::task::spawn_blocking(move || match read_roots {
+                        Some(allowed) => store.search_filtered_authorized(
+                            &query,
+                            limit,
+                            &snapshot_mode,
+                            &globs,
+                            &allowed,
+                        ),
+                        None => store.search_filtered(&query, limit, &snapshot_mode, &globs),
+                    })
+                    .await??;
+                    Ok(SearchOutcome {
+                        hits,
+                        ..Default::default()
+                    })
+                }
+                .boxed(),
+            );
+        }
+
+        let (sender, mut received) = tokio::sync::mpsc::channel(16);
+        let mut pending_scans = Vec::new();
+        for root in &roots {
+            pending_scans.push(search_text_impl(
+                &self.host_id,
+                root,
+                query,
                 context_lines,
                 &mode,
                 &path_globs,
-                &exclude_globs,
-                max_file_bytes,
-                max_response_bytes,
-                // An empty retained index is not proof of an empty live tree.
-                // Give its verification the remaining request budget; a new
-                // two-second cap prematurely abandoned large configured roots.
+                &self.exclude_globs,
+                self.limits.max_file_bytes,
+                self.limits.max_response_bytes,
                 deadline,
-                candidate_paths,
-            )
-            .await;
-            let outcome = match outcome {
-                Ok(outcome) => {
-                    successful_roots += 1;
-                    outcome
-                }
-                Err(err) => {
-                    failed_roots += 1;
-                    first_root_error.get_or_insert_with(|| err.to_string());
-                    partial = true;
-                    continue;
-                }
-            };
-            hits.extend(outcome.hits);
-            partial |= outcome.partial;
-            if partial_error.is_none() {
-                partial_error = outcome.partial_error;
+                sender.clone(),
+            ));
+        }
+        let scans = stream::iter(pending_scans).buffer_unordered(4);
+        let mut scans = (!roots.is_empty()).then_some(scans);
+        let mut indexed = BTreeMap::new();
+        let mut live = BTreeMap::new();
+        let mut result = SearchOutcome::default();
+        let mut errors = BTreeSet::new();
+        loop {
+            if indexed.len() + live.len() >= live_limit && scans.is_some() {
+                // Dropping in-flight scan futures kills their children via kill_on_drop.
+                drop(scans.take());
+                result.truncated = true;
             }
-            if outcome.truncated {
-                truncated = true;
+            if scans.is_none() && pages.is_empty() && ranked_page.is_none() {
                 break;
             }
-        }
-        if successful_roots == 0 && failed_roots > 0 && self.remote_index.is_none() {
-            return Err(anyhow!(
-                "all selected search roots failed: {}",
-                first_root_error.unwrap_or_else(|| "unknown root error".to_string())
-            ));
-        }
-        if failed_roots > 0 && partial_error.is_none() {
-            partial_error = Some(format!(
-                "{failed_roots} of {total_roots} selected search roots failed"
-            ));
-        }
-        self.enrich_search_metadata(&mut hits);
-        if let Some(remote_index) = self.remote_index.clone() {
-            if matches!(
-                mode,
-                SearchMode::Literal | SearchMode::CaseInsensitiveLiteral
-            ) {
-                let remote_query = query.clone();
-                let remote_mode = mode.clone();
-                let remote_limit = limit.saturating_sub(hits.len());
-                let remote_read_roots = read_roots.clone();
-                if remote_limit > 0 {
-                    match tokio::task::spawn_blocking(move || {
-                        match remote_read_roots.as_deref() {
-                            Some(roots) => remote_index.search_filtered_authorized(
-                                &remote_query,
-                                remote_limit,
-                                &remote_mode,
-                                &path_globs,
-                                roots,
-                            ),
-                            None => remote_index.search_filtered(
-                                &remote_query,
-                                remote_limit,
-                                &remote_mode,
-                                &path_globs,
-                            ),
-                        }
-                    })
-                    .await
-                    {
-                        Ok(Ok(remote_hits)) => hits.extend(remote_hits),
-                        Ok(Err(error)) => {
-                            partial = true;
-                            partial_error.get_or_insert_with(|| {
-                                format!("remote index unavailable: {error}")
-                            });
-                        }
-                        Err(_) => {
-                            partial = true;
-                            partial_error
-                                .get_or_insert_with(|| "remote index reader failed".to_string());
-                        }
+            let page: Result<SearchOutcome> = tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => {
+                    errors.insert(if scans.is_some() { "live rg search timed out" } else { "index search timed out" }.to_string());
+                    break;
+                }
+                ranked = async { ranked_page.as_mut().unwrap().await }, if ranked_page.is_some() => {
+                    ranked_page.take();
+                    if !matches!(&ranked, Ok(page) if !page.hits.is_empty()) {
+                        pages.extend(literal_pages.drain(..));
                     }
+                    ranked
+                }
+                Some(page) = pages.next(), if !pages.is_empty() => page,
+                Some(hit) = received.recv(), if scans.is_some() => {
+                    let key = hit.location();
+                    if !indexed.contains_key(&key) { live.insert(key, hit); }
+                    continue;
+                }
+                scan = async { scans.as_mut().unwrap().next().await }, if scans.is_some() => match scan {
+                    Some(scan) => scan,
+                    None => {
+                        // The last scan can enqueue a line and finish in the same poll.
+                        while let Ok(hit) = received.try_recv() {
+                            let key = hit.location();
+                            if !indexed.contains_key(&key) { live.insert(key, hit); }
+                        }
+                        scans.take();
+                        continue;
+                    }
+                },
+            };
+            match page {
+                Ok(page) => {
+                    result.truncated |= page.truncated;
+                    if page.partial {
+                        errors.insert(
+                            page.partial_error
+                                .unwrap_or_else(|| "partial search".into()),
+                        );
+                    }
+                    for hit in page.hits {
+                        let key = hit.location();
+                        live.remove(&key);
+                        indexed.entry(key).or_insert(hit);
+                    }
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    if message.contains("regex parse error:")
+                        || message.contains("error parsing glob")
+                    {
+                        return Err(error);
+                    }
+                    errors.insert(message);
                 }
             }
         }
-        hits.sort_by(|a, b| {
-            a.host_id
-                .cmp(&b.host_id)
-                .then(a.path.cmp(&b.path))
-                .then(a.line_number.cmp(&b.line_number))
-        });
-        hits.truncate(limit);
-        Ok(SearchOutcome {
-            hits,
-            truncated,
-            partial,
-            partial_error,
-        })
+        result.hits.extend(indexed.into_values());
+        result.hits.extend(live.into_values());
+        result.truncated |= result.hits.len() > limit;
+        result.hits.truncate(limit);
+        result.partial = !errors.is_empty();
+        if result.partial {
+            result.partial_error = Some(errors.into_iter().collect::<Vec<_>>().join(", "));
+        }
+        self.enrich_search_metadata(&mut result.hits);
+        Ok(result)
     }
 
     pub async fn find_paths(
@@ -1338,7 +1355,6 @@ async fn search_text_impl(
     host_id: &str,
     root: &Path,
     query: &str,
-    limit: usize,
     context_lines: usize,
     mode: &SearchMode,
     path_globs: &[String],
@@ -1346,96 +1362,47 @@ async fn search_text_impl(
     max_file_bytes: u64,
     max_response_bytes: usize,
     deadline: Instant,
-    candidate_paths: Option<Vec<PathBuf>>,
+    sender: tokio::sync::mpsc::Sender<SearchHit>,
 ) -> Result<SearchOutcome> {
     ensure_search_root_listable(root, "start rg search")?;
-    let using_rg = rg_command().is_some();
-    let mut command = rg_command().unwrap_or_else(grep_command);
-    command.arg("-n");
-    if using_rg {
-        // Match the indexer's device boundary. Explicitly configured mounted
-        // roots are searched separately, rather than entering foreign mounts.
-        // Repository ignore files are not GrepMesh exclusions. Match the
-        // index's configured corpus while retaining explicit exclude globs.
-        command.arg("--hidden").arg("--no-ignore").arg("--one-file-system");
-    } else {
-        command
-            .arg("-R")
-            .arg("-H")
-            .arg("--binary-files=without-match");
-    }
+    let mut command = rg_command().context("live rg unavailable: ripgrep missing")?;
+    command.args([
+        "-n",
+        "--with-filename",
+        "--line-buffered",
+        "--threads=1",
+        "--hidden",
+        "--no-ignore",
+        "--one-file-system",
+    ]);
     match mode {
         SearchMode::Ranked | SearchMode::Literal => {
             command.arg("-F");
         }
-        SearchMode::Regex => {}
         SearchMode::CaseInsensitiveLiteral => {
-            command.arg("-F").arg("-i");
+            command.args(["-F", "-i"]);
         }
+        SearchMode::Regex => {}
     }
-    if using_rg {
-        for glob in path_globs {
-            command.arg("--glob").arg(glob);
-        }
-        for glob in exclude_globs {
-            command.arg("--glob").arg(format!("!{glob}"));
-        }
-        command
-            .arg("--max-filesize")
-            .arg(max_file_bytes.to_string());
-    } else {
-        if !path_globs.is_empty() {
-            return Err(anyhow!(
-                "path_globs require rg; install ripgrep or retry without path_globs"
-            ));
-        }
-        for glob in exclude_globs {
-            if let Some(name) = glob
-                .strip_prefix("**/")
-                .and_then(|value| value.strip_suffix("/**"))
-            {
-                command.arg(format!("--exclude-dir={name}"));
-            } else if let Some(name) = glob.strip_prefix("**/") {
-                command.arg(format!("--exclude={name}"));
-            }
-        }
+    for glob in path_globs {
+        command.arg("--glob").arg(glob);
     }
-    if candidate_paths
-        .as_ref()
-        .is_some_and(|paths| !paths.is_empty())
-    {
-        command.arg("--with-filename");
+    for glob in exclude_globs {
+        command.arg("--glob").arg(format!("!{glob}"));
     }
-    command.arg("--");
-    command.arg(query);
-    if let Some(paths) = candidate_paths {
-        if paths.is_empty() {
-            return Ok(SearchOutcome {
-                hits: Vec::new(),
-                truncated: false,
-                partial: false,
-                partial_error: None,
-            });
-        }
-        for path in paths {
-            command.arg(path);
-        }
-    } else {
-        command.arg(".");
-    }
+    command
+        .arg("--max-filesize")
+        .arg(max_file_bytes.to_string())
+        .arg("--")
+        .arg(query)
+        .arg(".");
     let mut child = command
         .current_dir(root)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|err| {
-            anyhow!(
-                "start {} search in {}: {err}",
-                if using_rg { "rg" } else { "grep" },
-                root.display()
-            )
-        })?;
+        .with_context(|| format!("start rg search in {}", root.display()))?;
     let Some(mut stdout) = child.stdout.take() else {
         terminate_child(&mut child).await;
         return Err(anyhow!("rg search did not provide stdout"));
@@ -1468,14 +1435,13 @@ async fn search_text_impl(
         }
         Ok::<_, std::io::Error>((output, overflowed, saw_diagnostic && all_diagnostics_benign))
     });
-    let mut hits = Vec::new();
     let mut pending = Vec::new();
     let mut stdout_bytes = 0usize;
     // A zero response limit is the existing configuration convention for an
     // unbounded response. Otherwise, cap the total bytes consumed from this
     // rg invocation and stop as soon as the global match/byte bound is met.
     let byte_limit = (max_response_bytes != 0).then_some(max_response_bytes);
-    let mut stopped_early = limit == 0;
+    let mut stopped_early = false;
     let mut buffer = [0u8; 8192];
 
     while !stopped_early {
@@ -1532,11 +1498,7 @@ async fn search_text_impl(
                 }
             };
             if let Some(hit) = hit {
-                hits.push(hit);
-            }
-            if hits.len() >= limit {
-                stopped_early = true;
-                break;
+                sender.send(hit).await.context("live search cancelled")?;
             }
         }
     }
@@ -1560,7 +1522,7 @@ async fn search_text_impl(
             }
         };
         if let Some(hit) = hit {
-            hits.push(hit);
+            sender.send(hit).await.context("live search cancelled")?;
         }
     }
 
@@ -1610,7 +1572,7 @@ async fn search_text_impl(
         }
     }
     Ok(SearchOutcome {
-        hits,
+        hits: Vec::new(),
         truncated: stopped_early,
         partial,
         partial_error,
@@ -1686,10 +1648,15 @@ async fn search_hit_from_rg_line(
     };
     let abs = root.join(strip_current_dir_prefix(rel_path));
     let remaining = deadline.saturating_duration_since(Instant::now());
-    let context = timeout(remaining, read_context(&abs, line_no, context_lines))
-        .await
-        .map_err(|_| anyhow!("rg search timed out"))??;
+    let context = if context_lines == 0 {
+        vec![MatchLine { line_number: line_no, text: text.to_owned() }]
+    } else {
+        timeout(remaining, read_context(&abs, line_no, context_lines))
+            .await
+            .map_err(|_| anyhow!("rg search timed out"))??
+    };
     Ok(Some(SearchHit {
+        live_rg: true,
         score: None,
         host_id: host_id.to_string(),
         path: abs.display().to_string(),
@@ -2053,6 +2020,161 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(duplicate_hashes.len(), 1);
         assert!(first.exists() && second.exists() && unique.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rg_children_stop_on_limit_and_deadline() {
+        use crate::{
+            backend::{LocalBackend, SearchMode},
+            config::LimitsConfig,
+        };
+        use std::{
+            fs,
+            os::unix::fs::PermissionsExt,
+            process::Command,
+            time::{Duration, Instant},
+        };
+
+        // Isolate the fake executable in this test subprocess.
+        if let Some(dir) = std::env::var_os("GREPMESH_TEST_PRIVATE_RG_DIR") {
+            let root = std::path::PathBuf::from(dir);
+            let limits = LimitsConfig {
+                search_budget_ms: 1500,
+                ..Default::default()
+            };
+            let backend = LocalBackend::new("fixture", &root, limits);
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            for limit in [1, 2] {
+                let started = Instant::now();
+                let outcome = runtime
+                    .block_on(backend.search_text_bounded(
+                        "marker",
+                        limit,
+                        0,
+                        SearchMode::Literal,
+                        vec![],
+                        vec![],
+                    ))
+                    .unwrap();
+                assert!(started.elapsed() < Duration::from_secs(2));
+                assert_eq!(outcome.hits.len(), 1, "{outcome:?}");
+                assert!(outcome.hits[0].live_rg);
+                if limit == 1 {
+                    assert!(outcome.truncated && !outcome.partial);
+                } else {
+                    assert!(outcome.partial_error.unwrap().contains("timed out"));
+                }
+                let pid = fs::read_to_string(root.join("pid"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let until = Instant::now() + Duration::from_secs(1);
+                while unsafe { libc::kill(pid, 0) } == 0 {
+                    assert!(Instant::now() < until, "rg child {pid} survived");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            fs::remove_file(root.join("rg")).unwrap();
+            let outcome = runtime
+                .block_on(backend.search_text_bounded(
+                    "marker",
+                    2,
+                    0,
+                    SearchMode::Literal,
+                    vec![],
+                    vec![],
+                ))
+                .unwrap();
+            assert!(outcome.partial_error.unwrap().contains("ripgrep missing"));
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let command = temp.path().join("rg");
+        fs::write(
+            &command,
+            "#!/bin/bash\necho $$ > pid\nprintf './doc:1:marker\\n'\nexec /bin/sleep 20\n",
+        )
+        .unwrap();
+        fs::set_permissions(command, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(temp.path().join("doc"), "marker\n").unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backend::tests::rg_children_stop_on_limit_and_deadline",
+                "--nocapture",
+            ])
+            .env("GREPMESH_TEST_PRIVATE_RG_DIR", temp.path())
+            .env("GREPMESH_TEST_RG_PATH", temp.path().join("rg"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_search_prefers_index_and_keeps_fresh_lines() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("docs");
+        std::fs::create_dir(&root).unwrap();
+        let indexed = root.join("z-indexed");
+        let fresh = root.join("a-fresh");
+        let store =
+            crate::remote_index::RemoteIndexStore::open(crate::config::RemoteIndexStoreConfig {
+                index_host: "reader".into(),
+                path: temp.path().join("snapshot.db"),
+                allowed_source_hosts: vec!["host".into()],
+                allowed_roots: std::collections::BTreeMap::from([(
+                    "host".into(),
+                    std::collections::BTreeMap::from([("docs".into(), root.clone())]),
+                )]),
+            })
+            .unwrap();
+        store
+            .upsert(crate::remote_index::RemoteDocument {
+                source_host: "host".into(),
+                root_name: "docs".into(),
+                path: indexed.clone(),
+                size: 16,
+                mtime_ns: 1,
+                source_read_authorized: true,
+                body: "marker snapshot".into(),
+            })
+            .unwrap();
+        std::fs::write(&indexed, "marker disk").unwrap();
+        std::fs::write(&fresh, "marker fresh").unwrap();
+        let mut backend = super::LocalBackend::new("host", &root, Default::default());
+        backend.remote_index = Some(store);
+        let run = || {
+            backend.search_text_parallel(
+                "marker",
+                5,
+                5,
+                0,
+                super::SearchMode::Ranked,
+                vec![],
+                vec![],
+                std::time::Duration::from_secs(2),
+                Some(vec![root.display().to_string()]),
+            )
+        };
+        let result = run().await.unwrap();
+        assert_eq!(
+            result
+                .hits
+                .iter()
+                .map(|hit| hit.text.as_str())
+                .collect::<Vec<_>>(),
+            ["marker snapshot", "marker fresh"]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+        let result = run().await.unwrap();
+        assert!(result.partial);
+        assert_eq!(result.hits[0].text, "marker snapshot");
     }
 
     #[tokio::test]

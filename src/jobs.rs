@@ -77,7 +77,7 @@ struct SearchJob {
     pending_hosts: BTreeSet<String>,
     host_status: BTreeMap<String, PerHostStatus>,
     results: Vec<SearchHit>,
-    seen_results: BTreeSet<(String, Option<String>, String, usize)>,
+    seen_results: BTreeSet<(String, String, usize)>,
     truncated: bool,
     cursors: BTreeMap<String, usize>,
     lost: bool,
@@ -256,6 +256,7 @@ impl SearchJobs {
                     if let Some(hub) = hub {
                         let route = hub.route(&target)?.clone();
                         let arguments = json!({"query":host_args.query,"rank":host_args.rank,
+                            "budget_ms":host_args.budget_ms,
                             "verbose":true,"hosts":route.execution_host,"wait_ms":0,"limit":host_args.limit,
                             "context_lines":host_args.context_lines,"mode":host_args.mode,
                             "path_globs":host_args.path_globs,"roots":host_args.roots});
@@ -378,8 +379,18 @@ impl SearchJobs {
     pub async fn wait(&self, job_id: &str, budget: Duration) {
         let deadline = Instant::now() + budget;
         while Instant::now() < deadline {
-            if self.inner.lock().ok().and_then(|jobs| jobs.get(job_id)
-                .map(|job| job.pending_hosts.is_empty() || !job.results.is_empty())).unwrap_or(true) {
+            if self
+                .inner
+                .lock()
+                .ok()
+                .and_then(|jobs| {
+                    jobs.get(job_id).map(|job| {
+                        job.pending_hosts.is_empty()
+                            || job.results.first().is_some_and(|hit| !hit.live_rg)
+                    })
+                })
+                .unwrap_or(true)
+            {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -509,12 +520,16 @@ impl SearchJobs {
             .unwrap_or(DEFAULT_PAGE_SIZE)
             .clamp(1, MAX_PAGE_SIZE) };
         let running = !job.pending_hosts.is_empty();
-        // Contract: stable arrival-first limit. The first `limit` unique
-        // hits are admitted and never replaced by later hosts, so a running
-        // batch cannot contradict a final batch.
-        let mut end = start.min(job.results.len());
+        // Index rows are append-only. Hold the live suffix until every host has
+        // returned or timed out, so later index hits never invalidate a cursor.
+        let visible = if running {
+            job.results.partition_point(|hit| !hit.live_rg)
+        } else {
+            job.results.len()
+        };
+        let mut end = start.min(visible);
         let mut page = Vec::new();
-        while end < job.results.len() && page.len() < page_size {
+        while end < visible && page.len() < page_size {
             let hit = &job.results[end];
             end += 1;
             page.push(hit.clone());
@@ -607,15 +622,35 @@ impl SearchJobs {
                 let Ok(hit) = serde_json::from_value::<SearchHit>(result.clone()) else {
                     continue;
                 };
-                let key = (hit.host_id.clone(), hit.source_host.clone(), hit.path.clone(), hit.line_number);
-                if job.seen_results.insert(key) && job.results.len() < job.limit {
+                let key = hit.location();
+                let first_live = job.results.partition_point(|entry| !entry.live_rg);
+                if job.seen_results.contains(&key) {
+                    if hit.live_rg {
+                        continue;
+                    }
+                    let Some(offset) = job.results[first_live..]
+                        .iter()
+                        .position(|entry| entry.location() == key)
+                    else {
+                        continue;
+                    };
+                    job.results.remove(first_live + offset);
+                } else if job.results.len() == job.limit {
+                    job.truncated = true;
+                    if hit.live_rg || first_live == job.limit {
+                        continue;
+                    }
+                    let evicted = job.results.pop().unwrap();
+                    job.seen_results.remove(&evicted.location());
+                }
+                job.seen_results.insert(key);
+                if hit.live_rg {
                     job.results.push(hit);
                 } else {
-                    job.truncated = true;
+                    job.results.insert(first_live, hit);
                 }
             }
         }
-        // Arrival order is an append-only watermark and the admission rule.
     }
 
     pub fn is_running(&self, job_id: &str) -> bool {
@@ -680,7 +715,9 @@ impl SearchJobs {
                 self.enforce_store_budget()?;
                 return Ok(());
             }
-            job.results.pop();
+            if let Some(evicted) = job.results.pop() {
+                job.seen_results.remove(&evicted.location());
+            }
             job.truncated = true;
         }
     }
@@ -780,11 +817,7 @@ impl PersistedSearchJob {
         }
     }
     fn into_job(self) -> SearchJob {
-        let seen_results = self
-            .results
-            .iter()
-            .map(|hit| (hit.host_id.clone(), hit.source_host.clone(), hit.path.clone(), hit.line_number))
-            .collect();
+        let seen_results = self.results.iter().map(SearchHit::location).collect();
         SearchJob {
             created_ms: self.created_ms,
             host_id: self.host_id,
@@ -972,11 +1005,21 @@ mod tests {
             cursors: BTreeMap::new(), lost: false, durability_error: None,
             hub_jobs: BTreeMap::new(),
         };
+        // A native host completes first and fills the limit with live matches.
+        job.limit = 2;
+        SearchJobs::merge_result(
+            &mut job,
+            json!({"results": [
+                {"host_id":"server-100","path":"/shared/a","line_number":1,"context":[],"live_rg":true},
+                {"host_id":"server-100","path":"/fresh","line_number":1,"context":[],"live_rg":true}
+            ]}),
+        );
         SearchJobs::merge_result(&mut job, json!({"results": [
             {"host_id":"cloud", "source_host":"server-100", "path":"/shared/a", "line_number":1, "context":[]},
             {"host_id":"cloud", "source_host":"server-88", "path":"/shared/a", "line_number":1, "context":[]}
         ]}));
         assert_eq!(job.results.len(), 2);
+        assert!(job.results.iter().all(|hit| !hit.live_rg));
         let restored = PersistedSearchJob::from_job(&job).into_job();
         assert_eq!(restored.seen_results.len(), 2);
     }
@@ -1122,7 +1165,7 @@ mod tests {
                     column: 1,
                     ..Default::default()
                 }],
-                seen_results: BTreeSet::from([("A".into(), None, "/readable/result.txt".into(), 1)]),
+                seen_results: BTreeSet::from([("A".into(), "/readable/result.txt".into(), 1)]),
                 truncated: false,
                 cursors: BTreeMap::new(),
                 lost: false,
