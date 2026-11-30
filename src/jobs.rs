@@ -378,7 +378,8 @@ impl SearchJobs {
     pub async fn wait(&self, job_id: &str, budget: Duration) {
         let deadline = Instant::now() + budget;
         while Instant::now() < deadline {
-            if !self.is_running(job_id) {
+            if self.inner.lock().ok().and_then(|jobs| jobs.get(job_id)
+                .map(|job| job.pending_hosts.is_empty() || !job.results.is_empty())).unwrap_or(true) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;

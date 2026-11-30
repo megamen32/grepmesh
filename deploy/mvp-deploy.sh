@@ -36,6 +36,7 @@ REMOTE=
 BINARY=
 CONFIG=
 RECEIPT=
+TARGET_LOCAL=0
 
 log() { printf '[mvp-deploy] %s\n' "$*" >&2; }
 die() { printf '[mvp-deploy] FAIL: %s\n' "$*" >&2; exit 1; }
@@ -49,7 +50,7 @@ while [[ $# -gt 0 ]]; do
     --remote) REMOTE=$2; shift 2 ;;
     --rollback) MODE=rollback; RECEIPT=$2; shift 2 ;;
     --receipt) RECEIPT=$2; shift 2 ;;
-    --local-mode) shift ;;
+    --local-mode) TARGET_LOCAL=1; shift ;;
     --mode) MODE=$2; shift 2 ;;
     -h|--help) usage ;;
     *) die "unknown argument: $1 (see --help)" ;;
@@ -78,6 +79,7 @@ if [[ -n "$REMOTE" ]]; then
     scp -q "$CONFIG" "$REMOTE:$STAGE/config.json.new"
     ssh -o BatchMode=yes "$REMOTE" bash -s -- --local-mode --mode deploy \
       --binary "$STAGE/grepmesh-mcp.new" --config "$STAGE/config.json.new" < "$SELF"
+    python3 "$(dirname "$SELF")/../scripts/smoke-fleet-search.py"
   else
     [[ -n "$RECEIPT" ]] || die "--rollback requires a receipt directory path"
     ssh -o BatchMode=yes "$REMOTE" bash -s -- --local-mode --mode rollback \
@@ -326,5 +328,8 @@ rollback_hint=from owning GrepMesh checkout: deploy/mvp-deploy.sh --rollback $RE
 MANIFEST
 sudo chmod -R a+rX "$RECEIPT_DIR"
 
+if [[ "$TARGET_LOCAL" == 0 ]]; then
+  python3 "$(dirname "$SELF")/../scripts/smoke-fleet-search.py"
+fi
 printf 'NODE PASS host=%s receipt=%s\n' "$HOSTNAME" "$RECEIPT_DIR"
 printf '%s\n' "$RECEIPT_DIR"

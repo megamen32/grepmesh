@@ -134,6 +134,9 @@ pub struct FindPathsArgs {
     pub roots: Vec<String>,
 }
 
+pub(crate) const ACL_NEXT_ACTION: &str = "Run mcp.call('hub','access_clients',{action:'whoami'}) in GPTAdmin. For owner-superuser, use the profile-bound GrepMesh full-access MCP connection. For a restricted profile, verify its read_roots cover the requested directory.";
+
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct FindDuplicatesArgs {
     #[serde(default)]
@@ -426,11 +429,19 @@ fn with_search_paths_alias<T: Serialize>(
     Ok(value)
 }
 
+#[derive(Deserialize)]
+struct OwnerPeerRoute {
+    url: String,
+    token_env: String,
+}
+
 #[derive(Clone)]
 pub struct MeshService {
     pub local: LocalBackend,
     pub topology: Arc<RwLock<Topology>>,
     pub client: Client,
+    pub(crate) native_full_access: bool,
+    owner_routes: Arc<BTreeMap<String, OwnerPeerRoute>>,
     peer_auth_token: Option<String>,
     gptadmin_client: Option<crate::gptadmin::GptAdminTopologyClient>,
     seen_requests: Arc<std::sync::Mutex<BTreeMap<String, Instant>>>,
@@ -447,10 +458,36 @@ impl MeshService {
                 .no_proxy()
                 .build()
                 .expect("build direct peer HTTP client"),
+            native_full_access: false,
+            owner_routes: Arc::new(BTreeMap::new()),
             peer_auth_token: None,
             gptadmin_client: None,
             seen_requests: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         }
+    }
+
+    /// This service instance is mounted only behind the full-access key.
+    pub(crate) fn for_native_owner(&self) -> Result<Self> {
+        let mut service = self.clone();
+        service.native_full_access = true;
+        if let Ok(raw) = std::env::var("GREPMESH_OWNER_PEERS") {
+            let routes: BTreeMap<String, OwnerPeerRoute> = serde_json::from_str(&raw)?;
+            for route in routes.values() {
+                let url = reqwest::Url::parse(&route.url)?;
+                anyhow::ensure!(
+                    url.scheme() == "http" && url.host_str() == Some("127.0.0.1")
+                        && url.port().is_some() && url.username().is_empty()
+                        && url.password().is_none() && url.path() == "/mcp/full"
+                        && url.query().is_none() && url.fragment().is_none(),
+                    "owner peers must use a pinned loopback tunnel to /mcp/full"
+                );
+                anyhow::ensure!(std::env::var(&route.token_env).is_ok_and(|key| key.len() >= 32),
+                    "owner peer key is unavailable; load the configured token_env before starting GrepMesh");
+            }
+            service.owner_routes = Arc::new(routes);
+            service.client = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build()?;
+        }
+        Ok(service)
     }
 
     pub fn with_peer_auth_token(mut self, token: Option<String>) -> Self {
@@ -584,7 +621,14 @@ impl MeshService {
         let context_lines = context_lines.unwrap_or(self.local.limits.context_lines);
         // Rank a bounded candidate pool before taking the requested top-k.
         // Exhausted source/deadline budgets remain explicitly truncated/partial.
-        let candidate_limit = if rank && limit > 0 { self.local.limits.max_results } else { limit };
+        let mode = if !rank && matches!(mode, SearchMode::Ranked) {
+            SearchMode::Literal
+        } else { mode };
+        let candidate_limit = if rank && limit > 0 {
+            self.local.limits.max_results
+        } else {
+            limit
+        };
         let (mut results, host_status, partial, mut truncated) = self
             .search_across(
                 &normalized,
@@ -644,6 +688,10 @@ impl MeshService {
     }
 
     pub async fn call_find_paths(&self, args: FindPathsArgs) -> Result<ToolResult> {
+        self.call_find_paths_scoped(args, None).await
+    }
+
+    pub(crate) async fn call_find_paths_scoped(&self, args: FindPathsArgs, filesystem_acl: Option<FilesystemAcl>) -> Result<ToolResult> {
         let FindPathsArgs {
             query,
             hosts,
@@ -666,7 +714,7 @@ impl MeshService {
             .unwrap_or(self.local.limits.max_results)
             .min(self.local.limits.max_results);
         let (mut results, host_status, partial, mut truncated) = self
-            .find_paths_across(&normalized, &query, limit, roots)
+            .find_paths_across(&normalized, &query, limit, roots, filesystem_acl)
             .await?;
         results.sort_by(|a, b| {
             a.host_id
@@ -924,13 +972,14 @@ impl MeshService {
             .first()
             .cloned()
             .unwrap_or_else(|| self.local.host_id.clone());
-        if target != self.local.host_id && filesystem_acl.is_none() {
-            anyhow::bail!("remote read requires a verified GPTAdmin filesystem ACL")
+        if target != self.local.host_id && filesystem_acl.is_none() && !self.native_full_access {
+            anyhow::bail!("remote read requires a verified GPTAdmin filesystem ACL. {ACL_NEXT_ACTION}")
         }
         let response = if target == self.local.host_id {
             anyhow::ensure!(source_host.as_deref().is_none_or(|source| source == self.local.host_id),
                 "local read source host mismatch");
-            let chunks = self.local.read_text(&path, start_line, end_line)?;
+            let read_roots = filesystem_acl.as_ref().map(FilesystemAcl::validate_read).transpose()?;
+            let chunks = self.local.read_text_with_acl_roots(&path, start_line, end_line, read_roots)?;
             ReadResponse {
                 source_host: source_host.clone(),
                 request_id: normalized.request_id.clone(),
@@ -1281,7 +1330,7 @@ impl MeshService {
                         truncated,
                     ))
                 } else {
-                    if filesystem_acl.is_none() {
+                    if filesystem_acl.is_none() && !service.native_full_access {
                         return Ok((
                             Vec::new(),
                             vec![PerHostStatus::partial(
@@ -1362,6 +1411,7 @@ impl MeshService {
         query: &str,
         limit: usize,
         roots: Vec<String>,
+        filesystem_acl: Option<FilesystemAcl>,
     ) -> Result<(Vec<SearchHit>, Vec<PerHostStatus>, bool, bool)> {
         let mut futures = Vec::new();
         for target in unique_hosts(&normalized.hosts) {
@@ -1371,11 +1421,28 @@ impl MeshService {
             let origin_host = normalized.origin_host.clone();
             let query = query.to_string();
             let roots = roots.clone();
+            let filesystem_acl = filesystem_acl.clone();
             let hop_count = hop_count_for(&service.local.host_id, &target, normalized.hop_count)?;
             futures.push((target.clone(), async move {
                 let result: Result<(Vec<SearchHit>, Vec<PerHostStatus>, bool, bool)> = if target
                     == service.local.host_id
                 {
+                    let roots = if let Some(acl) = &filesystem_acl {
+                        let allowed = acl.validate_read()?;
+                        let mut narrowed = BTreeSet::new();
+                        for root in service.local.selected_ranked_roots(&roots)? {
+                            for path in allowed.iter().map(PathBuf::from) {
+                                let selected = if root.starts_with(&path) { &root }
+                                    else if path.starts_with(&root) { &path }
+                                    else { continue };
+                                if std::fs::canonicalize(selected).ok().as_ref() == Some(selected) {
+                                    narrowed.insert(selected.to_string_lossy().into_owned());
+                                }
+                            }
+                        }
+                        anyhow::ensure!(!narrowed.is_empty(), "requested directories are outside the delegated read roots");
+                        narrowed.into_iter().collect()
+                    } else { roots };
                     let outcome = service
                         .local
                         .find_paths_bounded(&query, limit, roots.clone())
@@ -1411,6 +1478,7 @@ impl MeshService {
                                 "hop_count": hop_count,
                                 "limit": limit,
                                 "roots": roots,
+                                "filesystem_acl": filesystem_acl,
                             }),
                         )
                         .await?;
@@ -1563,8 +1631,27 @@ impl MeshService {
         tool: &str,
         arguments: Value,
     ) -> Result<Value> {
-        if let Some(value) = crate::cloud_transport::call(&peer.host_id, tool, arguments.clone(),
-            self.local.limits.max_response_bytes, self.local.limits.peer_timeout_ms).await? {
+        let mut arguments = arguments;
+        // Older and metadata-only peers negotiate their own default matching mode.
+        if arguments.get("mode").and_then(Value::as_str) == Some("ranked") {
+            if let Some(fields) = arguments.as_object_mut() { fields.remove("mode"); }
+        }
+        if let Some(route) = self.owner_routes.get(&peer.host_id) {
+            let key = std::env::var(&route.token_env)?;
+            return PeerTransport {
+                peer_auth_token: Some(&key),
+                ..self.peer_transport()
+            }.call_remote_direct(&route.url, tool, arguments).await;
+        }
+        if let Some(value) = crate::cloud_transport::call(
+            &peer.host_id,
+            tool,
+            arguments.clone(),
+            self.local.limits.max_response_bytes,
+            self.local.limits.cloud_timeout_ms,
+        )
+        .await?
+        {
             return Ok(value);
         }
         if peer.gptadmin_relay_url.as_deref() == Some(peer.routable_url.as_str()) {

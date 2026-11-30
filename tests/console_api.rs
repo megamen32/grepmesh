@@ -162,7 +162,7 @@ async fn browser_search_rejects_client_supplied_acl_over_http() {
                 "args_sha256": "b".repeat(64), "read_roots": ["/tmp"]
             }
         })).send().await.unwrap();
-    assert_eq!(forged.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(forged.status(), StatusCode::FORBIDDEN);
     let ordinary = client.post(format!("{}/api/search", harness.local_base))
         .json(&json!({"query": "needle"})).send().await.unwrap();
     assert_eq!(ordinary.status(), StatusCode::OK);
