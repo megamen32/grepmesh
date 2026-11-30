@@ -68,6 +68,11 @@ jobs:
         if: matrix.target != 'macos-x86_64'
         shell: bash
         run: python3 scripts/ci-repair-sherpa-cache.py --target "${{ matrix.target }}"
+      - name: Build ripgrep
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cargo install ripgrep --locked
       - name: Focused paired rollout and lossless storage regressions
         if: matrix.target == 'linux-x86_64'
         shell: bash
@@ -91,11 +96,6 @@ jobs:
           else
             cargo build --release --locked --target "${{ matrix.rust_target }}"
           fi
-      - name: Build ripgrep
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          cargo install ripgrep --locked
       - name: Install ripgrep on Windows
         if: runner.os == 'Windows'
         shell: pwsh

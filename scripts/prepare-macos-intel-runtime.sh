@@ -3,23 +3,19 @@
 set -euo pipefail
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 [[ "$(uname -s):$(uname -m)" == Darwin:x86_64 ]] || exit 1
-ort_version=1.20.1
-ort_sha=0f73006813af2a1a5d1723ed7dfb694fc629d15037124081bb61b7bf7d99fc78
-name="onnxruntime-osx-x86_64-$ort_version"
+# Reuse the exact ORT runtime and licenses from the project's release.
+# The former upstream Intel archive URL returns HTTP 404.
 cache="$project_root/.tmp/onnxruntime"
-mkdir -p "$cache"
-archive="$cache/$name.tgz"
+package="$project_root/.tmp/macos-intel-runtime"
+archive="$cache/grepmesh-macos-x86_64-v0.2.2.tar.gz"
+mkdir -p "$cache" "$package"
 if [[ ! -f "$archive" ]]; then
-  curl -fsSL --connect-timeout 10 --max-time 120 \
-    "https://github.com/microsoft/onnxruntime/releases/download/v$ort_version/$name.tgz" -o "$archive.part"
+  curl -fsSL --retry 2 --connect-timeout 10 --max-time 120 \
+    "https://github.com/megamen32/grepmesh/releases/download/v0.2.2/grepmesh-macos-x86_64.tar.gz" -o "$archive.part"
   mv "$archive.part" "$archive"
 fi
-printf '%s  %s\n' "$ort_sha" "$archive" | shasum -a 256 --check --status
-tar -xzf "$archive" -C "$cache"
-package="$project_root/.tmp/macos-intel-runtime"
-mkdir -p "$package/lib" "$package/licenses/onnxruntime"
-cp -a "$cache/$name/lib/"*.dylib "$package/lib/"
-cp "$cache/$name/LICENSE" "$cache/$name/ThirdPartyNotices.txt" "$package/licenses/onnxruntime/"
+printf '%s  %s\n' e9dbb86d43e21bb0a4272f653d028d07408477a96003767b9c7cda94e6368ddd "$archive" | shasum -a 256 --check --status
+tar -xzf "$archive" -C "$package" lib licenses/onnxruntime onnxruntime-manifest.txt
 python3 - "$package/lib/libonnxruntime.dylib" <<'PY'
 import ctypes, sys
 library = ctypes.CDLL(sys.argv[1])
@@ -31,6 +27,3 @@ base = library.OrtGetApiBase().contents
 assert base.get_api(17), "Intel runtime cannot serve the locked ORT API 17"
 assert base.version().decode() == "1.20.1"
 PY
-printf 'Version: %s\nSource: https://github.com/microsoft/onnxruntime/releases/tag/v%s\nArchive-SHA256: %s\nRequired-API: 17\n' \
-  "$ort_version" "$ort_version" "$ort_sha" > "$package/onnxruntime-manifest.txt"
-shasum -a 256 "$package/lib/libonnxruntime.$ort_version.dylib" | sed "s|$package/||" >> "$package/onnxruntime-manifest.txt"
