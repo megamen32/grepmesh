@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -19,7 +20,8 @@ def refresh(directory):
         if not image_id.startswith("sha256:"):
             raise ValueError("unexpected Docker image ID")
         digest = hashlib.sha256(row.encode()).hexdigest()
-        path = directory / f"image-{digest}.txt"
+        name = re.sub(r"[^a-zA-Z0-9._-]", "_", reference)[:160]
+        path = directory / f"image-{name}-{digest}.txt"
         live.add(path)
         if not path.exists():
             with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as new:
