@@ -664,7 +664,7 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
                 "protocolVersion": protocol_version,
                 "serverInfo": {"name": "grepmesh", "version": env!("CARGO_PKG_VERSION")},
                 "capabilities": {"tools": {"listChanged": false}},
-                "instructions": "Use GrepMesh when the location is unknown, the search may span multiple mesh hosts, or its configured cross-host scopes are needed. For a known local checkout or explicitly named local path, prefer bounded shell rg/find; it is faster and avoids unnecessary mesh fan-out. Search uses ranked indexed passages by default and falls back to literal matching when there is no indexed hit. Set mode=literal or mode=regex for exact matching. Set rank=false for deterministic host/path/line order without changing matching or coverage. For multi-host search, set a small wait_ms and use read_text only for an exact result path and host. If a search returns state=running, call search_status with its job_id. Surface partial host_status failures rather than treating partial results as complete.",
+                "instructions": "Use GrepMesh when the location is unknown, the search may span multiple mesh hosts, or its configured cross-host scopes are needed. For a known local checkout or explicitly named local path, prefer bounded shell rg/find; it is faster and avoids unnecessary mesh fan-out. Search returns indexed passages first and scans authorized roots with live ripgrep in parallel. Set mode=literal or mode=regex for exact matching. Set rank=false for host/path/line order within the indexed and live groups. For multi-host search, set a small wait_ms and use read_text only for an exact result path and host. If a search returns state=running, call search_status with its job_id. Surface partial host_status failures rather than treating partial results as complete.",
             })
         }
         "tools/list" => json!({
@@ -739,7 +739,8 @@ fn tool_meta(name: &str, description: &str) -> Value {
             "required": ["query"],
             "properties": {
                 "query": {"type": "string"}, "hosts": hosts,
-                "rank": {"type": "boolean", "default": true, "description": "Rank authorized matches by relevance. False preserves host/path/line order. Matching, OCR, history and ACL are unchanged."},
+                "budget_ms": {"type": "integer", "minimum": 0, "description": "Optional shorter search deadline, capped by limits.search_budget_ms (default 1500)."},
+                "rank": {"type": "boolean", "default": true, "description": "Rank matches within the indexed and live groups. False uses host/path/line order within each group."},
                 "verbose": {"type": "boolean", "description": "Return legacy per-line search hits instead of compact ranges."},
                 "roots": {"type": "array", "items": {"type": "string"}},
                 "mode": {"type": "string", "default": "ranked", "enum": ["ranked", "literal", "regex", "case_insensitive_literal"]},

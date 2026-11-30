@@ -29,6 +29,8 @@ fn default_rank() -> bool { true }
 #[derive(Debug, Clone, Deserialize)]
 pub struct SearchArgs {
     pub query: String,
+    #[serde(default)]
+    pub budget_ms: Option<u64>,
     /// Ranking only changes ordering, never matching rules or source coverage.
     #[serde(default = "default_rank")]
     pub rank: bool,
@@ -285,6 +287,7 @@ struct CompactSearchResult {
 
 #[derive(Debug)]
 struct CompactSearchRange {
+    live_rg: bool,
     score: Option<f64>,
     host_id: String,
     source_host: Option<String>,
@@ -296,8 +299,9 @@ struct CompactSearchRange {
 
 fn compact_search_results(mut hits: Vec<SearchHit>) -> Vec<CompactSearchResult> {
     hits.sort_by(|a, b| {
-        a.host_id
-            .cmp(&b.host_id)
+        a.live_rg
+            .cmp(&b.live_rg)
+            .then(a.host_id.cmp(&b.host_id))
             .then(a.source_host.cmp(&b.source_host))
             .then(a.path.cmp(&b.path))
             .then(a.line_number.cmp(&b.line_number))
@@ -322,7 +326,8 @@ fn compact_search_results(mut hits: Vec<SearchHit>) -> Vec<CompactSearchResult> 
             .unwrap_or(start_line);
 
         if let Some(previous) = ranges.last_mut().filter(|range| {
-            range.host_id == hit.host_id
+            range.live_rg == hit.live_rg
+                && range.host_id == hit.host_id
                 && range.source_host == hit.source_host
                 && range.path == hit.path
                 && start_line <= range.end_line.saturating_add(1)
@@ -341,6 +346,7 @@ fn compact_search_results(mut hits: Vec<SearchHit>) -> Vec<CompactSearchResult> 
                 range_lines.entry(line.line_number).or_insert(line.text);
             }
             ranges.push(CompactSearchRange {
+                live_rg: hit.live_rg,
                 score: hit.score,
                 host_id: hit.host_id,
                 source_host: hit.source_host,
@@ -356,7 +362,9 @@ fn compact_search_results(mut hits: Vec<SearchHit>) -> Vec<CompactSearchResult> 
     // Otherwise rendering silently changes ranked hits back to path order.
     if ranges.iter().any(|range| range.score.is_some()) {
         ranges.sort_by(|a, b| {
-            b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0))
+            a.live_rg
+                .cmp(&b.live_rg)
+                .then(b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0)))
                 .then(a.host_id.cmp(&b.host_id))
                 .then(a.path.cmp(&b.path))
                 .then(a.start_line.cmp(&b.start_line))
@@ -587,7 +595,13 @@ impl MeshService {
         args: SearchArgs,
         overall_timeout: Duration,
     ) -> Result<ToolResult> {
+        let budget_ms = args
+            .budget_ms
+            .unwrap_or(self.local.limits.search_budget_ms)
+            .min(self.local.limits.search_budget_ms);
+        let overall_timeout = overall_timeout.min(Duration::from_millis(budget_ms));
         let SearchArgs {
+            budget_ms: _,
             query,
             rank,
             verbose,
@@ -634,6 +648,7 @@ impl MeshService {
                 &normalized,
                 &query,
                 candidate_limit,
+                limit,
                 context_lines,
                 mode.clone(),
                 rank,
@@ -655,9 +670,8 @@ impl MeshService {
                     .then(a.line_number.cmp(&b.line_number))
             });
         }
-        results = dedup_hits(results, |item| {
-            (item.host_id.clone(), item.source_host.clone(), item.path.clone(), item.line_number)
-        });
+        results.sort_by_key(|hit| hit.live_rg);
+        results = dedup_hits(results, SearchHit::location);
         truncated |= results.len() > limit;
         results.truncate(limit);
         let request_id = normalized.request_id.clone();
@@ -1272,6 +1286,7 @@ impl MeshService {
         &self,
         normalized: &NormalizedRequest,
         query: &str,
+        candidate_limit: usize,
         limit: usize,
         context_lines: usize,
         mode: SearchMode,
@@ -1301,14 +1316,16 @@ impl MeshService {
                 {
                     let outcome = service
                         .local
-                        .search_text_with_overall_timeout(
+                        .search_text_parallel(
                             &query,
+                            candidate_limit,
                             limit,
                             context_lines,
                             mode.clone(),
                             path_globs.clone(),
                             roots.clone(),
-                            overall_timeout,
+                            // Leave time to serialize the host page and return it to the coordinator.
+                            overall_timeout - overall_timeout / 10,
                             read_roots.clone(),
                         )
                         .await?;
@@ -1350,6 +1367,7 @@ impl MeshService {
                             "search_text",
                             json!({
                                 "query": query,
+                                "budget_ms": service.local.limits.peer_timeout_ms.min(overall_timeout.as_millis() as u64),
                                 "verbose": true,
                                 "rank": rank,
                                 "hosts": ["local"],
@@ -1886,6 +1904,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parallel_search_returns_fresh_file_after_ranked_index_match() {
+        let temp = tempfile::tempdir().unwrap();
+        let docs = temp.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        let indexed = docs.join("z-indexed.txt");
+        let fresh = docs.join("a-fresh.txt");
+        std::fs::write(&indexed, "needle").unwrap();
+        let mut local = LocalBackend::new("test", &docs, Default::default());
+        local.index = crate::index::IndexManager::cached_test_index(
+            &docs,
+            temp.path().join("index.sqlite"),
+            &[(&indexed, "needle")],
+        );
+        std::fs::write(&fresh, "needle").unwrap();
+        let service = MeshService::new(local, Topology::new("test", vec![]));
+        let args = serde_json::from_value(json!({"query":"needle","verbose":true})).unwrap();
+        let response = service.call_search(args).await.unwrap();
+        let rows = response.data["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0]["path"], indexed.display().to_string());
+        assert_eq!(rows[1]["path"], fresh.display().to_string());
+        assert_eq!(rows[1]["live_rg"], true);
+    }
+
+    #[tokio::test]
     async fn background_deadline_reaches_local_scan_without_extending_interactive_calls() {
         // Focused integration, expected <1s/max5s. Real rg and local files;
         // zero interactive time makes the incorrect deadline reset deterministic.
@@ -2133,6 +2176,15 @@ mod rank_optout_tests {
         assert_eq!(result[0]["data"], "first");
         assert_eq!(result[1]["data"], "second");
     }
+    #[test]
+    fn compact_results_keep_index_before_high_scoring_live_hit() {
+        let mut live = fixture("/a-fresh", Some(99.0));
+        live.live_rg = true;
+        let rows = compact_search_results(vec![live, fixture("/z-indexed", Some(1.0))]);
+        assert_eq!(rows[0].path, "/z-indexed");
+        assert_eq!(rows[1].path, "/a-fresh");
+    }
+
     #[test]
     fn compact_output_preserves_rank_and_opt_out() {
         let ranked=compact_search_results(vec![fixture("/a.txt",Some(1.0)),fixture("/z.txt",Some(9.0))]);
