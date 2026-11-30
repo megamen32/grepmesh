@@ -57,6 +57,7 @@ struct Page {
     hits: Vec<Hit>,
     partial: bool,
     truncated: bool,
+    timed_out: bool,
 }
 
 trait SourceAdapter: Sync {
@@ -198,7 +199,7 @@ async fn search(sources: &[&dyn SourceAdapter], request: &Search) -> Result<Valu
         let entry = match result {
             Ok(Ok(page)) => {
                 let entry = json!({
-                    "state": "ok", "hits": page.hits.len(),
+                    "state": if page.timed_out { "timeout" } else { "ok" }, "hits": page.hits.len(),
                     "partial": page.partial, "truncated": page.truncated
                 });
                 pages.insert(id, page.hits);

@@ -81,6 +81,7 @@ impl SourceAdapter for Transcripts {
                     Ok(Err(err)) => return Err(err.into()),
                     Err(_) => {
                         page.partial = true;
+                        page.timed_out = true;
                         return Ok(page);
                     }
                 };

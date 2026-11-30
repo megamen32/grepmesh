@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    backend::{SearchHit, SearchResponse},
+    backend::{SearchHit, SearchMode, SearchResponse},
     mcp::{MeshService, SearchArgs},
 };
 
@@ -16,10 +16,22 @@ impl SourceAdapter for Files<'_> {
 
     fn search<'a>(&'a self, request: &'a Search, budget: Duration) -> BoxFuture<'a, Result<Page>> {
         Box::pin(async move {
-            let args: SearchArgs = serde_json::from_value(json!({
-                "query":request.query, "hosts":request.file_hosts, "roots":request.file_roots,
-                "limit":request.limit(), "verbose":true, "context_lines":0
-            }))?;
+            let args = SearchArgs {
+                query: request.query.clone(),
+                budget_ms: None,
+                rank: true,
+                verbose: true,
+                hosts: request.file_hosts.clone(),
+                request_id: None,
+                origin_host: None,
+                hop_count: None,
+                limit: Some(request.limit()),
+                context_lines: Some(0),
+                mode: SearchMode::default(),
+                path_globs: Vec::new(),
+                roots: request.file_roots.clone(),
+                filesystem_acl: None,
+            };
             let result = self
                 .0
                 .call_search_with_overall_timeout(
@@ -31,6 +43,7 @@ impl SourceAdapter for Files<'_> {
             Ok(Page {
                 hits: response.results.into_iter().map(file_hit).collect(),
                 partial: response.partial,
+                timed_out: false,
                 truncated: response.truncated,
             })
         })

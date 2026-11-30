@@ -61,6 +61,7 @@ impl SourceAdapter for Github<'_> {
             ranked.sort_by_key(|(rank, _)| *rank);
             Ok(Page {
                 partial: backend_partial,
+                timed_out: false,
                 truncated: backend_truncated || ranked.len() > request.limit(),
                 hits: ranked
                     .into_iter()
@@ -193,6 +194,7 @@ fn github_page(value: Value) -> Result<Page> {
     Ok(Page {
         hits,
         partial: value["incomplete_results"] == true,
+        timed_out: false,
         truncated: value["total_count"].as_u64().unwrap_or(0) > items.len() as u64,
     })
 }

@@ -69,6 +69,7 @@ fn recall_page(value: Value, limit: usize) -> Result<Page> {
         hits,
         truncated: results.len() > limit,
         partial: false,
+        timed_out: false,
     })
 }
 
