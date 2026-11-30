@@ -2226,6 +2226,10 @@ impl IndexManager {
         snapshot
     }
 
+    pub(crate) fn has_search_index(&self) -> bool {
+        self.persistent.is_some()
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }
