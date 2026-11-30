@@ -133,4 +133,8 @@ else
   state="started"
 fi
 
+if [[ -n "${GREPMESH_FLEET_SMOKE:-}" || -f "$HOME/.config/grepmesh/fleet-smoke.json" ]]; then
+  python3 "$tmp/smoke-fleet-search.py"
+fi
+
 printf 'GrepMesh installed and %s at http://127.0.0.1:9419/mcp\n' "$state"
