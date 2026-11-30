@@ -11,22 +11,25 @@ impl SourceAdapter for Hindsight<'_> {
         Capabilities::SEARCH
     }
 
-    fn search<'a>(&'a self, request: &'a Search, _: Duration) -> BoxFuture<'a, Result<Page>> {
+    fn search<'a>(&'a self, request: &'a Search, budget: Duration) -> BoxFuture<'a, Result<Page>> {
         Box::pin(async move {
             let bank = std::env::var("GREPMESH_HINDSIGHT_BANK_URL")
                 .map_err(|_| anyhow::anyhow!("GREPMESH_HINDSIGHT_BANK_URL is not configured"))?;
             let mut http = self
                 .0
-                .post(format!("{}/memories/recall", bank.trim_end_matches('/')))
-                .json(&json!({"query":request.query,"max_tokens":2048}));
+                .get(format!("{}/memories/list", bank.trim_end_matches('/')))
+                .query(&[
+                    ("q", request.query.as_str()),
+                    ("limit", &request.limit().to_string()),
+                ]);
             if let Ok(token) = std::env::var("GREPMESH_HINDSIGHT_TOKEN") {
                 http = http.bearer_auth(token);
             }
-            let response = send(http)
+            let response = send(http, budget)
                 .await?
                 .error_for_status()
                 .map_err(reqwest::Error::without_url)?;
-            recall_page(
+            memory_page(
                 response.json().await.map_err(reqwest::Error::without_url)?,
                 request.limit(),
             )
@@ -34,10 +37,10 @@ impl SourceAdapter for Hindsight<'_> {
     }
 }
 
-fn recall_page(value: Value, limit: usize) -> Result<Page> {
-    let results = value["results"]
+fn memory_page(value: Value, limit: usize) -> Result<Page> {
+    let results = value["items"]
         .as_array()
-        .ok_or_else(|| anyhow::anyhow!("Hindsight response has no results array"))?;
+        .ok_or_else(|| anyhow::anyhow!("Hindsight response has no items array"))?;
     let hits = results
         .iter()
         .take(limit)
@@ -66,8 +69,8 @@ fn recall_page(value: Value, limit: usize) -> Result<Page> {
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Page {
+        truncated: value["total"].as_u64().unwrap_or(results.len() as u64) > hits.len() as u64,
         hits,
-        truncated: results.len() > limit,
         partial: false,
         timed_out: false,
     })
@@ -78,14 +81,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn maps_recall_response_and_rejects_invalid_payload() {
+    fn maps_filtered_memory_list_and_rejects_invalid_payload() {
         let row = json!({"id":"memory-1","text":"cedar canary","document_id":"receipt",
             "occurred_start":"2026-11-30T00:00:00Z"});
-        let page = recall_page(json!({"results":[row, row]}), 1).unwrap();
+        let page = memory_page(json!({"items":[row],"total":2}), 1).unwrap();
         assert!(page.truncated);
         assert_eq!(page.hits[0].id, "hindsight:memory-1");
         assert_eq!(page.hits[0].locator["document_id"], "receipt");
         assert_eq!(page.hits[0].snippet, "cedar canary");
-        assert!(recall_page(json!({"error":"unavailable"}), 5).is_err());
+        assert!(memory_page(json!({"error":"unavailable"}), 5).is_err());
     }
 }

@@ -35,13 +35,15 @@ impl SourceAdapter for Github<'_> {
             let mut pages = Vec::new();
             let mut error = None;
             for kind in ["issues", "repositories"] {
-                let fetch = self.fetch(&mut state, token.as_deref(), kind, &request.query);
-                match tokio::time::timeout(
-                    budget.saturating_sub(Duration::from_millis(10)) / 2,
-                    fetch,
-                )
-                .await
-                {
+                let endpoint_budget = budget.saturating_sub(Duration::from_millis(10)) / 2;
+                let fetch = self.fetch(
+                    &mut state,
+                    token.as_deref(),
+                    kind,
+                    &request.query,
+                    endpoint_budget,
+                );
+                match tokio::time::timeout(endpoint_budget, fetch).await {
                     Ok(Ok(page)) => pages.push(page),
                     Ok(Err(err)) => error = Some(err),
                     Err(_) => error = Some(anyhow::anyhow!("GitHub {kind} search timed out")),
@@ -80,6 +82,7 @@ impl Github<'_> {
         token: Option<&str>,
         kind: &'static str,
         query: &str,
+        budget: Duration,
     ) -> Result<Page> {
         let key = (kind, query.to_owned());
         state
@@ -103,7 +106,7 @@ impl Github<'_> {
         if let Some(token) = token {
             request = request.bearer_auth(token);
         }
-        let response = send(request).await?;
+        let response = send(request, budget).await?;
         if let Some(delay) = retry_delay(response.status(), response.headers()) {
             state.retry_at = Some(Instant::now() + delay);
         }

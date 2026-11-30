@@ -116,7 +116,7 @@ pub(super) fn search_schema() -> Value {
     json!({
         "type":"object","required":["query"],"additionalProperties":false,
         "properties":{
-            "query":{"type":"string","description":"Literal phrase for transcripts; interpreted by each other backend."},
+            "query":{"type":"string","description":"Literal phrase for transcripts and Hindsight; interpreted by each other backend."},
             "sources":{"type":"array","uniqueItems":true,"items":{"type":"string","enum":SOURCE_IDS},
                 "description":"Defaults to all sources. Select local sources for an offline query."},
             "limit":{"type":"integer","minimum":1,"maximum":100,"default":20},
@@ -139,9 +139,14 @@ fn excerpt(text: &str) -> String {
     text.chars().take(400).collect()
 }
 
-async fn send(request: RequestBuilder) -> Result<Response> {
+async fn send(request: RequestBuilder, budget: Duration) -> Result<Response> {
     let retry = request.try_clone();
-    let result = request.send().await;
+    // Reserve a short retry window without resetting the outer source deadline.
+    let retry_window = (budget / 4).min(Duration::from_millis(250));
+    let result = request
+        .timeout(budget.saturating_sub(retry_window))
+        .send()
+        .await;
     let transient = match &result {
         Ok(response) => response.status().is_server_error(),
         Err(error) => error.is_connect() || error.is_timeout() || error.is_request(),
