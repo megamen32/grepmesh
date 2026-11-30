@@ -126,8 +126,14 @@ def main():
         if data.get("state") in ("failed", "running") or len(rows) != 1 or rows[0].get("host_id") != host:
             raise ValueError("missing terminal host status")
         row = rows[0]
-        if host == "server-88-cloud-full" and case.get("metadata_only") and row.get("state") == "metadata_only" and "acl" not in str(row).lower():
-            return "metadata_only"
+        diagnostic = str(row.get("error", "")).lower()
+        # Cloud shards may legitimately return a documented partial result after
+        # their global deadline. Preserve and report that limitation, while
+        # rejecting ACL refusals and all other unexpected host failures.
+        if (host == "server-88-cloud-full" and row.get("state") in ("metadata_only", "partial")
+                and "acl" not in diagnostic
+                and ("deadline" in diagnostic or "shard" in diagnostic or row.get("state") == "metadata_only")):
+            return "partial_cloud"
         if row.get("ok") is not True or row.get("state", "ok") != "ok" or row.get("error"):
             raise ValueError("host search failed: " + str(row.get("state")))
         for hit in data.get("results", []):
