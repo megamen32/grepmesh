@@ -10,6 +10,12 @@ use std::{collections::BTreeMap, time::Duration};
 #[derive(Deserialize)]
 struct Route { url: String, secret_env: String }
 
+pub(crate) fn is_signed_route(host: &str) -> bool {
+    std::env::var("GREPMESH_CLOUD_SIGNED_ROUTES").ok()
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, Route>>(&raw).ok())
+        .is_some_and(|routes| routes.contains_key(host))
+}
+
 pub(crate) async fn call(host: &str, tool: &str, arguments: Value,
     limit: usize, timeout_ms: u64) -> Result<Option<Value>> {
     let Ok(raw) = std::env::var("GREPMESH_CLOUD_SIGNED_ROUTES") else { return Ok(None) };

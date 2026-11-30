@@ -146,13 +146,15 @@ impl LocalBackend {
                 let root = if configured.starts_with(&permitted) {
                     configured.clone()
                 } else if permitted.starts_with(&configured) {
-                    permitted
+                    permitted.clone()
                 } else {
                     continue;
                 };
                 if let Ok(canonical) = fs::canonicalize(&root) {
-                    // Canonicalization cannot widen a lexical ACL through symlinks.
-                    if canonical == root {
+                    // The lexical intersection is checked above. Canonicalize
+                    // after that check so an in-scope symlink remains searchable.
+                    if crate::backend::resolves_within(&canonical, std::slice::from_ref(&configured))
+                        && crate::backend::resolves_within(&canonical, std::slice::from_ref(&permitted)) {
                         roots.push(canonical);
                     }
                 }
