@@ -732,6 +732,7 @@ fn tool_meta(name: &str, description: &str) -> Value {
                 "filename": {"type": "string", "description": "Optional basename with matching allowed extension; never a path to read."},
                 "execution_provider": {"type": "string", "enum": ["cpu", "cuda", "coreml"], "description": "Only this host's available CPU or configured accelerator; never a remote override."},
                 "task_class": {"type": "string", "maxLength": 80, "description": "Optional shared TaskDescriptor class; verified against actual input before inference."}
+                ,"task_id": {"type": "string", "maxLength": 128, "description": "Stable OCR delivery identity used for worker idempotency."}
             }
         }),
         "search" | "search_text" => json!({
