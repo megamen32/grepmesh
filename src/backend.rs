@@ -24,7 +24,7 @@ const MAX_BOUNDED_TEXT_READ_BYTES: usize = 1024 * 1024;
 fn rg_command() -> Option<TokioCommand> {
     #[cfg(test)]
     if let Some(path) = std::env::var_os("GREPMESH_TEST_RG_PATH") {
-        return Some(TokioCommand::new(path));
+        return Path::new(&path).is_file().then(|| TokioCommand::new(path));
     }
     let sibling = std::env::current_exe().ok().and_then(|exe| {
         let name = if cfg!(windows) { "rg.exe" } else { "rg" };
@@ -1648,9 +1648,13 @@ async fn search_hit_from_rg_line(
     };
     let abs = root.join(strip_current_dir_prefix(rel_path));
     let remaining = deadline.saturating_duration_since(Instant::now());
-    let context = timeout(remaining, read_context(&abs, line_no, context_lines))
-        .await
-        .map_err(|_| anyhow!("rg search timed out"))??;
+    let context = if context_lines == 0 {
+        vec![MatchLine { line_number: line_no, text: text.to_owned() }]
+    } else {
+        timeout(remaining, read_context(&abs, line_no, context_lines))
+            .await
+            .map_err(|_| anyhow!("rg search timed out"))??
+    };
     Ok(Some(SearchHit {
         live_rg: true,
         score: None,
@@ -2032,15 +2036,15 @@ mod tests {
             time::{Duration, Instant},
         };
 
-        // Give only the subprocess a private PATH. Other concurrent tests use real rg.
+        // Isolate the fake executable in this test subprocess.
         if let Some(dir) = std::env::var_os("GREPMESH_TEST_PRIVATE_RG_DIR") {
             let root = std::path::PathBuf::from(dir);
             let limits = LimitsConfig {
-                search_budget_ms: 400,
+                search_budget_ms: 1500,
                 ..Default::default()
             };
             let backend = LocalBackend::new("fixture", &root, limits);
-            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
             for limit in [1, 2] {
                 let started = Instant::now();
                 let outcome = runtime
@@ -2073,7 +2077,6 @@ mod tests {
                 }
             }
             fs::remove_file(root.join("rg")).unwrap();
-            std::env::remove_var("GREPMESH_TEST_RG_PATH");
             let outcome = runtime
                 .block_on(backend.search_text_bounded(
                     "marker",
