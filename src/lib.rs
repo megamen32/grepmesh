@@ -5,6 +5,7 @@ pub mod backup_catalog;
 pub mod compute;
 mod compute_ratings;
 pub mod compute_client;
+pub(crate) mod placement_client;
 mod compute_load;
 pub mod config;
 pub mod console;
