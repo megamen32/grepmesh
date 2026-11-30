@@ -884,6 +884,9 @@ impl LocalBackend {
         let (sender, mut received) = tokio::sync::mpsc::channel(16);
         let mut pending_scans = Vec::new();
         for root in &roots {
+            // A slow root must not consume the whole mesh search budget while
+            // other configured roots still have useful indexed/live results.
+            let root_deadline = deadline.min(Instant::now() + Duration::from_millis(600));
             pending_scans.push(search_text_impl(
                 &self.host_id,
                 root,
@@ -894,7 +897,7 @@ impl LocalBackend {
                 &self.exclude_globs,
                 self.limits.max_file_bytes,
                 self.limits.max_response_bytes,
-                deadline,
+                root_deadline,
                 sender.clone(),
             ));
         }
@@ -916,6 +919,10 @@ impl LocalBackend {
             let page: Result<SearchOutcome> = tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(deadline) => {
+                    while let Ok(hit) = received.try_recv() {
+                        let key = hit.location();
+                        if !indexed.contains_key(&key) { live.insert(key, hit); }
+                    }
                     errors.insert(if scans.is_some() { "live rg search timed out" } else { "index search timed out" }.to_string());
                     break;
                 }
