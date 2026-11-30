@@ -2,9 +2,9 @@ name: Build release assets
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
+  schedule:
+    - cron: "17 2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -64,6 +64,7 @@ jobs:
         with:
           targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@v2
+        continue-on-error: true
       - name: Repair incomplete sherpa-onnx native cache
         if: matrix.target != 'macos-x86_64'
         shell: bash
