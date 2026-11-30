@@ -82,6 +82,8 @@ jobs:
       - name: Build GrepMesh
         shell: bash
         run: |
+          # ort-sys copies provider libraries to these directories during the build.
+          mkdir -p "target/${{ matrix.rust_target }}/release/build/"{deps,examples}
           if [[ "${{ matrix.target }}" == "macos-x86_64" ]]; then
             bash scripts/prepare-macos-intel-runtime.sh
             export ORT_LIB_PATH="$PWD/.tmp/macos-intel-runtime/lib"
