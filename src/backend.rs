@@ -709,18 +709,25 @@ impl LocalBackend {
                 })
                 .collect();
         }
-        // A delegated subroot must never follow a symlink outside the caller's ACL.
-        if read_roots.is_some() {
-            for root in &roots {
-                if let Ok(canonical) = fs::canonicalize(root) {
-                    anyhow::ensure!(
-                        canonical == *root,
-                        "delegated search root resolves through a symlink"
-                    );
+        // Delegated roots may be symlinks when their canonical target remains
+        // inside a configured root. Unresolvable roots are skipped and reported
+        // by the normal partial-result path instead of rejecting the request.
+        let configured = self.default_search_roots();
+        let permitted = read_roots.as_ref().map(|roots| roots.iter().map(PathBuf::from).collect::<Vec<_>>());
+        let mut resolved_roots = Vec::with_capacity(roots.len());
+        let mut unresolved_roots = false;
+        for root in roots {
+            match fs::canonicalize(&root) {
+                Ok(canonical) if resolves_within(&canonical, &configured)
+                    && permitted.as_ref().is_none_or(|allowed| resolves_within(&canonical, allowed)) => resolved_roots.push(canonical),
+                Ok(_) => anyhow::bail!("resolved search root is outside configured or delegated roots"),
+                Err(error) => {
+                    unresolved_roots = true;
+                    tracing::warn!(root = %root.display(), %error, "skipping unresolvable delegated search root");
                 }
             }
         }
-        let configured = self.default_search_roots();
+        roots = resolved_roots;
         roots.retain(|root| !excluded_path(root, &configured, &self.exclude_globs));
         roots.sort();
         roots.dedup();
@@ -968,6 +975,9 @@ impl LocalBackend {
         result.hits.extend(live.into_values());
         result.truncated |= result.hits.len() > limit;
         result.hits.truncate(limit);
+        if unresolved_roots {
+            errors.insert("one delegated search root could not be resolved and was skipped".into());
+        }
         result.partial = !errors.is_empty();
         if result.partial {
             result.partial_error = Some(errors.into_iter().collect::<Vec<_>>().join(", "));
@@ -1934,12 +1944,14 @@ impl CompiledExclusions {
     }
 }
 
+pub(crate) fn resolves_within(path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().filter_map(|root| fs::canonicalize(root).ok()).any(|root| path.starts_with(root))
+}
+
 fn excluded_path(path: &Path, roots: &[PathBuf], exclude_globs: &[String]) -> bool {
-    roots.iter().any(|root| {
-        path.strip_prefix(root)
-            .ok()
-            .is_some_and(|relative| excluded_relative_path(relative, exclude_globs))
-    })
+    roots.iter().filter(|root| path.starts_with(root)).max_by_key(|root| root.components().count())
+        .and_then(|root| path.strip_prefix(root).ok())
+        .is_some_and(|relative| excluded_relative_path(relative, exclude_globs))
 }
 
 fn excluded_relative_path(path: &Path, exclude_globs: &[String]) -> bool {
@@ -2114,6 +2126,31 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delegated_symlink_must_resolve_within_configured_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("configured");
+        let inside = root.join("documents");
+        let outside = temp.path().join("other");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let backend = super::LocalBackend::new("host", &root, Default::default());
+        for (name, target) in [("accepted", inside), ("rejected", outside)] {
+            std::fs::write(target.join("marker.txt"), "marker").unwrap();
+            let alias = root.join(name);
+            std::os::unix::fs::symlink(target, &alias).unwrap();
+            let outcome = backend.search_text_parallel("marker", 4, 4, 0,
+                super::SearchMode::Literal, vec![], vec![], std::time::Duration::from_secs(2),
+                Some(vec![alias.display().to_string()])).await;
+            if name == "accepted" {
+                assert_eq!(outcome.unwrap().hits.len(), 1);
+            } else {
+                assert!(outcome.unwrap_err().to_string().contains("outside"));
+            }
+        }
     }
 
     #[tokio::test]

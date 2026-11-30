@@ -599,7 +599,7 @@ impl MeshService {
             .budget_ms
             .unwrap_or(self.local.limits.search_budget_ms)
             .min(self.local.limits.search_budget_ms);
-        let overall_timeout = overall_timeout.min(Duration::from_millis(budget_ms));
+        let explicit_budget = args.budget_ms.is_some();
         let SearchArgs {
             budget_ms: _,
             query,
@@ -628,6 +628,13 @@ impl MeshService {
             origin_host,
             hop_count,
         )?;
+        // A single archived host reports completed shards at its reader deadline.
+        // Explicit caller budgets and ordinary live searches stay bounded.
+        let budget_ms = if !explicit_budget && normalized.hosts.len() == 1
+            && normalized.hosts.iter().all(|host| crate::cloud_transport::is_signed_route(host)) {
+            self.local.limits.cloud_timeout_ms
+        } else { budget_ms };
+        let overall_timeout = overall_timeout.min(Duration::from_millis(budget_ms));
         self.claim_request(&normalized.request_id)?;
         let limit = limit
             .unwrap_or(self.local.limits.max_results)
@@ -1453,8 +1460,11 @@ impl MeshService {
                                 let selected = if root.starts_with(&path) { &root }
                                     else if path.starts_with(&root) { &path }
                                     else { continue };
-                                if std::fs::canonicalize(selected).ok().as_ref() == Some(selected) {
-                                    narrowed.insert(selected.to_string_lossy().into_owned());
+                                if let Ok(canonical) = std::fs::canonicalize(selected) {
+                                    if crate::backend::resolves_within(&canonical, std::slice::from_ref(&root))
+                                        && crate::backend::resolves_within(&canonical, std::slice::from_ref(&path)) {
+                                        narrowed.insert(canonical.to_string_lossy().into_owned());
+                                    }
                                 }
                             }
                         }
@@ -1600,7 +1610,7 @@ impl MeshService {
             if remaining.is_zero() {
                 partial = true;
                 for host_id in pending_hosts {
-                    statuses.push(PerHostStatus::failed(host_id, "overall timeout"));
+                    statuses.push(PerHostStatus::partial(host_id, "overall timeout; remaining host was not searched"));
                 }
                 break;
             }
@@ -1634,7 +1644,7 @@ impl MeshService {
                 Err(_) => {
                     partial = true;
                     for host_id in pending_hosts {
-                        statuses.push(PerHostStatus::failed(host_id, "overall timeout"));
+                        statuses.push(PerHostStatus::partial(host_id, "overall timeout; remaining host was not searched"));
                     }
                     break;
                 }
