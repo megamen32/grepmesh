@@ -1,4 +1,8 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
+#[cfg(unix)]
+use anyhow::Context;
+#[cfg(unix)]
+use std::{io::{Read, Write}, os::unix::net::UnixStream};
 use mesh_core::{
     load::{Accelerator as LoadAccelerator, NodeLoad},
     placement::{Accelerator, DeviceLoad, Path, PlacementNode},
@@ -7,8 +11,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read, Write},
-    os::unix::net::UnixStream,
     time::Duration,
 };
 
@@ -173,6 +175,12 @@ pub(crate) fn fallback_node(status: &crate::compute_client::ComputeStatus) -> Pl
     node_from_load(&load, Duration::ZERO, &fallback)
 }
 
+#[cfg(not(unix))]
+pub(crate) fn place(_socket: &str, _request: &PlacementRequest) -> Result<PlacementResponse> {
+    Err(anyhow!("placement requires a Unix socket"))
+}
+
+#[cfg(unix)]
 pub(crate) fn place(socket: &str, request: &PlacementRequest) -> Result<PlacementResponse> {
     let body = serde_json::to_vec(request)?;
     if body.len() > 128 * 1024 {
