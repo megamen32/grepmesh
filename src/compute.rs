@@ -51,7 +51,9 @@ struct TaskClaim {
 }
 
 impl TaskClaim {
-    fn complete(mut self) { self.completed = true; }
+    fn complete(mut self) {
+        self.completed = true;
+    }
 }
 
 impl Drop for TaskClaim {
@@ -66,15 +68,21 @@ impl Drop for TaskClaim {
 
 impl TaskRegistry {
     fn claim(&mut self, id: &str) -> Option<Value> {
-        if let Some(value) = self.results.get(id) { return Some(value.clone()); }
-        if !self.running.insert(id.to_owned()) { return Some(json!({"status":"running", "task_id": id})); }
+        if let Some(value) = self.results.get(id) {
+            return Some(value.clone());
+        }
+        if !self.running.insert(id.to_owned()) {
+            return Some(json!({"status":"running", "task_id": id}));
+        }
         None
     }
     fn finish(&mut self, id: &str, value: Value) {
         self.running.remove(id);
         self.results.insert(id.to_owned(), value);
     }
-    fn release(&mut self, id: &str) { self.running.remove(id); }
+    fn release(&mut self, id: &str) {
+        self.running.remove(id);
+    }
 }
 
 impl RetainedResults {
@@ -573,14 +581,29 @@ impl ComputeWorker {
         let task_id = request.task_id.clone().filter(|id| !id.is_empty());
         let mut task_claim = None;
         if let Some(id) = task_id.as_deref() {
-            if id.len() > 128 { return Err(anyhow!("OCR task ID exceeds metadata bound")); }
-            if let Some(result) = self.tasks.lock().map_err(|_| anyhow!("OCR task registry unavailable"))?.claim(id) { return Ok(result); }
-            task_claim = Some(TaskClaim { registry: Arc::clone(&self.tasks), id: Some(id.to_owned()), completed: false });
+            if id.len() > 128 {
+                return Err(anyhow!("OCR task ID exceeds metadata bound"));
+            }
+            if let Some(result) = self
+                .tasks
+                .lock()
+                .map_err(|_| anyhow!("OCR task registry unavailable"))?
+                .claim(id)
+            {
+                return Ok(result);
+            }
+            task_claim = Some(TaskClaim {
+                registry: Arc::clone(&self.tasks),
+                id: Some(id.to_owned()),
+                completed: false,
+            });
         }
         let permit = match Arc::clone(&self.slots).try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
-                if let Some(id) = task_id.as_deref() { self.tasks.lock().ok().map(|mut tasks| tasks.release(id)); }
+                if let Some(id) = task_id.as_deref() {
+                    self.tasks.lock().ok().map(|mut tasks| tasks.release(id));
+                }
                 return Err(anyhow!("GPU worker is busy"));
             }
         };
@@ -762,7 +785,11 @@ impl ComputeWorker {
             }
             let result = retain_native_success(&worker.retained, key, result)?;
             if let Some(id) = task_id_for_job.as_deref() {
-                worker.tasks.lock().map_err(|_| anyhow!("OCR task registry unavailable"))?.finish(id, result.clone());
+                worker
+                    .tasks
+                    .lock()
+                    .map_err(|_| anyhow!("OCR task registry unavailable"))?
+                    .finish(id, result.clone());
             }
             if started.elapsed() >= worker.timeout {
                 worker.retained_late.fetch_add(1, Ordering::Relaxed);
@@ -781,7 +808,9 @@ impl ComputeWorker {
         if let Some(id) = task_id.as_deref() {
             self.tasks.lock().ok().map(|mut tasks| tasks.release(id));
         }
-        if let Some(claim) = task_claim { claim.complete(); }
+        if let Some(claim) = task_claim {
+            claim.complete();
+        }
         result
     }
 }
@@ -844,7 +873,9 @@ fn image_decoder_failure_class(error: &anyhow::Error) -> &'static str {
 fn image_decoder_io_kind(error: &anyhow::Error) -> &'static str {
     #[cfg(feature = "ocr")]
     for source in error.chain() {
-        if let Some(png::DecodingError::IoError(error)) = source.downcast_ref::<png::DecodingError>() {
+        if let Some(png::DecodingError::IoError(error)) =
+            source.downcast_ref::<png::DecodingError>()
+        {
             return match error.kind() {
                 std::io::ErrorKind::UnexpectedEof => "unexpected_eof",
                 std::io::ErrorKind::InvalidData => "invalid_data",
@@ -1110,7 +1141,10 @@ mod tests {
             "private native pipeline details"
         ));
         assert_eq!(
-            error.downcast_ref::<crate::compute_client::OcrRecognitionFailure>().unwrap().attempts,
+            error
+                .downcast_ref::<crate::compute_client::OcrRecognitionFailure>()
+                .unwrap()
+                .attempts,
             1
         );
         assert_eq!(error.to_string(), "OCR processing failed");
@@ -1272,7 +1306,9 @@ mod tests {
     fn misnamed_jpeg_has_same_task_class_and_correct_owned_decoder_suffix() {
         let image = image::RgbImage::new(32, 16);
         let mut bytes = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new(&mut bytes).encode_image(&image).unwrap();
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode_image(&image)
+            .unwrap();
         let caller = crate::compute_client::task_descriptor(&bytes, "png");
         assert_eq!(caller.width, Some(32));
         assert_eq!(caller.height, Some(16));
@@ -1285,7 +1321,10 @@ mod tests {
         let owned_path = folder.path().join(format!("input.{suffix}"));
         std::fs::write(&owned_path, &bytes).unwrap();
         assert_eq!(image::image_dimensions(&owned_path).unwrap(), (32, 16));
-        assert_eq!(crate::compute_client::task_descriptor(&bytes, "png").task_class(), caller.task_class());
+        assert_eq!(
+            crate::compute_client::task_descriptor(&bytes, "png").task_class(),
+            caller.task_class()
+        );
         assert_eq!(super::worker_input_extension(&bytes, "pdf"), "pdf");
         assert_eq!(super::worker_input_extension(b"not an image", "png"), "png");
     }

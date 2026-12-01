@@ -159,11 +159,21 @@ impl SearchJobs {
         self.start_internal(service, args, None)
     }
 
-    pub(crate) fn start_browser(&self, service: MeshService, args: SearchArgs, hub: crate::gptadmin::BrowserTaskClient) -> Result<String> {
+    pub(crate) fn start_browser(
+        &self,
+        service: MeshService,
+        args: SearchArgs,
+        hub: crate::gptadmin::BrowserTaskClient,
+    ) -> Result<String> {
         self.start_internal(service, args, Some(hub))
     }
 
-    fn start_internal(&self, service: MeshService, args: SearchArgs, hub: Option<crate::gptadmin::BrowserTaskClient>) -> Result<String> {
+    fn start_internal(
+        &self,
+        service: MeshService,
+        args: SearchArgs,
+        hub: Option<crate::gptadmin::BrowserTaskClient>,
+    ) -> Result<String> {
         let started = Instant::now();
         let started_ms = now_ms();
         let job_id = fresh_handle("job")?;
@@ -193,7 +203,14 @@ impl SearchJobs {
                     cursors: BTreeMap::new(),
                     lost: false,
                     durability_error: None,
-                    hub_jobs: if hub.is_some() { targets.iter().map(|host| (host.clone(), String::new())).collect() } else { BTreeMap::new() },
+                    hub_jobs: if hub.is_some() {
+                        targets
+                            .iter()
+                            .map(|host| (host.clone(), String::new()))
+                            .collect()
+                    } else {
+                        BTreeMap::new()
+                    },
                 },
             );
             self.persist(&job_id, jobs.get_mut(&job_id).expect("inserted job"))?;
@@ -264,31 +281,58 @@ impl SearchJobs {
                         let record_job = completed_job_id.clone();
                         let record_host = target.clone();
                         let on_admitted = Box::new(move |hub_id: &str| -> Result<()> {
-                            let mut entries = recorder.inner.lock().map_err(|_| anyhow::anyhow!("search job lock poisoned"))?;
-                            let job = entries.get_mut(&record_job).ok_or_else(|| anyhow::anyhow!("search job disappeared"))?;
+                            let mut entries = recorder
+                                .inner
+                                .lock()
+                                .map_err(|_| anyhow::anyhow!("search job lock poisoned"))?;
+                            let job = entries
+                                .get_mut(&record_job)
+                                .ok_or_else(|| anyhow::anyhow!("search job disappeared"))?;
                             job.hub_jobs.insert(record_host.clone(), hub_id.to_owned());
                             recorder.persist(&record_job, job)
                         });
-                        let child = hub.call(&target, "search_text", arguments,
-                            &format!("{completed_job_id}:{target}:search"),
-                            timeout.saturating_sub(Duration::from_secs(2)), Some(on_admitted)).await?;
+                        let child = hub
+                            .call(
+                                &target,
+                                "search_text",
+                                arguments,
+                                &format!("{completed_job_id}:{target}:search"),
+                                timeout.saturating_sub(Duration::from_secs(2)),
+                                Some(on_admitted),
+                            )
+                            .await?;
                         let data: Value = crate::mcp::decode_tool_result(child)?;
-                        let response: crate::backend::SearchResponse<SearchHit> = serde_json::from_value(data.clone())?;
-                        anyhow::ensure!(response.host_id == route.executor_host
-                            && response.results.iter().all(|hit| hit.host_id == target)
-                            && response.host_status.iter().all(|status| status.host_id == target),
-                            "GPTAdmin executor returned results for a different host");
-                        Ok(crate::mcp::ToolResult { request_id: response.request_id, origin_host: response.origin_host,
-                            hop_count: response.hop_count, host_id: response.host_id, partial: response.partial,
-                            truncated: response.truncated, host_status: response.host_status, data })
+                        let response: crate::backend::SearchResponse<SearchHit> =
+                            serde_json::from_value(data.clone())?;
+                        anyhow::ensure!(
+                            response.host_id == route.executor_host
+                                && response.results.iter().all(|hit| hit.host_id == target)
+                                && response
+                                    .host_status
+                                    .iter()
+                                    .all(|status| status.host_id == target),
+                            "GPTAdmin executor returned results for a different host"
+                        );
+                        Ok(crate::mcp::ToolResult {
+                            request_id: response.request_id,
+                            origin_host: response.origin_host,
+                            hop_count: response.hop_count,
+                            host_id: response.host_id,
+                            partial: response.partial,
+                            truncated: response.truncated,
+                            host_status: response.host_status,
+                            data,
+                        })
                     } else {
-                        service.call_search_with_overall_timeout(host_args, timeout).await
+                        service
+                            .call_search_with_overall_timeout(host_args, timeout)
+                            .await
                     }
                 };
                 let outcome = tokio::time::timeout(timeout, operation)
-                .await
-                .map_err(|_| anyhow::anyhow!("search job deadline exceeded"))
-                .and_then(|result| result);
+                    .await
+                    .map_err(|_| anyhow::anyhow!("search job deadline exceeded"))
+                    .and_then(|result| result);
                 let timing = HostTiming {
                     host_id: target.clone(),
                     duration_ms: host_started.elapsed().as_millis() as u64,
@@ -369,7 +413,9 @@ impl SearchJobs {
                     ) {
                         eprintln!("search telemetry persistence failed: {error}");
                     }
-                    job_store.changes.send_modify(|revision| *revision = revision.wrapping_add(1));
+                    job_store
+                        .changes
+                        .send_modify(|revision| *revision = revision.wrapping_add(1));
                 };
             });
         }
@@ -480,7 +526,11 @@ impl SearchJobs {
     }
 
     fn status_inner(
-        &self, job_id: &str, cursor: Option<&str>, page_size: Option<usize>, all: bool,
+        &self,
+        job_id: &str,
+        cursor: Option<&str>,
+        page_size: Option<usize>,
+        all: bool,
     ) -> Result<Value> {
         let mut jobs = self
             .inner
@@ -516,9 +566,13 @@ impl SearchJobs {
                 .ok_or_else(|| anyhow::anyhow!("invalid cursor for search job {job_id}"))?,
             None => 0,
         };
-        let page_size = if all { usize::MAX } else { page_size
-            .unwrap_or(DEFAULT_PAGE_SIZE)
-            .clamp(1, MAX_PAGE_SIZE) };
+        let page_size = if all {
+            usize::MAX
+        } else {
+            page_size
+                .unwrap_or(DEFAULT_PAGE_SIZE)
+                .clamp(1, MAX_PAGE_SIZE)
+        };
         let running = !job.pending_hosts.is_empty();
         // Index rows are append-only. Hold the live suffix until every host has
         // returned or timed out, so later index hits never invalidate a cursor.
@@ -999,10 +1053,18 @@ mod tests {
     #[test]
     fn merge_preserves_same_path_from_different_cloud_sources() {
         let mut job = SearchJob {
-            created_ms: now_ms(), host_id: "cloud".into(), verbose: true, limit: 10,
-            pending_hosts: BTreeSet::new(), host_status: BTreeMap::new(),
-            results: Vec::new(), seen_results: BTreeSet::new(), truncated: false,
-            cursors: BTreeMap::new(), lost: false, durability_error: None,
+            created_ms: now_ms(),
+            host_id: "cloud".into(),
+            verbose: true,
+            limit: 10,
+            pending_hosts: BTreeSet::new(),
+            host_status: BTreeMap::new(),
+            results: Vec::new(),
+            seen_results: BTreeSet::new(),
+            truncated: false,
+            cursors: BTreeMap::new(),
+            lost: false,
+            durability_error: None,
             hub_jobs: BTreeMap::new(),
         };
         // A native host completes first and fills the limit with live matches.
@@ -1014,10 +1076,13 @@ mod tests {
                 {"host_id":"server-100","path":"/fresh","line_number":1,"context":[],"live_rg":true}
             ]}),
         );
-        SearchJobs::merge_result(&mut job, json!({"results": [
-            {"host_id":"cloud", "source_host":"server-100", "path":"/shared/a", "line_number":1, "context":[]},
-            {"host_id":"cloud", "source_host":"server-88", "path":"/shared/a", "line_number":1, "context":[]}
-        ]}));
+        SearchJobs::merge_result(
+            &mut job,
+            json!({"results": [
+                {"host_id":"cloud", "source_host":"server-100", "path":"/shared/a", "line_number":1, "context":[]},
+                {"host_id":"cloud", "source_host":"server-88", "path":"/shared/a", "line_number":1, "context":[]}
+            ]}),
+        );
         assert_eq!(job.results.len(), 2);
         assert!(job.results.iter().all(|hit| !hit.live_rg));
         let restored = PersistedSearchJob::from_job(&job).into_job();
@@ -1115,7 +1180,7 @@ mod tests {
             cursors: BTreeMap::new(),
             lost: false,
             durability_error: None,
-                hub_jobs: BTreeMap::new(),
+            hub_jobs: BTreeMap::new(),
         };
         SearchJobs::merge_result(
             &mut job,

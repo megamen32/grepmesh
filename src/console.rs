@@ -8,8 +8,8 @@ use crate::{
     backend::MatchLine,
     backup_catalog::{read_fixture_availability, BackupCatalogConfig},
     config::{AppConfig, SttConfig},
-    jobs::SearchJobs,
     gptadmin::{BrowserAuthorizationError, BrowserIdentity, BrowserTaskClient},
+    jobs::SearchJobs,
     mcp::{
         ListDirectoryArgs, ListLocationsArgs, MeshService, ReadTextArgs, SearchArgs, StatusArgs,
     },
@@ -18,7 +18,10 @@ use axum::{
     extract::{Request, State},
     http::{header, StatusCode},
     middleware::{self, Next},
-    response::{sse::{Event, Sse}, Html, IntoResponse, Redirect, Response},
+    response::{
+        sse::{Event, Sse},
+        Html, IntoResponse, Redirect, Response,
+    },
     routing::{get, post},
     Extension, Json, Router,
 };
@@ -114,7 +117,10 @@ pub fn router(
         .route("/api/search/events", post(search_events))
         .route("/api/preview", post(preview))
         .route("/api/backup/availability", get(backup_availability))
-        .layer(middleware::from_fn_with_state(state.clone(), require_browser_sso))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_browser_sso,
+        ))
         .with_state(state)
 }
 
@@ -128,14 +134,26 @@ async fn require_browser_sso(
     if !state.browser_sso_required {
         return next.run(request).await;
     }
-    let Some(cookie) = request.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()) else {
+    let Some(cookie) = request
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+    else {
         return browser_error(StatusCode::UNAUTHORIZED, "browser session is required");
     };
     let Some(authority) = state.browser_hub.as_ref() else {
-        return browser_error(StatusCode::SERVICE_UNAVAILABLE, "browser authorization broker is unavailable");
+        return browser_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "browser authorization broker is unavailable",
+        );
     };
-    if request.method() != http::Method::GET && request.method() != http::Method::HEAD
-        && request.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(authority.origin())
+    if request.method() != http::Method::GET
+        && request.method() != http::Method::HEAD
+        && request
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            != Some(authority.origin())
     {
         return browser_error(StatusCode::FORBIDDEN, "browser origin is not authorized");
     }
@@ -147,25 +165,35 @@ async fn require_browser_sso(
     // protected UI uses only the catalogue supplied by the verified authority.
     match request.uri().path() {
         "/api/catalog" => return Json(browser_catalog(&hub)).into_response(),
-        "/api/host-status" => return Json(json!({
-            "nodes": hub.authorized_hosts().iter().map(|host| json!({
-                "host_id":host, "index_state":"Unknown"
-            })).collect::<Vec<_>>(),
-            "host_status":[], "partial":true
-        })).into_response(),
+        "/api/host-status" => {
+            return Json(json!({
+                "nodes": hub.authorized_hosts().iter().map(|host| json!({
+                    "host_id":host, "index_state":"Unknown"
+                })).collect::<Vec<_>>(),
+                "host_status":[], "partial":true
+            }))
+            .into_response()
+        }
         "/api/telemetry" => {
             let mut data = match state.jobs.telemetry() {
                 Ok(data) => data,
                 Err(error) => return bad_request(error.to_string()),
             };
             if let Some(records) = data.get_mut("records").and_then(Value::as_array_mut) {
-                records.retain(|record| record.get("job_id").and_then(Value::as_str)
-                    .is_some_and(|id| check_job_owner(&state, id, Some(&hub)).is_ok()));
+                records.retain(|record| {
+                    record
+                        .get("job_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| check_job_owner(&state, id, Some(&hub)).is_ok())
+                });
             }
             return Json(data).into_response();
         }
         "/api/settings" | "/ui/settings" | "/api/browse" | "/api/backup/availability" => {
-            return browser_error(StatusCode::FORBIDDEN, "this browser session supports search and file previews");
+            return browser_error(
+                StatusCode::FORBIDDEN,
+                "this browser session supports search and file previews",
+            );
         }
         _ => {}
     }
@@ -180,7 +208,10 @@ async fn require_browser_sso(
 }
 
 fn browser_catalog(hub: &BrowserTaskClient) -> Value {
-    let roots = hub.identity().map(|identity| identity.read_roots.clone()).unwrap_or_default();
+    let roots = hub
+        .identity()
+        .map(|identity| identity.read_roots.clone())
+        .unwrap_or_default();
     json!({
         "hosts":hub.authorized_hosts().iter().map(|host| json!({
             "id":host, "roots":roots, "health":"unknown", "last_error":null
@@ -196,7 +227,8 @@ fn browser_error(status: StatusCode, message: &str) -> Response {
 }
 
 fn authorization_error(error: &anyhow::Error) -> Response {
-    let status = error.downcast_ref::<BrowserAuthorizationError>()
+    let status = error
+        .downcast_ref::<BrowserAuthorizationError>()
         .map_or(StatusCode::SERVICE_UNAVAILABLE, |error| error.status);
     browser_error(status, "browser authorization failed or changed")
 }
@@ -205,24 +237,49 @@ fn request_browser<'a>(
     state: &ConsoleState,
     browser: &'a Option<Extension<BrowserTaskClient>>,
 ) -> Result<Option<&'a BrowserTaskClient>, Response> {
-    if !state.browser_sso_required { return Ok(None); }
-    browser.as_ref().map(|Extension(hub)| Some(hub))
-        .ok_or_else(|| browser_error(StatusCode::SERVICE_UNAVAILABLE, "browser authorization context is missing"))
+    if !state.browser_sso_required {
+        return Ok(None);
+    }
+    browser
+        .as_ref()
+        .map(|Extension(hub)| Some(hub))
+        .ok_or_else(|| {
+            browser_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "browser authorization context is missing",
+            )
+        })
 }
 
 fn reject_browser_metadata(request: &Value) -> Result<(), Response> {
     if let Some(object) = request.as_object() {
-        if ["filesystem_acl","_meta","origin_host","hop_count","request_id"].iter()
-            .any(|name| object.contains_key(*name))
+        if [
+            "filesystem_acl",
+            "_meta",
+            "origin_host",
+            "hop_count",
+            "request_id",
+        ]
+        .iter()
+        .any(|name| object.contains_key(*name))
         {
-            return Err(browser_error(StatusCode::FORBIDDEN, "browser cannot supply ACL or peer metadata"));
+            return Err(browser_error(
+                StatusCode::FORBIDDEN,
+                "browser cannot supply ACL or peer metadata",
+            ));
         }
     }
     Ok(())
 }
 
-fn check_job_owner(state: &ConsoleState, job: &str, hub: Option<&BrowserTaskClient>) -> Result<(), Response> {
-    if !state.browser_sso_required { return Ok(()); }
+fn check_job_owner(
+    state: &ConsoleState,
+    job: &str,
+    hub: Option<&BrowserTaskClient>,
+) -> Result<(), Response> {
+    if !state.browser_sso_required {
+        return Ok(());
+    }
     let identity = hub.and_then(|client| client.identity().ok());
     let allowed = state.job_owners.lock().ok().is_some_and(|owners| {
         owners.get(job).is_some_and(|owner| {
@@ -231,21 +288,43 @@ fn check_job_owner(state: &ConsoleState, job: &str, hub: Option<&BrowserTaskClie
         })
     });
     if !allowed {
-        return Err(browser_error(StatusCode::FORBIDDEN, "search job does not belong to current browser authority"));
+        return Err(browser_error(
+            StatusCode::FORBIDDEN,
+            "search job does not belong to current browser authority",
+        ));
     }
     Ok(())
 }
 
-fn remember_job_owner(state: &ConsoleState, job: &str, identity: &BrowserIdentity) -> Result<(), Response> {
+fn remember_job_owner(
+    state: &ConsoleState,
+    job: &str,
+    identity: &BrowserIdentity,
+) -> Result<(), Response> {
     let mut owners = state.job_owners.lock().map_err(|_| {
-        browser_error(StatusCode::SERVICE_UNAVAILABLE, "browser authorization state is unavailable")
+        browser_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "browser authorization state is unavailable",
+        )
     })?;
     owners.retain(|_, owner| owner.created.elapsed() < BROWSER_JOB_TTL);
     while owners.len() >= MAX_BROWSER_JOB_OWNERS {
-        let Some(oldest) = owners.iter().min_by_key(|(_, owner)| owner.created).map(|(id,_)| id.clone()) else { break; };
+        let Some(oldest) = owners
+            .iter()
+            .min_by_key(|(_, owner)| owner.created)
+            .map(|(id, _)| id.clone())
+        else {
+            break;
+        };
         owners.remove(&oldest);
     }
-    owners.insert(job.to_owned(), BrowserJobOwner { created:Instant::now(), identity:identity.clone() });
+    owners.insert(
+        job.to_owned(),
+        BrowserJobOwner {
+            created: Instant::now(),
+            identity: identity.clone(),
+        },
+    );
     Ok(())
 }
 
@@ -488,15 +567,26 @@ async fn search(
     browser: Option<Extension<BrowserTaskClient>>,
     Json(mut request): Json<Value>,
 ) -> Response {
-    if let Err(error) = reject_browser_metadata(&request) { return error; }
-    if let Some(object) = request.as_object_mut() { object.insert("verbose".into(), Value::Bool(true)); }
+    if let Err(error) = reject_browser_metadata(&request) {
+        return error;
+    }
+    if let Some(object) = request.as_object_mut() {
+        object.insert("verbose".into(), Value::Bool(true));
+    }
     let mut args: SearchArgs = match serde_json::from_value(request.clone()) {
         Ok(args) => args,
         Err(error) => return bad_request(format!("invalid search arguments: {error}")),
     };
-    if let Err(error) = validate_browser_search(&args) { return bad_request(error); }
-    if args.query.trim().is_empty() { return bad_request("query must not be empty"); }
-    let hub = match request_browser(&state, &browser) { Ok(hub) => hub, Err(error) => return error };
+    if let Err(error) = validate_browser_search(&args) {
+        return bad_request(error);
+    }
+    if args.query.trim().is_empty() {
+        return bad_request("query must not be empty");
+    }
+    let hub = match request_browser(&state, &browser) {
+        Ok(hub) => hub,
+        Err(error) => return error,
+    };
     if let Some(hub) = hub {
         let permitted = hub.authorized_hosts();
         let mut hosts = match state.service.resolve_search_hosts(&args) {
@@ -509,11 +599,17 @@ async fn search(
             _ => true,
         });
         if explicit && hosts.iter().any(|host| !permitted.contains(host)) {
-            return browser_error(StatusCode::FORBIDDEN, "search host is outside current browser authority");
+            return browser_error(
+                StatusCode::FORBIDDEN,
+                "search host is outside current browser authority",
+            );
         }
         hosts.retain(|host| permitted.contains(host));
         if hosts.is_empty() {
-            return browser_error(StatusCode::FORBIDDEN, "no search host is authorized for this browser session");
+            return browser_error(
+                StatusCode::FORBIDDEN,
+                "no search host is authorized for this browser session",
+            );
         }
         args.hosts = match serde_json::from_value(json!(hosts)) {
             Ok(hosts) => Some(hosts),
@@ -522,14 +618,18 @@ async fn search(
     }
     args.verbose = true;
     let job = match hub {
-        Some(hub) => state.jobs.start_browser((*state.service).clone(), args, hub.clone()),
+        Some(hub) => state
+            .jobs
+            .start_browser((*state.service).clone(), args, hub.clone()),
         None => state.jobs.start((*state.service).clone(), args),
     };
     match job {
         Ok(job_id) => {
             let owner = hub.and_then(|hub| hub.identity().ok());
             if let Some(owner) = owner {
-                if let Err(error) = remember_job_owner(&state, &job_id, owner) { return error; }
+                if let Err(error) = remember_job_owner(&state, &job_id, owner) {
+                    return error;
+                }
             }
             match state.jobs.snapshot(&job_id) {
                 Ok(mut data) => {
@@ -571,16 +671,26 @@ async fn search_status(
     browser: Option<Extension<BrowserTaskClient>>,
     Json(request): Json<Value>,
 ) -> Response {
-    if let Err(error) = reject_browser_metadata(&request) { return error; }
+    if let Err(error) = reject_browser_metadata(&request) {
+        return error;
+    }
     let Some(job_id) = request.get("job_id").and_then(Value::as_str) else {
         return bad_request("job_id is required");
     };
-    let hub = match request_browser(&state, &browser) { Ok(hub) => hub, Err(error) => return error };
-    if let Err(error) = check_job_owner(&state, job_id, hub) { return error; }
+    let hub = match request_browser(&state, &browser) {
+        Ok(hub) => hub,
+        Err(error) => return error,
+    };
+    if let Err(error) = check_job_owner(&state, job_id, hub) {
+        return error;
+    }
     match state.jobs.status(
         job_id,
         request.get("cursor").and_then(Value::as_str),
-        request.get("page_size").and_then(Value::as_u64).map(|value| value as usize),
+        request
+            .get("page_size")
+            .and_then(Value::as_u64)
+            .map(|value| value as usize),
     ) {
         Ok(mut data) => {
             issue_preview_handles(&state, &mut data, hub.and_then(|hub| hub.identity().ok()));
@@ -595,21 +705,32 @@ async fn search_events(
     browser: Option<Extension<BrowserTaskClient>>,
     Json(request): Json<Value>,
 ) -> Response {
-    if let Err(error) = reject_browser_metadata(&request) { return error; }
-    let Some(job_id) = request.get("job_id").and_then(Value::as_str).map(str::to_owned) else {
+    if let Err(error) = reject_browser_metadata(&request) {
+        return error;
+    }
+    let Some(job_id) = request
+        .get("job_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
         return bad_request("job_id is required");
     };
     let hub = match request_browser(&state, &browser) {
-        Ok(hub) => hub.cloned(), Err(error) => return error,
+        Ok(hub) => hub.cloned(),
+        Err(error) => return error,
     };
-    if let Err(error) = check_job_owner(&state, &job_id, hub.as_ref()) { return error; }
+    if let Err(error) = check_job_owner(&state, &job_id, hub.as_ref()) {
+        return error;
+    }
     // Subscribe before the snapshot so a completion is not lost. Reconnect
     // observes the existing owned job and never admits another search.
     let receiver = state.jobs.subscribe();
     let stream = futures::stream::unfold(
         (state, job_id, receiver, hub, true, false),
         |(state, job_id, mut receiver, hub, first, done)| async move {
-            if done { return None; }
+            if done {
+                return None;
+            }
             let mut authorized = true;
             if !first {
                 loop {
@@ -633,18 +754,28 @@ async fn search_events(
             let mut data = if authorized {
                 match state.jobs.snapshot(&job_id) {
                     Ok(value) => value,
-                    Err(error) => json!({"state":"failed","partial":true,"error":error.to_string()}),
+                    Err(error) => {
+                        json!({"state":"failed","partial":true,"error":error.to_string()})
+                    }
                 }
             } else {
                 json!({"state":"failed","partial":true,"error":"browser authorization failed or changed"})
             };
             let done = data.get("state").and_then(Value::as_str) != Some("running");
             if authorized {
-                issue_preview_handles(&state, &mut data, hub.as_ref().and_then(|hub| hub.identity().ok()));
+                issue_preview_handles(
+                    &state,
+                    &mut data,
+                    hub.as_ref().and_then(|hub| hub.identity().ok()),
+                );
             }
-            let event = Event::default().json_data(data)
+            let event = Event::default()
+                .json_data(data)
                 .unwrap_or_else(|_| Event::default().data("{\"state\":\"failed\"}"));
-            Some((Ok::<_, std::convert::Infallible>(event), (state, job_id, receiver, hub, false, done)))
+            Some((
+                Ok::<_, std::convert::Infallible>(event),
+                (state, job_id, receiver, hub, false, done),
+            ))
         },
     );
     Sse::new(stream).into_response()
@@ -670,18 +801,29 @@ async fn preview(
     browser: Option<Extension<BrowserTaskClient>>,
     Json(request): Json<Value>,
 ) -> Response {
-    if let Err(error) = reject_browser_metadata(&request) { return error; }
-    let hub = match request_browser(&state, &browser) { Ok(hub) => hub, Err(error) => return error };
+    if let Err(error) = reject_browser_metadata(&request) {
+        return error;
+    }
+    let hub = match request_browser(&state, &browser) {
+        Ok(hub) => hub,
+        Err(error) => return error,
+    };
     let Some(preview_id) = request.get("preview_id").and_then(Value::as_str) else {
         return bad_request("preview_id is required");
     };
     let Some(target) = take_preview_target(&state, preview_id) else {
         return bad_request("unknown or expired preview_id");
     };
-    if state.browser_sso_required && !target.owner.as_ref().is_some_and(|owner| {
-        hub.and_then(|hub| hub.identity().ok()).is_some_and(|identity| owner.same_authority(identity))
-    }) {
-        return browser_error(StatusCode::FORBIDDEN, "preview does not belong to current browser authority");
+    if state.browser_sso_required
+        && !target.owner.as_ref().is_some_and(|owner| {
+            hub.and_then(|hub| hub.identity().ok())
+                .is_some_and(|identity| owner.same_authority(identity))
+        })
+    {
+        return browser_error(
+            StatusCode::FORBIDDEN,
+            "preview does not belong to current browser authority",
+        );
     }
     let view = request
         .get("view")
@@ -733,28 +875,55 @@ async fn preview(
         if let Some(source_host) = &target.source_host {
             arguments["source_host"] = json!(source_host);
         }
-        match hub.call_with_expected_job(&target.host, "read_text", arguments, &receipt_id, expected_task_id, Duration::from_secs(30), None).await {
+        match hub
+            .call_with_expected_job(
+                &target.host,
+                "read_text",
+                arguments,
+                &receipt_id,
+                expected_task_id,
+                Duration::from_secs(30),
+                None,
+            )
+            .await
+        {
             Ok(child) => crate::mcp::decode_tool_result::<Value>(child).and_then(|data| {
-                anyhow::ensure!(data.get("host_id").and_then(Value::as_str) == Some(route.executor_host.as_str())
-                    && data.get("target_host_id").and_then(Value::as_str) == Some(target.host.as_str())
-                    && data.get("path").and_then(Value::as_str) == Some(target.path.as_str())
-                    && target.source_host.as_deref().is_none_or(|source|
-                        data.get("source_host").and_then(Value::as_str) == Some(source))
-                    && data.get("host_status").and_then(Value::as_array).is_some_and(|items|
-                        !items.is_empty() && items.iter().all(|entry|
-                            entry.get("host_id").and_then(Value::as_str) == Some(target.host.as_str())
-                            && entry.get("ok").and_then(Value::as_bool) == Some(true))),
-                    "GPTAdmin executor returned a different file");
+                anyhow::ensure!(
+                    data.get("host_id").and_then(Value::as_str)
+                        == Some(route.executor_host.as_str())
+                        && data.get("target_host_id").and_then(Value::as_str)
+                            == Some(target.host.as_str())
+                        && data.get("path").and_then(Value::as_str) == Some(target.path.as_str())
+                        && target
+                            .source_host
+                            .as_deref()
+                            .is_none_or(|source| data.get("source_host").and_then(Value::as_str)
+                                == Some(source))
+                        && data
+                            .get("host_status")
+                            .and_then(Value::as_array)
+                            .is_some_and(|items| !items.is_empty()
+                                && items.iter().all(|entry| entry
+                                    .get("host_id")
+                                    .and_then(Value::as_str)
+                                    == Some(target.host.as_str())
+                                    && entry.get("ok").and_then(Value::as_bool) == Some(true))),
+                    "GPTAdmin executor returned a different file"
+                );
                 Ok(data)
             }),
             Err(error) => {
                 if let Some(pending) = error.downcast_ref::<crate::gptadmin::BrowserTaskPending>() {
-                    return (axum::http::StatusCode::ACCEPTED, Json(json!({
-                        "state":"running", "task_id":pending.task_id
-                    }))).into_response();
+                    return (
+                        axum::http::StatusCode::ACCEPTED,
+                        Json(json!({
+                            "state":"running", "task_id":pending.task_id
+                        })),
+                    )
+                        .into_response();
                 }
                 Err(error)
-            },
+            }
         }
     } else {
         if request.get("continuation_task_id").is_some() {
@@ -763,22 +932,27 @@ async fn preview(
         if target.source_host.is_some() {
             return bad_request("federated source requires an authenticated browser route");
         }
-        state.service.call_read_text(ReadTextArgs {
-            source_host: None,
-            host: target.host.clone(),
-            path: target.path.clone().into(),
-            start_line: Some(preview_target.line_number.max(1)),
-            end_line: Some(end_line),
-            request_id: None,
-            origin_host: None,
-            hop_count: None,
-            filesystem_acl: None,
-        })
-        .await.map(|result| result.data)
+        state
+            .service
+            .call_read_text(ReadTextArgs {
+                source_host: None,
+                host: target.host.clone(),
+                path: target.path.clone().into(),
+                start_line: Some(preview_target.line_number.max(1)),
+                end_line: Some(end_line),
+                request_id: None,
+                origin_host: None,
+                hop_count: None,
+                filesystem_acl: None,
+            })
+            .await
+            .map(|result| result.data)
     };
     match read_result {
         Ok(data) => Json(bounded_preview(data, &preview_target)).into_response(),
-        Err(err) if err.downcast_ref::<BrowserAuthorizationError>().is_some() => authorization_error(&err),
+        Err(err) if err.downcast_ref::<BrowserAuthorizationError>().is_some() => {
+            authorization_error(&err)
+        }
         Err(err)
             if matches!(view, "window" | "document")
                 && !target.match_lines.is_empty()
@@ -967,7 +1141,10 @@ fn issue_entry_preview_handles_in_map(
                 owner: owner.cloned(),
                 created: Instant::now(),
                 host: host.to_string(),
-                source_host: entry.get("source_host").and_then(Value::as_str).map(str::to_owned),
+                source_host: entry
+                    .get("source_host")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 path: path.to_string(),
                 line_number,
                 match_lines,
@@ -1037,7 +1214,11 @@ fn bounded_preview(data: Value, target: &PreviewTarget) -> Value {
                 if used_bytes.saturating_add(text_len) > MAX_PREVIEW_BYTES {
                     truncated = true;
                     let mut prefix = line.clone();
-                    let mut text = line.get("text").and_then(Value::as_str).unwrap_or("").to_owned();
+                    let mut text = line
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
                     truncate_utf8(&mut text, MAX_PREVIEW_BYTES.saturating_sub(used_bytes));
                     if !text.is_empty() {
                         prefix["text"] = json!(text);
@@ -1094,7 +1275,8 @@ mod tests {
                 "target": "shell:host", "tool": "mcp_call",
                 "args_sha256": "b".repeat(64), "read_roots": ["/tmp"]
             }
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(validate_browser_search(&args).is_err());
         let ordinary: SearchArgs = serde_json::from_value(json!({"query": "needle"})).unwrap();
         assert!(validate_browser_search(&ordinary).is_ok());
@@ -1142,7 +1324,13 @@ mod tests {
             .collect();
         let mut previews = BTreeMap::new();
 
-        issue_entry_preview_handles_in_map(&mut previews, &mut entries, Some("server-100"), true, None);
+        issue_entry_preview_handles_in_map(
+            &mut previews,
+            &mut entries,
+            Some("server-100"),
+            true,
+            None,
+        );
 
         let handles: Vec<&str> = entries
             .iter()
@@ -1164,9 +1352,20 @@ mod tests {
     fn bounded_preview_keeps_prefix_of_a_single_oversized_utf8_line() {
         let mut entries = vec![json!({"kind":"file", "path":"/docs/large.jsonl", "line_number":1})];
         let mut previews = BTreeMap::new();
-        issue_entry_preview_handles_in_map(&mut previews, &mut entries, Some("server-100"), false, None);
-        let target = previews.get(entries[0]["preview_id"].as_str().unwrap()).unwrap();
-        let result = bounded_preview(json!({"chunks":[{"lines":[{"line_number":1,"text":"я".repeat(MAX_PREVIEW_BYTES)}]}]}), target);
+        issue_entry_preview_handles_in_map(
+            &mut previews,
+            &mut entries,
+            Some("server-100"),
+            false,
+            None,
+        );
+        let target = previews
+            .get(entries[0]["preview_id"].as_str().unwrap())
+            .unwrap();
+        let result = bounded_preview(
+            json!({"chunks":[{"lines":[{"line_number":1,"text":"я".repeat(MAX_PREVIEW_BYTES)}]}]}),
+            target,
+        );
         let text = result["text"].as_str().unwrap();
         assert!(!text.is_empty(), "oversized first line was discarded");
         assert_eq!(text.len(), MAX_PREVIEW_BYTES);
@@ -1186,7 +1385,13 @@ mod tests {
         })];
         let mut previews = BTreeMap::new();
 
-        issue_entry_preview_handles_in_map(&mut previews, &mut entries, Some("server-100"), false, None);
+        issue_entry_preview_handles_in_map(
+            &mut previews,
+            &mut entries,
+            Some("server-100"),
+            false,
+            None,
+        );
 
         let preview = previews
             .get(entries[0]["preview_id"].as_str().unwrap())

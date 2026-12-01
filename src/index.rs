@@ -184,16 +184,24 @@ struct SourcePolicy {
 impl SourcePolicy {
     fn load(path: &Path, roots: &BTreeMap<String, Vec<PathBuf>>) -> Result<Self, String> {
         #[derive(Deserialize)]
-        struct Manifest { version: u8, files: Vec<PathBuf> }
+        struct Manifest {
+            version: u8,
+            files: Vec<PathBuf>,
+        }
         let canonical_path = fs::canonicalize(path).map_err(|_| "source manifest unavailable")?;
         if !path.is_absolute() || canonical_path != path || !path.is_file() {
             return Err("source manifest must be an absolute regular non-symlink path".into());
         }
         let file = fs::File::open(path).map_err(|_| "cannot open source manifest")?;
         let mut bytes = Vec::new();
-        std::io::Read::take(file, 16 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| "cannot read source manifest")?;
-        if bytes.len() > 16 * 1024 * 1024 { return Err("source manifest exceeds 16MiB".into()) }
-        let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| "invalid source manifest JSON")?;
+        std::io::Read::take(file, 16 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "cannot read source manifest")?;
+        if bytes.len() > 16 * 1024 * 1024 {
+            return Err("source manifest exceeds 16MiB".into());
+        }
+        let manifest: Manifest =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid source manifest JSON")?;
         if manifest.version != 1 || manifest.files.len() > 100_000 {
             return Err("invalid source manifest version or file count".into());
         }
@@ -206,14 +214,27 @@ impl SourcePolicy {
         let mut files = BTreeSet::new();
         let mut directories = BTreeSet::new();
         for file in manifest.files {
-            if !file.is_absolute() || file.components().any(|part| matches!(part, std::path::Component::ParentDir))
-                || !file.is_file() || fs::canonicalize(&file).ok().as_ref() != Some(&file) {
+            if !file.is_absolute()
+                || file
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+                || !file.is_file()
+                || fs::canonicalize(&file).ok().as_ref() != Some(&file)
+            {
                 return Err("source manifest contains missing/non-regular/symlink paths".into());
             }
-            let Some(root) = roots.iter().filter(|root| file.starts_with(root) && &file != *root).max_by_key(|root| root.components().count()) else {
+            let Some(root) = roots
+                .iter()
+                .filter(|root| file.starts_with(root) && &file != *root)
+                .max_by_key(|root| root.components().count())
+            else {
                 return Err("source manifest file is outside configured roots".into());
             };
-            for parent in file.ancestors().skip(1).take_while(|parent| parent.starts_with(root)) {
+            for parent in file
+                .ancestors()
+                .skip(1)
+                .take_while(|parent| parent.starts_with(root))
+            {
                 directories.insert(parent.to_path_buf());
             }
             files.insert(file);
@@ -222,12 +243,15 @@ impl SourcePolicy {
     }
 
     fn allows_file(&self, path: &Path) -> bool {
-        self.files.contains(path) && fs::canonicalize(path).ok().as_deref() == Some(path)
-            && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+        self.files.contains(path)
+            && fs::canonicalize(path).ok().as_deref() == Some(path)
+            && fs::symlink_metadata(path)
+                .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
     }
 
     fn allows_unit(&self, path: &Path) -> bool {
-        (self.directories.contains(path) && fs::canonicalize(path).ok().as_deref() == Some(path)) || self.allows_file(path)
+        (self.directories.contains(path) && fs::canonicalize(path).ok().as_deref() == Some(path))
+            || self.allows_file(path)
     }
 }
 
@@ -243,11 +267,15 @@ pub struct CacheBodyCompactionBatch {
 
 impl PersistentIndex {
     fn source_allows_file(&self, path: &Path) -> bool {
-        self.source_policy.as_ref().is_none_or(|policy| policy.allows_file(path))
+        self.source_policy
+            .as_ref()
+            .is_none_or(|policy| policy.allows_file(path))
     }
 
     fn source_allows_unit(&self, path: &Path) -> bool {
-        self.source_policy.as_ref().is_none_or(|policy| policy.allows_unit(path))
+        self.source_policy
+            .as_ref()
+            .is_none_or(|policy| policy.allows_unit(path))
     }
 
     pub fn open(path: PathBuf) -> Result<Self, String> {
@@ -419,7 +447,10 @@ impl PersistentIndex {
         // The v2 trigger may already have left stale mappings behind. Reuse
         // startup reconciliation once when upgrading, before compaction or writes.
         transaction
-            .execute("DELETE FROM grepmesh_metadata WHERE key='document_rows_v1'", [])
+            .execute(
+                "DELETE FROM grepmesh_metadata WHERE key='document_rows_v1'",
+                [],
+            )
             .map_err(|error| error.to_string())?;
         transaction.commit().map_err(|error| error.to_string())
     }
@@ -1353,7 +1384,11 @@ impl PersistentIndex {
                 }
                 let id: i64 = row.get(0).map_err(|e| e.to_string())?;
                 let path = PathBuf::from(row.get::<_, String>(1).map_err(|e| e.to_string())?);
-                if !path.starts_with(root) || !self.source_allows_file(&path) || !allow(&path) || !seen.insert(id) {
+                if !path.starts_with(root)
+                    || !self.source_allows_file(&path)
+                    || !allow(&path)
+                    || !seen.insert(id)
+                {
                     continue;
                 }
                 if seen.len() > 20_000 {
@@ -1705,7 +1740,12 @@ impl IndexManager {
         stt_config: SttConfig,
         ocr_config: OcrConfig,
     ) -> Self {
-        let source_policy = match activity_config.source_manifest.as_ref().map(|path| SourcePolicy::load(path, &roots)).transpose() {
+        let source_policy = match activity_config
+            .source_manifest
+            .as_ref()
+            .map(|path| SourcePolicy::load(path, &roots))
+            .transpose()
+        {
             Ok(policy) => policy.map(Arc::new),
             Err(error) => {
                 let manager = Self::disabled();
@@ -1750,24 +1790,33 @@ impl IndexManager {
                 }
             });
         if let Some(policy) = source_policy {
-            let result = persistent.as_mut().ok_or_else(|| "source-only persistent index unavailable".to_owned()).and_then(|index| {
-                index.source_policy = Some(Arc::clone(&policy));
-                index.prune_except(&policy.files)?;
-                let connection = index.connection()?;
-                // Re-evaluate newly admitted files on restart, independent of
-                // the ordinary weekly full-rebuild marker.
-                connection.execute("DELETE FROM grepmesh_metadata WHERE key='last_full_rebuild_ms'", []).map_err(|e| e.to_string())?;
-                let (pending, _) = index.load_pending_ocr()?;
-                for path in pending.into_iter().filter(|path| !policy.allows_file(path)) {
-                    index.ack_pending_ocr(&path)?;
-                }
-                Ok(())
-            });
+            let result = persistent
+                .as_mut()
+                .ok_or_else(|| "source-only persistent index unavailable".to_owned())
+                .and_then(|index| {
+                    index.source_policy = Some(Arc::clone(&policy));
+                    index.prune_except(&policy.files)?;
+                    let connection = index.connection()?;
+                    // Re-evaluate newly admitted files on restart, independent of
+                    // the ordinary weekly full-rebuild marker.
+                    connection
+                        .execute(
+                            "DELETE FROM grepmesh_metadata WHERE key='last_full_rebuild_ms'",
+                            [],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let (pending, _) = index.load_pending_ocr()?;
+                    for path in pending.into_iter().filter(|path| !policy.allows_file(path)) {
+                        index.ack_pending_ocr(&path)?;
+                    }
+                    Ok(())
+                });
             if let Err(error) = result {
                 let manager = Self::disabled();
                 if let Ok(mut current) = manager.snapshot.write() {
                     current.state = IndexState::Degraded;
-                    current.last_error = Some(format!("source-only index preparation failed: {error}"));
+                    current.last_error =
+                        Some(format!("source-only index preparation failed: {error}"));
                 }
                 return manager;
             }
@@ -1817,7 +1866,9 @@ impl IndexManager {
             let watch_excludes = compile_excludes(&excludes).unwrap_or_default();
             let callback_roots = watch_roots.clone();
             let callback_excludes = watch_excludes.clone();
-            let callback_source_policy = persistent_state.as_ref().and_then(|index| index.source_policy.clone());
+            let callback_source_policy = persistent_state
+                .as_ref()
+                .and_then(|index| index.source_policy.clone());
             let (watch_events, watch_rx) = mpsc::sync_channel(MAX_WATCH_RECOVERY_UNITS);
             thread::spawn(move || {
                 let mut watcher: RecommendedWatcher = match notify::recommended_watcher(
@@ -1830,23 +1881,24 @@ impl IndexManager {
                             )
                             .then(|| event.paths.last().cloned())
                             .flatten();
-                            let paths =
-                                event
-                                    .paths
-                                    .into_iter()
-                                    .filter(|path| {
-                                        callback_source_policy.as_ref().is_none_or(|policy| policy.files.contains(path) || policy.directories.contains(path))
-                                        && !watched_index_storage_path.as_ref().is_some_and(
-                                            |index_path| is_index_storage_path(path, index_path),
-                                        ) && callback_roots
-                                            .iter()
-                                            .filter(|root| path.starts_with(root))
-                                            .max_by_key(|root| root.components().count())
-                                            .is_some_and(|root| {
-                                                !excluded(path, root, &callback_excludes)
-                                            })
-                                    })
-                                    .collect::<Vec<_>>();
+                            let paths = event
+                                .paths
+                                .into_iter()
+                                .filter(|path| {
+                                    callback_source_policy.as_ref().is_none_or(|policy| {
+                                        policy.files.contains(path)
+                                            || policy.directories.contains(path)
+                                    }) && !watched_index_storage_path.as_ref().is_some_and(
+                                        |index_path| is_index_storage_path(path, index_path),
+                                    ) && callback_roots
+                                        .iter()
+                                        .filter(|root| path.starts_with(root))
+                                        .max_by_key(|root| root.components().count())
+                                        .is_some_and(|root| {
+                                            !excluded(path, root, &callback_excludes)
+                                        })
+                                })
+                                .collect::<Vec<_>>();
                             if !paths.is_empty() {
                                 if let Ok(mut pending) = watcher_pending_paths.lock() {
                                     for path in paths {
@@ -2273,22 +2325,45 @@ impl IndexManager {
         deadline: Instant,
         mut visit: impl FnMut(PathBuf, String),
     ) -> Result<Option<bool>, String> {
-        let Some(store) = self.persistent.as_ref() else { return Ok(None) };
+        let Some(store) = self.persistent.as_ref() else {
+            return Ok(None);
+        };
         let connection = store.read_connection(deadline)?;
         let ready = self.ready_roots.read().map_err(|e| e.to_string())?;
-        if !roots.iter().all(|root| ready.iter().any(|r| root.starts_with(r))) {
-            let baseline: Option<String> = connection.query_row(
-                "SELECT value FROM grepmesh_metadata WHERE key='last_full_rebuild_ms'", [],
-                |row| row.get(0)).optional().map_err(|e| e.to_string())?;
-            if baseline.is_none() { return Ok(None) }
+        if !roots
+            .iter()
+            .all(|root| ready.iter().any(|r| root.starts_with(r)))
+        {
+            let baseline: Option<String> = connection
+                .query_row(
+                    "SELECT value FROM grepmesh_metadata WHERE key='last_full_rebuild_ms'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if baseline.is_none() {
+                return Ok(None);
+            }
         }
         drop(ready);
         let excludes = compile_excludes(exclude_globs).map_err(|e| e.to_string())?;
-        let positive: Vec<String> = path_globs.iter().filter(|g| !g.starts_with('!')).cloned().collect();
-        let negative: Vec<String> = path_globs.iter().filter_map(|g| g.strip_prefix('!').map(str::to_owned)).collect();
+        let positive: Vec<String> = path_globs
+            .iter()
+            .filter(|g| !g.starts_with('!'))
+            .cloned()
+            .collect();
+        let negative: Vec<String> = path_globs
+            .iter()
+            .filter_map(|g| g.strip_prefix('!').map(str::to_owned))
+            .collect();
         let includes = compile_excludes(&positive).map_err(|e| e.to_string())?;
         let rejects = compile_excludes(&negative).map_err(|e| e.to_string())?;
-        let query = terms.iter().map(|term| fts_literal_query(term)).collect::<Vec<_>>().join(" OR ");
+        let query = terms
+            .iter()
+            .map(|term| fts_literal_query(term))
+            .collect::<Vec<_>>()
+            .join(" OR ");
         let mut seen = BTreeSet::new();
         let mut bytes = 0usize;
         let mut complete = true;
@@ -2297,30 +2372,74 @@ impl IndexManager {
             let stem = root.to_string_lossy();
             let separator = std::path::MAIN_SEPARATOR;
             let prefix = format!("{}{separator}", stem.trim_end_matches(separator));
-            let upper = format!("{}{}", stem.trim_end_matches(separator), char::from_u32(separator as u32 + 1).unwrap());
-            let path_clauses = terms.iter().enumerate().map(|(i, _)| format!("lower(path) LIKE ?{} ESCAPE '\\'", i + 5)).collect::<Vec<_>>().join(" OR ");
+            let upper = format!(
+                "{}{}",
+                stem.trim_end_matches(separator),
+                char::from_u32(separator as u32 + 1).unwrap()
+            );
+            let path_clauses = terms
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("lower(path) LIKE ?{} ESCAPE '\\'", i + 5))
+                .collect::<Vec<_>>()
+                .join(" OR ");
             let sql = format!("SELECT d.fts_rowid,d.path FROM grepmesh_documents f JOIN grepmesh_document_rows d ON d.fts_rowid=f.rowid WHERE f.body MATCH ?1 AND (d.path=?2 OR (d.path>=?3 AND d.path<?4)) UNION SELECT fts_rowid,path FROM grepmesh_document_rows WHERE (path=?2 OR (path>=?3 AND path<?4)) AND ({path_clauses}) ORDER BY 2");
-            let mut arguments: Vec<rusqlite::types::Value> = vec![query.clone().into(), stem.to_string().into(), prefix.into(), upper.into()];
-            arguments.extend(terms.iter().map(|term| format!("%{}%", term.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")).into()));
-            let mut statement = connection.prepare(&sql)
+            let mut arguments: Vec<rusqlite::types::Value> = vec![
+                query.clone().into(),
+                stem.to_string().into(),
+                prefix.into(),
+                upper.into(),
+            ];
+            arguments.extend(terms.iter().map(|term| {
+                format!(
+                    "%{}%",
+                    term.replace('\\', "\\\\")
+                        .replace('%', "\\%")
+                        .replace('_', "\\_")
+                )
+                .into()
+            }));
+            let mut statement = connection.prepare(&sql).map_err(|e| e.to_string())?;
+            let mut rows = statement
+                .query(rusqlite::params_from_iter(arguments))
                 .map_err(|e| e.to_string())?;
-            let mut rows = statement.query(rusqlite::params_from_iter(arguments)).map_err(|e| e.to_string())?;
             while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                if Instant::now() >= deadline { return Err("ranked indexed search deadline".into()) }
+                if Instant::now() >= deadline {
+                    return Err("ranked indexed search deadline".into());
+                }
                 let id: i64 = row.get(0).map_err(|e| e.to_string())?;
                 let path = PathBuf::from(row.get::<_, String>(1).map_err(|e| e.to_string())?);
                 let relative = path.strip_prefix(root).unwrap_or(&path);
                 let matches = |set: &GlobSet| set.is_match(&path) || set.is_match(relative);
-                if !path.starts_with(root) || !store.source_allows_file(&path) || excluded(&path, root, &excludes)
-                    || (!positive.is_empty() && !matches(&includes)) || matches(&rejects)
-                    || !seen.insert(id) { continue }
+                if !path.starts_with(root)
+                    || !store.source_allows_file(&path)
+                    || excluded(&path, root, &excludes)
+                    || (!positive.is_empty() && !matches(&includes))
+                    || matches(&rejects)
+                    || !seen.insert(id)
+                {
+                    continue;
+                }
                 // A canonical source path must remain inside the admitted root.
-                let Ok(canonical) = fs::canonicalize(&path) else { complete = false; continue };
-                if !canonical.starts_with(root) { complete = false; continue }
-                if seen.len() > 4096 || bytes >= 16 * 1024 * 1024 { return Ok(Some(false)) }
+                let Ok(canonical) = fs::canonicalize(&path) else {
+                    complete = false;
+                    continue;
+                };
+                if !canonical.starts_with(root) {
+                    complete = false;
+                    continue;
+                }
+                if seen.len() > 4096 || bytes >= 16 * 1024 * 1024 {
+                    return Ok(Some(false));
+                }
                 let remaining = (16 * 1024 * 1024 - bytes).min(1024 * 1024);
-                let text: Option<String> = body.query_row(params![id, remaining as i64], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
-                let Some(text) = text else { return Ok(Some(false)) };
+                let text: Option<String> = body
+                    .query_row(params![id, remaining as i64], |r| r.get(0))
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                let Some(text) = text else {
+                    return Ok(Some(false));
+                };
                 bytes += text.len();
                 visit(path, text);
             }
@@ -2784,7 +2903,9 @@ fn reconcile_event_paths(
         let path = logical_path.as_path();
         if !persistent.source_allows_file(path) {
             let _ = persistent.remove_document(path);
-            if let Some(ocr) = ocr { ocr.forget_deferred(path); }
+            if let Some(ocr) = ocr {
+                ocr.forget_deferred(path);
+            }
             continue;
         }
         if ocr.is_some_and(|engine| engine.is_in_flight(path)) {
@@ -3386,7 +3507,10 @@ fn walk(
     map: &mut BTreeMap<String, BTreeSet<PathBuf>>,
     documents: &mut Vec<IndexedDocument>,
 ) -> Result<usize, String> {
-    if context.persistent.is_some_and(|index| !index.source_allows_unit(path)) {
+    if context
+        .persistent
+        .is_some_and(|index| !index.source_allows_unit(path))
+    {
         return Ok(0);
     }
     let metadata = match fs::symlink_metadata(path) {
@@ -3718,8 +3842,13 @@ mod tests {
         std::fs::create_dir(&dependencies).unwrap();
         let excludes = super::compile_excludes(&["**/node_modules/**".into()]).unwrap();
         assert!(super::excluded(&dependencies, &root, &excludes));
-        let (count, _) = super::build_root_index(&root, &["**/.*".into(), "**/node_modules/**".into()], 1024).unwrap();
-        assert_eq!(count, 1, "visible source must be indexed; hidden/dependency paths must not");
+        let (count, _) =
+            super::build_root_index(&root, &["**/.*".into(), "**/node_modules/**".into()], 1024)
+                .unwrap();
+        assert_eq!(
+            count, 1,
+            "visible source must be indexed; hidden/dependency paths must not"
+        );
     }
     #[test]
     fn source_manifest_admits_only_explicit_files_before_extraction_and_persistence() {
@@ -3732,28 +3861,76 @@ mod tests {
         fs::write(&allowed, "pub fn allowed_canary() {}\n").unwrap();
         fs::write(&denied, "private credential canary never store").unwrap();
         let manifest = temp.path().join("manifest.json");
-        fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"version":1,"files":[allowed]})).unwrap()).unwrap();
+        fs::write(
+            &manifest,
+            serde_json::to_vec(&serde_json::json!({"version":1,"files":[allowed]})).unwrap(),
+        )
+        .unwrap();
         let roots = BTreeMap::from([("source".into(), vec![root.clone()])]);
         let policy = SourcePolicy::load(&manifest, &roots).unwrap();
         let mut index = PersistentIndex::open(temp.path().join("index.sqlite")).unwrap();
         index.source_policy = Some(Arc::new(policy));
         let matcher = compile_excludes(&[]).unwrap();
         for path in [&allowed, &denied] {
-            let (_, _, documents, _) = scan_directory_unit(path, &root, &matcher, 1024, false, None, None, Some(&index), None, false).unwrap();
-            for document in documents { index.replace_indexed_document(&document).unwrap(); }
+            let (_, _, documents, _) = scan_directory_unit(
+                path,
+                &root,
+                &matcher,
+                1024,
+                false,
+                None,
+                None,
+                Some(&index),
+                None,
+                false,
+            )
+            .unwrap();
+            for document in documents {
+                index.replace_indexed_document(&document).unwrap();
+            }
         }
         assert_eq!(index.document_count().unwrap(), 1);
-        assert_eq!(index.candidates("allowed_canary").unwrap(), vec![allowed.clone()]);
+        assert_eq!(
+            index.candidates("allowed_canary").unwrap(),
+            vec![allowed.clone()]
+        );
         assert!(index.candidates("credential").unwrap().is_empty());
         assert!(index.replace_document(&denied, "bypass attempt").is_err());
         let new_file = root.join("new.rs");
         fs::write(&new_file, "pub fn unadmitted_canary() {}\n").unwrap();
-        let (_, _, documents, _) = scan_directory_unit(&new_file, &root, &matcher, 1024, false, None, None, Some(&index), None, false).unwrap();
+        let (_, _, documents, _) = scan_directory_unit(
+            &new_file,
+            &root,
+            &matcher,
+            1024,
+            false,
+            None,
+            None,
+            Some(&index),
+            None,
+            false,
+        )
+        .unwrap();
         assert!(documents.is_empty());
         // Reconciliation and metadata-only events share the same gate.
-        let config = IndexActivityConfig { metadata_only_globs: vec!["**".into()], ..Default::default() };
-        reconcile_event_paths(&BTreeSet::from([denied.clone(), new_file.clone()]), &BTreeMap::new(), &roots, &[], &config,
-            &mut BTreeMap::new(), &Arc::new(RwLock::new(IndexSnapshot::default())), 1024, None, None, &index, None);
+        let config = IndexActivityConfig {
+            metadata_only_globs: vec!["**".into()],
+            ..Default::default()
+        };
+        reconcile_event_paths(
+            &BTreeSet::from([denied.clone(), new_file.clone()]),
+            &BTreeMap::new(),
+            &roots,
+            &[],
+            &config,
+            &mut BTreeMap::new(),
+            &Arc::new(RwLock::new(IndexSnapshot::default())),
+            1024,
+            None,
+            None,
+            &index,
+            None,
+        );
         assert_eq!(index.document_count().unwrap(), 1);
         // A refreshed manifest revokes old persisted rows before they can be
         // served after restart, even when the weekly rebuild is not due.
@@ -3767,21 +3944,42 @@ mod tests {
         use super::*;
         use std::os::unix::fs::symlink;
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("source"); fs::create_dir(&root).unwrap();
-        let file = root.join("main.rs"); fs::write(&file, "allowed").unwrap();
-        let outside = temp.path().join("outside.rs"); fs::write(&outside, "forbidden").unwrap();
+        let root = temp.path().join("source");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("main.rs");
+        fs::write(&file, "allowed").unwrap();
+        let outside = temp.path().join("outside.rs");
+        fs::write(&outside, "forbidden").unwrap();
         let manifest = temp.path().join("manifest.json");
         let roots = BTreeMap::from([("source".into(), vec![root.clone()])]);
-        fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"version":1,"files":[file]})).unwrap()).unwrap();
+        fs::write(
+            &manifest,
+            serde_json::to_vec(&serde_json::json!({"version":1,"files":[file]})).unwrap(),
+        )
+        .unwrap();
         let policy = SourcePolicy::load(&manifest, &roots).unwrap();
-        fs::remove_file(&file).unwrap(); symlink(&outside, &file).unwrap();
+        fs::remove_file(&file).unwrap();
+        symlink(&outside, &file).unwrap();
         assert!(!policy.allows_file(&file));
         assert!(SourcePolicy::load(&manifest, &roots).is_err());
-        let linked_root = temp.path().join("linked"); symlink(&root, &linked_root).unwrap();
+        let linked_root = temp.path().join("linked");
+        symlink(&root, &linked_root).unwrap();
         let linked_roots = BTreeMap::from([("source".into(), vec![linked_root])]);
         assert!(SourcePolicy::load(&manifest, &linked_roots).is_err());
-        let config = IndexActivityConfig { source_manifest: Some(temp.path().join("missing")), ..Default::default() };
-        let manager = IndexManager::start(roots, vec![], 1024, 1000, config, Some(temp.path().join("never.sqlite")), SttConfig::default(), OcrConfig::default());
+        let config = IndexActivityConfig {
+            source_manifest: Some(temp.path().join("missing")),
+            ..Default::default()
+        };
+        let manager = IndexManager::start(
+            roots,
+            vec![],
+            1024,
+            1000,
+            config,
+            Some(temp.path().join("never.sqlite")),
+            SttConfig::default(),
+            OcrConfig::default(),
+        );
         assert!(!manager.is_enabled());
         assert_eq!(manager.status().state, IndexState::Degraded);
         assert!(!temp.path().join("never.sqlite").exists());
@@ -4374,10 +4572,8 @@ mod tests {
         std::fs::create_dir(&disappeared).unwrap();
         std::fs::create_dir(&healthy).unwrap();
         let mut watched = BTreeSet::new();
-        let errors = super::register_watch_root(
-            root,
-            &super::compile_excludes(&[]).unwrap(),
-            &mut |path| {
+        let errors =
+            super::register_watch_root(root, &super::compile_excludes(&[]).unwrap(), &mut |path| {
                 if path == disappeared {
                     std::fs::remove_dir(path).unwrap();
                     return Err(notify::Error::io(std::io::Error::new(
@@ -4388,10 +4584,12 @@ mod tests {
                 }
                 watched.insert(path.to_path_buf());
                 Ok(())
-            },
-        );
+            });
         assert!(watched.contains(&healthy));
-        assert!(errors.is_empty(), "transient NotFound should not be reported");
+        assert!(
+            errors.is_empty(),
+            "transient NotFound should not be reported"
+        );
     }
 
     #[test]
@@ -5533,10 +5731,13 @@ mod tests {
         let document = dir.path().join("document.txt");
         fs::write(&document, "preserved searchable text").unwrap();
         let index = PersistentIndex::open(db.clone()).unwrap();
-        index.replace_document(&document, "preserved searchable text").unwrap();
+        index
+            .replace_document(&document, "preserved searchable text")
+            .unwrap();
         let connection = index.connection().unwrap();
-        connection.execute_batch(
-            "DELETE FROM grepmesh_metadata WHERE key='cache_update_trigger_v3';
+        connection
+            .execute_batch(
+                "DELETE FROM grepmesh_metadata WHERE key='cache_update_trigger_v3';
              INSERT OR REPLACE INTO grepmesh_metadata VALUES('cache_update_trigger_v2','1');
              DROP TRIGGER grepmesh_cache_rows_after_update;
              CREATE TRIGGER grepmesh_cache_rows_after_update
@@ -5544,13 +5745,22 @@ mod tests {
                DELETE FROM grepmesh_document_rows WHERE path=OLD.path;
              END;
              UPDATE grepmesh_documents SET rowid=rowid+100;
-             UPDATE grepmesh_extraction_cache SET body='preserved searchable text';"
-        ).unwrap();
+             UPDATE grepmesh_extraction_cache SET body='preserved searchable text';",
+            )
+            .unwrap();
         drop(connection);
         drop(index);
         let reopened = PersistentIndex::open(db).unwrap();
-        assert_eq!(reopened.compact_duplicate_cache_bodies_batch(10).unwrap().cleared_rows, 1);
-        reopened.replace_document(&document, "replacement searchable text").unwrap();
+        assert_eq!(
+            reopened
+                .compact_duplicate_cache_bodies_batch(10)
+                .unwrap()
+                .cleared_rows,
+            1
+        );
+        reopened
+            .replace_document(&document, "replacement searchable text")
+            .unwrap();
         assert_eq!(reopened.document_count().unwrap(), 1);
         assert_eq!(reopened.candidates("replacement").unwrap(), vec![document]);
         assert!(reopened.candidates("preserved").unwrap().is_empty());

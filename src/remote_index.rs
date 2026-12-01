@@ -291,12 +291,10 @@ impl RemoteIndexStore {
         path_globs: &[String],
         read_roots: &[String],
     ) -> Result<Vec<SearchHit>> {
-        if read_roots.is_empty()
-            || read_roots
-                .iter()
-                .any(|root| !Path::new(root).is_absolute())
-        {
-            return Err(anyhow!("remote indexed search denied: verified read_roots required"));
+        if read_roots.is_empty() || read_roots.iter().any(|root| !Path::new(root).is_absolute()) {
+            return Err(anyhow!(
+                "remote indexed search denied: verified read_roots required"
+            ));
         }
         if query.chars().count() < 3 || limit == 0 || matches!(mode, SearchMode::Regex) {
             return Ok(Vec::new());
@@ -316,7 +314,8 @@ impl RemoteIndexStore {
         let fts_query = format!("\"{}\"", query.replace('"', "\"\""));
         let mut stmt = db.prepare("SELECT d.rowid,d.source_host,d.root_name,d.path,r.size,r.mtime_ns FROM grepmesh_remote_documents d JOIN grepmesh_remote_rows r ON r.fts_rowid=d.rowid WHERE grepmesh_remote_documents MATCH ?1 ORDER BY d.source_host,d.path")?;
         let mut rows = stmt.query(params![fts_query])?;
-        let mut body_stmt = db.prepare("SELECT body FROM grepmesh_remote_documents WHERE rowid=?1")?;
+        let mut body_stmt =
+            db.prepare("SELECT body FROM grepmesh_remote_documents WHERE rowid=?1")?;
         let needle = if matches!(mode, SearchMode::CaseInsensitiveLiteral) {
             query.to_lowercase()
         } else {

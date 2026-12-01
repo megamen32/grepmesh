@@ -1,17 +1,16 @@
-use anyhow::{anyhow, Result};
 #[cfg(unix)]
 use anyhow::Context;
-#[cfg(unix)]
-use std::{io::{Read, Write}, os::unix::net::UnixStream};
+use anyhow::{anyhow, Result};
 use mesh_core::{
     load::{Accelerator as LoadAccelerator, NodeLoad},
     placement::{Accelerator, DeviceLoad, Path, PlacementNode},
 };
 use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs, time::Duration};
+#[cfg(unix)]
 use std::{
-    collections::BTreeMap,
-    fs,
-    time::Duration,
+    io::{Read, Write},
+    os::unix::net::UnixStream,
 };
 
 #[derive(Clone, Debug, Serialize)]
