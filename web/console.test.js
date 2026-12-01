@@ -22,10 +22,10 @@ function fixture(options={}){
   const catalog=options.catalog || {hosts:[{id:"server-100",roots:["/etc"],health:"healthy"}],roots:["/etc"]};
   const responses={"/api/catalog":catalog,"/api/browse":{entries},"/api/host-status":{nodes:[{host_id:"server-100",roots:["/etc"],index_state:"Ready",index_db_bytes:32768,indexed_files:3}]},"/api/telemetry":{records:[{job_id:"j1",query:"needle",started_ms:1000,duration_ms:15,status:"complete",result_count:2,host_timings:[{host_id:"server-100",duration_ms:12,status:"complete",result_count:2}]}],retention:{max_records:500,max_age_days:30}},"/api/search":{state:"complete",results:[]},"/api/backup/availability":{state:"unconfigured"},...options.responses};
   if(options.catalog && !options.responses?.["/api/host-status"])responses["/api/host-status"]={nodes:options.catalog.hosts.filter(host=>host.health!=="offline").map(host=>({host_id:host.id,roots:(host.roots || []).map(root=>typeof root==="string"?root:root.path),index_state:"Ready",index_db_bytes:32768,indexed_files:3}))};
-  const fetch=async(url,opts={})=>{requests.push({url,options:opts});const body=typeof responses[url]==="function"?await responses[url](opts):responses[url] || {};return{ok:true,status:200,text:async()=>JSON.stringify(body)};};
+  const fetch=async(url,opts={})=>{requests.push({url,options:opts});const body=typeof responses[url]==="function"?await responses[url](opts):responses[url] || {};if(url==="/api/search/events"){let sent=false;return{ok:true,status:200,body:{getReader:()=>({read:async()=>{if(sent)return{done:true};sent=true;await new Promise(resolve=>setTimeout(resolve,110));return{done:false,value:new TextEncoder().encode(`data: ${JSON.stringify(body)}\n\n`)};},cancel:async()=>{}})}};}return{ok:true,status:200,text:async()=>JSON.stringify(body)};};
   let interval;
   const markdownit=options=>({options,render:source=>`<h1>${source.replace(/^#\s*/gm,"").replace(/</g,"&lt;").replace(/>/g,"&gt;")}</h1>`});
-  vm.runInNewContext(fs.readFileSync("web/console.js","utf8"),{document,fetch,Error,console,markdownit,setTimeout,setInterval:callback=>{interval=callback;},localStorage:{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value)}});
+  vm.runInNewContext(fs.readFileSync("web/console.js","utf8"),{document,fetch,Error,console,markdownit,TextDecoder,setTimeout,setInterval:callback=>{interval=callback;},localStorage:{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value)}});
   return{nodes,sorts,requests,storage,pollStatus:()=>interval()};
 }
 const settle=async()=>{await new Promise(resolve=>setImmediate(resolve));await new Promise(resolve=>setImmediate(resolve));};
@@ -34,6 +34,37 @@ function rows(f){return f.nodes.results.children.filter(x=>x.className.includes(
 function names(f){return rows(f).map(row=>row.children[0].children[1].textContent);}
 function descendants(node){return[node,...node.children.flatMap(descendants)];}
 async function browse(f){await settle();const root=f.nodes["locations-sidebar"].children[0];f.nodes["locations-sidebar"].dispatch("click",root.children[1]);await settle();}
+test("one preview click continues the same durable task while keeping loading",async()=>{
+  let calls=0;
+  const f=fixture({responses:{"/api/browse":{entries:[{name:"slow.txt",path:"/etc/slow.txt",kind:"file",preview_id:"slow"}]},"/api/preview":options=>{
+    const body=JSON.parse(options.body);calls++;
+    if(calls===1){assert.equal(body.continuation_task_id,undefined);return{state:"running",task_id:"durable-1"};}
+    assert.equal(body.continuation_task_id,"durable-1");assert.equal(body.preview_id,"slow");
+    return{start_line:1,text:"durable read completed"};
+  }}});
+  await browse(f);rows(f)[0].click();await settle();
+  assert.match(content(f.nodes.preview),/Loading bounded file preview/);
+  await new Promise(resolve=>setTimeout(resolve,300));await settle();
+  assert.equal(calls,2);assert.match(content(f.nodes.preview),/durable read completed/);
+});
+test("preview continuation stops when the selected file changes",async()=>{
+  let calls=0;
+  const f=fixture({responses:{"/api/browse":{entries:[{name:"slow.txt",path:"/etc/slow.txt",kind:"file",preview_id:"slow"},{name:"folder",path:"/etc/folder",kind:"directory"}]},"/api/preview":()=>{calls++;return{state:"running",task_id:"durable-1"};}}});
+  await browse(f);rows(f).find(row=>content(row).includes("slow.txt")).click();await settle();
+  rows(f).find(row=>content(row).includes("folder")).click();
+  await new Promise(resolve=>setTimeout(resolve,300));await settle();assert.equal(calls,1);
+});
+test("same cloud path on different source hosts stays separate in preview navigation",async()=>{
+  const f=fixture({responses:{"/api/search":{state:"complete",results:[
+    {path:"/shared/a.txt",preview_id:"first",host_id:"cloud",source_host:"server-100",line_number:1,snippet:"first"},
+    {path:"/shared/a.txt",preview_id:"second",host_id:"cloud",source_host:"server-88",line_number:1,snippet:"second"}
+  ]},"/api/preview":options=>({start_line:1,text:JSON.parse(options.body).preview_id})}});
+  await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();
+  const row=rows(f).find(item=>item.title.startsWith("server-88"));row.click();await settle();
+  assert.equal(JSON.parse(f.requests.filter(item=>item.url==="/api/preview").at(-1).options.body).preview_id,"second");
+  assert.equal(f.nodes["next-match"].disabled,true);
+  assert.match(content(f.nodes["file-editor-sidebar"]),/server-88/);
+});
 test("nested location click browses its host; sorting covers the full list and unknown dates stay last",async()=>{
   const f=fixture();await browse(f);assert.deepEqual(JSON.parse(f.requests.find(x=>x.url==="/api/browse").options.body),{host:"server-100",path:"/etc"});assert.deepEqual(names(f),["alpha.txt","folder","zeta.txt"]);
   f.sorts[1].click();assert.deepEqual(names(f),["alpha.txt","zeta.txt","folder"]);f.sorts[1].click();assert.deepEqual(names(f),["zeta.txt","alpha.txt","folder"]);
@@ -71,7 +102,7 @@ test("late search response cannot replace a newer directory view",async()=>{let 
 test("changing location clears stale search rows while the directory request is pending",async()=>{let finishBrowse;const f=fixture({responses:{"/api/search":{state:"complete",results:[{path:"/etc/needle.txt",preview_id:"needle",host_id:"server-100",line_number:1,snippet:"needle"}]},"/api/browse":()=>new Promise(resolve=>finishBrowse=resolve)}});await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();assert.deepEqual(names(f),["needle.txt"]);const root=f.nodes["locations-sidebar"].children[0];f.nodes["locations-sidebar"].dispatch("click",root.children[1]);await settle();assert.deepEqual(names(f),[]);assert.match(content(f.nodes.results),/Loading folder/);finishBrowse({entries});await settle();assert.deepEqual(names(f),["alpha.txt","folder","zeta.txt"]);});
 test("empty views have visible instructions, not text hidden in class names",async()=>{const f=fixture();await settle();assert.match(content(f.nodes.results),/Select a Location to browse/);await browse(f);assert.match(content(f.nodes.preview),/No file selected/);assert.match(content(f.nodes.preview),/Choose a file or folder/);});
 test("full breadcrumb remains visible but ancestors outside indexed roots cannot navigate",async()=>{const f=fixture({catalog:{hosts:[{id:"server-100",roots:["/Users/operator/projects"]}]}});await browse(f);const crumbs=f.nodes.breadcrumbs.children;assert.match(content(f.nodes.breadcrumbs),/Users.*operator.*projects/);for(const name of ["/","Users","operator"]){const crumb=crumbs.find(node=>node.textContent===name);assert.equal(crumb.disabled,true);assert.match(crumb.title,/outside indexed locations/);const before=f.requests.length;crumb.click();assert.equal(f.requests.length,before);}const root=crumbs.find(node=>node.textContent==="projects");assert.equal(root.disabled,false);root.click();await settle();assert.equal(JSON.parse(f.requests.filter(x=>x.url==="/api/browse").at(-1).options.body).path,"/Users/operator/projects");});
-test("pending search shows progress and keeps host errors in a collapsed panel below the results",async()=>{const f=fixture({responses:{"/api/search":{job_id:"j",state:"running",partial:true,pending_hosts:["server-100"],host_status:[{host_id:"server-44",ok:false,error:"Timed out"}]},"/api/search/status":{state:"complete",results:[]}}});await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();assert.match(f.nodes["search-state"].className,/running/);assert.match(content(f.nodes["search-state"]),/ожидает узлов: 1/);assert.doesNotMatch(content(f.nodes["search-state"]),/unavailable/);assert.match(content(f.nodes["host-failures"]),/Timed out/);assert.equal(f.nodes["host-failures"].open,false);assert.match(content(f.nodes["host-failures"].children[0]),/Mesh errors · 1/);assert.match(content(f.nodes.results),/Идёт поиск/);assert.doesNotMatch(content(f.nodes.results),/No matching files/);await new Promise(resolve=>setTimeout(resolve,120));assert.match(content(f.nodes.results),/No matching files/);});
+test("pending search streams completion and keeps host errors visible",async()=>{const f=fixture({responses:{"/api/search":{job_id:"j",state:"running",partial:true,pending_hosts:["server-100"],host_status:[{host_id:"server-44",ok:false,error:"Timed out"}]},"/api/search/events":{state:"complete",results:[]}}});await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();assert.match(f.nodes["search-state"].className,/running/);assert.match(content(f.nodes["search-state"]),/ожидает узлов: 1/);assert.match(content(f.nodes["host-failures"]),/Timed out/);assert.equal(f.nodes["host-failures"].open,false);assert.match(content(f.nodes.results),/Идёт поиск/);await new Promise(resolve=>setTimeout(resolve,150));assert.match(content(f.nodes.results),/No matching files/);assert.equal(f.requests.filter(r=>r.url==="/api/search/events").length,1);assert.equal(f.requests.filter(r=>r.url==="/api/search/status").length,0);});
 test("many host errors are summarized below the file table and scroll inside the disclosure",async()=>{
   const failures=Array.from({length:18},(_,index)=>({host_id:`server-${index}`,ok:false,error:`Connection timed out ${index}`}));
   const f=fixture({responses:{"/api/search":{state:"complete",results:[{path:"/docs/result.txt",preview_id:"result",host_id:"server-100",line_number:3,snippet:"needle"}],partial:true,host_status:failures}}});

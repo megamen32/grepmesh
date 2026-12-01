@@ -1,11 +1,15 @@
+pub mod cloud_export;
 pub mod backend;
+mod cloud_transport;
 pub mod backup_catalog;
 pub mod compute;
 mod compute_ratings;
 pub mod compute_client;
+pub(crate) mod placement_client;
 mod compute_load;
 pub mod config;
 pub mod console;
+mod federation;
 pub mod gptadmin;
 pub mod index;
 pub mod jobs;

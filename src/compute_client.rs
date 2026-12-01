@@ -7,6 +7,7 @@ use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -20,8 +21,18 @@ const MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const MIN_FREE_GPU_BYTES: u64 = 5 * 1024 * 1024 * 1024 / 2;
 const STATUS_TTL: Duration = Duration::from_secs(10);
-const FAILED_PEER_COOLDOWN: Duration = Duration::from_secs(60);
+pub(crate) const FAILED_PEER_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_PEERS: usize = 8;
+
+pub(crate) fn stable_task_id(path: &Path, class: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(path.to_string_lossy().as_bytes());
+    hash.update([0]);
+    hash.update(b"all");
+    hash.update([0]);
+    hash.update(class.as_bytes());
+    format!("ocr-{:x}", hash.finalize())
+}
 // Workers cache a short native load snapshot; avoid overlapping observations
 // from this index's three clients while leaving inference fully parallel.
 static STATUS_PROBE_LOCK: Mutex<()> = Mutex::new(());
@@ -81,28 +92,28 @@ impl std::fmt::Display for WorkerBusy {
 impl std::error::Error for WorkerBusy {}
 
 #[derive(Clone, Debug, Deserialize)]
-struct ComputeStatus {
-    host_id: String,
-    backend: String,
+pub(crate) struct ComputeStatus {
+    pub(crate) host_id: String,
+    pub(crate) backend: String,
     #[serde(default)]
-    gpu_uuid: Option<String>,
+    pub(crate) gpu_uuid: Option<String>,
     #[serde(default)]
-    gpu_free_bytes: Option<u64>,
-    busy_count: usize,
-    admission: String,
-    observed_at: u64,
+    pub(crate) gpu_free_bytes: Option<u64>,
+    pub(crate) busy_count: usize,
+    pub(crate) admission: String,
+    pub(crate) observed_at: u64,
     #[serde(default)]
-    utilization_percent: Option<f64>,
+    pub(crate) utilization_percent: Option<f64>,
     #[serde(default)]
-    performance_by_task: BTreeMap<String, TaskPerformance>,
+    pub(crate) performance_by_task: BTreeMap<String, TaskPerformance>,
     #[serde(default)]
-    supports_device_choice: bool,
+    pub(crate) supports_device_choice: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct TaskPerformance {
+pub(crate) struct TaskPerformance {
     #[serde(default)]
-    performance_score: Option<f64>,
+    pub(crate) performance_score: Option<f64>,
     #[serde(default)]
     observations: usize,
     #[serde(default)]
@@ -346,11 +357,23 @@ impl ComputeClient {
             .into_iter()
             .filter_map(|i| entries[i].take())
             .collect();
+        let task_id = stable_task_id(path, task_class.as_deref().unwrap_or("ocr:unknown"));
+        let task = descriptor.clone().into_task_spec(
+            task_id.clone(),
+            mesh_core::placement::Limits {
+                deadline_s: self.config.remote_timeout_ms.div_ceil(1000),
+                max_attempts: remaining as u32,
+            },
+        );
         let arguments = json!({"content_base64": STANDARD.encode(bytes), "input_type": input_type});
-        for (peer, mut status) in candidates {
+        let mut candidates = candidates;
+        let mut failed_nodes = Vec::new();
+        while !candidates.is_empty() {
             if Instant::now() >= deadline {
                 break;
             }
+            let selected = self.placement_choice(task.as_ref(), &candidates, &failed_nodes);
+            let (peer, mut status) = candidates.remove(selected.unwrap_or(0));
             if !status.fresh_at(unix_seconds()) {
                 // A preceding extraction may consume longer than the status
                 // TTL. Refresh admission so a still available fallback is not
@@ -384,6 +407,7 @@ impl ComputeClient {
             // Leave budget for another eligible candidate after a failed worker.
             let attempt_deadline = ocr_attempt_deadline(input_type, Instant::now(), deadline);
             let mut request = arguments.clone();
+            request["task_id"] = json!(task_id);
             if status.supports_device_choice {
                 request["execution_provider"] = json!(status.backend);
                 if let Some(class) = task_class.as_ref() {
@@ -401,6 +425,7 @@ impl ComputeClient {
                 }
                 Err(error) if error.is::<WorkerBusy>() => {
                     self.statuses.remove(&peer_key(&peer));
+                    failed_nodes.push(peer.host_id.clone());
                     continue;
                 }
                 Err(error) if error.is::<OcrRecognitionFailure>() => {
@@ -416,6 +441,7 @@ impl ComputeClient {
                 Err(error) => {
                     tracing::warn!(worker_host = %peer.host_id, input = %path.display(), error = %error, "mesh OCR attempt deferred");
                     self.mark_failed(&peer);
+                    failed_nodes.push(peer.host_id.clone());
                     continue;
                 }
             };
@@ -424,6 +450,7 @@ impl ComputeClient {
                 || result.get("gpu_uuid").and_then(Value::as_str) != status.gpu_uuid.as_deref()
             {
                 self.mark_failed(&peer);
+                failed_nodes.push(peer.host_id.clone());
                 continue;
             }
             if let Some(text) = result.get("text").and_then(Value::as_str) {
@@ -434,10 +461,35 @@ impl ComputeClient {
                 }
             }
             self.mark_failed(&peer);
+            failed_nodes.push(peer.host_id.clone());
         }
         Err(anyhow!(
             "mesh OCR deferred: no available OCR worker completed extraction"
         ))
+    }
+
+    fn placement_choice(
+        &self,
+        task: Option<&mesh_core::placement::TaskSpec>,
+        candidates: &[(PeerConfig, ComputeStatus)],
+        failed_nodes: &[String],
+    ) -> Option<usize> {
+        let socket = std::env::var("MESH_CORE_SOCKET").ok()?;
+        let task = task?;
+        let measured = crate::placement_client::load_table();
+        let nodes = candidates.iter().map(|(_, status)| {
+            measured.get(&status.host_id).cloned().unwrap_or_else(|| crate::placement_client::fallback_node(status))
+        }).collect();
+        let request = crate::placement_client::PlacementRequest {
+            task: task.clone(), nodes,
+            hop_info: mesh_core::placement::HopInfo {
+                local_host_id: std::env::var("MESH_LOCAL_HOST_ID").unwrap_or_default(), hop_count: 0,
+            }, failed_nodes: failed_nodes.to_vec(),
+        };
+        let result = crate::placement_client::place(&socket, &request).ok()?;
+        let next = result.next?;
+        tracing::info!(task_id = %task.task_id, chosen_node = %next.node_id, reasons = ?result.ranked.iter().find(|r| r.node_id == next.node_id).map(|r| &r.reasons), failed_nodes = ?failed_nodes, "mesh-core placement selected OCR worker");
+        candidates.iter().position(|(_, status)| status.host_id == next.node_id)
     }
 
     fn mark_failed(&mut self, peer: &PeerConfig) {
@@ -693,6 +745,12 @@ fn unix_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_id_is_stable_for_same_document_class_and_page_range() {
+        assert_eq!(stable_task_id(Path::new("doc.pdf"), "ocr:pdf:bytes:1m"), stable_task_id(Path::new("doc.pdf"), "ocr:pdf:bytes:1m"));
+        assert_ne!(stable_task_id(Path::new("doc-a.pdf"), "ocr:pdf:bytes:1m"), stable_task_id(Path::new("doc-b.pdf"), "ocr:pdf:bytes:1m"));
+    }
 
     #[test]
     fn recognition_marker_excludes_transport_busy_and_zero_budget_input() {

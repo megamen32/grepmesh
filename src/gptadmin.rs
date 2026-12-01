@@ -1,6 +1,8 @@
 use crate::topology_cache::{ProviderSnapshot, TopologyNode, TopologySnapshot};
 use anyhow::{anyhow, Context, Result};
+use futures::StreamExt;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -16,6 +18,445 @@ pub struct GptAdminTopologyClient {
     local_host_id: String,
     ttl_ms: u64,
     client: reqwest::Client,
+}
+
+/// Browser client for the existing Hub authority and GPT-Node task dispatcher.
+/// Each authenticated clone carries only its caller's cookie, never a service token.
+#[derive(Clone)]
+pub(crate) struct BrowserTaskClient {
+    cookie: String,
+    origin: String,
+    identity: Option<BrowserIdentity>,
+    targets: BTreeMap<String, BrowserRoute>,
+    client: reqwest::Client,
+    endpoint: String,
+    receipts: std::sync::Arc<std::sync::Mutex<BTreeMap<String, BrowserReceipt>>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct BrowserIdentity {
+    pub(crate) principal: String,
+    pub(crate) profile_id: String,
+    pub(crate) profile_version: i64,
+    pub(crate) roots_digest: String,
+    pub(crate) authz_fingerprint: String,
+    #[serde(default)]
+    pub(crate) read_roots: Vec<String>,
+    #[serde(default)]
+    pub(crate) allowed_targets: Vec<String>,
+}
+
+impl BrowserIdentity {
+    pub(crate) fn same_authority(&self, other: &Self) -> bool {
+        self.principal == other.principal && self.authz_fingerprint == other.authz_fingerprint
+    }
+
+    fn valid(&self) -> bool {
+        let digest = |value: &str| value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit());
+        !self.principal.trim().is_empty() && !self.profile_id.trim().is_empty()
+            && self.profile_version > 0 && digest(&self.roots_digest) && digest(&self.authz_fingerprint)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct BrowserAuthorizationError { pub(crate) status: http::StatusCode }
+impl std::fmt::Display for BrowserAuthorizationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "browser authorization failed or changed")
+    }
+}
+impl std::error::Error for BrowserAuthorizationError {}
+
+fn browser_authorization_error(status: http::StatusCode) -> anyhow::Error {
+    BrowserAuthorizationError { status }.into()
+}
+
+struct BrowserReceipt { created: std::time::Instant, job_id: Option<String> }
+
+#[derive(Debug)]
+pub(crate) struct BrowserTaskPending { pub task_id: String }
+impl std::fmt::Display for BrowserTaskPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GPTAdmin task {} is still running; do not resubmit", self.task_id)
+    }
+}
+impl std::error::Error for BrowserTaskPending {}
+
+async fn bounded_browser_response(response: reqwest::Response) -> Result<Value> {
+    const LIMIT: usize = 4 * 1024 * 1024;
+    anyhow::ensure!(response.content_length().map_or(true, |length| length <= LIMIT as u64), "GPTAdmin response exceeds limit");
+    let mut stream = response.bytes_stream();
+    let mut data = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        anyhow::ensure!(data.len().saturating_add(chunk.len()) <= LIMIT, "GPTAdmin response exceeds limit");
+        data.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&data)?)
+}
+
+fn mcp_slug(value: &str) -> String {
+    let mut slug = String::new();
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() { slug.push(ch.to_ascii_lowercase()); }
+        else if !slug.is_empty() && !slug.ends_with('-') { slug.push('-'); }
+    }
+    slug.trim_end_matches('-').to_owned()
+}
+
+// GPTAdmin task handles are opaque routing keys. Accept both the legacy
+// identifier and the owner-scoped ot1 format used by the Hub; never strip
+// the owner or rewrite the ID when subscribing to the task.
+fn valid_gptadmin_task_id(id: &str) -> bool {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    fn part(s: &str, max: usize, dots: bool) -> bool {
+        !s.is_empty() && s.len() <= max &&
+            s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || (dots && b == b'.'))
+    }
+    if let Some(rest) = id.strip_prefix("ot1.") {
+        let Some((owner, local)) = rest.split_once('.') else { return false; };
+        if owner.len() > 86 || !part(local, 64, false) {
+            return false;
+        }
+        let Ok(decoded) = URL_SAFE_NO_PAD.decode(owner) else { return false; };
+        let Ok(decoded_owner) = std::str::from_utf8(&decoded) else { return false; };
+        return part(decoded_owner, 64, true) && URL_SAFE_NO_PAD.encode(&decoded) == owner;
+    }
+    part(id, 128, false)
+}
+
+async fn submit_browser_task(client: &reqwest::Client, endpoint: &str, cookie: &str, origin: &str,
+    name: &str, body: &Value, deadline: Duration) -> Result<Value> {
+    let response = client.post(endpoint).timeout(deadline).header("Cookie", cookie).header("Origin", origin)
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "tools/call").header("Mcp-Name", name)
+        .json(body).send().await.map_err(|_| anyhow!("GPTAdmin task submission outcome unknown; do not resubmit"))?;
+    let status = response.status();
+    let payload = bounded_browser_response(response).await?;
+    if !status.is_success() || payload.get("error").is_some() {
+        let reason = payload.pointer("/error/message").and_then(Value::as_str)
+            .or_else(|| payload.get("error").and_then(Value::as_str)).unwrap_or("request rejected");
+        let detail = format!("GPTAdmin task admission failed: HTTP {status}: {}", safe_diagnostic(reason, 300, None, Some(cookie)));
+        if matches!(status, http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN) {
+            return Err(browser_authorization_error(status).context(detail));
+        }
+        anyhow::bail!(detail);
+    }
+    payload.get("result").cloned().ok_or_else(|| anyhow!("GPTAdmin task admission returned no result"))
+}
+
+async fn wait_for_browser_task(client: &reqwest::Client, endpoint: &str, cookie: &str, origin: &str,
+    task_id: &str, deadline: Duration) -> Result<Value> {
+    let request = json!({"jsonrpc":"2.0", "id":"grepmesh-listen", "method":"subscriptions/listen",
+        "params":{"notifications":{"taskIds":[task_id]}, "_meta":{
+            "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+            "io.modelcontextprotocol/clientInfo":{"name":"grepmesh-browser", "version":env!("CARGO_PKG_VERSION")},
+            "io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}}}}});
+    let response = client.post(format!("{endpoint}/mcp"))
+        .timeout(deadline).header("Cookie", cookie).header("Origin", origin)
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("Mcp-Method", "subscriptions/listen")
+        .json(&request).send().await
+        .map_err(|_| anyhow!("GPTAdmin task {task_id} subscription failed; do not resubmit"))?;
+    if matches!(response.status(), http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN) {
+        return Err(browser_authorization_error(response.status()));
+    }
+    anyhow::ensure!(response.status().is_success(), "GPTAdmin task {task_id} subscription rejected: HTTP {}; do not resubmit", response.status());
+    anyhow::ensure!(response.headers().get("content-type").and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/event-stream")), "GPTAdmin task {task_id} subscription unavailable; do not resubmit");
+    let mut stream = response.bytes_stream();
+    let mut buffer = Vec::new();
+    let mut acknowledged = false;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| anyhow!("GPTAdmin task {task_id} subscription interrupted; do not resubmit"))?;
+        anyhow::ensure!(buffer.len().saturating_add(chunk.len()) <= 4 * 1024 * 1024, "GPTAdmin task subscription event exceeds limit");
+        buffer.extend_from_slice(&chunk);
+        loop {
+            let lf = buffer.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2));
+            let crlf = buffer.windows(4).position(|w| w == b"\r\n\r\n").map(|p| (p, 4));
+            let Some((end, width)) = [lf, crlf].into_iter().flatten().min_by_key(|v| v.0) else { break };
+            let event = buffer.drain(..end + width).collect::<Vec<_>>();
+            let text = std::str::from_utf8(&event)?;
+            let data = text.lines().filter_map(|line| line.strip_prefix("data:").map(str::trim_start)).collect::<Vec<_>>().join("\n");
+            if data.is_empty() { continue; }
+            let event: Value = serde_json::from_str(&data)?;
+            let params = &event["params"];
+            anyhow::ensure!(params.pointer("/_meta/io.modelcontextprotocol~1subscriptionId") == Some(&json!("grepmesh-listen")), "GPTAdmin task subscription id mismatch");
+            match event.get("method").and_then(Value::as_str) {
+                Some("notifications/subscriptions/acknowledged") => {
+                    anyhow::ensure!(params.pointer("/notifications/taskIds").and_then(Value::as_array)
+                        .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(task_id))), "GPTAdmin did not acknowledge task subscription");
+                    acknowledged = true;
+                }
+                Some("notifications/tasks") if acknowledged && params.get("taskId").and_then(Value::as_str) == Some(task_id) => {
+                    match params.get("status").and_then(Value::as_str) {
+                        Some("completed") => return params.pointer("/result/structuredContent").cloned()
+                            .ok_or_else(|| anyhow!("GPTAdmin task {task_id} result missing structured content")),
+                        Some("failed" | "cancelled") => anyhow::bail!("GPTAdmin task {task_id} failed or was cancelled"),
+                        Some("input_required") => anyhow::bail!("GPTAdmin task {task_id} requires input; do not resubmit"),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    anyhow::bail!("GPTAdmin task {task_id} subscription ended; do not resubmit")
+}
+
+#[derive(Clone, Deserialize)]
+pub(crate) struct BrowserRoute {
+    pub(crate) shell_target: String,
+    pub(crate) child_ref: String,
+    pub(crate) execution_host: String,
+    pub(crate) executor_host: String,
+}
+
+impl BrowserTaskClient {
+    pub(crate) fn from_env() -> Result<Option<Self>> {
+        match env::var("GREPMESH_BROWSER_REQUIRE_SSO") {
+            Err(env::VarError::NotPresent) => return Ok(None),
+            Ok(value) if value == "0" => return Ok(None),
+            Ok(value) if value == "1" => {},
+            _ => anyhow::bail!("browser protection mode must be 0 or 1"),
+        }
+        let targets: BTreeMap<String, BrowserRoute> = serde_json::from_str(
+            &env::var("GREPMESH_BROWSER_SHELL_TARGETS")
+                .context("browser shell target mapping is unavailable")?)?;
+        anyhow::ensure!(!targets.is_empty() && targets.iter().all(|(host, route)|
+            !host.trim().is_empty() && route.shell_target.starts_with("shell:")
+                && !route.shell_target[6..].is_empty() && !route.shell_target.contains(['/', '\\'])
+                && route.child_ref == "GrepMesh" && !route.executor_host.trim().is_empty()
+                && ((route.execution_host == "local" && route.executor_host == *host)
+                    || (route.execution_host == *host && route.executor_host != *host))),
+            "invalid browser shell target mapping");
+        let endpoint = env::var("GREPMESH_BROWSER_HUB_URL").unwrap_or_else(|_| "http://127.0.0.1:9001".into());
+        let parsed = reqwest::Url::parse(&endpoint)?;
+        anyhow::ensure!(parsed.scheme() == "http" && parsed.host_str() == Some("127.0.0.1")
+            && parsed.username().is_empty() && parsed.password().is_none()
+            && parsed.path() == "/" && parsed.query().is_none() && parsed.fragment().is_none(),
+            "browser Hub URL must be a loopback HTTP origin");
+        let origin = env::var("GREPMESH_BROWSER_ORIGIN").context("browser origin is unavailable")?;
+        let parsed_origin = reqwest::Url::parse(&origin)?;
+        anyhow::ensure!(matches!(parsed_origin.scheme(), "http" | "https")
+            && parsed_origin.host_str().is_some() && parsed_origin.username().is_empty()
+            && parsed_origin.password().is_none() && parsed_origin.path() == "/"
+            && parsed_origin.query().is_none() && parsed_origin.fragment().is_none()
+            && parsed_origin.origin().ascii_serialization() == origin,
+            "browser origin must be an exact HTTP origin");
+        Ok(Some(Self { cookie: String::new(), origin, identity: None, targets,
+            client: reqwest::Client::builder().no_proxy()
+                .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(10)).build()?,
+            endpoint: format!("{}/api/browser/grepmesh", endpoint.trim_end_matches('/')),
+            receipts: Default::default() }))
+    }
+
+    pub(crate) fn origin(&self) -> &str { &self.origin }
+
+    pub(crate) fn identity(&self) -> Result<&BrowserIdentity> {
+        self.identity.as_ref().ok_or_else(|| browser_authorization_error(http::StatusCode::UNAUTHORIZED))
+    }
+
+    async fn session(&self, cookie: &str) -> Result<BrowserIdentity> {
+        let unavailable = || browser_authorization_error(http::StatusCode::SERVICE_UNAVAILABLE);
+        let response = self.client.get(format!("{}/session", self.endpoint))
+            .timeout(Duration::from_secs(3)).header("Cookie", cookie).send().await
+            .map_err(|_| unavailable())?;
+        if !response.status().is_success() {
+            return Err(browser_authorization_error(match response.status() {
+                http::StatusCode::UNAUTHORIZED => http::StatusCode::UNAUTHORIZED,
+                http::StatusCode::FORBIDDEN => http::StatusCode::FORBIDDEN,
+                _ => http::StatusCode::SERVICE_UNAVAILABLE,
+            }));
+        }
+        let identity: BrowserIdentity = serde_json::from_value(
+            bounded_browser_response(response).await.map_err(|_| unavailable())?
+        ).map_err(|_| unavailable())?;
+        if !identity.valid() { return Err(unavailable()); }
+        Ok(identity)
+    }
+
+    pub(crate) async fn authenticate(&self, cookie: &str) -> Result<Self> {
+        let identity = self.session(cookie).await?;
+        let mut client = self.clone();
+        client.cookie = cookie.to_owned();
+        client.identity = Some(identity);
+        Ok(client)
+    }
+
+    pub(crate) async fn revalidate(&self) -> Result<()> {
+        let current = self.session(&self.cookie).await?;
+        if !self.identity()?.same_authority(&current) {
+            return Err(browser_authorization_error(http::StatusCode::FORBIDDEN));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn authorized_hosts(&self) -> Vec<String> {
+        self.targets.keys().filter(|host| self.route(host).is_ok()).cloned().collect()
+    }
+
+    pub(crate) fn route(&self, host: &str) -> Result<&BrowserRoute> {
+        let route = self.targets.get(host).ok_or_else(|| anyhow!("no GPTAdmin executor mapped for {host}"))?;
+        let target = format!("mcp:{}:{}", route.shell_target, route.child_ref);
+        if !self.identity()?.allowed_targets.contains(&target) {
+            return Err(browser_authorization_error(http::StatusCode::FORBIDDEN));
+        }
+        Ok(route)
+    }
+
+    pub(crate) async fn call(&self, host: &str, name: &str, args: Value, id: &str, deadline: Duration,
+        on_admitted: Option<Box<dyn Fn(&str) -> Result<()> + Send + Sync>>) -> Result<Value> {
+        self.call_with_expected_job(host, name, args, id, None, deadline, on_admitted).await
+    }
+
+    pub(crate) async fn call_with_expected_job(&self, host: &str, name: &str, mut args: Value, id: &str,
+        expected_task_id: Option<&str>, deadline: Duration,
+        on_admitted: Option<Box<dyn Fn(&str) -> Result<()> + Send + Sync>>) -> Result<Value> {
+        let started = std::time::Instant::now();
+        anyhow::ensure!(matches!(name, "search_text" | "read_text"), "unsupported browser operation");
+        // Use the public child schema at the Hub boundary. search_text is an
+        // internal peer alias; absent optional values must not be JSON null.
+        let name = if name == "search_text" { "search" } else { name };
+        if let Some(arguments) = args.as_object_mut() {
+            arguments.retain(|_, value| !value.is_null());
+            if name == "search" {
+                if let Some(limit) = arguments.remove("limit") {
+                    arguments.insert("max_matches".into(), limit);
+                }
+            }
+        }
+        let route = self.route(host)?;
+        let scoped_id = format!("{}:{id}", self.identity()?.authz_fingerprint);
+        let id = scoped_id.as_str();
+        if let Some(expected) = expected_task_id {
+            let receipts = self.receipts.lock().map_err(|_| anyhow!("browser task receipt lock failed"))?;
+            anyhow::ensure!(receipts.get(id).filter(|entry| entry.created.elapsed() < Duration::from_secs(3600))
+                .and_then(|entry| entry.job_id.as_deref()) == Some(expected),
+                "browser task receipt expired or changed; read was not resubmitted");
+        }
+        self.revalidate().await?;
+        let known_job = {
+            let mut receipts = self.receipts.lock().map_err(|_| anyhow!("browser task receipt lock failed"))?;
+            receipts.retain(|_, entry| entry.created.elapsed() < Duration::from_secs(3600));
+            // Validate continuation and decide admission under the same lock.
+            // A missing/expired receipt must never turn a resume into a new read.
+            if let Some(expected) = expected_task_id {
+                anyhow::ensure!(receipts.get(id).and_then(|entry| entry.job_id.as_deref()) == Some(expected),
+                    "browser task receipt expired or changed; read was not resubmitted");
+            }
+            match receipts.get(id) {
+                Some(entry) => Some(entry.job_id.clone().ok_or_else(|| anyhow!("browser task admission is pending or unknown; do not resubmit"))?),
+                None => {
+                    anyhow::ensure!(receipts.len() < 4096, "browser task receipt capacity reached");
+                    receipts.insert(id.to_owned(), BrowserReceipt { created: std::time::Instant::now(), job_id: None });
+                    None
+                }
+            }
+        };
+        // The Hub authorizes a filesystem-scoped profile on the registered
+        // child target, then creates the bound shell mcp_call itself. A direct
+        // shell mcp_call is intentionally denied by its coarse policy.
+        let slug = mcp_slug(&format!("mcp:{}:{}", route.shell_target, route.child_ref));
+        let target_url = format!("{}/server/{slug}/mcp", self.endpoint);
+        let idempotency_key = format!("{:x}", Sha256::digest(id.as_bytes()));
+        let mut body = json!({"jsonrpc":"2.0", "id":"grepmesh-call", "method":"tools/call", "params":{
+            "name":name, "arguments":args, "_meta":{
+                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientInfo":{"name":"grepmesh-browser", "version":env!("CARGO_PKG_VERSION")},
+                "io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},
+                "com.gptadmin/idempotencyKey":idempotency_key}}});
+        let mut result: Value = if let Some(job_id) = known_job {
+            json!({"status":"running", "job_id":job_id})
+        } else {
+        let remaining = deadline.checked_sub(started.elapsed()).filter(|d| !d.is_zero())
+            .ok_or_else(|| anyhow!("browser task deadline elapsed before submission"))?;
+        let mut response = submit_browser_task(&self.client, &target_url, &self.cookie, &self.origin, name, &body, remaining).await?;
+        let refusal = response.get("structuredContent").cloned().unwrap_or(Value::Null);
+        if refusal.get("executed").and_then(Value::as_bool) == Some(false)
+            && refusal.pointer("/error/code").and_then(Value::as_str) == Some("instructions_required")
+            && refusal.get("instructions").and_then(Value::as_str).is_some() {
+            let context = refusal.get("context").and_then(Value::as_str)
+                .filter(|v| !v.is_empty()).ok_or_else(|| anyhow!("GPTAdmin instruction context is missing"))?;
+            body["params"]["context"] = json!(context);
+            let remaining = deadline.checked_sub(started.elapsed()).filter(|d| !d.is_zero())
+                .ok_or_else(|| anyhow!("browser task deadline elapsed before instruction continuation"))?;
+            response = submit_browser_task(&self.client, &target_url, &self.cookie, &self.origin, name, &body, remaining).await?;
+        }
+        let result = if response.get("resultType").and_then(Value::as_str) == Some("task") {
+            let task_id = response.get("taskId").and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("GPTAdmin returned a task without an ID"))?;
+            json!({"status":"running", "job_id":task_id})
+        } else {
+            let result = response.get("structuredContent").cloned().unwrap_or(Value::Null);
+            if response.get("isError").and_then(Value::as_bool) == Some(true) || result.get("status").and_then(Value::as_str) == Some("failed")
+                || (result.get("executed").and_then(Value::as_bool) == Some(false) && result.get("error").is_some()) {
+                let code = result.pointer("/error/code").and_then(Value::as_str).unwrap_or("rejected");
+                let reason = result.pointer("/error/message").and_then(Value::as_str)
+                    .or_else(|| result.pointer("/error/code").and_then(Value::as_str))
+                    .or_else(|| result.get("error").and_then(Value::as_str)).unwrap_or("task admission rejected");
+                let context = body.pointer("/params/context").and_then(Value::as_str);
+                anyhow::bail!("GPTAdmin task admission failed: {}: {}", safe_diagnostic(code, 80, context, Some(&self.cookie)), safe_diagnostic(reason, 300, context, Some(&self.cookie)));
+            }
+            result
+        };
+        if let Some(job_id) = result.get("job_id").and_then(Value::as_str) {
+            anyhow::ensure!(valid_gptadmin_task_id(job_id), "invalid GPTAdmin task ID");
+            self.receipts.lock().map_err(|_| anyhow!("browser task receipt lock failed after admission; job {job_id} must not be resubmitted"))?
+                .get_mut(id).ok_or_else(|| anyhow!("browser task receipt missing after admission; job {job_id} must not be resubmitted"))?
+                .job_id = Some(job_id.to_owned());
+            if let Some(record) = on_admitted.as_ref() {
+                record(job_id).map_err(|_| anyhow!("could not persist GPTAdmin task {job_id}; do not resubmit"))?;
+            }
+        }
+        result
+        };
+        let job_id = result.get("job_id").and_then(Value::as_str).map(str::to_owned);
+        loop {
+            match result.get("status").and_then(Value::as_str) {
+                Some("completed") => break,
+                Some("failed" | "cancelled" | "canceled") => {
+                    let reason = result.get("error").and_then(Value::as_str).unwrap_or("no reason supplied");
+                    anyhow::bail!("GPTAdmin task {} failed: {}", job_id.as_deref().unwrap_or("unknown"),
+                        safe_diagnostic(reason, 300, None, Some(&self.cookie)))
+                },
+                Some("running" | "queued" | "pending") => {},
+                _ => anyhow::bail!("GPTAdmin returned an invalid task state"),
+            }
+            let job_id = job_id.as_deref().ok_or_else(|| anyhow!("GPTAdmin task has no job ID"))?;
+            anyhow::ensure!(valid_gptadmin_task_id(job_id), "invalid GPTAdmin task ID");
+            let mut reconnects = 0;
+            loop {
+                let remaining = deadline.checked_sub(started.elapsed()).filter(|v| *v > Duration::from_millis(300))
+                    .ok_or_else(|| anyhow!(BrowserTaskPending { task_id: job_id.to_owned() }))?;
+                match wait_for_browser_task(&self.client, &self.endpoint, &self.cookie, &self.origin, job_id, remaining).await {
+                    Ok(value) => { result = value; break; }
+                    Err(error) if reconnects < 3 && (error.to_string().contains("subscription interrupted")
+                        || error.to_string().contains("subscription ended")) => {
+                        reconnects += 1;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        let child = result.pointer("/response/structuredContent/result/structuredContent/result")
+            .cloned().ok_or_else(|| {
+                let reason = result.pointer("/response/structuredContent/result/error")
+                    .and_then(Value::as_str).unwrap_or("task result is missing the child response");
+                anyhow!("GPTAdmin child task {} failed: {}", job_id.as_deref().unwrap_or("unknown"),
+                    safe_diagnostic(reason, 300, None, Some(&self.cookie)))
+            })?;
+        if child.get("isError").and_then(Value::as_bool) == Some(true) {
+            let reason = child.pointer("/content/0/text").and_then(Value::as_str).unwrap_or("no reason supplied");
+            anyhow::bail!("GrepMesh child task {} failed: {}", job_id.as_deref().unwrap_or("unknown"),
+                safe_diagnostic(reason, 300, None, Some(&self.cookie)));
+        }
+        self.revalidate().await?;
+        Ok(child)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -325,12 +766,21 @@ impl GptAdminTopologyClient {
     }
 
     pub async fn call_relay(&self, url: &str, tool: &str, arguments: Value) -> Result<Value> {
+        self.call_relay_with_timeout(url, tool, arguments, Duration::from_secs(10)).await
+    }
+
+    pub async fn call_relay_with_timeout(&self, url: &str, tool: &str, arguments: Value, deadline: Duration) -> Result<Value> {
+        tokio::time::timeout(deadline, self.call_relay_inner(url, tool, arguments, deadline))
+            .await.map_err(|_| anyhow!("GPTAdmin child MCP call failed (reason=relay_deadline)"))?
+    }
+
+    async fn call_relay_inner(&self, url: &str, tool: &str, arguments: Value, deadline: Duration) -> Result<Value> {
         let parsed = reqwest::Url::parse(url)?;
         if self.relay_url(parsed.path())? != url {
             return Err(anyhow!("GPTAdmin relay must use the configured Hub origin"));
         }
         let body = self
-            .send_relay_call(url, tool, &arguments, None)
+            .send_relay_call(url, tool, &arguments, None, deadline)
             .await
             .map_err(|error| {
                 anyhow!(
@@ -367,7 +817,7 @@ impl GptAdminTopologyClient {
         // Authorization. The context receipt travels only in the JSON-RPC
         // `_meta` envelope, never in the tool arguments.
         let retried = self
-            .send_relay_call(url, tool, &arguments, Some(context))
+            .send_relay_call(url, tool, &arguments, Some(context), deadline)
             .await
             .map_err(|error| {
                 let reason = retry_transport_reason(&error);
@@ -400,12 +850,13 @@ impl GptAdminTopologyClient {
         tool: &str,
         arguments: &Value,
         context: Option<&str>,
+        deadline: Duration,
     ) -> Result<Value> {
         let mut params = json!({"name":tool,"arguments":arguments});
         if let Some(context) = context {
             params["_meta"] = json!({"io.gptadmin/context":context});
         }
-        let mut request = self.client.post(url).json(&json!({
+        let mut request = self.client.post(url).timeout(deadline).json(&json!({
             "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":params
         }));
         if let Some(token) = &self.token {
@@ -534,6 +985,16 @@ impl GptAdminTopologyClient {
                 failed_registry_probes = ?probe_failures,
                 "GPTAdmin GrepMesh child registry probes failed"
             );
+            // A registry snapshot with failed probes is incomplete. Returning
+            // its successful subset as a fresh provider result would make
+            // callers treat missing routes as absent and could refresh the
+            // wrong topology. Let refresh_cache preserve the prior snapshot
+            // without extending its freshness instead.
+            return Err(anyhow!(
+                "GPTAdmin GrepMesh child registry probe was partial (reachable: {}, failures: {})",
+                peers.len(),
+                probe_failures.join("; ")
+            ));
         }
         if peers.is_empty() {
             let causes = if probe_failures.is_empty() {
@@ -719,8 +1180,204 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    fn browser_identity() -> BrowserIdentity {
+        BrowserIdentity { principal:"fixture-user".into(), profile_id:"fixture-profile".into(),
+            profile_version:1, roots_digest:"a".repeat(64), authz_fingerprint:"b".repeat(64),
+            read_roots:vec!["/fixture".into()], allowed_targets:vec!["mcp:shell:node:GrepMesh".into()] }
+    }
+
+    async fn fixture_browser_session() -> axum::Json<Value> {
+        axum::Json(json!({"principal":"fixture-user","profile_id":"fixture-profile","profile_version":1,
+            "roots_digest":"a".repeat(64),"authz_fingerprint":"b".repeat(64),
+            "read_roots":["/fixture"],"allowed_targets":["mcp:shell:node:GrepMesh"]}))
+    }
+    #[tokio::test]
+    async fn preview_resume_requires_the_original_unexpired_receipt() {
+        let hub = BrowserTaskClient { cookie: String::new(), origin:"https://grepmesh.test".into(), identity:Some(browser_identity()), endpoint: String::new(),
+            targets: BTreeMap::from([("node".into(), BrowserRoute { shell_target:"shell:node".into(),
+                child_ref:"GrepMesh".into(), execution_host:"local".into(), executor_host:"node".into() })]),
+            client: reqwest::Client::new(), receipts: Default::default() };
+        for mode in ["missing", "mismatch", "expired", "evicted"] {
+            hub.receipts.lock().unwrap().clear();
+            if mode == "mismatch" || mode == "expired" {
+                hub.receipts.lock().unwrap().insert(format!("{}:preview:document:read", browser_identity().authz_fingerprint), BrowserReceipt {
+                    created: std::time::Instant::now() - Duration::from_secs(if mode == "expired" {3601} else {0}),
+                    job_id: Some(if mode == "mismatch" {"other-job"} else {"job-1"}.into()) });
+            }
+            let error = hub.call_with_expected_job("node", "read_text", json!({}),
+                "preview:document:read", Some("job-1"), Duration::from_secs(1), None).await.unwrap_err();
+            assert!(error.to_string().contains("receipt expired or changed"), "{mode}: {error}");
+            assert!(hub.receipts.lock().unwrap().values().all(|entry| entry.job_id.is_some()));
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_execution_budget_overrides_discovery_http_timeout_and_stays_bounded() {
+        use axum::{routing::post, Json};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route("/server/slow/mcp", post(|| async {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            Json(serde_json::json!({"result":{"content":[{"type":"text","text":"{\"host_id\":\"mac-m1\"}"}],"isError":false}}))
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let mut client = super::GptAdminTopologyClient::from_env(format!("http://{address}/mcp-relay/agents"), "A", None, 30_000);
+        client.client = reqwest::Client::builder().no_proxy()
+            .timeout(std::time::Duration::from_millis(30)).build().unwrap();
+        let url = format!("http://{address}/server/slow/mcp");
+        let result = client.call_relay_with_timeout(&url, "search_status", serde_json::json!({}), std::time::Duration::from_secs(1)).await.unwrap();
+        let metadata: serde_json::Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(metadata["host_id"], "mac-m1");
+        assert!(client.call_relay_with_timeout(&url, "search_status", serde_json::json!({}), std::time::Duration::from_millis(30)).await.is_err());
+        // The shared discovery client keeps its original short HTTP bound.
+        assert!(client.client.post(&url).send().await.unwrap_err().is_timeout());
+        server.abort();
+    }
+
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn browser_task_preserves_structured_admission_error_without_retry() {
+        use axum::{extract::State, routing::post, Json, Router};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route("/session", axum::routing::get(fixture_browser_session))
+            .route("/server/mcp-shell-node-grepmesh/mcp", post(|State(calls): State<Arc<AtomicUsize>>, Json(body): Json<Value>| async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            // The live child advertises search, not its private search_text alias.
+            assert_eq!(body["params"]["name"], "search");
+            assert_eq!(body["params"]["arguments"]["max_matches"], 20);
+            assert!(body["params"]["arguments"].get("limit").is_none());
+            assert!(body["params"]["arguments"].get("roots").is_none());
+            assert!(body["params"]["arguments"].get("mode").is_none());
+            Json(json!({"jsonrpc":"2.0","id":"grepmesh-call","result":{
+                "resultType":"complete", "structuredContent":{
+                    "executed":false,"error":{"code":"fixture_denied","message":"fixture access denied"}
+                }
+            }}))
+        })).with_state(calls.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let hub = BrowserTaskClient { cookie:"qa_session=fixture-secret-value".into(), origin:"https://grepmesh.test".into(), identity:Some(browser_identity()), endpoint:format!("http://{address}"),
+            client:reqwest::Client::new(), receipts:Default::default(), targets:BTreeMap::from([("node".into(), BrowserRoute {
+                shell_target:"shell:node".into(), child_ref:"GrepMesh".into(),
+                execution_host:"local".into(), executor_host:"node".into() })]) };
+        let error = hub.call("node", "search_text", json!({"query":"fixture", "limit":20, "roots":null, "mode":null}), "fixture", Duration::from_secs(5), None).await.unwrap_err().to_string();
+        assert!(error.contains("fixture_denied"), "missing error code: {error}");
+        assert!(error.contains("fixture access denied"), "missing error message: {error}");
+        assert!(!error.contains("invalid task state"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[test]
+    fn task_id_accepts_owner_scoped_and_legacy_handles() {
+        assert!(valid_gptadmin_task_id("job-fixture"));
+        assert!(valid_gptadmin_task_id("ot1.bm9kZS5vbmU.t1_1795633528_0123456789abcdef0123456789abcdef"));
+        assert!(valid_gptadmin_task_id(&format!("ot1.{}.{}", base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, "a".repeat(64)), "b".repeat(64))));
+        for invalid in ["", "ot1.", "ot1.bm9kZQ.", "ot1.!.task", "ot1.bm9kZQ.task.extra", "oc1.bm9kZQ.task", "a/b", "a b", "ot1.Lw.task", "ot1.YR.task", "ot1.bm9kZQ.task/1"] {
+            assert!(!valid_gptadmin_task_id(invalid), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_task_handles_instruction_bootstrap_and_reads_job_once() {
+        use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let subscriptions = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route("/session", axum::routing::get(fixture_browser_session))
+            .route("/server/mcp-shell-node-grepmesh/mcp", post(|State(calls): State<Arc<AtomicUsize>>, Json(body): Json<Value>| async move {
+                assert_eq!(body["method"], "tools/call");
+                assert_eq!(body["params"]["name"], "read_text");
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (StatusCode::OK, Json(json!({"result":{"isError":true,"structuredContent":{"status":"failed","executed":false,
+                        "error":{"code":"instructions_required"},"context":"fixture-context","instructions":"fixture"}}})))
+                } else {
+                    assert_eq!(body["params"]["context"], "fixture-context");
+                    (StatusCode::OK, Json(json!({"result":{"resultType":"task","status":"working","taskId":"ot1.bm9kZS5vbmU.t1_1795633528_0123456789abcdef0123456789abcdef"}})))
+                }
+            }))
+            .route("/mcp", post({let subscriptions = subscriptions.clone(); move |Json(request): Json<Value>| {let subscriptions = subscriptions.clone(); async move {
+                assert_eq!(request["method"], "subscriptions/listen");
+                let meta = json!({"io.modelcontextprotocol/subscriptionId":"grepmesh-listen"});
+                let ack = json!({"jsonrpc":"2.0", "method":"notifications/subscriptions/acknowledged", "params":{"notifications":{"taskIds":["ot1.bm9kZS5vbmU.t1_1795633528_0123456789abcdef0123456789abcdef"]},"_meta":meta}});
+                let done = json!({"jsonrpc":"2.0", "method":"notifications/tasks", "params":{"taskId":"ot1.bm9kZS5vbmU.t1_1795633528_0123456789abcdef0123456789abcdef", "status":"completed", "_meta":meta,
+                    "result":{"structuredContent":{"status":"completed", "response":{"structuredContent":{"result":{"structuredContent":{"result":
+                    {"content":[{"type":"text","text":"fixture"}]}}}}}}}}});
+                let content = if subscriptions.fetch_add(1, Ordering::SeqCst) == 0 { format!("data: {ack}\r\n\r\n") }
+                    else { format!("data: {ack}\n\ndata: {done}\n\n") };
+                ([("content-type", "text/event-stream")], content)
+            }}}))
+            .with_state(calls.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let hub = BrowserTaskClient { cookie:"qa_session=fixture-secret-value".into(), origin:"https://grepmesh.test".into(), identity:Some(browser_identity()), endpoint:format!("http://{address}"),
+            client:reqwest::Client::new(), receipts:Default::default(), targets:BTreeMap::from([("node".into(), BrowserRoute {
+                shell_target:"shell:node".into(), child_ref:"GrepMesh".into(),
+                execution_host:"local".into(), executor_host:"node".into() })]) };
+        let pending = hub.call("node", "read_text", json!({"host":"node","path":"/fixture"}),
+            "fixture-read", Duration::from_millis(250), None).await.unwrap_err();
+        let task = pending.downcast_ref::<BrowserTaskPending>().unwrap();
+        assert_eq!(task.task_id, "ot1.bm9kZS5vbmU.t1_1795633528_0123456789abcdef0123456789abcdef");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let result = hub.call_with_expected_job("node", "read_text", json!({"host":"node","path":"/fixture"}),
+            "fixture-read", Some(&task.task_id), Duration::from_secs(5), None).await.unwrap();
+        assert_eq!(result["content"][0]["text"], "fixture");
+        let again = hub.call("node", "read_text", json!({"host":"node","path":"/fixture"}),
+            "fixture-read", Duration::from_secs(5), None).await.unwrap();
+        assert_eq!(again["content"][0]["text"], "fixture");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(subscriptions.load(Ordering::SeqCst), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn browser_task_never_retries_approval_refusal() {
+        use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route("/session", axum::routing::get(fixture_browser_session)).route("/server/mcp-shell-node-grepmesh/mcp", post(|State(calls): State<Arc<AtomicUsize>>| async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            (StatusCode::PRECONDITION_REQUIRED, Json(json!({"error":"approval-fixture"})))
+        })).with_state(calls.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let hub = BrowserTaskClient { cookie:"qa_session=fixture-secret-value".into(), origin:"https://grepmesh.test".into(), identity:Some(browser_identity()), endpoint:format!("http://{address}"),
+            client:reqwest::Client::new(), receipts:Default::default(), targets:BTreeMap::from([("node".into(), BrowserRoute {
+                shell_target:"shell:node".into(), child_ref:"GrepMesh".into(),
+                execution_host:"local".into(), executor_host:"node".into() })]) };
+        let error = hub.call("node", "read_text", json!({}), "fixture", Duration::from_secs(5), None).await.unwrap_err();
+        assert!(error.to_string().contains("approval-fixture"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn browser_task_keeps_denial_reason_without_retrying() {
+        use axum::{extract::State, http::StatusCode, routing::post, Json, Router};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route("/session", axum::routing::get(fixture_browser_session)).route("/server/mcp-shell-node-grepmesh/mcp", post(|State(calls): State<Arc<AtomicUsize>>| async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            (StatusCode::FORBIDDEN, Json(json!({"status":"failed","error":"personal MCP requires its exact owner profile"})))
+        })).with_state(calls.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let hub = BrowserTaskClient { cookie:"qa_session=fixture-secret-value".into(), origin:"https://grepmesh.test".into(), identity:Some(browser_identity()), endpoint:format!("http://{address}"),
+            client:reqwest::Client::new(), receipts:Default::default(), targets:BTreeMap::from([("node".into(), BrowserRoute {
+                shell_target:"shell:node".into(), child_ref:"GrepMesh".into(),
+                execution_host:"local".into(), executor_host:"node".into() })]) };
+        let error = hub.call("node", "read_text", json!({}), "fixture", Duration::from_secs(5), None).await.unwrap_err();
+        assert!(error.to_string().contains("personal MCP requires its exact owner profile"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
 
     #[tokio::test]
     async fn registry_outage_preserves_cached_relay_routes_across_restart() {
@@ -852,8 +1509,6 @@ mod tests {
                     {"name":"grepmesh","kind":"child_mcp","status":"online","meta":{"public_mcp_path":"/server/b-alias/mcp"}},
                     {"name":"grepmesh","kind":"child_mcp","status":"online","meta":{"public_mcp_path":"/server/self/mcp"}},
                     {"name":"grepmesh","kind":"child_mcp","status":"stale","meta":{"public_mcp_path":"/server/offline/mcp"}},
-                    {"name":"grepmesh","kind":"child_mcp","status":"online","meta":{"public_mcp_path":"https://untrusted.example/mcp"}},
-                    {"name":"grepmesh","kind":"child_mcp","status":"online","meta":{"public_mcp_path":"/server/failed/mcp"}}
                 ]}))
             }))
             .route("/server/:child/mcp", post(|axum::extract::Path(child): axum::extract::Path<String>, headers: HeaderMap, Json(body): Json<Value>| async move {
@@ -861,7 +1516,6 @@ mod tests {
                 assert_eq!(body.pointer("/params/arguments/hosts"), Some(&json!("local")));
                 assert_eq!(body.pointer("/params/arguments/hop_count"), Some(&json!(1)));
                 assert_ne!(child, "offline");
-                if child == "failed" { return Json(json!({"result":{"error":"child unavailable"}})); }
                 let host = if child == "self" { "A" } else { "B" };
                 Json(json!({"result":{"isError":false,"content":[{"type":"text","text":json!({"host_id":host}).to_string()}]}}))
             }));
@@ -913,6 +1567,44 @@ mod tests {
             )
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn mixed_registry_probe_success_and_failure_is_not_a_fresh_snapshot() {
+        use axum::{routing::post, Json};
+        let app = axum::Router::new().route(
+            "/server/:child/mcp",
+            post(|axum::extract::Path(child): axum::extract::Path<String>| async move {
+                if child == "failed" {
+                    return Json(json!({"result":{"error":"child unavailable"}}));
+                }
+                Json(json!({"result":{"content":[{"type":"text","text":"{\"host_id\":\"B\"}"}]}}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = GptAdminTopologyClient::from_env(
+            format!("http://{address}/mcp-relay/agents"),
+            "A",
+            None,
+            30_000,
+        );
+
+        let error = client
+            .from_registry(json!({"agents":[
+                {"name":"grepmesh","kind":"child_mcp","status":"online","meta":{"public_mcp_path":"/server/ok/mcp"}},
+                {"name":"grepmesh","kind":"child_mcp","status":"online","meta":{"public_mcp_path":"/server/failed/mcp"}}
+            ]}))
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("probe was partial"));
+        assert!(error.contains("reachable: 1"));
+        assert!(error.contains("failed"));
     }
 
     #[tokio::test]
@@ -1640,11 +2332,11 @@ mod tests {
 
     #[tokio::test]
     async fn initial_registry_transport_error_has_a_safe_classification() {
-        use std::net::TcpListener as StdTcpListener;
-
-        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
+        // Reserve a non-listening TCP socket. Dropping a listener lets another
+        // parallel test reuse its port and accidentally answer this request.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = socket.local_addr().unwrap();
         let client = GptAdminTopologyClient {
             endpoint: format!("http://{address}/mcp-relay/agents"),
             token: Some("hub-only".into()),

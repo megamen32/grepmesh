@@ -4,6 +4,7 @@
   "local_bind": "127.0.0.1:9419",
   "root": "/Users/roomhacker",
   "roots": {
+    "launch-agents": ["/Users/roomhacker/Library/LaunchAgents"],
     "home": [
       "/Users/roomhacker"
     ]

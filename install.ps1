@@ -75,6 +75,10 @@ try {
         )
         Start-Process -WindowStyle Hidden -FilePath $binary -ArgumentList @('--config', $configPath)
     }
+    if ($env:GREPMESH_FLEET_SMOKE -or (Test-Path (Join-Path $HOME '.config/grepmesh/fleet-smoke.json'))) {
+        & python (Join-Path $temp 'smoke-fleet-search.py')
+        if ($LASTEXITCODE -ne 0) { throw 'GrepMesh fleet search smoke failed.' }
+    }
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $temp
 }

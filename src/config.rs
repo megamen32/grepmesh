@@ -136,6 +136,14 @@ pub struct LimitsConfig {
     pub peer_timeout_ms: u64,
     #[serde(default = "default_overall_timeout_ms")]
     pub overall_timeout_ms: u64,
+    #[serde(default = "default_search_budget_ms")]
+    pub search_budget_ms: u64,
+    /// Signed loopback cloud bridges serve historical corpora whose bounded
+    /// scan can exceed a LAN peer's interactive budget. This deadline is
+    /// independent of peer_timeout_ms so a slow corpus is reported as a slow
+    /// partial source instead of a failed transport.
+    #[serde(default = "default_cloud_timeout_ms")]
+    pub cloud_timeout_ms: u64,
     #[serde(default = "default_max_file_bytes")]
     pub max_file_bytes: u64,
     /// Independent ceiling for an asynchronous search job. This must exceed
@@ -158,6 +166,9 @@ pub struct LimitsConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct IndexActivityConfig {
+    /// Optional subset of named search roots to watch and index locally.
+    #[serde(default)]
+    pub indexed_roots: Vec<String>,
     /// Positive source-only allowlist: JSON {"version":1,"files":[absolute paths]}.
     /// Loaded at startup; invalid/missing manifests fail closed.
     #[serde(default)]
@@ -203,6 +214,7 @@ impl Default for IndexActivityConfig {
         Self {
             window_ms: default_activity_window_ms(),
             source_manifest: None,
+            indexed_roots: Vec::new(),
             hot_event_threshold: default_hot_event_threshold(),
             hot_changed_bytes_threshold: default_hot_changed_bytes_threshold(),
             hot_debounce_ms: default_hot_debounce_ms(),
@@ -226,8 +238,14 @@ fn default_max_response_bytes() -> usize {
 fn default_peer_timeout_ms() -> u64 {
     2_000
 }
+fn default_search_budget_ms() -> u64 {
+    1_500
+}
 fn default_overall_timeout_ms() -> u64 {
     5_000
+}
+fn default_cloud_timeout_ms() -> u64 {
+    75_000
 }
 fn default_max_file_bytes() -> u64 {
     16 * 1024 * 1024
@@ -256,6 +274,8 @@ impl Default for LimitsConfig {
             max_response_bytes: default_max_response_bytes(),
             peer_timeout_ms: default_peer_timeout_ms(),
             overall_timeout_ms: default_overall_timeout_ms(),
+            search_budget_ms: default_search_budget_ms(),
+            cloud_timeout_ms: default_cloud_timeout_ms(),
             max_file_bytes: default_max_file_bytes(),
             search_job_timeout_ms: default_search_job_timeout_ms(),
             search_job_ttl_ms: default_search_job_ttl_ms(),
@@ -779,6 +799,9 @@ impl AppConfig {
                 .map_or(true, |name| name.trim().is_empty())
         {
             anyhow::bail!("remote index requires remote_index_auth_token_env");
+        }
+        for name in &cfg.limits.index_activity.indexed_roots {
+            anyhow::ensure!(cfg.roots.contains_key(name), "unknown local index root {name}");
         }
         if !cfg.index_enabled {
             cfg.index_path = None;

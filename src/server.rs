@@ -268,6 +268,26 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
         }
         crate::userio::spawn_poller(config.userio.clone());
     }
+    // Personal client keys are accepted only at the dedicated loopback route.
+    // Peers still authenticate and authorize forwarded calls on their own route.
+    let owner_router = match env::var("GREPMESH_FULL_ACCESS_KEY") {
+        Ok(key) => {
+            anyhow::ensure!(key.trim() == key && key.len() >= 32, "invalid full-access key");
+            let owner_jobs = SearchJobs::persistent(config.job_store_root().join(".grepmesh-jobs-owner"), &service.local.limits)?;
+            Router::new().route("/mcp/full", post(handle_rpc))
+                .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+                .with_state(AppState {
+                    service: Arc::new(service.for_native_owner()?),
+                    compute: Arc::clone(&compute),
+                    jobs: owner_jobs,
+                    peer_auth_token: Some(key),
+                    remote_index_auth_token: None,
+                    require_peer_auth: true,
+                })
+        }
+        Err(env::VarError::NotPresent) => Router::new(),
+        Err(e) => return Err(e.into()),
+    };
     let mut remote_app = build_app(AppState {
         service: Arc::clone(&service),
         compute: Arc::clone(&compute),
@@ -287,6 +307,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
             remote_index_auth_token,
             require_peer_auth: false,
         })
+        .merge(owner_router)
         .merge(crate::console::router(
             console_service,
             console_jobs,
@@ -299,7 +320,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
         )?;
     } else {
         if remote_bind.ip().is_loopback() {
-            remote_app = remote_app.merge(crate::console::router(
+            remote_app = remote_app.merge(owner_router).merge(crate::console::router(
                 console_service,
                 console_jobs,
                 backup_catalog,
@@ -627,17 +648,27 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
         .unwrap_or_default();
     let params = payload.get("params").cloned().unwrap_or(Value::Null);
     let result = match method {
+        "server/discover" => json!({
+            "resultType": "complete",
+            "supportedVersions": [CURRENT_PROTOCOL_VERSION],
+            "capabilities": {"tools": {"listChanged": false}},
+            "ttlMs": 30000,
+            "cacheScope": "public",
+            "_meta": {"io.modelcontextprotocol/serverInfo": {
+                "name": "grepmesh", "version": env!("CARGO_PKG_VERSION")
+            }}
+        }),
         "initialize" => {
             let protocol_version = negotiate_protocol_version(&params);
             json!({
                 "protocolVersion": protocol_version,
                 "serverInfo": {"name": "grepmesh", "version": env!("CARGO_PKG_VERSION")},
                 "capabilities": {"tools": {"listChanged": false}},
-                "instructions": "Use GrepMesh when the location is unknown, the search may span multiple mesh hosts, or its configured cross-host scopes are needed. For a known local checkout or explicitly named local path, prefer bounded shell rg/find; it is faster and avoids unnecessary mesh fan-out. Use search for literal or regex matching, relevance-ranked by default. Set rank=false for deterministic host/path/line order without changing matching or coverage. For multi-host search, set a small wait_ms and use read_text only for an exact result path and host. If a search returns state=running, call search_status with its job_id. Surface partial host_status failures rather than treating partial results as complete.",
+                "instructions": "Use GrepMesh when the location is unknown, the search may span multiple mesh hosts, or its configured cross-host scopes are needed. For a known local checkout or explicitly named local path, prefer bounded shell rg/find; it is faster and avoids unnecessary mesh fan-out. Search returns indexed passages first and scans authorized roots with live ripgrep in parallel. Set mode=literal or mode=regex for exact matching. Set rank=false for host/path/line order within the indexed and live groups. For multi-host search, set a small wait_ms and use read_text only for an exact result path and host. If a search returns state=running, call search_status with its job_id. Surface partial host_status failures rather than treating partial results as complete.",
             })
         }
-        "tools/list" => json!({
-            "tools": [
+        "tools/list" => {
+            let mut tools = vec![
                 tool_meta("search", "Search file names and indexed content across hosts, ranked by relevance by default; set rank=false to disable ranking."),
                 tool_meta("find_paths", "Find file paths across one or more hosts."),
                 tool_meta("find_duplicates", "Hash a bounded sample from configured roots or validated subpaths and report duplicate paths and reclaimable bytes without deleting files."),
@@ -647,8 +678,14 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
                 tool_meta("search_status", "Report search/status metadata for one or more hosts."),
                 tool_meta("compute_status", "Report OCR performance, fresh host/GPU load and bounded worker admission without inference."),
                 tool_meta("ocr_extract", "Extract bounded image/PDF bytes with this host's explicit CPU, CUDA or Apple CoreML worker."),
-            ]
-        }),
+            ];
+            tools.extend([
+                tool_meta("federated_sources", "List federated source IDs and their search, read, write, history and supersede capabilities."),
+                tool_meta("federated_search", "Search selected sources in parallel and merge by reciprocal rank. Use federated_sources to discover capabilities. A failed source does not discard other hits."),
+            ]);
+            json!({"tools":tools})
+        }
+
         "tools/call" => match params.get("name").and_then(Value::as_str) {
             Some("compute_status") => {
                 tool_content(state.compute.status().await, state.service.as_ref())?
@@ -692,7 +729,8 @@ fn tool_meta(name: &str, description: &str) -> Value {
         ]
     });
     let schema = match name {
-        "compute_status" => json!({"type": "object", "properties": {}}),
+        "federated_search" => crate::federation::search_schema(),
+        "federated_sources" | "compute_status" => json!({"type": "object", "properties": {}}),
         "ocr_extract" => json!({
             "type": "object", "required": ["content_base64", "input_type"], "additionalProperties": false,
             "properties": {
@@ -701,6 +739,7 @@ fn tool_meta(name: &str, description: &str) -> Value {
                 "filename": {"type": "string", "description": "Optional basename with matching allowed extension; never a path to read."},
                 "execution_provider": {"type": "string", "enum": ["cpu", "cuda", "coreml"], "description": "Only this host's available CPU or configured accelerator; never a remote override."},
                 "task_class": {"type": "string", "maxLength": 80, "description": "Optional shared TaskDescriptor class; verified against actual input before inference."}
+                ,"task_id": {"type": "string", "maxLength": 128, "description": "Stable OCR delivery identity used for worker idempotency."}
             }
         }),
         "search" | "search_text" => json!({
@@ -708,10 +747,11 @@ fn tool_meta(name: &str, description: &str) -> Value {
             "required": ["query"],
             "properties": {
                 "query": {"type": "string"}, "hosts": hosts,
-                "rank": {"type": "boolean", "default": true, "description": "Rank authorized matches by relevance. False preserves host/path/line order. Matching, OCR, history and ACL are unchanged."},
+                "budget_ms": {"type": "integer", "minimum": 0, "description": "Optional shorter search deadline, capped by limits.search_budget_ms (default 1500)."},
+                "rank": {"type": "boolean", "default": true, "description": "Rank matches within the indexed and live groups. False uses host/path/line order within each group."},
                 "verbose": {"type": "boolean", "description": "Return legacy per-line search hits instead of compact ranges."},
                 "roots": {"type": "array", "items": {"type": "string"}},
-                "mode": {"type": "string", "enum": ["literal", "regex", "case_insensitive_literal"]},
+                "mode": {"type": "string", "default": "ranked", "enum": ["ranked", "literal", "regex", "case_insensitive_literal"]},
                 "path_globs": {"type": "array", "items": {"type": "string"}},
                 "context_lines": {"type": "integer", "minimum": 0},
                 "max_matches": {"type": "integer", "minimum": 1},
@@ -743,6 +783,7 @@ fn tool_meta(name: &str, description: &str) -> Value {
             "required": ["host", "path"],
             "properties": {
                 "host": {"type": "string"}, "path": {"type": "string"},
+                "source_host": {"type": "string", "description": "Original source host returned by a federated cloud search."},
                 "start_line": {"type": "integer", "minimum": 1},
                 "end_line": {"type": "integer", "minimum": 1}
             }
@@ -772,7 +813,7 @@ fn tool_meta(name: &str, description: &str) -> Value {
         "description": description,
         "inputSchema": schema
     });
-    if matches!(name, "search" | "search_text" | "read_text" | "find_paths" | "list_locations" | "list_directory" | "search_status") {
+    if matches!(name, "federated_search" | "federated_sources" | "search" | "search_text" | "read_text" | "find_paths" | "list_locations" | "list_directory" | "search_status") {
         metadata["annotations"] = json!({"readOnlyHint": true, "destructiveHint": false});
     }
     metadata
@@ -787,7 +828,20 @@ async fn call_tool(service: &MeshService, jobs: &SearchJobs, params: Value) -> R
     let delegated_acl = params
         .pointer("/_meta/io.gptadmin~1filesystem-acl")
         .cloned();
-    apply_filesystem_acl_metadata(name, &mut arguments, delegated_acl)?;
+    if service.native_full_access {
+        anyhow::ensure!(delegated_acl.is_none() && arguments.get("filesystem_acl").is_none_or(Value::is_null),
+            "native owner calls use the authenticated connection; omit filesystem_acl");
+    } else {
+        apply_filesystem_acl_metadata(name, &mut arguments, delegated_acl)?;
+    }
+    match name {
+        "federated_sources" => return tool_content(crate::federation::list(service), service),
+        "federated_search" => {
+            let result = crate::federation::call(service, arguments).await?;
+            return tool_content(result, service);
+        }
+        _ => {}
+    }
     let tool_result = match name {
         "search" | "search_text" => {
             let mut arguments = arguments;
@@ -828,8 +882,9 @@ async fn call_tool(service: &MeshService, jobs: &SearchJobs, params: Value) -> R
             }
         }
         "find_paths" => {
+            let acl = arguments.get("filesystem_acl").cloned().map(serde_json::from_value).transpose()?;
             service
-                .call_find_paths(serde_json::from_value(arguments)?)
+                .call_find_paths_scoped(serde_json::from_value(arguments)?, acl)
                 .await?
         }
         "find_duplicates" => {
@@ -883,10 +938,7 @@ fn apply_filesystem_acl_metadata(
     arguments: &mut Value,
     delegated_acl: Option<Value>,
 ) -> Result<()> {
-    let supported = matches!(
-        name,
-        "search" | "search_text" | "read_text"
-    );
+    let supported = matches!(name, "search" | "search_text" | "read_text" | "find_paths");
     if delegated_acl.is_some() && !supported {
         anyhow::bail!(
             "GPTAdmin filesystem ACL is valid only for GrepMesh search/read_text"
@@ -909,7 +961,7 @@ fn apply_filesystem_acl_metadata(
     let peer_acl = if delegated_acl.is_none() && supported && peer_hop {
         match object.get("filesystem_acl") {
             Some(acl) if !acl.is_null() => Some(acl.clone()),
-            _ => anyhow::bail!("peer read requires a verified GPTAdmin filesystem ACL"),
+            _ => None,
         }
     } else {
         None
@@ -1038,7 +1090,7 @@ fn bound_tool_data(mut data: Value, max_bytes: usize) -> anyhow::Result<Value> {
         }
         let mut removed = false;
         if let Some(object) = data.as_object_mut() {
-            for key in ["matches", "results", "paths"] {
+            for key in ["matches", "results", "paths", "hits"] {
                 if let Some(items) = object.get_mut(key).and_then(Value::as_array_mut) {
                     removed |= items.pop().is_some();
                 }
@@ -1196,6 +1248,16 @@ mod tests {
             }}
         });
         let client = reqwest::Client::new();
+        let discover: Value = client
+            .post(format!("http://{address}/mcp"))
+            .bearer_auth("fixture-peer-token")
+            .header("MCP-Protocol-Version", "2026-07-28")
+            .header("Mcp-Method", "server/discover")
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc":"2.0", "id":2, "method":"server/discover", "params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}))
+            .send().await.unwrap().json().await.unwrap();
+        assert_eq!(discover["result"]["resultType"], "complete");
+        assert!(discover["result"]["supportedVersions"].as_array().unwrap().contains(&json!("2026-07-28")));
         let denied = client
             .post(format!("http://{address}/mcp"))
             .json(&payload)

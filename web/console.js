@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const api = Object.freeze({ catalog: "/api/catalog", browse: "/api/browse", search: "/api/search", searchStatus: "/api/search/status", preview: "/api/preview", backup: "/api/backup/availability" });
+  const api = Object.freeze({ catalog: "/api/catalog", browse: "/api/browse", search: "/api/search", searchEvents: "/api/search/events", preview: "/api/preview", backup: "/api/backup/availability" });
   const $ = (id) => document.getElementById(id);
   const markdownRenderer = typeof markdownit === "function" ? markdownit({ html: false, linkify: false, typographer: false }) : null;
   const dom = {
@@ -104,7 +104,7 @@
   function updateFileEditor(entry) {
     dom.fileEditorTitle.textContent=entry.name||entry.path.split(/[\\/]/).pop()||"File view";
     const sidebar=clear(dom.fileEditorSidebar);
-    sidebar.append(element("span","file-editor-kicker","FILE"),element("strong","file-editor-name",entry.name||entry.path.split(/[\\/]/).pop()),element("p","file-editor-path",entry.path),element("p","file-editor-host",`${entry.host||"Host"} · ${formatBytes(entry.size)}`));
+    sidebar.append(element("span","file-editor-kicker","FILE"),element("strong","file-editor-name",entry.name||entry.path.split(/[\\/]/).pop()),element("p","file-editor-path",entry.path),element("p","file-editor-host",`${entry.sourceHost||entry.host||"Host"} · ${formatBytes(entry.size)}`));
     if(state.matches.length>1){
       const navigation=element("section","file-editor-navigation"),controls=element("div","file-editor-match-controls"),previous=element("button","quiet-button","‹ Previous"),next=element("button","quiet-button","Next ›"),match=state.matches[state.matchIndex];
       previous.type=next.type="button";previous.disabled=state.matchIndex<=0;next.disabled=state.matchIndex>=state.matches.length-1;
@@ -112,7 +112,7 @@
       controls.append(previous,next);navigation.append(element("span","file-editor-kicker","MATCHES"),element("p","file-editor-match-position",`Match ${state.matchIndex+1} of ${state.matches.length} · line ${match?.line||entry.matchLine||1}`),controls);sidebar.append(navigation);
     }
     const metadata=element("details","file-editor-metadata"),summary=element("summary","","Metadata"),details=element("dl","detail-grid");
-    for(const [label,value] of [["Size",formatBytes(entry.size)],["Kind",entry.kind],["Created",formatDate(entry.created,true)],["Modified",formatDate(entry.modified,true)],["Host",entry.host],["Path",entry.path]])details.append(element("dt","",label),element("dd","",value));
+    for(const [label,value] of [["Size",formatBytes(entry.size)],["Kind",entry.kind],["Created",formatDate(entry.created,true)],["Modified",formatDate(entry.modified,true)],["Host",entry.sourceHost||entry.host],["Path",entry.path]])details.append(element("dt","",label),element("dd","",value));
     metadata.append(summary,details);sidebar.append(metadata);
   }
   function openFileEditor() {
@@ -144,7 +144,7 @@
     catch(error) { if(version !== state.viewVersion) return; clear(dom.results).append(element("div","empty-results",`Browse unavailable: ${errorMessage(error)}`)); dom.count.textContent = "Unavailable"; setSearchState("error",errorMessage(error)); }
   }
   function selectBrowseEntry(entry, button) { resetMatchNavigation(); state.selected = entry; document.querySelectorAll(".result.selected").forEach(item=>item.classList.remove("selected")); button.classList.add("selected"); browseEntryDetails(entry); if(entry.kind !== "directory" && entry.previewId) loadFilePreview(entry); }
-  function normalizeResults(payload) { const source = dataOf(payload); const raw = pick(source, ["results", "matches", "hits"], []); return (Array.isArray(raw) ? raw : []).map((item, index) => ({ previewId: text(pick(item, ["preview_id"], "")), host: text(pick(item, ["host_id", "host"], "local")), path: text(pick(item, ["path", "file"], "")), kind: "file", size: pick(item,["size"]), modified: pick(item,["modified_ms"]), created: pick(item,["created_ms"]), line: Number(pick(item, ["line_number", "line", "start_line"], 1)) || 1, snippet: text(pick(item, ["snippet", "text", "line_text", "match"], "")), key: `${pick(item, ["preview_id", "id"], "")}:${index}` })).filter((item) => item.path || item.previewId); }
+  function normalizeResults(payload) { const source = dataOf(payload); const raw = pick(source, ["results", "matches", "hits"], []); return (Array.isArray(raw) ? raw : []).map((item, index) => ({ previewId: text(pick(item, ["preview_id"], "")), host: text(pick(item, ["host_id", "host"], "local")), sourceHost: text(pick(item, ["source_host"], "")), path: text(pick(item, ["path", "file"], "")), kind: "file", size: pick(item,["size"]), modified: pick(item,["modified_ms"]), created: pick(item,["created_ms"]), line: Number(pick(item, ["line_number", "line", "start_line"], 1)) || 1, snippet: text(pick(item, ["snippet", "text", "line_text", "match"], "")), key: `${pick(item, ["preview_id", "id"], "")}:${index}` })).filter((item) => item.path || item.previewId); }
   function statusDetails(payload) { const source = dataOf(payload); const hostStatus = pick(source, ["host_status", "hosts"], []); const failures = (Array.isArray(hostStatus) ? hostStatus : []).filter((item) => item && item.ok === false).map((item) => ({ host: text(pick(item, ["host_id", "host", "id"], "unknown host")), error: text(pick(item, ["error", "message"], "No error detail was returned.")) })); return { partial: Boolean(pick(source, ["partial"], false)), truncated: Boolean(pick(source, ["truncated"], false)), failures }; }
   function renderHostFailures(failures) {
     const wasOpen=dom.failures.open===true;
@@ -155,16 +155,27 @@
     failures.forEach(failure=>{const item=element("div","host-failure");item.append(element("strong","",`Host ${failure.host} reported an error`),element("code","",failure.error));list.append(item);});
     dom.failures.append(list);dom.failures.open=wasOpen;dom.failures.hidden=false;
   }
-  function renderResults(results) { clear(dom.results); if(!results.length){dom.results.append(element("div","empty-results","No matching files."));return;}sortedEntries(results).forEach(result=>{const button=fileRow(result);button.title=`${result.host} · ${result.path}:${result.line}\n${result.snippet}`;button.addEventListener("click",()=>selectResult(result,button));dom.results.append(button);}); }
+  function renderResults(results) { clear(dom.results); if(!results.length){dom.results.append(element("div","empty-results","No matching files."));return;}sortedEntries(results).forEach(result=>{const button=fileRow(result);button.title=`${result.sourceHost || result.host} · ${result.path}:${result.line}\n${result.snippet}`;button.addEventListener("click",()=>selectResult(result,button));dom.results.append(button);}); }
   function renderSearch(payload) { const source = dataOf(payload); state.mode = "search"; state.hostRootView = false; state.results = normalizeResults(payload); const details = statusDetails(payload),running=pick(source,["state","status"],"") === "running"; if(running && !state.results.length) { renderSearchProgress(); dom.count.textContent = "Идёт поиск…"; } else { renderResults(state.results); dom.count.textContent = formatCount(state.results.length); } renderHostFailures(details.failures);
     if(running) { const pending=Array.isArray(source.pending_hosts) ? source.pending_hosts.length : null; setSearchState("running",`Идёт поиск${pending == null ? "…" : ` · ожидает узлов: ${pending}`}${details.failures.length ? ` · с ошибкой: ${details.failures.length}` : ""}`);return; }
     if(details.partial && details.truncated)setSearchState("partial","Partial result and truncated result set. Narrow the query, then retry.");else if(details.partial)setSearchState("partial",`Partial result: ${details.failures.length || "one or more"} host responses were unavailable.`);else if(details.truncated)setSearchState("truncated","Results are truncated to the allowed limit. Narrow the query or scope.");else setSearchState("complete",state.results.length ? "Search complete." : "Search complete with no matches.");
   }
-  async function pollSearch(payload,version) { let current=payload;if(version===state.viewVersion)renderSearch(current);while(pick(dataOf(current),["state"],"")==="running"){const source=dataOf(current),jobId=source.job_id;if(!jobId)throw new Error("The local API did not return a search job ID.");await new Promise(resolve=>setTimeout(resolve,Math.max(100,Math.min(500,Number(source.next_poll_after_ms)||100))));current=await request(api.searchStatus,{method:"POST",body:JSON.stringify({job_id:jobId})});if(version===state.viewVersion)renderSearch(current);}return current; }
+  async function streamSearch(payload,version) {
+    let current=payload;if(version===state.viewVersion)renderSearch(current);
+    if(pick(dataOf(current),["state"],"")!=="running")return current;
+    const jobId=dataOf(current).job_id;if(!jobId)throw new Error("The local API did not return a search job ID.");
+    const response=await fetch(api.searchEvents,{method:"POST",headers:{Accept:"text/event-stream","Content-Type":"application/json"},body:JSON.stringify({job_id:jobId})});
+    if(!response.ok||!response.body)throw new Error("Search event stream is unavailable.");
+    const reader=response.body.getReader(),decoder=new TextDecoder();let buffer="";
+    try { for(;;) { const part=await reader.read();if(part.done)break;buffer+=decoder.decode(part.value,{stream:true});if(buffer.length>8*1024*1024)throw new Error("Search event is too large.");let end;
+      while((end=buffer.indexOf("\n\n"))>=0){const event=buffer.slice(0,end);buffer=buffer.slice(end+2);const data=event.split("\n").filter(line=>line.startsWith("data:")).map(line=>line.slice(5).trimStart()).join("\n");if(!data)continue;current=JSON.parse(data);if(version===state.viewVersion)renderSearch(current);else return current;if(pick(dataOf(current),["state"],"")!=="running")return current;}
+    } } finally { await reader.cancel(); }
+    throw new Error("Search event stream ended before completion.");
+  }
   async function performSearch(event) {
     event.preventDefault();const query=dom.query.value.trim();if(!query){dom.query.focus();setSearchState("error","Enter text or a pattern before searching.");return;}
     const version=++state.viewVersion;showFiles();dom.button.disabled=true;dom.button.firstElementChild.textContent="Searching";setSearchState("running","Идёт поиск…");dom.count.textContent="Идёт поиск…";state.results=[];state.selected=null;resetPreview();renderSearchProgress();renderHostFailures([]);
-    try{const body={query};if(state.selectedHost)body.hosts=state.selectedHost;if(state.browseTarget){body.hosts=state.browseTarget.host;body.roots=[state.browseTarget.path];}await pollSearch(await request(api.search,{method:"POST",body:JSON.stringify(body)}),version);}
+    try{const body={query};if(state.selectedHost)body.hosts=state.selectedHost;if(state.browseTarget){body.hosts=state.browseTarget.host;body.roots=[state.browseTarget.path];}await streamSearch(await request(api.search,{method:"POST",body:JSON.stringify(body)}),version);}
     catch(error){if(version===state.viewVersion){dom.count.textContent="Unavailable";setSearchState("error",`Search failed: ${errorMessage(error)}`);clear(dom.results).append(element("div","empty-results","Search unavailable."));}}
     finally{dom.button.disabled=false;dom.button.firstElementChild.textContent="Search";loadTelemetry();}
   }
@@ -238,20 +249,33 @@
     }
     renderSourcePreview(body,payload,state.previewEntry.matchLine);
   }
+  async function waitForPreview(entry, view, isCurrent) {
+    let taskId;
+    for(let attempt=0;attempt<8;attempt++) {
+      if(!isCurrent())return null;
+      const payload=await request(api.preview,{method:"POST",body:JSON.stringify({preview_id:entry.previewId,view,...(taskId?{continuation_task_id:taskId}:{})})});
+      if(dataOf(payload).state!=="running")return payload;
+      const next=dataOf(payload).task_id;
+      if(typeof next!=="string"||!next||(taskId&&taskId!==next))throw new Error("Preview task identity changed; read was not resubmitted.");
+      taskId=next;
+      await new Promise(resolve=>setTimeout(resolve,250));
+    }
+    throw new Error("Preview is still pending after four minutes; read was not resubmitted.");
+  }
   async function loadPreviewMode(mode) {
     const body=state.previewBody,entry=state.previewEntry;if(!body||!entry)return;
     const view=mode==="rendered"?"document":sourcePreviewView(entry),needsDocument=Boolean(entry.matchLine)&&view==="document";
     if(state.previewPayloads[view]){state.previewMode=mode;renderFilePreview();return;}
     if(!needsDocument){state.previewPayloads[view]=state.previewPayloads[view==="document"?"match":"document"]||state.previewPayload;state.previewMode=mode;renderFilePreview();return;}
     clear(body).append(element("div","preview-loading","Loading document preview…"));
-    try{const payload=await request(api.preview,{method:"POST",body:JSON.stringify({preview_id:entry.previewId,view})});if(state.previewEntry!==entry||state.previewBody!==body)return;state.previewPayloads[view]=payload;if(dataOf(payload).document_fallback){state.previewPayloads[sourcePreviewView(entry)]=payload;state.previewMode="source";}else state.previewMode=mode;renderFilePreview();}
+    try{const payload=await waitForPreview(entry,view,()=>state.previewEntry===entry&&state.previewBody===body);if(state.previewEntry!==entry||state.previewBody!==body)return;state.previewPayloads[view]=payload;if(dataOf(payload).document_fallback){state.previewPayloads[sourcePreviewView(entry)]=payload;state.previewMode="source";}else state.previewMode=mode;renderFilePreview();}
     catch(error){if(state.previewEntry!==entry||state.previewBody!==body)return;clear(body).append(element("p","preview-error",`Document preview unavailable: ${errorMessage(error)}`));}
   }
   async function loadFilePreview(entry) {
     const body=state.previewBody; if(!body||!entry.previewId)return;
     if(previewType(entry.path)==="ocr"&&!entry.line){clear(body).append(element("p","preview-note","This is a binary file. Text preview is available when search has indexed OCR text for a matching line."));return;}
     clear(body).append(element("div","preview-loading","Loading bounded file preview…"));
-    try { const type=previewType(entry.path),view=entry.line?sourcePreviewView(entry):"document",payload=await request(api.preview,{method:"POST",body:JSON.stringify({preview_id:entry.previewId,view})}); if(state.selected!==entry||state.previewBody!==body)return; state.previewEntry={...entry,matchLine:entry.line};state.previewPayload=payload;state.previewPayloads[view]=payload;state.previewMode=entry.line||type==="text"||type==="ocr"||Boolean(dataOf(payload).truncated&&type==="json")?"source":"rendered";renderFilePreview(); }
+    try { const type=previewType(entry.path),view=entry.line?sourcePreviewView(entry):"document",payload=await waitForPreview(entry,view,()=>state.selected===entry&&state.previewBody===body); if(state.selected!==entry||state.previewBody!==body)return; state.previewEntry={...entry,matchLine:entry.line};state.previewPayload=payload;state.previewPayloads[view]=payload;state.previewMode=entry.line||type==="text"||type==="ocr"||Boolean(dataOf(payload).truncated&&type==="json")?"source":"rendered";renderFilePreview(); }
     catch(error){if(state.selected!==entry||state.previewBody!==body)return;clear(body).append(element("p","preview-error",`Preview unavailable: ${errorMessage(error)}`));}
   }
   function renderMatchNavigation() {
@@ -280,7 +304,7 @@
     await preview;
   }
   function selectResult(result) {
-    state.matches = state.results.filter(item => item.host === result.host && item.path === result.path).sort((a, b) => a.line - b.line);
+    state.matches = state.results.filter(item => item.host === result.host && item.sourceHost === result.sourceHost && item.path === result.path).sort((a, b) => a.line - b.line);
     const index = state.matches.findIndex(item => item.key === result.key);
     selectMatch(index < 0 ? 0 : index);
   }

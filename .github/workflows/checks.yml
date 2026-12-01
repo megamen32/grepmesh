@@ -1,0 +1,64 @@
+name: PR checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  rust:
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [clippy, unit]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        continue-on-error: true
+        with:
+          key: ${{ matrix.check }}
+      - if: matrix.check == 'clippy'
+        run: cargo clippy --locked --no-default-features --lib --bins --tests
+      - name: Install unit test prerequisites
+        if: matrix.check == 'unit'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ripgrep ffmpeg
+          mkdir -p .tmp
+      - name: Run core unit tests
+        if: matrix.check == 'unit'
+        run: |
+          python3 tests/test_paired_resource_guard.py
+          # These four tests instantiate the native OCR engine. The Linux
+          # release matrix runs the complete library suite with OCR enabled.
+          cargo test --locked --no-default-features --lib --bins -- \
+            --skip compute::tests::busy_native_slot_rejects_input_before_decode_and_hash \
+            --skip index::tests::empty_result_cannot_acknowledge_a_newer_file_version \
+            --skip index::tests::energy_recovery_metadata_scan_waits_for_document_commit \
+            --skip index::tests::mesh_discovery_queues_durably_and_excludes_never_enter_ocr

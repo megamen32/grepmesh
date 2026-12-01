@@ -100,3 +100,38 @@ does not authorize an index deletion or a production route switch.
 The `refresh_git.py` script refreshes only explicitly allowlisted Git or source-tree projects from server-100, without reading its legacy SQLite index. It verifies the complete source stream and original cloud manifest. If unchanged it performs zero writes. If changed, it publishes a new immutable generation with the pointer written last, while retaining the previous version for rollback. Empty scans, malformed data, or sudden loss of over half the documents fail closed. Runtime source streams and SQLite shards must remain in tmpfs.
 
 This is a bounded full-scope refresh, **not incremental per-file indexing**. It supports at most 100,000 documents and 256 MiB of source-stream data per scope (64 MiB default for nonproduction use). PDF/OCR extraction refresh is not implemented. The active timer `grepmesh-cloud-projects-refresh.timer` runs every 30 minutes under a user-systemd cgroup, with a 512 MiB RAM-cached search service. See `refresh_tree_scopes.example.json` and `systemd/` for the deployed Agent Herder, ExManager, video_watching and code-only Omniroute policy; `refresh_git_scopes.example.json` remains available for the two Git pilots. An unchanged scope performs zero cloud writes. Any changed scope is published atomically and triggers the cloud search service to restart and reload its verified manifests. The scheduled refresher and manual publisher share a nonblocking `publisher.lock` in tmpfs: overlapping runs fail closed, and failed scans release the lock without changing the active cloud pointer. User authorization alone does not grant a GPT Admin connection the verified filesystem ACL required by native multi-peer full-text routing.
+
+### Filename/path-only queries through the browser
+
+Select the cloud archive device and enter `path:<glob>` in the existing search
+box, for example `path:заключение-договора.md`, `path:*.pdf`, or
+`path:/home/roomhacker/project/*.rs`. The signed public `search` method keeps
+the same filesystem policy and searches filenames/paths only, including
+declared oversized-file catalogs. Ordinary queries still search content;
+regex mode does not interpret this prefix. Globs match a whole path or basename
+with Unicode case folding, using the existing `fnmatch` semantics (`*` crosses
+directory separators). No index rebuild or new database is needed. A deadline,
+unavailable scope or result limit remains explicit in partial/truncated flags.
+
+## Source refresh without native SQLite
+
+`grepmesh-mcp --config CONFIG --cloud-export-roots` streams configured source
+roots using the existing text/document/OCR/STT extractors. It does not open a
+native index. Pipe the JSONL stream into `refresh_source.py --host HOST
+--source-root / --root /dev/shm/grepmesh-refresh/HOST --reader-config scopes.json`.
+The publisher stages compressed partitions and cloud objects in RAM, uploads
+with one rclone batch, and replaces only that host's reader scopes after success.
+`stream_native_seed.py` is a one-time read-only import of existing indexed history;
+it must not be represented as a current filesystem scan.
+
+`refresh_fleet.py --policy POLICY.json --host HOST` runs the configured exporter
+command, publishes, and activates the existing reader over SSH. Policy holds
+command arrays and paths, never credentials. The rclone owner retains cloud
+authentication; source services retain their own OCR/STT environment files.
+The systemd templates run an initial refresh after boot and then daily; manual
+service start refreshes immediately. Failed scans retain the previous cloud
+generation. They write a failure receipt and do not recreate any native index.
+
+Source files are preserved. Old cloud objects/history remain available; only the
+reader's current source generation changes. Local durable files are configuration,
+small receipts and executable code; full index/content staging is tmpfs only.

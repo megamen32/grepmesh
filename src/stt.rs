@@ -4,9 +4,9 @@ use anyhow::{anyhow, Context, Result};
 use bzip2::read::BzDecoder;
 #[cfg(feature = "local-stt")]
 use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerModelConfig, Wave};
-use std::path::Path;
 #[cfg(feature = "local-stt")]
-use std::{fs, io, path::PathBuf, process::Command, sync::Mutex};
+use std::{fs, io, path::PathBuf, sync::Mutex};
+use std::{path::Path, process::Command};
 #[cfg(feature = "local-stt")]
 use tar::Archive;
 
@@ -64,7 +64,7 @@ impl SttEngine {
     #[cfg(feature = "local-stt")]
     fn transcribe_local(&self, path: &Path) -> Result<String> {
         let model_dir = self.ensure_model()?;
-        let wav = self.prepare_wav(path)?;
+        let wav = self.prepare_wav(path, None)?;
         let wave_path = wav.as_deref().unwrap_or(path);
         let wave = Wave::read(&wave_path.to_string_lossy())
             .ok_or_else(|| anyhow!("cannot decode WAV {}", wave_path.display()))?;
@@ -100,7 +100,66 @@ impl SttEngine {
         Ok(output)
     }
 
+    fn is_video(path: &Path) -> bool {
+        path.extension()
+            .and_then(|v| v.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v"
+                )
+            })
+    }
+
+    fn video_has_audio(path: &Path) -> Result<bool> {
+        let output = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=index",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .output()
+            .context("ffprobe is required to inspect video audio")?;
+        if !output.status.success() {
+            return Err(anyhow!(
+                "ffprobe failed for {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(!output.stdout.iter().all(u8::is_ascii_whitespace))
+    }
+
+    fn prepare_remote_media(&self, path: &Path) -> Result<Option<tempfile::TempPath>> {
+        if !Self::is_video(path) {
+            return Ok(None);
+        }
+        if path.metadata()?.len() > self.config.max_media_bytes {
+            return Err(anyhow!(
+                "video exceeds STT max_media_bytes: {}",
+                path.display()
+            ));
+        }
+        // Keep compressed mono audio within the remote upload budget. Reaching
+        // the limit is an error, never a successful truncated transcript.
+        self.prepare_audio(
+            path,
+            Some(self.config.max_media_bytes.min(24 * 1024 * 1024)),
+            true,
+        )
+    }
+
     fn transcribe_remote(&self, path: &Path) -> Result<String> {
+        if Self::is_video(path) && !Self::video_has_audio(path)? {
+            tracing::info!(path = %path.display(), "video has no audio stream; no transcript");
+            return Ok(String::new());
+        }
         let base_url = self
             .config
             .remote_base_url
@@ -114,15 +173,23 @@ impl SttEngine {
         } else {
             self.config.model.as_str()
         };
+        let wav = self.prepare_remote_media(path)?;
+        let upload_path = wav.as_deref().unwrap_or(path);
         let form = reqwest::blocking::multipart::Form::new()
             .text("model", model.to_string())
             .text("response_format", "json")
             .part(
                 "file",
-                reqwest::blocking::multipart::Part::file(path)
+                reqwest::blocking::multipart::Part::file(upload_path)
                     .with_context(|| format!("attach media {}", path.display()))?,
             );
-        let response = reqwest::blocking::Client::new()
+        // Long recordings need more than reqwest's 30-second blocking default.
+        // Keep both connection establishment and the complete request bounded.
+        let response = reqwest::blocking::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(120))
+            .build()
+            .context("build remote STT client")?
             .post(format!("{base_url}/v1/audio/transcriptions"))
             .bearer_auth(api_key)
             .multipart(form)
@@ -204,10 +271,26 @@ impl SttEngine {
         Ok(model_dir)
     }
 
-    #[cfg(feature = "local-stt")]
-    fn prepare_wav(&self, path: &Path) -> Result<Option<tempfile::TempPath>> {
-        let temp = tempfile::Builder::new().suffix(".wav").tempfile()?;
-        let output = Command::new("ffmpeg")
+    fn prepare_wav(
+        &self,
+        path: &Path,
+        max_bytes: Option<u64>,
+    ) -> Result<Option<tempfile::TempPath>> {
+        self.prepare_audio(path, max_bytes, false)
+    }
+
+    fn prepare_audio(
+        &self,
+        path: &Path,
+        max_bytes: Option<u64>,
+        compressed: bool,
+    ) -> Result<Option<tempfile::TempPath>> {
+        let temp = tempfile::Builder::new()
+            .suffix(if compressed { ".mp3" } else { ".wav" })
+            .tempfile()?;
+        let mut command = Command::new("ffmpeg");
+        command.arg("-nostdin");
+        command
             .arg("-v")
             .arg("error")
             .arg("-y")
@@ -217,13 +300,31 @@ impl SttEngine {
             .arg("-ac")
             .arg("1")
             .arg("-ar")
-            .arg("16000")
-            .arg("-c:a")
-            .arg("pcm_s16le")
-            .arg(temp.path())
-            .output();
+            .arg("16000");
+        if compressed {
+            command.args(["-c:a", "libmp3lame", "-b:a", "48k"]);
+        } else {
+            command.args(["-c:a", "pcm_s16le"]);
+        }
+        if let Some(limit) = max_bytes {
+            if limit == 0 {
+                return Err(anyhow!("STT temporary audio size limit is zero"));
+            }
+            command.arg("-fs").arg(limit.to_string());
+        }
+        let output = command.arg(temp.path()).output();
         match output {
-            Ok(output) if output.status.success() => Ok(Some(temp.into_temp_path())),
+            Ok(output) if output.status.success() => {
+                if max_bytes.is_some_and(|limit| {
+                    temp.as_file().metadata().map_or(true, |m| m.len() >= limit)
+                }) {
+                    return Err(anyhow!(
+                        "converted audio exceeds STT temporary upload limit: {}",
+                        path.display()
+                    ));
+                }
+                Ok(Some(temp.into_temp_path()))
+            }
             Ok(output) => Err(anyhow!(
                 "ffmpeg failed for {}: {}",
                 path.display(),
@@ -300,6 +401,89 @@ fn format_timestamp(seconds: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_video_is_compact_audio_and_temp_is_removed_without_changing_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("clip.MOV");
+        let output = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=60",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let original = std::fs::read(&source).unwrap();
+        let engine = SttEngine::new(SttConfig {
+            enabled: true,
+            backend: "remote".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let wav = engine
+            .prepare_remote_media(&source)
+            .unwrap()
+            .expect("video must be converted");
+        let bytes = std::fs::read(&wav).unwrap();
+        assert_eq!(&bytes[..3], b"ID3");
+        assert!(
+            bytes.len() < 400_000,
+            "one minute must fit compact upload budget"
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        let temporary = wav.to_path_buf();
+        drop(wav);
+        assert!(!temporary.exists());
+        assert!(engine
+            .prepare_wav(&source, Some(128))
+            .unwrap_err()
+            .to_string()
+            .contains("limit"));
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        assert!(engine
+            .prepare_remote_media(Path::new("voice.mp3"))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn remote_silent_video_has_no_transcript_but_invalid_video_is_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("silent.mov");
+        let output = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=size=16x16:duration=0.1",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let engine = SttEngine::new(SttConfig {
+            enabled: true,
+            backend: "remote".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!SttEngine::video_has_audio(&source).unwrap());
+        assert_eq!(engine.transcribe_remote(&source).unwrap(), "");
+        std::fs::write(&source, b"invalid video").unwrap();
+        assert!(engine.transcribe_remote(&source).is_err());
+    }
 
     #[cfg(feature = "local-stt")]
     #[test]

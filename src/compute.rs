@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, HashSet, VecDeque},
     env, fs,
     path::Path,
     sync::{
@@ -36,6 +36,45 @@ const RETAINED_RESULT_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 struct RetainedResults {
     rows: VecDeque<([u8; 32], Instant, Value, usize)>,
     bytes: usize,
+}
+
+#[derive(Default)]
+struct TaskRegistry {
+    results: HashMap<String, Value>,
+    running: HashSet<String>,
+}
+
+struct TaskClaim {
+    registry: Arc<StdMutex<TaskRegistry>>,
+    id: Option<String>,
+    completed: bool,
+}
+
+impl TaskClaim {
+    fn complete(mut self) { self.completed = true; }
+}
+
+impl Drop for TaskClaim {
+    fn drop(&mut self) {
+        if !self.completed {
+            if let (Some(id), Ok(mut registry)) = (self.id.as_deref(), self.registry.lock()) {
+                registry.release(id);
+            }
+        }
+    }
+}
+
+impl TaskRegistry {
+    fn claim(&mut self, id: &str) -> Option<Value> {
+        if let Some(value) = self.results.get(id) { return Some(value.clone()); }
+        if !self.running.insert(id.to_owned()) { return Some(json!({"status":"running", "task_id": id})); }
+        None
+    }
+    fn finish(&mut self, id: &str, value: Value) {
+        self.running.remove(id);
+        self.results.insert(id.to_owned(), value);
+    }
+    fn release(&mut self, id: &str) { self.running.remove(id); }
 }
 
 impl RetainedResults {
@@ -122,6 +161,7 @@ pub struct ComputeWorker {
     load: Mutex<Option<(Instant, crate::compute_load::HostLoad)>>,
     image_rates: StdMutex<VecDeque<(Instant, f64)>>,
     ratings: StdMutex<crate::compute_ratings::Ratings>,
+    tasks: Arc<StdMutex<TaskRegistry>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,6 +175,8 @@ pub struct OcrExtractRequest {
     pub execution_provider: Option<String>,
     #[serde(default)]
     pub task_class: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -186,6 +228,7 @@ impl ComputeWorker {
             load: Mutex::new(None),
             image_rates: StdMutex::new(VecDeque::new()),
             ratings: StdMutex::new(crate::compute_ratings::Ratings::default()),
+            tasks: Arc::new(StdMutex::new(TaskRegistry::default())),
         };
         // Only eligible accelerators establish the global provider. This does
         // not load models; explicitly chosen CPU sessions still opt out of it.
@@ -527,9 +570,20 @@ impl ComputeWorker {
             return Err(anyhow!(reason));
         }
         let extension = validate_request(&request, self.payload_limit())?;
-        let permit = Arc::clone(&self.slots)
-            .try_acquire_owned()
-            .map_err(|_| anyhow!("GPU worker is busy"))?;
+        let task_id = request.task_id.clone().filter(|id| !id.is_empty());
+        let mut task_claim = None;
+        if let Some(id) = task_id.as_deref() {
+            if id.len() > 128 { return Err(anyhow!("OCR task ID exceeds metadata bound")); }
+            if let Some(result) = self.tasks.lock().map_err(|_| anyhow!("OCR task registry unavailable"))?.claim(id) { return Ok(result); }
+            task_claim = Some(TaskClaim { registry: Arc::clone(&self.tasks), id: Some(id.to_owned()), completed: false });
+        }
+        let permit = match Arc::clone(&self.slots).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                if let Some(id) = task_id.as_deref() { self.tasks.lock().ok().map(|mut tasks| tasks.release(id)); }
+                return Err(anyhow!("GPU worker is busy"));
+            }
+        };
         let started = Instant::now();
         let preparation_worker = Arc::clone(self);
         let preparation_type = extension.clone();
@@ -591,6 +645,7 @@ impl ComputeWorker {
             None
         };
         let worker = Arc::clone(self);
+        let task_id_for_job = task_id.clone();
         // Prepare the required GPU environment before a first CPU override;
         // CPU sessions explicitly opt out, future accelerator sessions inherit it.
         let engine = Arc::clone(
@@ -706,12 +761,15 @@ impl ComputeWorker {
                 }
             }
             let result = retain_native_success(&worker.retained, key, result)?;
+            if let Some(id) = task_id_for_job.as_deref() {
+                worker.tasks.lock().map_err(|_| anyhow!("OCR task registry unavailable"))?.finish(id, result.clone());
+            }
             if started.elapsed() >= worker.timeout {
                 worker.retained_late.fetch_add(1, Ordering::Relaxed);
             }
             Ok(result)
         });
-        tokio::time::timeout(self.timeout.saturating_sub(started.elapsed()), job)
+        let result = tokio::time::timeout(self.timeout.saturating_sub(started.elapsed()), job)
             .await
             .map_err(|_| {
                 tracing::warn!(stage = "wait_deadline", provider = %self.config.execution_provider,
@@ -719,7 +777,12 @@ impl ComputeWorker {
                     "OCR waiter expired; native job retains its host permit");
                 anyhow!("GPU OCR deadline exceeded; worker remains busy until native job finishes")
             })?
-            .context("GPU OCR job failed")?
+            .context("GPU OCR job failed")?;
+        if let Some(id) = task_id.as_deref() {
+            self.tasks.lock().ok().map(|mut tasks| tasks.release(id));
+        }
+        if let Some(claim) = task_claim { claim.complete(); }
+        result
     }
 }
 
@@ -956,6 +1019,15 @@ fn observed_at() -> u64 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn duplicate_task_id_returns_running_handle_then_finished_result() {
+        let mut registry = super::TaskRegistry::default();
+        assert!(registry.claim("same").is_none());
+        assert_eq!(registry.claim("same").unwrap()["status"], "running");
+        registry.finish("same", serde_json::json!({"text": "once"}));
+        assert_eq!(registry.claim("same").unwrap()["text"], "once");
+    }
+
+    #[test]
     fn per_device_gpu_load_never_substitutes_host_cpu_load() {
         assert_eq!(
             super::accelerator_utilization(
@@ -995,6 +1067,7 @@ mod tests {
                 filename: None,
                 execution_provider: Some("cpu".into()),
                 task_class: None,
+                task_id: None,
             })
             .await
             .unwrap_err();
@@ -1084,6 +1157,7 @@ mod tests {
                 filename: None,
                 execution_provider: Some("cuda".into()),
                 task_class: None,
+                task_id: None,
             })
             .await
             .unwrap_err();
@@ -1164,6 +1238,7 @@ mod tests {
                 filename: None,
                 execution_provider: None,
                 task_class: None,
+                task_id: None,
             })
             .await
             .unwrap_err();
@@ -1272,6 +1347,7 @@ mod tests {
             filename: Some("../../a.png".into()),
             execution_provider: None,
             task_class: None,
+            task_id: None,
         };
         assert!(validate_request(&request, 32).is_err());
         request.filename = Some("a.png".into());

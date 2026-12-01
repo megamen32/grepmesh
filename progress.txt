@@ -1,0 +1,5 @@
+2026-12-01T00:10:00+03:00 ROOT_CAUSE normal /mcp tool manifest gated by native_full_access
+2026-12-01T00:20:00+03:00 TEST build failed: zero-length sherpa-onnx native cache
+2026-12-01T00:25:00+03:00 GREEN federation tests 6/6; built release no-default-features
+2026-12-01T00:30:00+03:00 INSTALLED backup=/opt/grepmesh-custom/rollback-v0210-20261201T112625Z
+2026-12-01T00:35:00+03:00 LIVE GREEN child lists federation; federated_sources returned 4 sources; transcript search hit session 01a22c5e; second-host files query returned zero partial result

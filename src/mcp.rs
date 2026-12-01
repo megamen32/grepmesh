@@ -29,6 +29,8 @@ fn default_rank() -> bool { true }
 #[derive(Debug, Clone, Deserialize)]
 pub struct SearchArgs {
     pub query: String,
+    #[serde(default)]
+    pub budget_ms: Option<u64>,
     /// Ranking only changes ordering, never matching rules or source coverage.
     #[serde(default = "default_rank")]
     pub rank: bool,
@@ -134,6 +136,9 @@ pub struct FindPathsArgs {
     pub roots: Vec<String>,
 }
 
+pub(crate) const ACL_NEXT_ACTION: &str = "Run mcp.call('hub','access_clients',{action:'whoami'}) in GPTAdmin. For owner-superuser, use the profile-bound GrepMesh full-access MCP connection. For a restricted profile, verify its read_roots cover the requested directory.";
+
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct FindDuplicatesArgs {
     #[serde(default)]
@@ -175,6 +180,8 @@ struct DuplicateResult {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReadTextArgs {
     pub host: String,
+    #[serde(default)]
+    pub source_host: Option<String>,
     pub path: PathBuf,
     #[serde(default)]
     pub start_line: Option<usize>,
@@ -271,6 +278,8 @@ fn with_search_matches_alias<T: Serialize>(response: SearchResponse<T>) -> Resul
 struct CompactSearchResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_host: Option<String>,
     path: String,
     data: String,
     loc: String,
@@ -278,8 +287,10 @@ struct CompactSearchResult {
 
 #[derive(Debug)]
 struct CompactSearchRange {
+    live_rg: bool,
     score: Option<f64>,
     host_id: String,
+    source_host: Option<String>,
     path: String,
     start_line: usize,
     end_line: usize,
@@ -288,8 +299,10 @@ struct CompactSearchRange {
 
 fn compact_search_results(mut hits: Vec<SearchHit>) -> Vec<CompactSearchResult> {
     hits.sort_by(|a, b| {
-        a.host_id
-            .cmp(&b.host_id)
+        a.live_rg
+            .cmp(&b.live_rg)
+            .then(a.host_id.cmp(&b.host_id))
+            .then(a.source_host.cmp(&b.source_host))
             .then(a.path.cmp(&b.path))
             .then(a.line_number.cmp(&b.line_number))
     });
@@ -313,7 +326,9 @@ fn compact_search_results(mut hits: Vec<SearchHit>) -> Vec<CompactSearchResult> 
             .unwrap_or(start_line);
 
         if let Some(previous) = ranges.last_mut().filter(|range| {
-            range.host_id == hit.host_id
+            range.live_rg == hit.live_rg
+                && range.host_id == hit.host_id
+                && range.source_host == hit.source_host
                 && range.path == hit.path
                 && start_line <= range.end_line.saturating_add(1)
         }) {
@@ -331,8 +346,10 @@ fn compact_search_results(mut hits: Vec<SearchHit>) -> Vec<CompactSearchResult> 
                 range_lines.entry(line.line_number).or_insert(line.text);
             }
             ranges.push(CompactSearchRange {
+                live_rg: hit.live_rg,
                 score: hit.score,
                 host_id: hit.host_id,
+                source_host: hit.source_host,
                 path: hit.path,
                 start_line,
                 end_line,
@@ -345,7 +362,9 @@ fn compact_search_results(mut hits: Vec<SearchHit>) -> Vec<CompactSearchResult> 
     // Otherwise rendering silently changes ranked hits back to path order.
     if ranges.iter().any(|range| range.score.is_some()) {
         ranges.sort_by(|a, b| {
-            b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0))
+            a.live_rg
+                .cmp(&b.live_rg)
+                .then(b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0)))
                 .then(a.host_id.cmp(&b.host_id))
                 .then(a.path.cmp(&b.path))
                 .then(a.start_line.cmp(&b.start_line))
@@ -366,6 +385,7 @@ fn compact_search_results(mut hits: Vec<SearchHit>) -> Vec<CompactSearchResult> 
                 .is_some_and(|hosts| hosts.len() > 1);
             CompactSearchResult {
                 host: show_host.then_some(range.host_id),
+                source_host: range.source_host,
                 path: range.path,
                 data: range.lines.into_values().collect::<Vec<_>>().join("\n"),
                 loc: if range.start_line == range.end_line {
@@ -417,11 +437,19 @@ fn with_search_paths_alias<T: Serialize>(
     Ok(value)
 }
 
+#[derive(Deserialize)]
+struct OwnerPeerRoute {
+    url: String,
+    token_env: String,
+}
+
 #[derive(Clone)]
 pub struct MeshService {
     pub local: LocalBackend,
     pub topology: Arc<RwLock<Topology>>,
     pub client: Client,
+    pub(crate) native_full_access: bool,
+    owner_routes: Arc<BTreeMap<String, OwnerPeerRoute>>,
     peer_auth_token: Option<String>,
     gptadmin_client: Option<crate::gptadmin::GptAdminTopologyClient>,
     seen_requests: Arc<std::sync::Mutex<BTreeMap<String, Instant>>>,
@@ -438,10 +466,36 @@ impl MeshService {
                 .no_proxy()
                 .build()
                 .expect("build direct peer HTTP client"),
+            native_full_access: false,
+            owner_routes: Arc::new(BTreeMap::new()),
             peer_auth_token: None,
             gptadmin_client: None,
             seen_requests: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         }
+    }
+
+    /// This service instance is mounted only behind the full-access key.
+    pub(crate) fn for_native_owner(&self) -> Result<Self> {
+        let mut service = self.clone();
+        service.native_full_access = true;
+        if let Ok(raw) = std::env::var("GREPMESH_OWNER_PEERS") {
+            let routes: BTreeMap<String, OwnerPeerRoute> = serde_json::from_str(&raw)?;
+            for route in routes.values() {
+                let url = reqwest::Url::parse(&route.url)?;
+                anyhow::ensure!(
+                    url.scheme() == "http" && url.host_str() == Some("127.0.0.1")
+                        && url.port().is_some() && url.username().is_empty()
+                        && url.password().is_none() && url.path() == "/mcp/full"
+                        && url.query().is_none() && url.fragment().is_none(),
+                    "owner peers must use a pinned loopback tunnel to /mcp/full"
+                );
+                anyhow::ensure!(std::env::var(&route.token_env).is_ok_and(|key| key.len() >= 32),
+                    "owner peer key is unavailable; load the configured token_env before starting GrepMesh");
+            }
+            service.owner_routes = Arc::new(routes);
+            service.client = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build()?;
+        }
+        Ok(service)
     }
 
     pub fn with_peer_auth_token(mut self, token: Option<String>) -> Self {
@@ -541,7 +595,13 @@ impl MeshService {
         args: SearchArgs,
         overall_timeout: Duration,
     ) -> Result<ToolResult> {
+        let budget_ms = args
+            .budget_ms
+            .unwrap_or(self.local.limits.search_budget_ms)
+            .min(self.local.limits.search_budget_ms);
+        let explicit_budget = args.budget_ms.is_some();
         let SearchArgs {
+            budget_ms: _,
             query,
             rank,
             verbose,
@@ -568,6 +628,13 @@ impl MeshService {
             origin_host,
             hop_count,
         )?;
+        // A single archived host reports completed shards at its reader deadline.
+        // Explicit caller budgets and ordinary live searches stay bounded.
+        let budget_ms = if !explicit_budget && normalized.hosts.len() == 1
+            && normalized.hosts.iter().all(|host| crate::cloud_transport::is_signed_route(host)) {
+            self.local.limits.cloud_timeout_ms
+        } else { budget_ms };
+        let overall_timeout = overall_timeout.min(Duration::from_millis(budget_ms));
         self.claim_request(&normalized.request_id)?;
         let limit = limit
             .unwrap_or(self.local.limits.max_results)
@@ -575,12 +642,20 @@ impl MeshService {
         let context_lines = context_lines.unwrap_or(self.local.limits.context_lines);
         // Rank a bounded candidate pool before taking the requested top-k.
         // Exhausted source/deadline budgets remain explicitly truncated/partial.
-        let candidate_limit = if rank && limit > 0 { self.local.limits.max_results } else { limit };
+        let mode = if !rank && matches!(mode, SearchMode::Ranked) {
+            SearchMode::Literal
+        } else { mode };
+        let candidate_limit = if rank && limit > 0 {
+            self.local.limits.max_results
+        } else {
+            limit
+        };
         let (mut results, host_status, partial, mut truncated) = self
             .search_across(
                 &normalized,
                 &query,
                 candidate_limit,
+                limit,
                 context_lines,
                 mode.clone(),
                 rank,
@@ -602,9 +677,8 @@ impl MeshService {
                     .then(a.line_number.cmp(&b.line_number))
             });
         }
-        results = dedup_hits(results, |item| {
-            (item.host_id.clone(), item.path.clone(), item.line_number)
-        });
+        results.sort_by_key(|hit| hit.live_rg);
+        results = dedup_hits(results, SearchHit::location);
         truncated |= results.len() > limit;
         results.truncate(limit);
         let request_id = normalized.request_id.clone();
@@ -635,6 +709,10 @@ impl MeshService {
     }
 
     pub async fn call_find_paths(&self, args: FindPathsArgs) -> Result<ToolResult> {
+        self.call_find_paths_scoped(args, None).await
+    }
+
+    pub(crate) async fn call_find_paths_scoped(&self, args: FindPathsArgs, filesystem_acl: Option<FilesystemAcl>) -> Result<ToolResult> {
         let FindPathsArgs {
             query,
             hosts,
@@ -657,7 +735,7 @@ impl MeshService {
             .unwrap_or(self.local.limits.max_results)
             .min(self.local.limits.max_results);
         let (mut results, host_status, partial, mut truncated) = self
-            .find_paths_across(&normalized, &query, limit, roots)
+            .find_paths_across(&normalized, &query, limit, roots, filesystem_acl)
             .await?;
         results.sort_by(|a, b| {
             a.host_id
@@ -886,6 +964,7 @@ impl MeshService {
     pub async fn call_read_text(&self, args: ReadTextArgs) -> Result<ToolResult> {
         let ReadTextArgs {
             host,
+            source_host,
             path,
             start_line,
             end_line,
@@ -914,12 +993,16 @@ impl MeshService {
             .first()
             .cloned()
             .unwrap_or_else(|| self.local.host_id.clone());
-        if target != self.local.host_id && filesystem_acl.is_none() {
-            anyhow::bail!("remote read requires a verified GPTAdmin filesystem ACL")
+        if target != self.local.host_id && filesystem_acl.is_none() && !self.native_full_access {
+            anyhow::bail!("remote read requires a verified GPTAdmin filesystem ACL. {ACL_NEXT_ACTION}")
         }
         let response = if target == self.local.host_id {
-            let chunks = self.local.read_text(&path, start_line, end_line)?;
+            anyhow::ensure!(source_host.as_deref().is_none_or(|source| source == self.local.host_id),
+                "local read source host mismatch");
+            let read_roots = filesystem_acl.as_ref().map(FilesystemAcl::validate_read).transpose()?;
+            let chunks = self.local.read_text_with_acl_roots(&path, start_line, end_line, read_roots)?;
             ReadResponse {
+                source_host: source_host.clone(),
                 request_id: normalized.request_id.clone(),
                 origin_host: normalized.origin_host.clone(),
                 hop_count: normalized.hop_count,
@@ -944,6 +1027,7 @@ impl MeshService {
                     json!({
                         "host": "local",
                         "path": path,
+                        "source_host": source_host,
                         "start_line": start_line,
                         "end_line": end_line,
                         "request_id": normalized.request_id.clone(),
@@ -954,6 +1038,12 @@ impl MeshService {
                 )
                 .await?;
             let mut response = decode_tool_result::<ReadResponse>(value)?;
+            anyhow::ensure!(response.host_id == target && response.target_host_id == target
+                && response.host_status.iter().all(|status| status.host_id == target),
+                "remote reader identity mismatch");
+            anyhow::ensure!(response.path == path.to_string_lossy()
+                && source_host.as_deref().is_none_or(|source| response.source_host.as_deref() == Some(source)),
+                "remote reader returned a different source document");
             normalize_host_statuses(&mut response.host_status, response.partial);
             response.host_id = self.local.host_id.clone();
             response.target_host_id = target.clone();
@@ -1203,6 +1293,7 @@ impl MeshService {
         &self,
         normalized: &NormalizedRequest,
         query: &str,
+        candidate_limit: usize,
         limit: usize,
         context_lines: usize,
         mode: SearchMode,
@@ -1232,14 +1323,16 @@ impl MeshService {
                 {
                     let outcome = service
                         .local
-                        .search_text_with_overall_timeout(
+                        .search_text_parallel(
                             &query,
+                            candidate_limit,
                             limit,
                             context_lines,
                             mode.clone(),
                             path_globs.clone(),
                             roots.clone(),
-                            overall_timeout,
+                            // Leave time to serialize the host page and return it to the coordinator.
+                            overall_timeout - overall_timeout / 10,
                             read_roots.clone(),
                         )
                         .await?;
@@ -1261,7 +1354,10 @@ impl MeshService {
                         truncated,
                     ))
                 } else {
-                    if filesystem_acl.is_none() {
+                    if filesystem_acl.is_none()
+                        && !service.native_full_access
+                        && normalized.origin_host.trim().is_empty()
+                    {
                         return Ok((
                             Vec::new(),
                             vec![PerHostStatus::partial(
@@ -1281,6 +1377,7 @@ impl MeshService {
                             "search_text",
                             json!({
                                 "query": query,
+                                "budget_ms": service.local.limits.peer_timeout_ms.min(overall_timeout.as_millis() as u64),
                                 "verbose": true,
                                 "rank": rank,
                                 "hosts": ["local"],
@@ -1342,6 +1439,7 @@ impl MeshService {
         query: &str,
         limit: usize,
         roots: Vec<String>,
+        filesystem_acl: Option<FilesystemAcl>,
     ) -> Result<(Vec<SearchHit>, Vec<PerHostStatus>, bool, bool)> {
         let mut futures = Vec::new();
         for target in unique_hosts(&normalized.hosts) {
@@ -1351,11 +1449,31 @@ impl MeshService {
             let origin_host = normalized.origin_host.clone();
             let query = query.to_string();
             let roots = roots.clone();
+            let filesystem_acl = filesystem_acl.clone();
             let hop_count = hop_count_for(&service.local.host_id, &target, normalized.hop_count)?;
             futures.push((target.clone(), async move {
                 let result: Result<(Vec<SearchHit>, Vec<PerHostStatus>, bool, bool)> = if target
                     == service.local.host_id
                 {
+                    let roots = if let Some(acl) = &filesystem_acl {
+                        let allowed = acl.validate_read()?;
+                        let mut narrowed = BTreeSet::new();
+                        for root in service.local.selected_ranked_roots(&roots)? {
+                            for path in allowed.iter().map(PathBuf::from) {
+                                let selected = if root.starts_with(&path) { &root }
+                                    else if path.starts_with(&root) { &path }
+                                    else { continue };
+                                if let Ok(canonical) = std::fs::canonicalize(selected) {
+                                    if crate::backend::resolves_within(&canonical, std::slice::from_ref(&root))
+                                        && crate::backend::resolves_within(&canonical, std::slice::from_ref(&path)) {
+                                        narrowed.insert(canonical.to_string_lossy().into_owned());
+                                    }
+                                }
+                            }
+                        }
+                        anyhow::ensure!(!narrowed.is_empty(), "requested directories are outside the delegated read roots");
+                        narrowed.into_iter().collect()
+                    } else { roots };
                     let outcome = service
                         .local
                         .find_paths_bounded(&query, limit, roots.clone())
@@ -1391,6 +1509,7 @@ impl MeshService {
                                 "hop_count": hop_count,
                                 "limit": limit,
                                 "roots": roots,
+                                "filesystem_acl": filesystem_acl,
                             }),
                         )
                         .await?;
@@ -1494,7 +1613,7 @@ impl MeshService {
             if remaining.is_zero() {
                 partial = true;
                 for host_id in pending_hosts {
-                    statuses.push(PerHostStatus::failed(host_id, "overall timeout"));
+                    statuses.push(PerHostStatus::partial(host_id, "overall timeout; remaining host was not searched"));
                 }
                 break;
             }
@@ -1528,7 +1647,7 @@ impl MeshService {
                 Err(_) => {
                     partial = true;
                     for host_id in pending_hosts {
-                        statuses.push(PerHostStatus::failed(host_id, "overall timeout"));
+                        statuses.push(PerHostStatus::partial(host_id, "overall timeout; remaining host was not searched"));
                     }
                     break;
                 }
@@ -1543,12 +1662,36 @@ impl MeshService {
         tool: &str,
         arguments: Value,
     ) -> Result<Value> {
+        let mut arguments = arguments;
+        // Older and metadata-only peers negotiate their own default matching mode.
+        if arguments.get("mode").and_then(Value::as_str) == Some("ranked") {
+            if let Some(fields) = arguments.as_object_mut() { fields.remove("mode"); }
+        }
+        if let Some(route) = self.owner_routes.get(&peer.host_id) {
+            let key = std::env::var(&route.token_env)?;
+            return PeerTransport {
+                peer_auth_token: Some(&key),
+                ..self.peer_transport()
+            }.call_remote_direct(&route.url, tool, arguments).await;
+        }
+        if let Some(value) = crate::cloud_transport::call(
+            &peer.host_id,
+            tool,
+            arguments.clone(),
+            self.local.limits.max_response_bytes,
+            self.local.limits.cloud_timeout_ms,
+        )
+        .await?
+        {
+            return Ok(value);
+        }
         if peer.gptadmin_relay_url.as_deref() == Some(peer.routable_url.as_str()) {
             return self
                 .gptadmin_client
                 .as_ref()
                 .ok_or_else(|| anyhow!("GPTAdmin relay credentials are not configured"))?
-                .call_relay(&peer.routable_url, tool, arguments)
+                .call_relay_with_timeout(&peer.routable_url, tool, arguments,
+                    Duration::from_millis(self.local.limits.peer_timeout_ms))
                 .await;
         }
         match self
@@ -1559,7 +1702,8 @@ impl MeshService {
             Err(direct_error) if is_direct_connect_error(&direct_error) => {
                 if let (Some(client), Some(url)) = (&self.gptadmin_client, &peer.gptadmin_relay_url)
                 {
-                    return client.call_relay(url, tool, arguments).await;
+                    return client.call_relay_with_timeout(url, tool, arguments,
+                        Duration::from_millis(self.local.limits.peer_timeout_ms)).await;
                 }
                 let proxy_url = peer
                     .gptadmin_proxy_url
@@ -1655,6 +1799,11 @@ fn hop_count_for(local: &str, target: &str, base: u8) -> Result<u8> {
 }
 
 pub fn decode_tool_result<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T> {
+    if value.get("isError").and_then(Value::as_bool) == Some(true) {
+        let message = value.pointer("/content/0/text").and_then(Value::as_str)
+            .unwrap_or("remote tool failed");
+        return Err(anyhow!("remote tool error: {}", truncate_utf8(message, 500)));
+    }
     if let Some(content) = value.get("content").and_then(Value::as_array) {
         if let Some(first) = content.first() {
             if let Some(text) = first.get("text").and_then(Value::as_str) {
@@ -1684,6 +1833,14 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remote_tool_error_is_not_decoded_as_json() {
+        let error = super::decode_tool_result::<serde_json::Value>(serde_json::json!({
+            "isError": true, "content": [{"type": "text", "text": "signed filesystem ACL required"}]
+        })).unwrap_err();
+        assert_eq!(error.to_string(), "remote tool error: signed filesystem ACL required");
+    }
+
     use super::*;
     use crate::backend::HostSearchState;
 
@@ -1757,6 +1914,31 @@ mod tests {
         assert_eq!(denied.data["files"].as_array().unwrap().len(), 0);
         assert_eq!(denied.host_status[0].ok, false);
         assert!(outside_file.exists());
+    }
+
+    #[tokio::test]
+    async fn parallel_search_returns_fresh_file_after_ranked_index_match() {
+        let temp = tempfile::tempdir().unwrap();
+        let docs = temp.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        let indexed = docs.join("z-indexed.txt");
+        let fresh = docs.join("a-fresh.txt");
+        std::fs::write(&indexed, "needle").unwrap();
+        let mut local = LocalBackend::new("test", &docs, Default::default());
+        local.index = crate::index::IndexManager::cached_test_index(
+            &docs,
+            temp.path().join("index.sqlite"),
+            &[(&indexed, "needle")],
+        );
+        std::fs::write(&fresh, "needle").unwrap();
+        let service = MeshService::new(local, Topology::new("test", vec![]));
+        let args = serde_json::from_value(json!({"query":"needle","verbose":true})).unwrap();
+        let response = service.call_search(args).await.unwrap();
+        let rows = response.data["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{response:?}");
+        assert_eq!(rows[0]["path"], indexed.display().to_string());
+        assert_eq!(rows[1]["path"], fresh.display().to_string());
+        assert_eq!(rows[1]["live_rg"], true);
     }
 
     #[tokio::test]
@@ -1993,6 +2175,29 @@ mod rank_optout_tests {
     fn fixture(path: &str, score: Option<f64>) -> SearchHit {
         SearchHit { score, host_id:"test".into(),path:path.into(),line_number:1,text:"needle".into(),..Default::default() }
     }
+
+    #[test]
+    fn compact_results_do_not_merge_distinct_cloud_sources() {
+        let first = SearchHit { host_id: "cloud".into(), source_host: Some("server-100".into()),
+            path: "/shared/a".into(), line_number: 1, text: "first".into(), ..Default::default() };
+        let second = SearchHit { source_host: Some("server-88".into()), text: "second".into(),
+            ..first.clone() };
+        let result = serde_json::to_value(compact_search_results(vec![first, second])).unwrap();
+        assert_eq!(result.as_array().unwrap().len(), 2);
+        assert_eq!(result[0]["source_host"], "server-100");
+        assert_eq!(result[1]["source_host"], "server-88");
+        assert_eq!(result[0]["data"], "first");
+        assert_eq!(result[1]["data"], "second");
+    }
+    #[test]
+    fn compact_results_keep_index_before_high_scoring_live_hit() {
+        let mut live = fixture("/a-fresh", Some(99.0));
+        live.live_rg = true;
+        let rows = compact_search_results(vec![live, fixture("/z-indexed", Some(1.0))]);
+        assert_eq!(rows[0].path, "/z-indexed");
+        assert_eq!(rows[1].path, "/a-fresh");
+    }
+
     #[test]
     fn compact_output_preserves_rank_and_opt_out() {
         let ranked=compact_search_results(vec![fixture("/a.txt",Some(1.0)),fixture("/z.txt",Some(9.0))]);

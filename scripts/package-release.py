@@ -61,6 +61,7 @@ def main() -> int:
                 shutil.copytree(args.runtime_dir / name, stage / name, symlinks=True)
             shutil.copy2(args.runtime_dir / "onnxruntime-manifest.txt", stage / "onnxruntime-manifest.txt")
         shutil.copy2(repo_root / "config.example.json", stage / "config.example.json")
+        shutil.copy2(repo_root / "scripts/smoke-fleet-search.py", stage / "smoke-fleet-search.py")
         if service_template:
             shutil.copy2(repo_root / service_template, stage / service_template)
 
