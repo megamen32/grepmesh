@@ -679,12 +679,10 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
                 tool_meta("compute_status", "Report OCR performance, fresh host/GPU load and bounded worker admission without inference."),
                 tool_meta("ocr_extract", "Extract bounded image/PDF bytes with this host's explicit CPU, CUDA or Apple CoreML worker."),
             ];
-            if state.service.native_full_access {
-                tools.extend([
-                    tool_meta("federated_sources", "List federated source IDs and their search, read, write, history and supersede capabilities."),
-                    tool_meta("federated_search", "Search selected sources in parallel and merge by reciprocal rank. Use federated_sources to discover capabilities. A failed source does not discard other hits."),
-                ]);
-            }
+            tools.extend([
+                tool_meta("federated_sources", "List federated source IDs and their search, read, write, history and supersede capabilities."),
+                tool_meta("federated_search", "Search selected sources in parallel and merge by reciprocal rank. Use federated_sources to discover capabilities. A failed source does not discard other hits."),
+            ]);
             json!({"tools":tools})
         }
 
@@ -836,15 +834,13 @@ async fn call_tool(service: &MeshService, jobs: &SearchJobs, params: Value) -> R
     } else {
         apply_filesystem_acl_metadata(name, &mut arguments, delegated_acl)?;
     }
-    if service.native_full_access {
-        match name {
-            "federated_sources" => return tool_content(crate::federation::list(service), service),
-            "federated_search" => {
-                let result = crate::federation::call(service, arguments).await?;
-                return tool_content(result, service);
-            }
-            _ => {}
+    match name {
+        "federated_sources" => return tool_content(crate::federation::list(service), service),
+        "federated_search" => {
+            let result = crate::federation::call(service, arguments).await?;
+            return tool_content(result, service);
         }
+        _ => {}
     }
     let tool_result = match name {
         "search" | "search_text" => {
