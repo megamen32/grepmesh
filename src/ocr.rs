@@ -494,6 +494,20 @@ impl OcrEngine {
         if self.config.backend == "mesh" {
             let input_type = remote_image_type(path)
                 .ok_or_else(|| anyhow!("unsupported mesh OCR image format"))?;
+            #[cfg(unix)]
+            if let Ok(socket) = std::env::var("GREPMESH_MESH_CORE_SOCKET") {
+                if !socket.is_empty() {
+                    match fs::read(path).and_then(|bytes| {
+                        crate::mesh_ocr_task::submit(Path::new(&socket), &bytes)
+                            .map_err(|error| std::io::Error::other(error.to_string()))
+                    }) {
+                        Ok(text) => return Ok(text),
+                        Err(error) => {
+                            tracing::debug!(error = %error, "mesh-core OCR task unavailable, using existing OCR path")
+                        }
+                    }
+                }
+            }
             return self.extract_remote(path, input_type);
         }
         if self.config.backend != "local" {

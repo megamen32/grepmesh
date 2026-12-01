@@ -1,3 +1,16 @@
+# Mesh-core OCR task addition
+
+1. Image OCR in mesh mode first plans `mesh-task`, `gpu-peers`, then `local`.
+2. The task step is enabled only by `GREPMESH_MESH_CORE_SOCKET`.
+3. It submits `POST /v1/task/run` over the private Unix socket.
+4. The task class is `ocr:image` and the deadline is 30 seconds.
+5. The task id hashes image bytes and the class for retry idempotency.
+6. Completed `result_base64` is decoded into the OCR text returned to indexing.
+7. Socket, HTTP, timeout, malformed, error, and unknown outcomes continue onward.
+8. Existing GPU peer dispatch and its durable pending OCR queue remain the fallback.
+9. Standalone and embedded configurations keep their existing local OCR path.
+10. The 32 MiB input cap and finite request deadlines apply at the task edge.
+
 # Mesh GPU OCR contract (active implementation, 2026-10-07)
 
 User outcome: server-100 indexes files and sends OCR work to the best available
