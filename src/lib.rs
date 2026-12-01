@@ -13,6 +13,7 @@ pub mod gptadmin;
 pub mod index;
 pub mod jobs;
 pub mod mcp;
+mod media_limits;
 #[cfg(unix)]
 pub(crate) mod mesh_ocr_task;
 #[cfg(unix)]

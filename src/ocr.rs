@@ -1,6 +1,7 @@
-use crate::compute_client::{mesh_input_limit, ComputeClient, MAX_PARALLEL_OCR};
+use crate::compute_client::{ComputeClient, MAX_PARALLEL_OCR};
 use crate::config::OcrConfig;
 use crate::index::PersistentIndex;
+use crate::media_limits::{LimitExceeded, Limits};
 use anyhow::{anyhow, Context, Result};
 use image::ImageFormat;
 use oar_ocr::{
@@ -41,6 +42,7 @@ fn gpu_detection_config(config: &OcrConfig) -> Option<TextDetectionConfig> {
 
 pub struct OcrEngine {
     config: OcrConfig,
+    limits: Limits,
     pipeline: Mutex<Option<OcrRuntime>>,
     mesh: Mutex<Vec<ComputeClient>>,
     deferred: Mutex<BTreeSet<PathBuf>>,
@@ -126,12 +128,20 @@ impl OcrEngine {
             .unwrap_or(false)
     }
     pub fn new(config: OcrConfig) -> Option<Self> {
+        let limits = Limits::new(&config, &Default::default(), &Default::default());
+        Self::with_limits(config, limits)
+    }
+
+    pub(crate) fn with_limits(config: OcrConfig, limits: Limits) -> Option<Self> {
         let claimed = Arc::new(Mutex::new(BTreeSet::new()));
         let clients = (0..MAX_PARALLEL_OCR)
-            .map(|_| ComputeClient::with_shared_workers(config.clone(), Arc::clone(&claimed)))
+            .map(|_| {
+                ComputeClient::with_shared_workers(config.clone(), limits, Arc::clone(&claimed))
+            })
             .collect();
         config.enabled.then_some(Self {
             config,
+            limits,
             pipeline: Mutex::new(None),
             mesh: Mutex::new(clients),
             deferred: Mutex::new(BTreeSet::new()),
@@ -471,11 +481,7 @@ impl OcrEngine {
     }
 
     pub fn max_image_bytes(&self) -> u64 {
-        if self.is_mesh() {
-            mesh_input_limit(self.config.max_image_bytes)
-        } else {
-            self.config.max_image_bytes
-        }
+        self.config.max_image_bytes
     }
 
     pub fn should_ocr_pdf(&self, extracted: Option<&str>) -> bool {
@@ -497,11 +503,23 @@ impl OcrEngine {
             #[cfg(unix)]
             if let Ok(socket) = std::env::var("GREPMESH_MESH_CORE_SOCKET") {
                 if !socket.is_empty() {
-                    match fs::read(path).and_then(|bytes| {
-                        crate::mesh_ocr_task::submit(Path::new(&socket), &bytes)
-                            .map_err(|error| std::io::Error::other(error.to_string()))
-                    }) {
+                    let result = (|| {
+                        let limit = self.limits.ocr_input(self.config.max_image_bytes);
+                        let file = fs::File::open(path)?;
+                        limit.check(file.metadata()?.len())?;
+                        let bytes = limit.read(file)?;
+                        crate::mesh_ocr_task::submit(
+                            Path::new(&socket),
+                            &bytes,
+                            limit,
+                            self.limits.response,
+                        )
+                    })();
+                    match result {
                         Ok(text) => return Ok(text),
+                        Err(error) if error.is::<LimitExceeded>() => {
+                            tracing::warn!(%error, "mesh-core OCR task skipped; using existing OCR path");
+                        }
                         Err(error) => {
                             tracing::debug!(error = %error, "mesh-core OCR task unavailable, using existing OCR path")
                         }
@@ -509,10 +527,14 @@ impl OcrEngine {
                 }
             }
             return self.extract_remote(path, input_type).or_else(|remote_error| {
-                tracing::debug!(error = %remote_error, "existing mesh OCR path unavailable, using local OCR fallback");
+                if remote_error.is::<LimitExceeded>() {
+                    tracing::warn!(error = %remote_error, "existing mesh OCR path skipped; using local OCR fallback");
+                } else {
+                    tracing::debug!(error = %remote_error, "existing mesh OCR path unavailable, using local OCR fallback");
+                }
                 let mut local_config = self.config.clone();
                 local_config.backend = "local".to_owned();
-                let local = OcrEngine::new(local_config)
+                let local = OcrEngine::with_limits(local_config, self.limits)
                     .ok_or_else(|| anyhow!("local OCR fallback is disabled"))?;
                 local.extract_image(path)
             });
@@ -684,6 +706,9 @@ impl OcrEngine {
             return Ok(String::new());
         }
         let result = (|| {
+            self.limits
+                .ocr_input(self.config.max_image_bytes)
+                .check(size)?;
             let mut lease = MeshClientLease {
                 pool: &self.mesh,
                 client: Some(

@@ -49,8 +49,10 @@ pub fn run(config: &AppConfig, inventory: Option<&Path>) -> Result<()> {
         exclusions.add(globset::Glob::new(pattern)?);
     }
     let exclusions = exclusions.build()?;
-    let ocr = OcrEngine::new(runtime_ocr_config(config));
-    let stt = SttEngine::new(config.stt.clone());
+    let ocr_config = runtime_ocr_config(config);
+    let limits = crate::media_limits::Limits::new(&ocr_config, &config.compute, &config.stt);
+    let ocr = OcrEngine::with_limits(ocr_config, limits);
+    let stt = SttEngine::with_limits(config.stt.clone(), limits);
     let mut out = BufWriter::new(std::io::stdout().lock());
     record(
         &mut out,
@@ -233,8 +235,10 @@ fn extract(
     let name = path.display();
     let body = if let Some(engine) = stt.filter(|e| e.is_media(path)) {
         ensure!(
-            engine.max_media_bytes() != 0 && meta.len() <= engine.max_media_bytes(),
-            "media exceeds bounded extraction policy: {name}"
+            engine.max_media_bytes() == 0 || meta.len() <= engine.max_media_bytes(),
+            "stt.max_media_bytes byte limit exceeded ({} bytes > {} bytes): {name}",
+            meta.len(),
+            engine.max_media_bytes()
         );
         engine.transcribe(path)?
     } else if let Some(engine) = ocr.filter(|e| e.is_image(path)) {

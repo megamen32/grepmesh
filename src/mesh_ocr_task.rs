@@ -1,4 +1,4 @@
-use crate::mesh_task;
+use crate::{media_limits::ByteLimit, mesh_task};
 use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{path::Path, time::Duration};
@@ -27,22 +27,36 @@ pub(crate) fn stable_task_id(bytes: &[u8]) -> String {
     format!("ocr-{:x}", hash.finalize())
 }
 
-pub(crate) fn submit(socket: &Path, bytes: &[u8]) -> Result<String> {
-    submit_with_timeout(socket, bytes, Duration::from_secs(31))
+pub(crate) fn submit(
+    socket: &Path,
+    bytes: &[u8],
+    input: ByteLimit,
+    response: ByteLimit,
+) -> Result<String> {
+    submit_with_timeout(socket, bytes, input, response, Duration::from_secs(31))
 }
 
-fn submit_with_timeout(socket: &Path, bytes: &[u8], timeout: Duration) -> Result<String> {
-    if bytes.is_empty() || bytes.len() > mesh_task::MAX_TASK_INPUT {
-        return Err(anyhow!("OCR task input exceeds 32 MiB limit"));
+fn submit_with_timeout(
+    socket: &Path,
+    bytes: &[u8],
+    input: ByteLimit,
+    response: ByteLimit,
+    timeout: Duration,
+) -> Result<String> {
+    input.check(bytes.len() as u64)?;
+    if bytes.is_empty() {
+        return Err(anyhow!("OCR task input is empty"));
     }
     let body = mesh_task::envelope(CLASS, &stable_task_id(bytes), 30, bytes);
-    String::from_utf8(mesh_task::submit(socket, &body, timeout)?.bytes)
+    String::from_utf8(mesh_task::submit(socket, &body, timeout, response)?.bytes)
         .context("mesh-core OCR result is not UTF-8")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    const INPUT: ByteLimit = ByteLimit::new("ocr.max_input_bytes", 1024);
+    const RESPONSE: ByteLimit = ByteLimit::new("ocr.max_response_bytes", 1024);
     use base64::{engine::general_purpose::STANDARD, Engine};
     use std::io::{Read, Write};
     use std::{os::unix::net::UnixListener, thread};
@@ -111,11 +125,35 @@ mod tests {
         let (dir, socket) = fake_response(&format!(
             r#"{{"status":"completed","result_base64":"{encoded}"}}"#
         ));
-        assert_eq!(submit(&socket, b"image").unwrap(), "fixture text");
+        assert_eq!(
+            submit(&socket, b"image", INPUT, RESPONSE).unwrap(),
+            "fixture text"
+        );
         drop(dir);
         let (dir, socket) = fake_response(r#"{"status":"error"}"#);
-        assert!(submit(&socket, b"image").is_err());
+        assert!(submit(&socket, b"image", INPUT, RESPONSE).is_err());
         drop(dir);
+    }
+
+    #[test]
+    fn mesh_ocr_task_size_errors_name_the_setting() {
+        let tiny_input = ByteLimit::new(INPUT.key, 3);
+        assert_eq!(
+            submit(Path::new("unused.sock"), b"image", tiny_input, RESPONSE)
+                .unwrap_err()
+                .to_string(),
+            "ocr.max_input_bytes byte limit exceeded (5 bytes > 3 bytes)"
+        );
+        let encoded = STANDARD.encode(b"fixture text");
+        let (_dir, socket) = fake_response(&format!(
+            r#"{{"status":"completed","result_base64":"{encoded}"}}"#
+        ));
+        assert_eq!(
+            submit(&socket, b"image", INPUT, ByteLimit::new(RESPONSE.key, 3))
+                .unwrap_err()
+                .to_string(),
+            "ocr.max_response_bytes byte limit exceeded (12 bytes > 3 bytes)"
+        );
     }
 
     #[test]
@@ -128,7 +166,14 @@ mod tests {
             thread::sleep(Duration::from_millis(250));
         });
         let started = std::time::Instant::now();
-        assert!(submit_with_timeout(&socket, b"image", Duration::from_millis(40)).is_err());
+        assert!(submit_with_timeout(
+            &socket,
+            b"image",
+            INPUT,
+            RESPONSE,
+            Duration::from_millis(40)
+        )
+        .is_err());
         assert!(started.elapsed() < Duration::from_millis(200));
         assert_eq!(
             plan(Some("hang.sock"), "mesh").last(),

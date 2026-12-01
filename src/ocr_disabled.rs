@@ -70,6 +70,13 @@ impl OcrEngine {
         None
     }
 
+    pub(crate) fn with_limits(
+        config: OcrConfig,
+        _limits: crate::media_limits::Limits,
+    ) -> Option<Self> {
+        Self::new(config)
+    }
+
     pub fn is_image(&self, _path: &Path) -> bool {
         false
     }

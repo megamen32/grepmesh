@@ -363,6 +363,10 @@ pub struct OcrConfig {
     pub max_pdf_pages: usize,
     #[serde(default = "default_ocr_max_image_bytes")]
     pub max_image_bytes: u64,
+    #[serde(default = "default_ocr_max_input_bytes")]
+    pub max_input_bytes: u64,
+    #[serde(default = "default_ocr_max_response_bytes")]
+    pub max_response_bytes: u64,
 }
 
 impl Default for OcrConfig {
@@ -388,6 +392,8 @@ impl Default for OcrConfig {
             pdf_dpi: default_ocr_pdf_dpi(),
             max_pdf_pages: default_ocr_max_pdf_pages(),
             max_image_bytes: default_ocr_max_image_bytes(),
+            max_input_bytes: default_ocr_max_input_bytes(),
+            max_response_bytes: default_ocr_max_response_bytes(),
         }
     }
 }
@@ -424,7 +430,7 @@ impl Default for ComputeConfig {
             enabled: false,
             execution_provider: "cuda".into(),
             gpu_device_id: 0,
-            max_payload_bytes: 32 * 1024 * 1024,
+            max_payload_bytes: default_ocr_max_input_bytes() as usize,
             min_free_vram_mb: 2560,
             max_gpu_utilization_percent: 70,
             temp_dir: PathBuf::from(".tmp/compute"),
@@ -451,7 +457,13 @@ fn default_ocr_max_pdf_pages() -> usize {
     200
 }
 fn default_ocr_max_image_bytes() -> u64 {
-    256 * 1024 * 1024
+    default_ocr_max_input_bytes()
+}
+fn default_ocr_max_input_bytes() -> u64 {
+    512 * 1024 * 1024
+}
+fn default_ocr_max_response_bytes() -> u64 {
+    64 * 1024 * 1024
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -502,7 +514,7 @@ fn default_true() -> bool {
     true
 }
 fn default_max_media_bytes() -> u64 {
-    4 * 1024 * 1024 * 1024
+    8 * 1024 * 1024 * 1024
 }
 
 /// Opt-in UserIO message cache adapter. Renders cached chat messages from a
