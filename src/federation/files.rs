@@ -19,7 +19,10 @@ impl SourceAdapter for Files<'_> {
             let args = SearchArgs {
                 query: request.query.clone(),
                 budget_ms: None,
-                rank: true,
+                // A peer without a local index must still serve fresh files.
+                // Federation applies reciprocal-rank merging at the source
+                // layer, while the search pipeline keeps indexed hits first.
+                rank: false,
                 verbose: true,
                 hosts: request.file_hosts.clone(),
                 request_id: None,

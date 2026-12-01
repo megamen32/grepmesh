@@ -961,8 +961,7 @@ fn apply_filesystem_acl_metadata(
     let peer_acl = if delegated_acl.is_none() && supported && peer_hop {
         match object.get("filesystem_acl") {
             Some(acl) if !acl.is_null() => Some(acl.clone()),
-            _ if name == "find_paths" => None,
-            _ => anyhow::bail!("peer read requires a verified GPTAdmin filesystem ACL"),
+            _ => None,
         }
     } else {
         None

@@ -855,7 +855,7 @@ impl LocalBackend {
         if let Some(store) = self
             .remote_index
             .clone()
-            .filter(|_| !matches!(mode, SearchMode::Regex))
+            .filter(|_| !matches!(mode, SearchMode::Regex) && read_roots.is_some())
         {
             let query = query.to_owned();
             let globs = path_globs.clone();
