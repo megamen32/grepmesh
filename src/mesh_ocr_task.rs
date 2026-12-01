@@ -42,6 +42,10 @@ pub(crate) fn stable_task_id(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn submit(socket: &Path, bytes: &[u8]) -> Result<String> {
+    submit_with_timeout(socket, bytes, Duration::from_secs(31))
+}
+
+fn submit_with_timeout(socket: &Path, bytes: &[u8], timeout: Duration) -> Result<String> {
     if bytes.is_empty() || bytes.len() > MAX_BYTES {
         return Err(anyhow!("OCR task input exceeds 32 MiB limit"));
     }
@@ -50,15 +54,33 @@ pub(crate) fn submit(socket: &Path, bytes: &[u8]) -> Result<String> {
         "input_base64": STANDARD.encode(bytes), "mode": "auto"
     }).to_string();
     let mut stream = UnixStream::connect(socket).context("connect mesh-core OCR socket")?;
-    let timeout = Duration::from_secs(31);
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     write!(stream, "POST /v1/task/run HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)?;
     stream.flush()?;
     let mut response = Vec::new();
-    stream
-        .take((MAX_BYTES * 2) as u64)
-        .read_to_end(&mut response)?;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut buffer = [0u8; 8192];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                response.extend_from_slice(&buffer[..count]);
+                if response.len() > MAX_BYTES * 2 {
+                    return Err(anyhow!("mesh-core OCR response too large"));
+                }
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if std::time::Instant::now() >= deadline {
+                    return Err(anyhow!("mesh-core OCR request timed out"));
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     let separator = response
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -155,5 +177,23 @@ mod tests {
         let (dir, socket) = fake_response(r#"{"status":"error"}"#);
         assert!(submit(&socket, b"image").is_err());
         drop(dir);
+    }
+
+    #[test]
+    fn hanging_server_is_bounded_and_planner_reaches_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hang.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(250));
+        });
+        let started = std::time::Instant::now();
+        assert!(submit_with_timeout(&socket, b"image", Duration::from_millis(40)).is_err());
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(
+            plan(Some("hang.sock"), "mesh").last(),
+            Some(&OcrStep::Local)
+        );
     }
 }

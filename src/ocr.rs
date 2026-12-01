@@ -508,7 +508,14 @@ impl OcrEngine {
                     }
                 }
             }
-            return self.extract_remote(path, input_type);
+            return self.extract_remote(path, input_type).or_else(|remote_error| {
+                tracing::debug!(error = %remote_error, "existing mesh OCR path unavailable, using local OCR fallback");
+                let mut local_config = self.config.clone();
+                local_config.backend = "local".to_owned();
+                let local = OcrEngine::new(local_config)
+                    .ok_or_else(|| anyhow!("local OCR fallback is disabled"))?;
+                local.extract_image(path)
+            });
         }
         if self.config.backend != "local" {
             return Err(anyhow!("unsupported OCR backend"));
