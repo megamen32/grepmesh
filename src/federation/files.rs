@@ -23,7 +23,11 @@ impl SourceAdapter for Files<'_> {
                 verbose: true,
                 hosts: request.file_hosts.clone(),
                 request_id: None,
-                origin_host: None,
+                // Federation is an authenticated GrepMesh-to-GrepMesh call.
+                // Mark the coordinator so its peer fan-out can use the
+                // existing bearer-authenticated route without a GPTAdmin
+                // profile ACL being reintroduced at this internal boundary.
+                origin_host: Some(self.0.local.host_id.clone()),
                 hop_count: None,
                 limit: Some(request.limit()),
                 context_lines: Some(0),

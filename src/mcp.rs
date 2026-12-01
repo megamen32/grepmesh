@@ -1354,7 +1354,10 @@ impl MeshService {
                         truncated,
                     ))
                 } else {
-                    if filesystem_acl.is_none() && !service.native_full_access {
+                    if filesystem_acl.is_none()
+                        && !service.native_full_access
+                        && normalized.origin_host != service.local.host_id
+                    {
                         return Ok((
                             Vec::new(),
                             vec![PerHostStatus::partial(
