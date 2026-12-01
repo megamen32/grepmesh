@@ -4,6 +4,7 @@ use anyhow::{anyhow, Context, Result};
 use futures::{stream, FutureExt, StreamExt};
 use globset::Glob;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -12,7 +13,6 @@ use std::{
     process::Stdio,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::Command as TokioCommand,
@@ -372,9 +372,14 @@ impl LocalBackend {
         excludes.dedup();
         let index = match index_path {
             Some(index_path) => IndexManager::start(
-                root_paths.iter().filter(|(name, _)| limits.index_activity.indexed_roots.is_empty()
-                    || limits.index_activity.indexed_roots.contains(name))
-                    .map(|(name, paths)| (name.clone(), paths.clone())).collect(),
+                root_paths
+                    .iter()
+                    .filter(|(name, _)| {
+                        limits.index_activity.indexed_roots.is_empty()
+                            || limits.index_activity.indexed_roots.contains(name)
+                    })
+                    .map(|(name, paths)| (name.clone(), paths.clone()))
+                    .collect(),
                 excludes.clone(),
                 limits.max_file_bytes,
                 limits.full_rebuild_min_interval_ms,
@@ -557,7 +562,9 @@ impl LocalBackend {
     }
 
     pub(crate) fn selected_ranked_roots(&self, names: &[String]) -> Result<Vec<PathBuf>> {
-        if names.is_empty() { return Ok(self.default_search_roots()) }
+        if names.is_empty() {
+            return Ok(self.default_search_roots());
+        }
         let mut roots = Vec::new();
         for name in names {
             if let Some(paths) = self.root_paths.get(name) {
@@ -565,12 +572,18 @@ impl LocalBackend {
             } else {
                 let requested = fs::canonicalize(name)
                     .map_err(|_| anyhow::anyhow!("unknown ranked search root"))?;
-                anyhow::ensure!(self.root_paths.values().flatten().any(|root| requested.starts_with(root)),
-                    "ranked search root is outside configured roots");
+                anyhow::ensure!(
+                    self.root_paths
+                        .values()
+                        .flatten()
+                        .any(|root| requested.starts_with(root)),
+                    "ranked search root is outside configured roots"
+                );
                 roots.push(requested);
             }
         }
-        roots.sort(); roots.dedup();
+        roots.sort();
+        roots.dedup();
         Ok(roots)
     }
 
@@ -713,14 +726,24 @@ impl LocalBackend {
         // inside a configured root. Unresolvable roots are skipped and reported
         // by the normal partial-result path instead of rejecting the request.
         let configured = self.default_search_roots();
-        let permitted = read_roots.as_ref().map(|roots| roots.iter().map(PathBuf::from).collect::<Vec<_>>());
+        let permitted = read_roots
+            .as_ref()
+            .map(|roots| roots.iter().map(PathBuf::from).collect::<Vec<_>>());
         let mut resolved_roots = Vec::with_capacity(roots.len());
         let mut unresolved_roots = false;
         for root in roots {
             match fs::canonicalize(&root) {
-                Ok(canonical) if resolves_within(&canonical, &configured)
-                    && permitted.as_ref().is_none_or(|allowed| resolves_within(&canonical, allowed)) => resolved_roots.push(canonical),
-                Ok(_) => anyhow::bail!("resolved search root is outside configured or delegated roots"),
+                Ok(canonical)
+                    if resolves_within(&canonical, &configured)
+                        && permitted
+                            .as_ref()
+                            .is_none_or(|allowed| resolves_within(&canonical, allowed)) =>
+                {
+                    resolved_roots.push(canonical)
+                }
+                Ok(_) => {
+                    anyhow::bail!("resolved search root is outside configured or delegated roots")
+                }
                 Err(error) => {
                     unresolved_roots = true;
                     tracing::warn!(root = %root.display(), %error, "skipping unresolvable delegated search root");
@@ -1103,7 +1126,10 @@ impl LocalBackend {
             "find_duplicates requires explicit configured root names"
         );
         let max_files = max_files.clamp(2, 250);
-        anyhow::ensure!(requested_paths.len() <= 16, "at most 16 duplicate-scan paths are allowed");
+        anyhow::ensure!(
+            requested_paths.len() <= 16,
+            "at most 16 duplicate-scan paths are allowed"
+        );
         let configured_roots = self.selected_roots(&root_names)?;
         let allowed_roots = configured_roots
             .iter()
@@ -1114,9 +1140,7 @@ impl LocalBackend {
         let mut partial = false;
         let mut hits = Vec::new();
         if requested_paths.is_empty() {
-            let result = self
-                .find_paths_bounded("", max_files, root_names)
-                .await?;
+            let result = self.find_paths_bounded("", max_files, root_names).await?;
             hits = result.hits;
             truncated = result.truncated;
             partial = result.partial;
@@ -1124,7 +1148,10 @@ impl LocalBackend {
             let mut canonical_paths = BTreeSet::new();
             for requested in requested_paths {
                 let path = fs::canonicalize(&requested).with_context(|| {
-                    format!("canonicalize requested duplicate root {}", requested.display())
+                    format!(
+                        "canonicalize requested duplicate root {}",
+                        requested.display()
+                    )
                 })?;
                 anyhow::ensure!(
                     allowed_roots.iter().any(|root| path.starts_with(root)),
@@ -1666,7 +1693,10 @@ async fn search_hit_from_rg_line(
     let abs = root.join(strip_current_dir_prefix(rel_path));
     let remaining = deadline.saturating_duration_since(Instant::now());
     let context = if context_lines == 0 {
-        vec![MatchLine { line_number: line_no, text: text.to_owned() }]
+        vec![MatchLine {
+            line_number: line_no,
+            text: text.to_owned(),
+        }]
     } else {
         timeout(remaining, read_context(&abs, line_no, context_lines))
             .await
@@ -1682,7 +1712,9 @@ async fn search_hit_from_rg_line(
         text: text.to_string(),
         column: match mode {
             SearchMode::Regex => 1,
-            SearchMode::Ranked | SearchMode::Literal => text.find(query).map(|index| index + 1).unwrap_or(1),
+            SearchMode::Ranked | SearchMode::Literal => {
+                text.find(query).map(|index| index + 1).unwrap_or(1)
+            }
             SearchMode::CaseInsensitiveLiteral => text
                 .to_ascii_lowercase()
                 .find(&query.to_ascii_lowercase())
@@ -1935,28 +1967,52 @@ fn normalize_absolute_path_any(roots: &[PathBuf], path: &Path) -> Result<PathBuf
 struct CompiledExclusions(Vec<(Option<globset::GlobMatcher>, Option<String>)>);
 impl CompiledExclusions {
     fn new(patterns: &[String]) -> Self {
-        Self(patterns.iter().map(|pattern| (
-            Glob::new(pattern).ok().map(|glob| glob.compile_matcher()),
-            pattern.strip_suffix("/**").map(|prefix|
-                prefix.trim_start_matches("**/").trim_start_matches("./").to_owned()),
-        )).collect())
+        Self(
+            patterns
+                .iter()
+                .map(|pattern| {
+                    (
+                        Glob::new(pattern).ok().map(|glob| glob.compile_matcher()),
+                        pattern.strip_suffix("/**").map(|prefix| {
+                            prefix
+                                .trim_start_matches("**/")
+                                .trim_start_matches("./")
+                                .to_owned()
+                        }),
+                    )
+                })
+                .collect(),
+        )
     }
     fn excludes(&self, path: &Path, roots: &[PathBuf]) -> bool {
-        roots.iter().any(|root| path.strip_prefix(root).ok().is_some_and(|relative| {
-            let path = relative.to_string_lossy().replace('\\', "/");
-            self.0.iter().any(|(matcher, prefix)|
-                matcher.as_ref().is_some_and(|matcher| matcher.is_match(&path)) ||
-                prefix.as_ref().is_some_and(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/"))))
-        }))
+        roots.iter().any(|root| {
+            path.strip_prefix(root).ok().is_some_and(|relative| {
+                let path = relative.to_string_lossy().replace('\\', "/");
+                self.0.iter().any(|(matcher, prefix)| {
+                    matcher
+                        .as_ref()
+                        .is_some_and(|matcher| matcher.is_match(&path))
+                        || prefix.as_ref().is_some_and(|prefix| {
+                            path == *prefix || path.starts_with(&format!("{prefix}/"))
+                        })
+                })
+            })
+        })
     }
 }
 
 pub(crate) fn resolves_within(path: &Path, roots: &[PathBuf]) -> bool {
-    roots.iter().filter_map(|root| fs::canonicalize(root).ok()).any(|root| path.starts_with(root))
+    roots
+        .iter()
+        .filter_map(|root| fs::canonicalize(root).ok())
+        .any(|root| path.starts_with(root))
 }
 
 fn excluded_path(path: &Path, roots: &[PathBuf], exclude_globs: &[String]) -> bool {
-    roots.iter().filter(|root| path.starts_with(root)).max_by_key(|root| root.components().count())
+    roots
+        .iter()
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.components().count())
         .and_then(|root| path.strip_prefix(root).ok())
         .is_some_and(|relative| excluded_relative_path(relative, exclude_globs))
 }
@@ -2000,7 +2056,9 @@ mod tests {
         std::fs::create_dir_all(&allowed).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         let backend = super::LocalBackend::new("qa", &allowed, Default::default());
-        assert!(backend.selected_roots(&[outside.to_string_lossy().into_owned()]).is_err());
+        assert!(backend
+            .selected_roots(&[outside.to_string_lossy().into_owned()])
+            .is_err());
         assert!(backend.selected_roots(&["missing-root".into()]).is_err());
         assert_eq!(backend.selected_roots(&[]).unwrap(), vec![allowed]);
     }
@@ -2063,7 +2121,11 @@ mod tests {
                 ..Default::default()
             };
             let backend = LocalBackend::new("fixture", &root, limits);
-            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
             for limit in [1, 2] {
                 let started = Instant::now();
                 let outcome = runtime
@@ -2149,9 +2211,19 @@ mod tests {
             std::fs::write(target.join("marker.txt"), "marker").unwrap();
             let alias = root.join(name);
             std::os::unix::fs::symlink(target, &alias).unwrap();
-            let outcome = backend.search_text_parallel("marker", 4, 4, 0,
-                super::SearchMode::Literal, vec![], vec![], std::time::Duration::from_secs(2),
-                Some(vec![alias.display().to_string()])).await;
+            let outcome = backend
+                .search_text_parallel(
+                    "marker",
+                    4,
+                    4,
+                    0,
+                    super::SearchMode::Literal,
+                    vec![],
+                    vec![],
+                    std::time::Duration::from_secs(2),
+                    Some(vec![alias.display().to_string()]),
+                )
+                .await;
             if name == "accepted" {
                 assert_eq!(outcome.unwrap().hits.len(), 1);
             } else {
@@ -2310,7 +2382,8 @@ mod tests {
             host_id: "test".into(),
             root: temp.path().into(),
             root_paths: std::collections::BTreeMap::from([(
-                "local".into(), vec![temp.path().into()],
+                "local".into(),
+                vec![temp.path().into()],
             )]),
             limits: Default::default(),
             exclude_globs: vec!["**/blocked.txt".into()],
@@ -2318,16 +2391,18 @@ mod tests {
             remote_index: None,
         };
         for mode in [super::SearchMode::Literal, super::SearchMode::Regex] {
-            let result = backend.search_text_bounded(
-                "live needle", 5, 0, mode, vec![], vec!["local".into()],
-            ).await.unwrap();
+            let result = backend
+                .search_text_bounded("live needle", 5, 0, mode, vec![], vec!["local".into()])
+                .await
+                .unwrap();
             assert!(!result.partial);
             assert_eq!(result.hits.len(), 1);
             assert_eq!(result.hits[0].path, needle.display().to_string());
         }
-        let paths = backend.find_paths_bounded(
-            "needle.txt", 5, vec!["local".into()],
-        ).await.unwrap();
+        let paths = backend
+            .find_paths_bounded("needle.txt", 5, vec!["local".into()])
+            .await
+            .unwrap();
         assert!(!paths.partial);
         assert_eq!(paths.hits.len(), 1);
         assert_eq!(paths.hits[0].path, needle.display().to_string());

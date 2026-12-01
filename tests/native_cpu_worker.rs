@@ -26,8 +26,16 @@ fn native_mac_cpu_worker_extracts_real_image() {
         remote_timeout_ms: 90_000,
         ..OcrConfig::default()
     });
-    let text = client.extract(Path::new(&input), "png").expect("actual native mesh OCR");
+    let text = client
+        .extract(Path::new(&input), "png")
+        .expect("actual native mesh OCR");
     let lowered = text.to_lowercase();
-    assert!(lowered.contains("mesh") && lowered.contains("cpu") && lowered.contains("october"), "actual image markers missing");
-    println!("real registered Mac CPU OCR returned {} characters", text.chars().count());
+    assert!(
+        lowered.contains("mesh") && lowered.contains("cpu") && lowered.contains("october"),
+        "actual image markers missing"
+    );
+    println!(
+        "real registered Mac CPU OCR returned {} characters",
+        text.chars().count()
+    );
 }

@@ -801,7 +801,10 @@ impl AppConfig {
             anyhow::bail!("remote index requires remote_index_auth_token_env");
         }
         for name in &cfg.limits.index_activity.indexed_roots {
-            anyhow::ensure!(cfg.roots.contains_key(name), "unknown local index root {name}");
+            anyhow::ensure!(
+                cfg.roots.contains_key(name),
+                "unknown local index root {name}"
+            );
         }
         if !cfg.index_enabled {
             cfg.index_path = None;

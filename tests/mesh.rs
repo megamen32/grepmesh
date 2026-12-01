@@ -152,21 +152,22 @@ async fn malformed_search_inputs_are_failed_partial_mcp_results() {
     ] {
         let result = service
             .call_search({
-            let mut args: SearchArgs = serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
-            args.rank = true;
-            args.query = query.into();
-            args.verbose = false;
-            args.hosts = Some(HostsInput::One("local".into()));
-            args.request_id = Some(request_id.into());
-            args.origin_host = None;
-            args.hop_count = None;
-            args.limit = Some(10);
-            args.context_lines = Some(0);
-            args.mode = mode;
-            args.path_globs = path_globs;
-            args.roots = vec![];
-            args
-        })
+                let mut args: SearchArgs =
+                    serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
+                args.rank = true;
+                args.query = query.into();
+                args.verbose = false;
+                args.hosts = Some(HostsInput::One("local".into()));
+                args.request_id = Some(request_id.into());
+                args.origin_host = None;
+                args.hop_count = None;
+                args.limit = Some(10);
+                args.context_lines = Some(0);
+                args.mode = mode;
+                args.path_globs = path_globs;
+                args.roots = vec![];
+                args
+            })
             .await
             .unwrap();
 
@@ -209,7 +210,8 @@ async fn permission_denied_descendants_do_not_fail_a_readable_root() {
     );
     let result = service
         .call_search({
-            let mut args: SearchArgs = serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
+            let mut args: SearchArgs =
+                serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
             args.rank = true;
             args.query = "Name".into();
             args.verbose = false;
@@ -308,21 +310,22 @@ async fn unreadable_root_remains_a_failed_partial_text_search() {
         fs::set_permissions(root.path(), fs::Permissions::from_mode(mode)).unwrap();
         let result = service
             .call_search({
-            let mut args: SearchArgs = serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
-            args.rank = true;
-            args.query = "missing".into();
-            args.verbose = false;
-            args.hosts = Some(HostsInput::One("local".into()));
-            args.request_id = Some(format!("unreadable-root-text-{mode:o}"));
-            args.origin_host = None;
-            args.hop_count = None;
-            args.limit = Some(10);
-            args.context_lines = Some(0);
-            args.mode = SearchMode::Literal;
-            args.path_globs = vec![];
-            args.roots = vec![];
-            args
-        })
+                let mut args: SearchArgs =
+                    serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
+                args.rank = true;
+                args.query = "missing".into();
+                args.verbose = false;
+                args.hosts = Some(HostsInput::One("local".into()));
+                args.request_id = Some(format!("unreadable-root-text-{mode:o}"));
+                args.origin_host = None;
+                args.hop_count = None;
+                args.limit = Some(10);
+                args.context_lines = Some(0);
+                args.mode = SearchMode::Literal;
+                args.path_globs = vec![];
+                args.roots = vec![];
+                args
+            })
             .await;
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let result = result.unwrap();
@@ -417,7 +420,8 @@ async fn one_failed_root_continues_other_roots_and_reports_partial() {
     fs::set_permissions(unreadable.path(), fs::Permissions::from_mode(0o111)).unwrap();
     let result = service
         .call_search({
-            let mut args: SearchArgs = serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
+            let mut args: SearchArgs =
+                serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
             args.rank = true;
             args.query = "GREPMESH_THREE_STATE_CANARY".into();
             args.verbose = false;
