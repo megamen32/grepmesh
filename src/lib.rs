@@ -15,6 +15,8 @@ pub mod jobs;
 pub mod mcp;
 #[cfg(unix)]
 pub(crate) mod mesh_ocr_task;
+#[cfg(unix)]
+mod mesh_task;
 #[cfg(feature = "ocr")]
 pub mod ocr;
 #[cfg(not(feature = "ocr"))]
