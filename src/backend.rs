@@ -1082,13 +1082,6 @@ impl LocalBackend {
                             if !indexed.contains_key(&key) { live.insert(key, hit); }
                         }
                         scans.take();
-                        // A completed scoped filesystem scan covers this local
-                        // root; do not make a fresh result wait for a slow index.
-                        if explicitly_scoped && !remote_relevant && errors.is_empty() && !result.truncated {
-                            pages.clear();
-                            ranked_page.take();
-                            index_errors.clear();
-                        }
                         continue;
                     }
                 },
@@ -2366,6 +2359,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_search_keeps_indexed_extracted_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("docs");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("scan.pdf");
+        std::fs::write(&file, b"\0binary image").unwrap();
+        let mut backend = super::LocalBackend::new("host", &root, Default::default());
+        backend.index = crate::index::IndexManager::cached_test_index(
+            &root,
+            temp.path().join("index.sqlite3"),
+            &[(&file, "extracted needle")],
+        );
+        let result = backend
+            .search_text_bounded(
+                "extracted needle",
+                5,
+                0,
+                super::SearchMode::Literal,
+                vec![],
+                vec![root.display().to_string()],
+            )
+            .await
+            .unwrap();
+        assert!(result
+            .hits
+            .iter()
+            .any(|hit| hit.path == file.display().to_string() && !hit.live_rg));
+    }
+
+    #[tokio::test]
     async fn scoped_fresh_search_skips_disjoint_remote_index() {
         let temp = tempfile::tempdir().unwrap();
         let local = temp.path().join("local");
@@ -2387,6 +2410,13 @@ mod tests {
             .unwrap();
         let mut backend = super::LocalBackend::new("host", &local, Default::default());
         backend.remote_index = Some(store);
+        let unrelated = temp.path().join("unrelated.txt");
+        std::fs::write(&unrelated, "indexed elsewhere").unwrap();
+        backend.index = crate::index::IndexManager::cached_test_index(
+            temp.path(),
+            temp.path().join("local-index.sqlite3"),
+            &[(&unrelated, "indexed elsewhere")],
+        );
         let outcome = backend
             .search_text_bounded(
                 "scoped fresh needle",
