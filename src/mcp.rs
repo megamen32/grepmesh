@@ -622,6 +622,7 @@ impl MeshService {
             self.local
                 .limits
                 .search_live_lane_timeout_ms
+                .max(self.local.limits.search_index_lane_timeout_ms)
                 .max(self.local.limits.search_budget_ms)
         } else {
             self.local.limits.search_budget_ms
