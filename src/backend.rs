@@ -2178,6 +2178,38 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn queued_live_roots_get_their_own_deadline() {
+        use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, process::Command, sync::Arc, time::Duration};
+        if let Some(dir) = std::env::var_os("GREPMESH_TEST_QUEUED_ROOTS") {
+            let root = std::path::PathBuf::from(dir);
+            let roots = (0..5).map(|i| (format!("r{i}"), vec![root.join(format!("r{i}"))])).collect::<BTreeMap<_, _>>();
+            let backend = super::LocalBackend {
+                host_id: "test".into(), root: root.clone(), root_paths: roots,
+                limits: crate::config::LimitsConfig { search_live_lane_timeout_ms: 1800, ..Default::default() },
+                exclude_globs: Vec::new(), index: crate::index::IndexManager::disabled(), remote_index: None,
+            };
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            let result = runtime.block_on(backend.search_text_parallel_streaming(
+                "marker", 10, 10, 0, super::SearchMode::Literal, vec![], vec![], Duration::from_secs(6), None,
+                Some(Arc::new(|_, _| {})),
+            )).unwrap();
+            assert_eq!(result.hits.len(), 5, "{result:?}");
+            assert!(!result.partial, "{result:?}");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        for i in 0..5 { let path = temp.path().join(format!("r{i}")); fs::create_dir(&path).unwrap(); fs::write(path.join("doc"), "marker\n").unwrap(); }
+        let rg = temp.path().join("rg");
+        fs::write(&rg, "#!/bin/sh\n/bin/sleep 1\nprintf './doc:1:marker\\n'\n").unwrap();
+        fs::set_permissions(&rg, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "backend::tests::queued_live_roots_get_their_own_deadline", "--nocapture"])
+            .env("GREPMESH_TEST_QUEUED_ROOTS", temp.path()).env("GREPMESH_TEST_RG_PATH", rg).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
     #[test]
     fn explicit_search_root_never_falls_back_to_a_broader_scan() {
         let temp = tempfile::tempdir().unwrap();
