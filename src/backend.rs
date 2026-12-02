@@ -901,9 +901,9 @@ impl LocalBackend {
                 );
             }
         }
-        if ranked_page.is_none() {
-            pages.extend(literal_pages.drain(..));
-        }
+        // A ready ranked shard does not imply that it covers every local root.
+        // Publish literal index pages independently, without waiting for ranking.
+        pages.extend(literal_pages.drain(..));
         if let Some(store) = self
             .remote_index
             .clone()
@@ -980,9 +980,6 @@ impl LocalBackend {
                 }
                 ranked = async { ranked_page.as_mut().unwrap().await }, if ranked_page.is_some() => {
                     ranked_page.take();
-                    if !matches!(&ranked, Ok(page) if !page.hits.is_empty()) {
-                        pages.extend(literal_pages.drain(..));
-                    }
                     ranked
                 }
                 Some(page) = pages.next(), if !pages.is_empty() => page,
