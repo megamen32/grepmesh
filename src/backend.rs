@@ -742,8 +742,12 @@ impl LocalBackend {
             overall_timeout.min(Duration::from_millis(self.limits.search_budget_ms))
         };
         let deadline = Instant::now() + budget;
-        let index_deadline =
-            Instant::now() + budget.min(Duration::from_millis(self.limits.search_budget_ms));
+        let index_budget = if publish.is_some() {
+            Duration::from_millis(self.limits.search_index_lane_timeout_ms)
+        } else {
+            Duration::from_millis(self.limits.search_budget_ms)
+        }.min(budget);
+        let index_deadline = Instant::now() + index_budget;
         let explicitly_scoped = !root_names.is_empty();
         let snapshot_mode = match mode {
             SearchMode::Ranked => SearchMode::Literal,
@@ -830,7 +834,7 @@ impl LocalBackend {
                 path_globs: path_globs.clone(),
                 limit,
                 context_lines,
-                overall_timeout: budget.min(Duration::from_millis(self.limits.search_budget_ms)),
+                overall_timeout: index_budget,
             };
             Some(
                 async move {
@@ -999,22 +1003,22 @@ impl LocalBackend {
         for root in &roots {
             // A slow root must not consume the whole mesh search budget while
             // other configured roots still have useful indexed/live results.
-            let root_deadline = deadline.min(
-                Instant::now() + Duration::from_millis(self.limits.search_live_lane_timeout_ms),
-            );
-            pending_scans.push(search_text_impl(
+            let sender = sender.clone();
+            let mode = &mode;
+            let path_globs = &path_globs;
+            pending_scans.push(async move { search_text_impl(
                 &self.host_id,
                 root,
                 query,
                 context_lines,
-                &mode,
-                &path_globs,
+                mode,
+                path_globs,
                 &self.exclude_globs,
                 self.limits.max_file_bytes,
                 self.limits.max_response_bytes,
-                root_deadline,
-                sender.clone(),
-            ));
+                deadline.min(Instant::now() + Duration::from_millis(self.limits.search_live_lane_timeout_ms)),
+                sender,
+            ).await });
         }
         let scans = stream::iter(pending_scans).buffer_unordered(4);
         let mut scans = (!roots.is_empty()).then_some(scans);

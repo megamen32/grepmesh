@@ -1291,7 +1291,7 @@ impl PersistentIndex {
         .map_err(|e| e.to_string())?;
         connection
             .busy_timeout(
-                Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+                deadline.saturating_duration_since(Instant::now()),
             )
             .map_err(|e| e.to_string())?;
         connection.progress_handler(256, Some(move || Instant::now() >= deadline));

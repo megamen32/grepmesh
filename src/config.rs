@@ -138,6 +138,9 @@ pub struct LimitsConfig {
     pub overall_timeout_ms: u64,
     #[serde(default = "default_search_budget_ms")]
     pub search_budget_ms: u64,
+    /// Maximum time for the background index lane.
+    #[serde(default = "default_search_index_lane_timeout_ms")]
+    pub search_index_lane_timeout_ms: u64,
     /// Maximum time for the background live ripgrep lane.
     #[serde(default = "default_search_live_lane_timeout_ms")]
     pub search_live_lane_timeout_ms: u64,
@@ -249,6 +252,9 @@ fn default_peer_timeout_ms() -> u64 {
 fn default_search_budget_ms() -> u64 {
     1_500
 }
+fn default_search_index_lane_timeout_ms() -> u64 {
+    30_000
+}
 fn default_search_live_lane_timeout_ms() -> u64 {
     10_000
 }
@@ -286,6 +292,7 @@ impl Default for LimitsConfig {
             peer_timeout_ms: default_peer_timeout_ms(),
             overall_timeout_ms: default_overall_timeout_ms(),
             search_budget_ms: default_search_budget_ms(),
+            search_index_lane_timeout_ms: default_search_index_lane_timeout_ms(),
             search_live_lane_timeout_ms: default_search_live_lane_timeout_ms(),
             hot_index_path: None,
             hot_index_roots: Vec::new(),
@@ -982,6 +989,15 @@ mod tests {
             assert!(!config.index_enabled);
             assert!(config.index_path.is_none());
         }
+    }
+
+    #[test]
+    fn streaming_index_budget_is_configurable_and_longer_than_foreground() {
+        let limits = super::LimitsConfig::default();
+        let value = serde_json::to_value(&limits).unwrap();
+        assert!(value["search_index_lane_timeout_ms"].as_u64().unwrap() > limits.search_budget_ms);
+        let configured: super::LimitsConfig = serde_json::from_value(serde_json::json!({"search_index_lane_timeout_ms": 45000})).unwrap();
+        assert_eq!(serde_json::to_value(configured).unwrap()["search_index_lane_timeout_ms"], 45000);
     }
 
     #[test]
