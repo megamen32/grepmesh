@@ -1446,15 +1446,36 @@ impl MeshService {
                                 "path_globs": path_globs,
                                 "roots": roots,
                                 "filesystem_acl": filesystem_acl,
-                                // Peer requests already run inside the
-                                // caller's bounded search job. Starting a
-                                // second default-500ms job on the peer returns
-                                // an empty partial envelope instead of hits.
-                                "wait_ms": 0,
+                                "wait_ms": 1,
                             }),
                         )
                         .await?;
-                    let response = decode_tool_result::<SearchResponse<SearchHit>>(value)?;
+                    let mut data = decode_tool_result::<Value>(value)?;
+                    let mut collected = Vec::new();
+                    let mut cursor: Option<String> = None;
+                    let deadline = tokio::time::Instant::now() + overall_timeout;
+                    loop {
+                        if let Some(rows) = data.get("results").and_then(Value::as_array) {
+                            let hits = rows.iter().filter_map(|row| serde_json::from_value::<SearchHit>(row.clone()).ok()).collect::<Vec<_>>();
+                            if let Some(publish) = &publish {
+                                publish(hits.clone());
+                            }
+                            collected.extend(hits);
+                        }
+                        if data.get("state").and_then(Value::as_str) != Some("running") {
+                            break;
+                        }
+                        let job_id = data.get("job_id").and_then(Value::as_str).ok_or_else(|| anyhow!("peer search omitted job_id"))?.to_owned();
+                        cursor = data.get("cursor").and_then(Value::as_str).map(str::to_owned).or(cursor);
+                        if tokio::time::Instant::now() >= deadline {
+                            return Ok((collected, vec![PerHostStatus::partial(target.clone(), "peer search deadline reached")], true, false));
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let value = service.call_remote(&peer, "search_status", json!({"job_id":job_id,"cursor":cursor})).await?;
+                        data = decode_tool_result::<Value>(value)?;
+                    }
+                    let mut response = serde_json::from_value::<SearchResponse<SearchHit>>(data)?;
+                    response.results = collected;
                     let remote_status = if response.host_status.is_empty() {
                         vec![if response.partial {
                             PerHostStatus::partial(target.clone(), "remote response was partial")
