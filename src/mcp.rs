@@ -28,6 +28,11 @@ fn default_rank() -> bool {
     true
 }
 
+fn peer_page_needs_poll(data: &Value) -> bool {
+    data.get("state").and_then(Value::as_str) == Some("running")
+        || data.get("cursor").and_then(Value::as_str).is_some()
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SearchArgs {
     pub query: String,
@@ -1462,7 +1467,7 @@ impl MeshService {
                             }
                             collected.extend(hits);
                         }
-                        if data.get("state").and_then(Value::as_str) != Some("running") {
+                        if !peer_page_needs_poll(&data) {
                             break;
                         }
                         let job_id = data.get("job_id").and_then(Value::as_str).ok_or_else(|| anyhow!("peer search omitted job_id"))?.to_owned();
@@ -1471,8 +1476,12 @@ impl MeshService {
                             return Ok((collected, vec![PerHostStatus::partial(target.clone(), "peer search deadline reached")], true, false));
                         }
                         tokio::time::sleep(Duration::from_millis(50)).await;
-                        let value = service.call_remote(&peer, "search_status", json!({"job_id":job_id,"cursor":cursor})).await?;
-                        data = decode_tool_result::<Value>(value)?;
+                        let page = service.call_remote(&peer, "search_status", json!({"job_id":job_id,"cursor":cursor})).await
+                            .and_then(decode_tool_result::<Value>);
+                        data = match page {
+                            Ok(page) => page,
+                            Err(error) => return Ok((collected, vec![PerHostStatus::partial(target.clone(), format!("peer search polling failed: {error}"))], true, false)),
+                        };
                     }
                     let mut response = serde_json::from_value::<SearchResponse<SearchHit>>(data)?;
                     response.results = collected;
@@ -1949,6 +1958,16 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn peer_poll_continues_until_terminal_page_is_drained() {
+        use serde_json::json;
+        assert!(super::peer_page_needs_poll(&json!({"state":"running"})));
+        assert!(super::peer_page_needs_poll(
+            &json!({"state":"complete","cursor":"next"})
+        ));
+        assert!(!super::peer_page_needs_poll(&json!({"state":"complete"})));
+    }
+
     #[test]
     fn remote_tool_error_is_not_decoded_as_json() {
         let error = super::decode_tool_result::<serde_json::Value>(serde_json::json!({
