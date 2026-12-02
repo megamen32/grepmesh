@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{anyhow, Result};
 use axum::{
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, Request, State},
     http::{header, HeaderMap, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -147,7 +147,6 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
         config.host_id.clone(),
         config.compute.clone(),
         config.ocr.clone(),
-        config.limits.max_response_bytes,
     ));
     if config.userio.enabled {
         // The cache root must exist before the index watcher registers its
@@ -525,11 +524,26 @@ async fn compute_status(State(state): State<AppState>, headers: HeaderMap) -> Re
     (StatusCode::OK, Json(state.compute.status().await)).into_response()
 }
 
+fn ocr_json_rejection(worker: &ComputeWorker, error: JsonRejection) -> Response {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return (
+            error.status(),
+            Json(json!({"error": worker.request_limit_message()})),
+        )
+            .into_response();
+    }
+    error.into_response()
+}
+
 async fn compute_extract(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<OcrExtractRequest>,
+    request: std::result::Result<Json<OcrExtractRequest>, JsonRejection>,
 ) -> Response {
+    let Json(request) = match request {
+        Ok(request) => request,
+        Err(error) => return ocr_json_rejection(&state.compute, error),
+    };
     if let Err(error) = validate_private_compute(&state, &headers) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -562,8 +576,15 @@ fn now_ms() -> u64 {
 async fn handle_rpc(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(payload): Json<Value>,
+    payload: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
+    let Json(payload) = match payload {
+        Ok(payload) => payload,
+        Err(error) if requires_bounded_intake("/mcp", &headers) => {
+            return ocr_json_rejection(&state.compute, error);
+        }
+        Err(error) => return error.into_response(),
+    };
     let id = payload.get("id").cloned().unwrap_or(Value::Null);
     let progress_token = payload.pointer("/params/_meta/progressToken").cloned();
     let accepts_events = headers
@@ -619,6 +640,13 @@ async fn handle_rpc(
     let is_notification = payload.get("id").is_none();
     let response = match handle_rpc_inner(state, payload).await {
         Ok(v) => v,
+        Err(err) if err.is::<crate::media_limits::LimitExceeded>() => {
+            let error = err
+                .downcast_ref::<crate::media_limits::LimitExceeded>()
+                .unwrap();
+            json!({"jsonrpc":"2.0","error":{"code":-32044,"message":error.to_string(),
+                "data":{"key":error.limit.key,"limit":error.limit.bytes,"actual":error.actual}},"id":id})
+        }
         Err(err) if err.is::<crate::compute_client::InvalidOcrInput>() => {
             json!({"jsonrpc":"2.0","error":{"code":-32042,"message":"OCR input cannot be decoded"},"id":id})
         }
@@ -726,10 +754,15 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
                 let request = serde_json::from_value(
                     params.get("arguments").cloned().unwrap_or(Value::Null),
                 )?;
-                tool_content(
-                    state.compute.extract(request).await?,
-                    state.service.as_ref(),
-                )?
+                let result = state.compute.extract(request).await?;
+                let content = json!({
+                    "content": [{"type": "text", "text": serde_json::to_string(&result)?}],
+                    "isError": false,
+                });
+                state
+                    .compute
+                    .check_response(serde_json::to_vec(&content)?.len())?;
+                content
             }
             _ => call_tool(state.service.as_ref(), &state.jobs, params).await?,
         },
@@ -1281,7 +1314,6 @@ mod tests {
                 "local".into(),
                 Default::default(),
                 Default::default(),
-                128 * 1024,
             )),
             jobs: SearchJobs::default(),
             peer_auth_token: Some("fixture-peer-token".into()),
@@ -1399,7 +1431,6 @@ mod tests {
                 "local".into(),
                 Default::default(),
                 Default::default(),
-                128 * 1024,
             )),
             jobs: SearchJobs::default(),
             peer_auth_token: None,
@@ -1431,7 +1462,6 @@ mod tests {
                 "cpu-host".into(),
                 Default::default(),
                 Default::default(),
-                128 * 1024,
             )),
             jobs: SearchJobs::default(),
             peer_auth_token: None,

@@ -1835,8 +1835,10 @@ impl IndexManager {
             }
         }
         let persistent_state = persistent.clone();
-        let stt = SttEngine::new(stt_config);
-        let ocr = OcrEngine::new(ocr_config).map(Arc::new);
+        let limits =
+            crate::media_limits::Limits::new(&ocr_config, &Default::default(), &stt_config);
+        let stt = SttEngine::with_limits(stt_config, limits);
+        let ocr = OcrEngine::with_limits(ocr_config, limits).map(Arc::new);
         let pending_store_error = match (ocr.as_ref(), persistent.as_ref()) {
             (Some(ocr), Some(index)) => ocr.attach_pending_store(index.clone()).err(),
             (Some(ocr), None) if ocr.is_mesh() => Some("durable OCR queue is unavailable".into()),
@@ -3613,9 +3615,6 @@ fn walk(
             }
         }
         let text = if let Some(stt) = context.stt.filter(|stt| stt.is_media(path)) {
-            if stt.max_media_bytes() != 0 && metadata.len() > stt.max_media_bytes() {
-                return Ok(0);
-            }
             match stt.transcribe(path) {
                 Ok(text) if !text.trim().is_empty() => text,
                 Ok(_) => return Ok(0),
@@ -3635,6 +3634,7 @@ fn walk(
                 return complete_empty_ocr(path, context, ocr, Some(&metadata));
             }
             if ocr.max_image_bytes() != 0 && metadata.len() > ocr.max_image_bytes() {
+                tracing::warn!(path = %path.display(), bytes = metadata.len(), limit = ocr.max_image_bytes(), "ocr.max_image_bytes byte limit exceeded");
                 ocr.forget_deferred(path);
                 return Ok(0);
             }
@@ -3664,7 +3664,8 @@ fn walk(
                 .map(OcrEngine::max_image_bytes)
                 .unwrap_or(context.max_file_bytes);
             if read_limit != 0 && metadata.len() > read_limit {
-                if let Some(ocr) = context.ocr {
+                if let Some(ocr) = pdf_ocr {
+                    tracing::warn!(path = %path.display(), bytes = metadata.len(), limit = read_limit, "ocr.max_image_bytes byte limit exceeded");
                     ocr.forget_deferred(path);
                 }
                 return Ok(0);

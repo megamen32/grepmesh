@@ -148,6 +148,27 @@ Audio/video indexing is opt-in and supports two backends. `backend: "remote"` se
 
 For local STT, GrepMesh downloads the model into `~/.cache/grepmesh/models/` on first media transcription when `auto_download` is enabled. For remote STT, the URL belongs in `remote_base_url` and the secret stays outside JSON/config in the environment variable named by `api_key_env` (default `GREPMESH_STT_API_KEY`). In either mode the resulting transcript is indexed into the local FTS.
 
+### OCR and transcription size settings
+
+Set byte counts in `config.json` or on the local Console Settings page.
+Restart GrepMesh to apply changes. Existing explicit values are preserved.
+
+| Setting | Default | Applies to |
+| --- | ---: | --- |
+| `ocr.max_input_bytes` | 512 MiB | Outgoing OCR peer input and decoded mesh-core task input for OCR and STT |
+| `ocr.max_response_bytes` | 64 MiB | HTTP OCR/Whisper responses and decoded mesh task results |
+| `compute.max_payload_bytes` | 512 MiB | Input accepted by the OCR compute worker |
+| `ocr.max_image_bytes` | 512 MiB | OCR image/PDF source files. Set to 0 for no source-file limit |
+| `stt.max_media_bytes` | 8 GiB | STT source media. Set to 0 for no source-file limit |
+
+Mesh STT embeds Base64 audio in the task JSON, so the raw audio budget is
+roughly three quarters of `ocr.max_input_bytes`. The mesh-core service
+also applies its own `task_max_input_bytes` and may have a smaller reply
+limit, depending on the installed version. If a mesh attempt exceeds its
+budget, GrepMesh reports the limit and continues through the available
+OCR or STT fallback. The selected fallback still has its own source-file
+policy and may be limited by its provider.
+
 ## Documentation
 
 - [Agent connections](docs/CLIENTS.md) — OpenCode, Codex, and Hermes configuration.

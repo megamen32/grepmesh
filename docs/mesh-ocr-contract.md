@@ -9,7 +9,12 @@
 7. Socket, HTTP, timeout, malformed, error, and unknown outcomes continue onward.
 8. Existing GPU peer dispatch and its durable pending OCR queue remain the fallback.
 9. Standalone and embedded configurations keep their existing local OCR path.
-10. The 32 MiB input cap and finite request deadlines apply at the task edge.
+10. The task edge applies `ocr.max_input_bytes` (512 MiB by default) and
+    `ocr.max_response_bytes` (64 MiB by default) with finite deadlines.
+    Align the input budget with mesh-core's separate `task_max_input_bytes`.
+    The same GrepMesh limits apply to mesh STT. Its inner JSON Base64 field
+    leaves roughly three quarters of the input budget available for raw audio.
+    A size rejection advances to the next eligible backend.
 
 ## Live acceptance, 2026-12-01
 

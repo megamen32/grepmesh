@@ -169,9 +169,13 @@
     "backend": "auto",
     "model": "auto",
     "auto_download": true,
-    "max_media_bytes": 4294967296,
+    "max_media_bytes": 8589934592,
     "remote_base_url": null,
     "api_key_env": "GREPMESH_STT_API_KEY"
+  },
+  "compute": {
+    "enabled": false,
+    "max_payload_bytes": 536870912
   },
   "ocr": {
     "enabled": true,
@@ -182,7 +186,9 @@
     "min_pdf_text_chars": 64,
     "pdf_dpi": 180,
     "max_pdf_pages": 200,
-    "max_image_bytes": 268435456
+    "max_image_bytes": 536870912,
+    "max_input_bytes": 536870912,
+    "max_response_bytes": 67108864
   },
   "userio": {
     "enabled": false,

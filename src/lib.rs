@@ -13,8 +13,13 @@ pub mod gptadmin;
 pub mod index;
 pub mod jobs;
 pub mod mcp;
+mod media_limits;
 #[cfg(unix)]
 pub(crate) mod mesh_ocr_task;
+#[cfg(unix)]
+mod mesh_stt_task;
+#[cfg(unix)]
+mod mesh_task;
 #[cfg(feature = "ocr")]
 pub mod ocr;
 #[cfg(not(feature = "ocr"))]

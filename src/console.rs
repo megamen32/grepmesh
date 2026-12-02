@@ -361,6 +361,7 @@ async fn settings(State(state): State<ConsoleState>) -> Response {
         "index_path": config.index_path,
         "stt": config.stt,
         "ocr": config.ocr,
+        "compute": {"max_payload_bytes": config.compute.max_payload_bytes},
         "config_path": config.config_path,
         "restart_required_for_changes": true
     }))
@@ -368,36 +369,41 @@ async fn settings(State(state): State<ConsoleState>) -> Response {
 }
 
 async fn save_settings(State(state): State<ConsoleState>, Json(request): Json<Value>) -> Response {
+    let mut config = match state.config.lock() {
+        Ok(config) => config,
+        Err(_) => return bad_request("settings lock is unavailable"),
+    };
     let stt: SttConfig = match request.get("stt") {
         Some(value) => match serde_json::from_value(value.clone()) {
             Ok(stt) => stt,
             Err(error) => return bad_request(format!("invalid stt settings: {error}")),
         },
-        None => match state.config.lock() {
-            Ok(config) => config.stt.clone(),
-            Err(_) => return bad_request("settings lock is unavailable"),
-        },
+        None => config.stt.clone(),
     };
     let ocr = match request.get("ocr") {
         Some(value) => match serde_json::from_value(value.clone()) {
             Ok(ocr) => ocr,
             Err(error) => return bad_request(format!("invalid OCR settings: {error}")),
         },
-        None => match state.config.lock() {
-            Ok(config) => config.ocr.clone(),
-            Err(_) => return bad_request("settings lock is unavailable"),
-        },
+        None => config.ocr.clone(),
     };
-    let mut config = match state.config.lock() {
-        Ok(config) => config,
-        Err(_) => return bad_request("settings lock is unavailable"),
+    let max_payload_bytes = match request.pointer("/compute/max_payload_bytes") {
+        Some(value) => match serde_json::from_value::<usize>(value.clone()) {
+            Ok(limit) => limit,
+            Err(error) => {
+                return bad_request(format!("invalid compute.max_payload_bytes: {error}"))
+            }
+        },
+        None => config.compute.max_payload_bytes,
     };
     let Some(path) = config.config_path.clone() else {
         return bad_request("this GrepMesh instance was not started from a writable config file");
     };
-    config.stt = stt;
-    config.ocr = ocr;
-    let bytes = match serde_json::to_vec_pretty(&*config) {
+    let mut updated = config.clone();
+    updated.stt = stt;
+    updated.ocr = ocr;
+    updated.compute.max_payload_bytes = max_payload_bytes;
+    let bytes = match serde_json::to_vec_pretty(&updated) {
         Ok(bytes) => bytes,
         Err(error) => return bad_request(format!("serialize settings: {error}")),
     };
@@ -406,6 +412,7 @@ async fn save_settings(State(state): State<ConsoleState>, Json(request): Json<Va
         let _ = std::fs::remove_file(&tmp);
         return bad_request(format!("save settings: {error}"));
     }
+    *config = updated;
     Json(json!({"ok": true, "restart_required": true, "config_path": path})).into_response()
 }
 

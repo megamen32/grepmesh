@@ -24,6 +24,7 @@
           <label class="setting-field"><span>Remote base URL</span><input id="stt-remote-url" type="url" placeholder="https://whisper.example.com" /></label>
           <label class="setting-field"><span>API key env</span><input id="stt-api-key-env" type="text" value="GREPMESH_STT_API_KEY" /></label>
           <label class="setting-row"><span><strong>Automatic model download</strong><small>Download the model only when STT is enabled and a media file needs transcription.</small></span><input id="stt-download" type="checkbox" /></label>
+          <label class="setting-field"><span>Maximum media bytes (0 = unlimited)</span><input id="stt-max-media" name="stt.max_media_bytes" type="number" min="0" step="1" required /></label>
           <div class="settings-actions"><button class="primary-button" type="submit"><span>Save settings</span></button><span id="save-note" class="settings-note"></span></div>
         </form>
       </section>
@@ -35,6 +36,10 @@
         <label class="setting-field"><span>Detector</span><input id="ocr-det-model" type="text" /></label>
         <label class="setting-field"><span>Recognizer</span><input id="ocr-rec-model" type="text" /></label>
         <label class="setting-field"><span>Dictionary</span><input id="ocr-dict" type="text" /></label>
+        <label class="setting-field"><span>Maximum OCR image/PDF bytes (0 = unlimited)</span><input id="ocr-max-image" name="ocr.max_image_bytes" type="number" min="0" step="1" form="settings-form" required /></label>
+        <label class="setting-field"><span>Maximum OCR/STT mesh task input bytes</span><input id="ocr-max-input" name="ocr.max_input_bytes" type="number" min="0" step="1" form="settings-form" required /></label>
+        <label class="setting-field"><span>Maximum OCR/STT response bytes</span><input id="ocr-max-response" name="ocr.max_response_bytes" type="number" min="0" step="1" form="settings-form" required /></label>
+        <label class="setting-field"><span>Maximum OCR worker payload bytes</span><input id="compute-max-payload" name="compute.max_payload_bytes" type="number" min="0" step="1" form="settings-form" required /></label>
       </section>
       <section class="panel settings-card">
         <div class="panel-heading"><div><p class="eyebrow">EFFECTIVE CONFIG</p><h2>Current node</h2></div></div>
