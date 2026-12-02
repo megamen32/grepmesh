@@ -23,6 +23,8 @@
     "overall_timeout_ms": 5000,
     "search_budget_ms": 1500,
     "search_live_lane_timeout_ms": 10000,
+    "hot_index_path": null,
+    "hot_index_roots": [],
     "max_file_bytes": 16777216,
     "full_rebuild_min_interval_ms": 604800000,
     "index_activity": {

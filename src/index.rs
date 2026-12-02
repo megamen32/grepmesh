@@ -137,6 +137,19 @@ pub struct IndexedSearch {
     pub truncated: bool,
 }
 
+fn indexed_root_has_documents(connection: &Connection, root: &Path) -> Result<bool, String> {
+    let root_text = root.to_string_lossy();
+    let separator = std::path::MAIN_SEPARATOR;
+    let stem = root_text.trim_end_matches(separator);
+    let prefix = format!("{stem}{separator}");
+    let upper = format!("{stem}{}", char::from_u32(separator as u32 + 1).unwrap());
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM grepmesh_document_rows WHERE path=?1 OR (path>=?2 AND path<?3))",
+        params![root_text.as_ref(), prefix, upper],
+        |row| row.get(0),
+    ).map_err(|error| error.to_string())
+}
+
 struct RebuildState<'a> {
     snapshot: &'a Arc<RwLock<IndexSnapshot>>,
     candidates: &'a Arc<RwLock<BTreeMap<String, BTreeSet<PathBuf>>>>,
@@ -1693,6 +1706,7 @@ pub struct IndexManager {
     candidates: Arc<RwLock<BTreeMap<String, BTreeSet<PathBuf>>>>,
     ready_roots: Arc<RwLock<BTreeSet<PathBuf>>>,
     persistent: Option<PersistentIndex>,
+    hot_index: Option<Arc<IndexManager>>,
     enabled: bool,
     ocr: Option<Arc<OcrEngine>>,
     pending_store_error: Option<String>,
@@ -1724,6 +1738,7 @@ impl IndexManager {
             candidates: Arc::new(RwLock::new(BTreeMap::new())),
             ready_roots: Arc::new(RwLock::new(BTreeSet::new())),
             persistent: None,
+            hot_index: None,
             enabled: false,
             ocr: None,
             pending_store_error: None,
@@ -2240,10 +2255,19 @@ impl IndexManager {
             candidates,
             ready_roots,
             persistent,
+            hot_index: None,
             enabled: true,
             ocr: manager_ocr,
             pending_store_error,
         }
+    }
+
+    pub(crate) fn set_hot_index(&mut self, index: IndexManager) {
+        self.hot_index = Some(Arc::new(index));
+    }
+
+    pub(crate) fn hot_index(&self) -> Option<IndexManager> {
+        self.hot_index.as_deref().cloned()
     }
 
     pub fn status(&self) -> IndexSnapshot {
@@ -2369,6 +2393,9 @@ impl IndexManager {
         let mut complete = true;
         let mut body = connection.prepare("SELECT body FROM grepmesh_documents WHERE rowid=?1 AND length(CAST(body AS BLOB))<=?2").map_err(|e| e.to_string())?;
         for root in roots {
+            if !indexed_root_has_documents(&connection, root)? {
+                continue;
+            }
             let stem = root.to_string_lossy();
             let separator = std::path::MAIN_SEPARATOR;
             let prefix = format!("{}{separator}", stem.trim_end_matches(separator));
@@ -2507,6 +2534,12 @@ impl IndexManager {
             if baseline.is_none() {
                 return Ok(None);
             }
+        }
+        if !indexed_root_has_documents(&connection, root)? {
+            return Ok(Some(IndexedSearch {
+                hits: Vec::new(),
+                truncated: false,
+            }));
         }
         let excludes = compile_excludes(exclude_globs).map_err(|e| e.to_string())?;
         let positive = path_globs

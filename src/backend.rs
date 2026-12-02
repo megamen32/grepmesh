@@ -370,7 +370,7 @@ impl LocalBackend {
         excludes.extend(limits.index_activity.exclude_globs.clone());
         excludes.sort();
         excludes.dedup();
-        let index = match index_path {
+        let mut index = match index_path {
             Some(index_path) => IndexManager::start(
                 root_paths
                     .iter()
@@ -390,6 +390,28 @@ impl LocalBackend {
             ),
             None => IndexManager::disabled(),
         };
+        if let Some(path) = limits.hot_index_path.clone() {
+            let hot_roots = root_paths
+                .iter()
+                .filter(|(name, _)| limits.hot_index_roots.contains(name))
+                .map(|(name, paths)| (name.clone(), paths.clone()))
+                .collect::<BTreeMap<_, _>>();
+            if !hot_roots.is_empty() {
+                index.set_hot_index(IndexManager::start(
+                    hot_roots,
+                    excludes.clone(),
+                    limits.max_file_bytes,
+                    limits.full_rebuild_min_interval_ms,
+                    limits.index_activity.clone(),
+                    Some(path),
+                    crate::config::SttConfig::default(),
+                    crate::config::OcrConfig {
+                        enabled: false,
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
         Self {
             host_id: host_id.into(),
             root,
@@ -722,6 +744,7 @@ impl LocalBackend {
         let deadline = Instant::now() + budget;
         let index_deadline =
             Instant::now() + budget.min(Duration::from_millis(self.limits.search_budget_ms));
+        let explicitly_scoped = !root_names.is_empty();
         let snapshot_mode = match mode {
             SearchMode::Ranked => SearchMode::Literal,
             ref other => other.clone(),
@@ -789,6 +812,9 @@ impl LocalBackend {
         roots.retain(|root| !excluded_path(root, &configured, &self.exclude_globs));
         roots.sort();
         roots.dedup();
+        let remote_relevant = self.remote_index.as_ref().is_some_and(|store| {
+            !explicitly_scoped || remote_index_only || store.overlaps_local_roots(&roots)
+        });
         let mut pages = stream::FuturesUnordered::new();
         let ranked = matches!(mode, SearchMode::Ranked)
             && self.index.has_search_index()
@@ -848,63 +874,92 @@ impl LocalBackend {
             None
         };
         let mut literal_pages = Vec::new();
-        if self.index.has_search_index() && !matches!(mode, SearchMode::Regex) {
-            for root in &roots {
-                let backend = self.clone();
-                let root = root.clone();
-                let query = query.to_owned();
-                let globs = path_globs.clone();
-                let case_sensitive = !matches!(mode, SearchMode::CaseInsensitiveLiteral);
-                literal_pages.push(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            let page = backend
-                                .index
-                                .search_text_hits_filtered_until(
-                                    &query,
-                                    &root,
-                                    limit,
-                                    context_lines,
-                                    case_sensitive,
-                                    &globs,
-                                    &backend.exclude_globs,
-                                    index_deadline.into_std(),
-                                )
-                                .map_err(|e| anyhow!("indexed search unavailable: {e}"))?;
-                            let Some(page) = page else {
-                                return Ok(SearchOutcome::default());
-                            };
-                            let hits = page
-                                .hits
-                                .into_iter()
-                                .map(|hit| SearchHit {
-                                    host_id: backend.host_id.clone(),
-                                    path: hit.path.display().to_string(),
-                                    line_number: hit.line_number,
-                                    text: hit
-                                        .context
-                                        .iter()
-                                        .find(|(line, _)| *line == hit.line_number)
-                                        .map(|(_, text)| text.clone())
-                                        .unwrap_or_default(),
-                                    context: hit
-                                        .context
-                                        .into_iter()
-                                        .map(|(line_number, text)| MatchLine { line_number, text })
-                                        .collect(),
+        let mut literal_indexes = vec![(self.index.clone(), roots.clone())];
+        if let Some(hot) = self.index.hot_index() {
+            let hot_roots = self
+                .limits
+                .hot_index_roots
+                .iter()
+                .filter_map(|name| self.root_paths.get(name))
+                .flatten()
+                .filter_map(|path| fs::canonicalize(path).ok())
+                .flat_map(|hot_root| {
+                    roots.iter().filter_map(move |root| {
+                        if hot_root.starts_with(root) {
+                            Some(hot_root.clone())
+                        } else if root.starts_with(&hot_root) {
+                            Some(root.clone())
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect();
+            literal_indexes.insert(0, (hot, hot_roots));
+        }
+        for (search_index, search_roots) in literal_indexes {
+            if search_index.has_search_index() && !matches!(mode, SearchMode::Regex) {
+                for root in &search_roots {
+                    let mut backend = self.clone();
+                    backend.index = search_index.clone();
+                    let root = root.clone();
+                    let query = query.to_owned();
+                    let globs = path_globs.clone();
+                    let case_sensitive = !matches!(mode, SearchMode::CaseInsensitiveLiteral);
+                    literal_pages.push(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let page = backend
+                                    .index
+                                    .search_text_hits_filtered_until(
+                                        &query,
+                                        &root,
+                                        limit,
+                                        context_lines,
+                                        case_sensitive,
+                                        &globs,
+                                        &backend.exclude_globs,
+                                        index_deadline.into_std(),
+                                    )
+                                    .map_err(|e| anyhow!("indexed search unavailable: {e}"))?;
+                                let Some(page) = page else {
+                                    return Ok(SearchOutcome::default());
+                                };
+                                let hits = page
+                                    .hits
+                                    .into_iter()
+                                    .map(|hit| SearchHit {
+                                        host_id: backend.host_id.clone(),
+                                        path: hit.path.display().to_string(),
+                                        line_number: hit.line_number,
+                                        text: hit
+                                            .context
+                                            .iter()
+                                            .find(|(line, _)| *line == hit.line_number)
+                                            .map(|(_, text)| text.clone())
+                                            .unwrap_or_default(),
+                                        context: hit
+                                            .context
+                                            .into_iter()
+                                            .map(|(line_number, text)| MatchLine {
+                                                line_number,
+                                                text,
+                                            })
+                                            .collect(),
+                                        ..Default::default()
+                                    })
+                                    .collect();
+                                Ok(SearchOutcome {
+                                    hits,
+                                    truncated: page.truncated,
                                     ..Default::default()
                                 })
-                                .collect();
-                            Ok(SearchOutcome {
-                                hits,
-                                truncated: page.truncated,
-                                ..Default::default()
                             })
-                        })
-                        .await?
-                    }
-                    .boxed(),
-                );
+                            .await?
+                        }
+                        .boxed(),
+                    );
+                }
             }
         }
         // A ready ranked shard does not imply that it covers every local root.
@@ -913,7 +968,7 @@ impl LocalBackend {
         if let Some(store) = self
             .remote_index
             .clone()
-            .filter(|_| !matches!(mode, SearchMode::Regex))
+            .filter(|_| remote_relevant && !matches!(mode, SearchMode::Regex))
         {
             let query = query.to_owned();
             let globs = path_globs.clone();
@@ -967,6 +1022,7 @@ impl LocalBackend {
         let mut live = BTreeMap::new();
         let mut result = SearchOutcome::default();
         let mut errors = BTreeSet::new();
+        let mut index_errors = BTreeSet::new();
         let mut index_done = false;
         loop {
             if !index_done && pages.is_empty() && ranked_page.is_none() {
@@ -986,7 +1042,7 @@ impl LocalBackend {
             if scans.is_none() && pages.is_empty() && ranked_page.is_none() {
                 break;
             }
-            let page: Result<SearchOutcome> = tokio::select! {
+            let (is_index, page): (bool, Result<SearchOutcome>) = tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(deadline) => {
                     while let Ok(hit) = received.try_recv() {
@@ -999,14 +1055,14 @@ impl LocalBackend {
                 _ = tokio::time::sleep_until(index_deadline), if !index_done => {
                     pages.clear();
                     ranked_page.take();
-                    errors.insert("index search timed out".to_string());
+                    index_errors.insert("index search timed out".to_string());
                     continue;
                 }
                 ranked = async { ranked_page.as_mut().unwrap().await }, if ranked_page.is_some() => {
                     ranked_page.take();
-                    ranked
+                    (true, ranked)
                 }
-                Some(page) = pages.next(), if !pages.is_empty() => page,
+                Some(page) = pages.next(), if !pages.is_empty() => (true, page),
                 Some(hit) = received.recv(), if scans.is_some() => {
                     let key = hit.location();
                     if !indexed.contains_key(&key) {
@@ -1018,7 +1074,7 @@ impl LocalBackend {
                     continue;
                 }
                 scan = async { scans.as_mut().unwrap().next().await }, if scans.is_some() => match scan {
-                    Some(scan) => scan,
+                    Some(scan) => (false, scan),
                     None => {
                         // The last scan can enqueue a line and finish in the same poll.
                         while let Ok(hit) = received.try_recv() {
@@ -1039,7 +1095,12 @@ impl LocalBackend {
                     }
                     result.truncated |= page.truncated;
                     if page.partial {
-                        errors.insert(
+                        let destination = if is_index {
+                            &mut index_errors
+                        } else {
+                            &mut errors
+                        };
+                        destination.insert(
                             page.partial_error
                                 .unwrap_or_else(|| "partial search".into()),
                         );
@@ -1057,7 +1118,11 @@ impl LocalBackend {
                     {
                         return Err(error);
                     }
-                    errors.insert(message);
+                    if is_index {
+                        index_errors.insert(message);
+                    } else {
+                        errors.insert(message);
+                    }
                 }
             }
         }
@@ -1068,6 +1133,7 @@ impl LocalBackend {
         if unresolved_roots {
             errors.insert("one delegated search root could not be resolved and was skipped".into());
         }
+        errors.extend(index_errors);
         result.partial = !errors.is_empty();
         if result.partial {
             result.partial_error = Some(errors.into_iter().collect::<Vec<_>>().join(", "));
@@ -2290,6 +2356,124 @@ mod tests {
                 assert!(outcome.unwrap_err().to_string().contains("outside"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn scoped_search_keeps_indexed_extracted_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("docs");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("scan.pdf");
+        std::fs::write(&file, b"\0binary image").unwrap();
+        let mut backend = super::LocalBackend::new("host", &root, Default::default());
+        backend.index = crate::index::IndexManager::cached_test_index(
+            &root,
+            temp.path().join("index.sqlite3"),
+            &[(&file, "extracted needle")],
+        );
+        let result = backend
+            .search_text_bounded(
+                "extracted needle",
+                5,
+                0,
+                super::SearchMode::Literal,
+                vec![],
+                vec![root.display().to_string()],
+            )
+            .await
+            .unwrap();
+        assert!(result
+            .hits
+            .iter()
+            .any(|hit| hit.path == file.display().to_string() && !hit.live_rg));
+    }
+
+    #[tokio::test]
+    async fn scoped_fresh_search_skips_disjoint_remote_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = temp.path().join("local");
+        std::fs::create_dir(&local).unwrap();
+        std::fs::write(local.join("fresh.txt"), "scoped fresh needle\n").unwrap();
+        let store =
+            crate::remote_index::RemoteIndexStore::open(crate::config::RemoteIndexStoreConfig {
+                index_host: "host".into(),
+                path: temp.path().join("remote.sqlite3"),
+                allowed_source_hosts: vec!["other".into()],
+                allowed_roots: std::collections::BTreeMap::from([(
+                    "other".into(),
+                    std::collections::BTreeMap::from([(
+                        "docs".into(),
+                        temp.path().join("elsewhere"),
+                    )]),
+                )]),
+            })
+            .unwrap();
+        let mut backend = super::LocalBackend::new("host", &local, Default::default());
+        backend.remote_index = Some(store);
+        let unrelated = temp.path().join("unrelated.txt");
+        std::fs::write(&unrelated, "indexed elsewhere").unwrap();
+        backend.index = crate::index::IndexManager::cached_test_index(
+            temp.path(),
+            temp.path().join("local-index.sqlite3"),
+            &[(&unrelated, "indexed elsewhere")],
+        );
+        let outcome = backend
+            .search_text_bounded(
+                "scoped fresh needle",
+                5,
+                0,
+                super::SearchMode::Literal,
+                vec![],
+                vec![local.display().to_string()],
+            )
+            .await
+            .unwrap();
+        assert!(!outcome.partial, "{:?}", outcome.partial_error);
+        assert!(outcome
+            .hits
+            .iter()
+            .any(|hit| hit.path.ends_with("fresh.txt")));
+    }
+
+    #[tokio::test]
+    async fn rootless_search_publishes_hot_index_hits() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("catalog.txt");
+        std::fs::write(&path, "hot indexed needle\n").unwrap();
+        let hot = crate::index::IndexManager::cached_test_index(
+            temp.path(),
+            temp.path().join("hot.sqlite3"),
+            &[(&path, "hot indexed needle\n")],
+        );
+        let mut backend = super::LocalBackend::new("host", temp.path(), Default::default());
+        backend.limits.hot_index_roots = vec!["local".into()];
+        backend.index = crate::index::IndexManager::disabled();
+        backend.index.set_hot_index(hot);
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let output = received.clone();
+        let publish = std::sync::Arc::new(move |hits: Vec<super::SearchHit>, _: bool| {
+            output.lock().unwrap().extend(hits);
+        });
+        backend
+            .search_text_parallel_streaming(
+                "hot indexed needle",
+                5,
+                5,
+                0,
+                super::SearchMode::Literal,
+                vec![],
+                vec![],
+                std::time::Duration::from_secs(3),
+                None,
+                Some(publish),
+            )
+            .await
+            .unwrap();
+        assert!(received
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|hit| hit.path == path.display().to_string() && !hit.live_rg));
     }
 
     #[tokio::test]

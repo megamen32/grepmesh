@@ -1,6 +1,6 @@
 [package]
 name = "grepmesh"
-version = "0.2.12"
+version = "0.2.13"
 edition = "2021"
 
 [[bin]]
