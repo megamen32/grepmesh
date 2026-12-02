@@ -13,15 +13,36 @@ impl SourceAdapter for Hindsight<'_> {
 
     fn search<'a>(&'a self, request: &'a Search, budget: Duration) -> BoxFuture<'a, Result<Page>> {
         Box::pin(async move {
-            let bank = std::env::var("GREPMESH_HINDSIGHT_BANK_URL")
-                .map_err(|_| anyhow::anyhow!("GREPMESH_HINDSIGHT_BANK_URL is not configured"))?;
-            let mut http = self
-                .0
-                .get(format!("{}/memories/list", bank.trim_end_matches('/')))
-                .query(&[
-                    ("q", request.query.as_str()),
-                    ("limit", &request.limit().to_string()),
-                ]);
+            let api = std::env::var("GREPMESH_HINDSIGHT_API_URL")
+                .or_else(|_| std::env::var("GREPMESH_HINDSIGHT_BANK_URL"))
+                .map_err(|_| anyhow::anyhow!("GREPMESH_HINDSIGHT_API_URL is not configured"))?;
+            let api = api.trim_end_matches('/');
+            let token = std::env::var("GREPMESH_HINDSIGHT_TOKEN").ok();
+            let banks_url = if api.ends_with("/banks") {
+                api.to_owned()
+            } else if api.contains("/banks/") {
+                api[..api.find("/banks/").unwrap()].to_owned() + "/banks"
+            } else {
+                format!("{api}/banks")
+            };
+            let mut banks = self.0.get(banks_url);
+            if let Some(token) = &token { banks = banks.bearer_auth(token); }
+            let banks: Value = send(banks, budget).await?.error_for_status()?.json().await?;
+            let bank_ids = banks["banks"].as_array().ok_or_else(|| anyhow::anyhow!("Hindsight response has no banks array"))?;
+            let mut items = Vec::new();
+            for bank in bank_ids {
+                let Some(bank_id) = bank["bank_id"].as_str() else { continue };
+                let encoded = bank_id.replace("%", "%25").replace(":", "%3A");
+                let mut http = self.0.get(format!("{api}/banks/{encoded}/memories/list"))
+                    .query(&[("q", request.query.as_str()), ("limit", &request.limit().to_string())]);
+                if let Some(token) = &token { http = http.bearer_auth(token); }
+                let value: Value = match send(http, budget).await?.error_for_status()?.json().await { Ok(v) => v, Err(_) => continue };
+                if let Some(rows) = value["items"].as_array() { items.extend(rows.iter().cloned()); }
+                if items.len() >= request.limit() { break; }
+            }
+            return memory_page(json!({"items":items,"total":items.len()}), request.limit());
+            /*
+            let mut http = self.0.get(format!("{api}/memories/list"));
             if let Ok(token) = std::env::var("GREPMESH_HINDSIGHT_TOKEN") {
                 http = http.bearer_auth(token);
             }
@@ -32,7 +53,7 @@ impl SourceAdapter for Hindsight<'_> {
             memory_page(
                 response.json().await.map_err(reqwest::Error::without_url)?,
                 request.limit(),
-            )
+            )*/
         })
     }
 }
