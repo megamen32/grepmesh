@@ -1693,6 +1693,7 @@ pub struct IndexManager {
     candidates: Arc<RwLock<BTreeMap<String, BTreeSet<PathBuf>>>>,
     ready_roots: Arc<RwLock<BTreeSet<PathBuf>>>,
     persistent: Option<PersistentIndex>,
+    hot_index: Option<Arc<IndexManager>>,
     enabled: bool,
     ocr: Option<Arc<OcrEngine>>,
     pending_store_error: Option<String>,
@@ -1724,6 +1725,7 @@ impl IndexManager {
             candidates: Arc::new(RwLock::new(BTreeMap::new())),
             ready_roots: Arc::new(RwLock::new(BTreeSet::new())),
             persistent: None,
+            hot_index: None,
             enabled: false,
             ocr: None,
             pending_store_error: None,
@@ -2240,10 +2242,19 @@ impl IndexManager {
             candidates,
             ready_roots,
             persistent,
+            hot_index: None,
             enabled: true,
             ocr: manager_ocr,
             pending_store_error,
         }
+    }
+
+    pub(crate) fn set_hot_index(&mut self, index: IndexManager) {
+        self.hot_index = Some(Arc::new(index));
+    }
+
+    pub(crate) fn hot_index(&self) -> Option<IndexManager> {
+        self.hot_index.as_deref().cloned()
     }
 
     pub fn status(&self) -> IndexSnapshot {

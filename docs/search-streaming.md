@@ -16,3 +16,8 @@ Polling works without notifications.
 [MCP Tasks](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks)
 are a possible future transport. They are experimental and client/hub
 forwarding has not been established, so GrepMesh does not depend on them.
+
+A small set of latency-sensitive named roots can use a separate hot index via
+`limits.hot_index_path` and `limits.hot_index_roots`. The main index can remain
+on slower storage; the hot index is maintained independently and both sources
+publish into the same result stream.

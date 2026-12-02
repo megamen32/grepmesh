@@ -66,6 +66,17 @@ pub struct RemoteIndexStore {
 }
 
 impl RemoteIndexStore {
+    pub(crate) fn overlaps_local_roots(&self, roots: &[PathBuf]) -> bool {
+        self.config
+            .allowed_roots
+            .values()
+            .flat_map(|roots| roots.values())
+            .any(|source| {
+                roots
+                    .iter()
+                    .any(|root| root.starts_with(source) || source.starts_with(root))
+            })
+    }
     pub fn open(config: RemoteIndexStoreConfig) -> Result<Self> {
         if !config.path.is_absolute() {
             return Err(anyhow!("remote index database path must be absolute"));
@@ -787,6 +798,9 @@ mod tests {
         assert!(!store.owns_requested_roots(&[tmp.path().display().to_string()]));
         assert!(!store.owns_requested_roots(&[tmp.path().join("other").display().to_string()]));
         assert!(!store.owns_requested_roots(&[]));
+        assert!(store.overlaps_local_roots(&[root.join("nested")]));
+        assert!(store.overlaps_local_roots(&[tmp.path().to_path_buf()]));
+        assert!(!store.overlaps_local_roots(&[tmp.path().join("unrelated")]));
 
         let mut multiple_roots = config(&root, &tmp.path().join("multiple.sqlite3"));
         multiple_roots

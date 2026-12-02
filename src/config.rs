@@ -141,6 +141,11 @@ pub struct LimitsConfig {
     /// Maximum time for the background live ripgrep lane.
     #[serde(default = "default_search_live_lane_timeout_ms")]
     pub search_live_lane_timeout_ms: u64,
+    /// Optional small, independently maintained index for latency-sensitive roots.
+    #[serde(default)]
+    pub hot_index_path: Option<PathBuf>,
+    #[serde(default)]
+    pub hot_index_roots: Vec<String>,
     /// Signed loopback cloud bridges serve historical corpora whose bounded
     /// scan can exceed a LAN peer's interactive budget. This deadline is
     /// independent of peer_timeout_ms so a slow corpus is reported as a slow
@@ -282,6 +287,8 @@ impl Default for LimitsConfig {
             overall_timeout_ms: default_overall_timeout_ms(),
             search_budget_ms: default_search_budget_ms(),
             search_live_lane_timeout_ms: default_search_live_lane_timeout_ms(),
+            hot_index_path: None,
+            hot_index_roots: Vec::new(),
             cloud_timeout_ms: default_cloud_timeout_ms(),
             max_file_bytes: default_max_file_bytes(),
             search_job_timeout_ms: default_search_job_timeout_ms(),
@@ -812,6 +819,15 @@ impl AppConfig {
                 cfg.roots.contains_key(name),
                 "unknown local index root {name}"
             );
+        }
+        for name in &cfg.limits.hot_index_roots {
+            anyhow::ensure!(
+                cfg.roots.contains_key(name),
+                "unknown hot index root {name}"
+            );
+        }
+        if let Some(path) = &cfg.limits.hot_index_path {
+            anyhow::ensure!(path.is_absolute(), "hot_index_path must be absolute");
         }
         if !cfg.index_enabled {
             cfg.index_path = None;

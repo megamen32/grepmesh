@@ -647,7 +647,10 @@ impl MeshService {
         let read_roots = filesystem_acl
             .as_ref()
             .map(|acl| acl.validate_read().map(|roots| roots.to_vec()))
-            .transpose()?;
+            .transpose()?
+            // The owner connection is already authenticated by its bearer
+            // key; the remote index still needs explicit read roots.
+            .or_else(|| self.native_full_access.then(|| vec!["/".to_owned()]));
         let normalized = normalize_request(
             &self.local.host_id,
             self.known_host_ids(),
@@ -2011,6 +2014,58 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn authenticated_owner_can_search_configured_remote_index() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("local");
+        std::fs::create_dir(&root).unwrap();
+        let source_root = temp.path().join("remote");
+        let source_path = source_root.join("marker.txt");
+        let store =
+            crate::remote_index::RemoteIndexStore::open(crate::config::RemoteIndexStoreConfig {
+                index_host: "server-44".into(),
+                path: temp.path().join("remote.sqlite3"),
+                allowed_source_hosts: vec!["server-100".into()],
+                allowed_roots: BTreeMap::from([(
+                    "server-100".into(),
+                    BTreeMap::from([("docs".into(), source_root)]),
+                )]),
+            })
+            .unwrap();
+        store
+            .upsert(crate::remote_index::RemoteDocument {
+                source_host: "server-100".into(),
+                root_name: "docs".into(),
+                path: source_path,
+                size: 12,
+                mtime_ns: 1,
+                source_read_authorized: true,
+                body: "owner needle".into(),
+            })
+            .unwrap();
+        let mut local = LocalBackend::new("server-44", &root, Default::default());
+        local.remote_index = Some(store);
+        let mut service = MeshService::new(local, Topology::new("server-44", vec![]));
+        service.native_full_access = true;
+        let args = serde_json::from_value(
+            json!({"query":"owner needle", "hosts":"local", "verbose":true}),
+        )
+        .unwrap();
+        let result = service.call_search(args).await.unwrap();
+        assert!(
+            result.data["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("owner needle"))),
+            "{:?}",
+            result.host_status
+        );
+    }
+
     #[test]
     fn peer_poll_continues_until_terminal_page_is_drained() {
         use serde_json::json;
