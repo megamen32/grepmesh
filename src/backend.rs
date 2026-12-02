@@ -685,8 +685,39 @@ impl LocalBackend {
         overall_timeout: Duration,
         read_roots: Option<Vec<String>>,
     ) -> Result<SearchOutcome> {
-        let budget = overall_timeout.min(Duration::from_millis(self.limits.search_budget_ms));
+        self.search_text_parallel_streaming(
+            query,
+            limit,
+            live_limit,
+            context_lines,
+            mode,
+            path_globs,
+            root_names,
+            overall_timeout,
+            read_roots,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn search_text_parallel_streaming(
+        &self,
+        query: &str,
+        limit: usize,
+        live_limit: usize,
+        context_lines: usize,
+        mode: SearchMode,
+        path_globs: Vec<String>,
+        root_names: Vec<String>,
+        overall_timeout: Duration,
+        read_roots: Option<Vec<String>>,
+        publish: Option<std::sync::Arc<dyn Fn(Vec<SearchHit>, bool) + Send + Sync>>,
+    ) -> Result<SearchOutcome> {
+        let budget = overall_timeout;
         let deadline = Instant::now() + budget;
+        let index_deadline =
+            Instant::now() + budget.min(Duration::from_millis(self.limits.search_budget_ms));
         let snapshot_mode = match mode {
             SearchMode::Ranked => SearchMode::Literal,
             ref other => other.clone(),
@@ -769,7 +800,7 @@ impl LocalBackend {
                 path_globs: path_globs.clone(),
                 limit,
                 context_lines,
-                overall_timeout: budget,
+                overall_timeout: budget.min(Duration::from_millis(self.limits.search_budget_ms)),
             };
             Some(
                 async move {
@@ -833,7 +864,7 @@ impl LocalBackend {
                                     case_sensitive,
                                     &globs,
                                     &backend.exclude_globs,
-                                    deadline.into_std(),
+                                    index_deadline.into_std(),
                                 )
                                 .map_err(|e| anyhow!("indexed search unavailable: {e}"))?;
                             let Some(page) = page else {
@@ -872,9 +903,9 @@ impl LocalBackend {
                 );
             }
         }
-        if ranked_page.is_none() {
-            pages.extend(literal_pages.drain(..));
-        }
+        // A ready ranked shard does not imply that it covers every local root.
+        // Publish literal index pages independently, without waiting for ranking.
+        pages.extend(literal_pages.drain(..));
         if let Some(store) = self
             .remote_index
             .clone()
@@ -909,7 +940,9 @@ impl LocalBackend {
         for root in &roots {
             // A slow root must not consume the whole mesh search budget while
             // other configured roots still have useful indexed/live results.
-            let root_deadline = deadline.min(Instant::now() + Duration::from_millis(600));
+            let root_deadline = deadline.min(
+                Instant::now() + Duration::from_millis(self.limits.search_live_lane_timeout_ms),
+            );
             pending_scans.push(search_text_impl(
                 &self.host_id,
                 root,
@@ -930,7 +963,17 @@ impl LocalBackend {
         let mut live = BTreeMap::new();
         let mut result = SearchOutcome::default();
         let mut errors = BTreeSet::new();
+        let mut index_done = false;
         loop {
+            if !index_done && pages.is_empty() && ranked_page.is_none() {
+                index_done = true;
+                if let Some(publish) = &publish {
+                    publish(Vec::new(), true);
+                    if !live.is_empty() {
+                        publish(live.values().cloned().collect(), false);
+                    }
+                }
+            }
             if indexed.len() + live.len() >= live_limit && scans.is_some() {
                 // Dropping in-flight scan futures kills their children via kill_on_drop.
                 drop(scans.take());
@@ -949,17 +992,25 @@ impl LocalBackend {
                     errors.insert(if scans.is_some() { "live rg search timed out" } else { "index search timed out" }.to_string());
                     break;
                 }
+                _ = tokio::time::sleep_until(index_deadline), if !index_done => {
+                    pages.clear();
+                    ranked_page.take();
+                    errors.insert("index search timed out".to_string());
+                    continue;
+                }
                 ranked = async { ranked_page.as_mut().unwrap().await }, if ranked_page.is_some() => {
                     ranked_page.take();
-                    if !matches!(&ranked, Ok(page) if !page.hits.is_empty()) {
-                        pages.extend(literal_pages.drain(..));
-                    }
                     ranked
                 }
                 Some(page) = pages.next(), if !pages.is_empty() => page,
                 Some(hit) = received.recv(), if scans.is_some() => {
                     let key = hit.location();
-                    if !indexed.contains_key(&key) { live.insert(key, hit); }
+                    if !indexed.contains_key(&key) {
+                        if index_done {
+                            if let Some(publish) = &publish { publish(vec![hit.clone()], false); }
+                        }
+                        live.insert(key, hit);
+                    }
                     continue;
                 }
                 scan = async { scans.as_mut().unwrap().next().await }, if scans.is_some() => match scan {
@@ -977,6 +1028,11 @@ impl LocalBackend {
             };
             match page {
                 Ok(page) => {
+                    if let Some(publish) = &publish {
+                        if !page.hits.is_empty() {
+                            publish(page.hits.clone(), false);
+                        }
+                    }
                     result.truncated |= page.truncated;
                     if page.partial {
                         errors.insert(
@@ -2265,6 +2321,32 @@ mod tests {
         std::fs::write(&fresh, "marker fresh").unwrap();
         let mut backend = super::LocalBackend::new("host", &root, Default::default());
         backend.remote_index = Some(store);
+        let published = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = published.clone();
+        let callback =
+            std::sync::Arc::new(move |hits: Vec<super::SearchHit>, _index_done: bool| {
+                recorded.lock().unwrap().extend(hits);
+            });
+        backend
+            .search_text_parallel_streaming(
+                "marker",
+                5,
+                5,
+                0,
+                super::SearchMode::Ranked,
+                vec![],
+                vec![],
+                std::time::Duration::from_secs(2),
+                Some(vec![root.display().to_string()]),
+                Some(callback),
+            )
+            .await
+            .unwrap();
+        assert!(published
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|hit| hit.text == "marker snapshot"));
         let run = || {
             backend.search_text_parallel(
                 "marker",

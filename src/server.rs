@@ -565,6 +565,11 @@ async fn handle_rpc(
     Json(payload): Json<Value>,
 ) -> Response {
     let id = payload.get("id").cloned().unwrap_or(Value::Null);
+    let progress_token = payload.pointer("/params/_meta/progressToken").cloned();
+    let accepts_events = headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("text/event-stream"));
     // Only byte-carrying OCR calls need the raised transport limit. Preserve
     // the former Axum 2 MiB request ceiling for every existing mesh operation.
     let is_ocr = payload.get("method").and_then(Value::as_str) == Some("tools/call")
@@ -626,6 +631,24 @@ async fn handle_rpc(
     };
     if is_notification {
         StatusCode::ACCEPTED.into_response()
+    } else if accepts_events && progress_token.is_some() {
+        let data = response
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .unwrap_or(Value::Null);
+        let hits = data
+            .get("results")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let pending = data
+            .get("pending_hosts")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let notification = json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":progress_token,"progress":hits,"message":format!("{hits} hits, {pending} hosts pending")}});
+        let body =
+            format!("event: message\ndata: {notification}\n\nevent: message\ndata: {response}\n\n");
+        ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
     } else {
         (StatusCode::OK, Json(response)).into_response()
     }
@@ -1011,6 +1034,8 @@ fn compact_job_search_data(data: Value) -> Result<Value> {
         "artifact_id",
         "cursor",
         "pending_hosts",
+        "index_complete",
+        "index_results_pending",
         "next_poll_after_ms",
         "message",
         "lost",

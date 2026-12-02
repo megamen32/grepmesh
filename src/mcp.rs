@@ -28,6 +28,11 @@ fn default_rank() -> bool {
     true
 }
 
+fn peer_page_needs_poll(data: &Value) -> bool {
+    data.get("state").and_then(Value::as_str) == Some("running")
+        || data.get("cursor").and_then(Value::as_str).is_some()
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SearchArgs {
     pub query: String,
@@ -603,10 +608,25 @@ impl MeshService {
         args: SearchArgs,
         overall_timeout: Duration,
     ) -> Result<ToolResult> {
-        let budget_ms = args
-            .budget_ms
-            .unwrap_or(self.local.limits.search_budget_ms)
-            .min(self.local.limits.search_budget_ms);
+        self.call_search_streaming(args, overall_timeout, None)
+            .await
+    }
+
+    pub(crate) async fn call_search_streaming(
+        &self,
+        args: SearchArgs,
+        overall_timeout: Duration,
+        publish: Option<std::sync::Arc<dyn Fn(Vec<SearchHit>, bool) + Send + Sync>>,
+    ) -> Result<ToolResult> {
+        let maximum_budget = if publish.is_some() {
+            self.local
+                .limits
+                .search_live_lane_timeout_ms
+                .max(self.local.limits.search_budget_ms)
+        } else {
+            self.local.limits.search_budget_ms
+        };
+        let budget_ms = args.budget_ms.unwrap_or(maximum_budget).min(maximum_budget);
         let explicit_budget = args.budget_ms.is_some();
         let SearchArgs {
             budget_ms: _,
@@ -681,6 +701,7 @@ impl MeshService {
                 filesystem_acl,
                 read_roots,
                 overall_timeout,
+                publish,
             )
             .await?;
         if rank {
@@ -1348,6 +1369,7 @@ impl MeshService {
         filesystem_acl: Option<FilesystemAcl>,
         read_roots: Option<Vec<String>>,
         overall_timeout: Duration,
+        publish: Option<std::sync::Arc<dyn Fn(Vec<SearchHit>, bool) + Send + Sync>>,
     ) -> Result<(Vec<SearchHit>, Vec<PerHostStatus>, bool, bool)> {
         let mut futures = Vec::new();
         for target in unique_hosts(&normalized.hosts) {
@@ -1361,6 +1383,7 @@ impl MeshService {
             let roots = roots.clone();
             let filesystem_acl = filesystem_acl.clone();
             let read_roots = read_roots.clone();
+            let publish = publish.clone();
             let hop_count = hop_count_for(&service.local.host_id, &target, normalized.hop_count)?;
             futures.push((target.clone(), async move {
                 let result: Result<(Vec<SearchHit>, Vec<PerHostStatus>, bool, bool)> = if target
@@ -1368,7 +1391,7 @@ impl MeshService {
                 {
                     let outcome = service
                         .local
-                        .search_text_parallel(
+                        .search_text_parallel_streaming(
                             &query,
                             candidate_limit,
                             limit,
@@ -1379,6 +1402,7 @@ impl MeshService {
                             // Leave time to serialize the host page and return it to the coordinator.
                             overall_timeout - overall_timeout / 10,
                             read_roots.clone(),
+                            publish,
                         )
                         .await?;
                     let truncated = outcome.truncated;
@@ -1419,7 +1443,7 @@ impl MeshService {
                             "search_text",
                             json!({
                                 "query": query,
-                                "budget_ms": service.local.limits.peer_timeout_ms.min(overall_timeout.as_millis() as u64),
+                                "budget_ms": overall_timeout.as_millis() as u64,
                                 "verbose": true,
                                 "rank": rank,
                                 "hosts": ["local"],
@@ -1432,15 +1456,88 @@ impl MeshService {
                                 "path_globs": path_globs,
                                 "roots": roots,
                                 "filesystem_acl": filesystem_acl,
-                                // Peer requests already run inside the
-                                // caller's bounded search job. Starting a
-                                // second default-500ms job on the peer returns
-                                // an empty partial envelope instead of hits.
-                                "wait_ms": 0,
+                                "wait_ms": 1,
                             }),
                         )
                         .await?;
-                    let response = decode_tool_result::<SearchResponse<SearchHit>>(value)?;
+                    let mut data = decode_tool_result::<Value>(value)?;
+                    let mut collected = Vec::new();
+                    let mut cursor: Option<String> = None;
+                    let deadline = tokio::time::Instant::now() + overall_timeout;
+                    let mut index_done = false;
+                    loop {
+                        if let Some(rows) = data.get("results").and_then(Value::as_array) {
+                            let hits = rows
+                                .iter()
+                                .filter_map(|row| {
+                                    serde_json::from_value::<SearchHit>(row.clone()).ok()
+                                })
+                                .collect::<Vec<_>>();
+                            if let Some(publish) = &publish {
+                                publish(hits.clone(), false);
+                            }
+                            collected.extend(hits);
+                        }
+                        if !index_done
+                            && data.get("index_complete").and_then(Value::as_bool) == Some(true)
+                            && data.get("index_results_pending").and_then(Value::as_bool)
+                                != Some(true)
+                        {
+                            index_done = true;
+                            if let Some(publish) = &publish {
+                                publish(Vec::new(), true);
+                            }
+                        }
+                        if !peer_page_needs_poll(&data) {
+                            break;
+                        }
+                        let job_id = data
+                            .get("job_id")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| anyhow!("peer search omitted job_id"))?
+                            .to_owned();
+                        cursor = data
+                            .get("cursor")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .or(cursor);
+                        if tokio::time::Instant::now() >= deadline {
+                            return Ok((
+                                collected,
+                                vec![PerHostStatus::partial(
+                                    target.clone(),
+                                    "peer search deadline reached",
+                                )],
+                                true,
+                                false,
+                            ));
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let page = service
+                            .call_remote(
+                                &peer,
+                                "search_status",
+                                json!({"job_id":job_id,"cursor":cursor}),
+                            )
+                            .await
+                            .and_then(decode_tool_result::<Value>);
+                        data = match page {
+                            Ok(page) => page,
+                            Err(error) => {
+                                return Ok((
+                                    collected,
+                                    vec![PerHostStatus::partial(
+                                        target.clone(),
+                                        format!("peer search polling failed: {error}"),
+                                    )],
+                                    true,
+                                    false,
+                                ))
+                            }
+                        };
+                    }
+                    let mut response = serde_json::from_value::<SearchResponse<SearchHit>>(data)?;
+                    response.results = collected;
                     let remote_status = if response.host_status.is_empty() {
                         vec![if response.partial {
                             PerHostStatus::partial(target.clone(), "remote response was partial")
@@ -1914,6 +2011,16 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn peer_poll_continues_until_terminal_page_is_drained() {
+        use serde_json::json;
+        assert!(super::peer_page_needs_poll(&json!({"state":"running"})));
+        assert!(super::peer_page_needs_poll(
+            &json!({"state":"complete","cursor":"next"})
+        ));
+        assert!(!super::peer_page_needs_poll(&json!({"state":"complete"})));
+    }
+
     #[test]
     fn remote_tool_error_is_not_decoded_as_json() {
         let error = super::decode_tool_result::<serde_json::Value>(serde_json::json!({
