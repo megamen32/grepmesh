@@ -3854,6 +3854,23 @@ fn excluded(path: &Path, root: &Path, excludes: &GlobSet) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn indexed_reader_waits_for_a_transient_exclusive_lock() {
+        use std::time::{Duration, Instant};
+        let temp = tempfile::tempdir().unwrap();
+        let store = super::PersistentIndex::open(temp.path().join("index.sqlite")).unwrap();
+        let writer = store.connection().unwrap();
+        writer.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; SELECT count(*) FROM grepmesh_metadata;").unwrap();
+        let reader = store.clone();
+        let handle = std::thread::spawn(move || {
+            let connection = reader.read_connection(Instant::now() + Duration::from_secs(5))?;
+            connection.query_row("SELECT count(*) FROM grepmesh_metadata", [], |row| row.get::<_, i64>(0)).map_err(|error| error.to_string())
+        });
+        std::thread::sleep(Duration::from_millis(350));
+        drop(writer);
+        assert!(handle.join().unwrap().is_ok(), "reader must wait for a transient SQLite lock");
+    }
+
+    #[test]
     fn ranked_hidden_glob_does_not_exclude_regular_source_files() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("source");
