@@ -685,6 +685,35 @@ impl LocalBackend {
         overall_timeout: Duration,
         read_roots: Option<Vec<String>>,
     ) -> Result<SearchOutcome> {
+        self.search_text_parallel_streaming(
+            query,
+            limit,
+            live_limit,
+            context_lines,
+            mode,
+            path_globs,
+            root_names,
+            overall_timeout,
+            read_roots,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn search_text_parallel_streaming(
+        &self,
+        query: &str,
+        limit: usize,
+        live_limit: usize,
+        context_lines: usize,
+        mode: SearchMode,
+        path_globs: Vec<String>,
+        root_names: Vec<String>,
+        overall_timeout: Duration,
+        read_roots: Option<Vec<String>>,
+        publish: Option<std::sync::Arc<dyn Fn(Vec<SearchHit>) + Send + Sync>>,
+    ) -> Result<SearchOutcome> {
         let budget = overall_timeout.min(Duration::from_millis(self.limits.search_budget_ms));
         let deadline = Instant::now() + budget;
         let snapshot_mode = match mode {
@@ -977,6 +1006,11 @@ impl LocalBackend {
             };
             match page {
                 Ok(page) => {
+                    if let Some(publish) = &publish {
+                        if !page.hits.is_empty() {
+                            publish(page.hits.clone());
+                        }
+                    }
                     result.truncated |= page.truncated;
                     if page.partial {
                         errors.insert(
@@ -2265,6 +2299,31 @@ mod tests {
         std::fs::write(&fresh, "marker fresh").unwrap();
         let mut backend = super::LocalBackend::new("host", &root, Default::default());
         backend.remote_index = Some(store);
+        let published = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = published.clone();
+        let callback = std::sync::Arc::new(move |hits: Vec<super::SearchHit>| {
+            recorded.lock().unwrap().extend(hits);
+        });
+        backend
+            .search_text_parallel_streaming(
+                "marker",
+                5,
+                5,
+                0,
+                super::SearchMode::Ranked,
+                vec![],
+                vec![],
+                std::time::Duration::from_secs(2),
+                Some(vec![root.display().to_string()]),
+                Some(callback),
+            )
+            .await
+            .unwrap();
+        assert!(published
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|hit| hit.text == "marker snapshot"));
         let run = || {
             backend.search_text_parallel(
                 "marker",

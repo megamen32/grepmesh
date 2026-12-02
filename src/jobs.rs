@@ -324,8 +324,24 @@ impl SearchJobs {
                             data,
                         })
                     } else {
+                        let recorder = jobs.clone();
+                        let record_job = completed_job_id.clone();
+                        let publish = Arc::new(move |hits: Vec<SearchHit>| {
+                            if let Ok(mut entries) = recorder.inner.lock() {
+                                if let Some(job) = entries.get_mut(&record_job) {
+                                    Self::merge_result(job, json!({"results": hits}));
+                                    if let Err(error) = recorder.persist(&record_job, job) {
+                                        job.durability_error =
+                                            Some(format!("search job durability failure: {error}"));
+                                    }
+                                    recorder.changes.send_modify(|revision| {
+                                        *revision = revision.wrapping_add(1)
+                                    });
+                                }
+                            }
+                        });
                         service
-                            .call_search_with_overall_timeout(host_args, timeout)
+                            .call_search_streaming(host_args, timeout, Some(publish))
                             .await
                     }
                 };

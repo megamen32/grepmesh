@@ -603,6 +603,16 @@ impl MeshService {
         args: SearchArgs,
         overall_timeout: Duration,
     ) -> Result<ToolResult> {
+        self.call_search_streaming(args, overall_timeout, None)
+            .await
+    }
+
+    pub(crate) async fn call_search_streaming(
+        &self,
+        args: SearchArgs,
+        overall_timeout: Duration,
+        publish: Option<std::sync::Arc<dyn Fn(Vec<SearchHit>) + Send + Sync>>,
+    ) -> Result<ToolResult> {
         let budget_ms = args
             .budget_ms
             .unwrap_or(self.local.limits.search_budget_ms)
@@ -681,6 +691,7 @@ impl MeshService {
                 filesystem_acl,
                 read_roots,
                 overall_timeout,
+                publish,
             )
             .await?;
         if rank {
@@ -1348,6 +1359,7 @@ impl MeshService {
         filesystem_acl: Option<FilesystemAcl>,
         read_roots: Option<Vec<String>>,
         overall_timeout: Duration,
+        publish: Option<std::sync::Arc<dyn Fn(Vec<SearchHit>) + Send + Sync>>,
     ) -> Result<(Vec<SearchHit>, Vec<PerHostStatus>, bool, bool)> {
         let mut futures = Vec::new();
         for target in unique_hosts(&normalized.hosts) {
@@ -1361,6 +1373,7 @@ impl MeshService {
             let roots = roots.clone();
             let filesystem_acl = filesystem_acl.clone();
             let read_roots = read_roots.clone();
+            let publish = publish.clone();
             let hop_count = hop_count_for(&service.local.host_id, &target, normalized.hop_count)?;
             futures.push((target.clone(), async move {
                 let result: Result<(Vec<SearchHit>, Vec<PerHostStatus>, bool, bool)> = if target
@@ -1368,7 +1381,7 @@ impl MeshService {
                 {
                     let outcome = service
                         .local
-                        .search_text_parallel(
+                        .search_text_parallel_streaming(
                             &query,
                             candidate_limit,
                             limit,
@@ -1379,6 +1392,7 @@ impl MeshService {
                             // Leave time to serialize the host page and return it to the coordinator.
                             overall_timeout - overall_timeout / 10,
                             read_roots.clone(),
+                            publish,
                         )
                         .await?;
                     let truncated = outcome.truncated;
