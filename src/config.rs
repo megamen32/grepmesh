@@ -256,7 +256,7 @@ fn default_search_index_lane_timeout_ms() -> u64 {
     30_000
 }
 fn default_search_live_lane_timeout_ms() -> u64 {
-    10_000
+    60_000
 }
 fn default_overall_timeout_ms() -> u64 {
     5_000

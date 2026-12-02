@@ -523,6 +523,10 @@ fn score_document(
         .map(|index| term_mask(lines[index], terms))
         .unwrap_or_default();
     let passage_mask = best.map(|window| window.mask).unwrap_or_default();
+    // Filename-only matches must cover the whole query, not one generic term.
+    if passage_mask == 0 && path_mask.count_ones() < terms.len() as u32 {
+        return None;
+    }
     let total_terms = terms.len() as f64;
     let passage_coverage = passage_mask.count_ones() as f64 / total_terms;
     let document_coverage = body_mask.count_ones() as f64 / total_terms;
@@ -1006,6 +1010,23 @@ mod tests {
             vec!["airlock", "bridge", "work"]
         );
     }
+    #[test]
+    fn ranked_passage_must_contain_a_query_term() {
+        let terms = query_terms("aifence-js-executor").unwrap();
+        let result = score_document(
+            "local",
+            std::path::Path::new("/repo/executor.rs"),
+            "unrelated content\n",
+            &terms,
+            0,
+            0,
+        );
+        assert!(
+            result.is_none(),
+            "a filename match must not return an unrelated passage"
+        );
+    }
+
     #[test]
     fn ranked_definition_beats_reference_and_context_has_exact_lines() {
         let terms = query_terms("index repair").unwrap();

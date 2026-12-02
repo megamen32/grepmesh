@@ -1040,9 +1040,6 @@ impl LocalBackend {
                 index_done = true;
                 if let Some(publish) = &publish {
                     publish(Vec::new(), true);
-                    if !live.is_empty() {
-                        publish(live.values().cloned().collect(), false);
-                    }
                 }
             }
             if indexed.len() + live.len() >= live_limit && scans.is_some() {
@@ -1058,7 +1055,10 @@ impl LocalBackend {
                 _ = tokio::time::sleep_until(deadline) => {
                     while let Ok(hit) = received.try_recv() {
                         let key = hit.location();
-                        if !indexed.contains_key(&key) { live.insert(key, hit); }
+                        if !indexed.contains_key(&key) && !live.contains_key(&key) {
+                            if let Some(publish) = &publish { publish(vec![hit.clone()], false); }
+                            live.insert(key, hit);
+                        }
                     }
                     errors.insert(if scans.is_some() { "live rg search timed out" } else { "index search timed out" }.to_string());
                     break;
@@ -1076,10 +1076,8 @@ impl LocalBackend {
                 Some(page) = pages.next(), if !pages.is_empty() => (true, page),
                 Some(hit) = received.recv(), if scans.is_some() => {
                     let key = hit.location();
-                    if !indexed.contains_key(&key) {
-                        if index_done {
-                            if let Some(publish) = &publish { publish(vec![hit.clone()], false); }
-                        }
+                    if !indexed.contains_key(&key) && !live.contains_key(&key) {
+                        if let Some(publish) = &publish { publish(vec![hit.clone()], false); }
                         live.insert(key, hit);
                     }
                     continue;
@@ -1090,7 +1088,10 @@ impl LocalBackend {
                         // The last scan can enqueue a line and finish in the same poll.
                         while let Ok(hit) = received.try_recv() {
                             let key = hit.location();
-                            if !indexed.contains_key(&key) { live.insert(key, hit); }
+                            if !indexed.contains_key(&key) && !live.contains_key(&key) {
+                                if let Some(publish) = &publish { publish(vec![hit.clone()], false); }
+                                live.insert(key, hit);
+                            }
                         }
                         scans.take();
                         continue;
@@ -2185,6 +2186,87 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn live_hit_is_published_while_index_lane_is_blocked() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command, sync::Arc, time::Duration};
+        if let Some(dir) = std::env::var_os("GREPMESH_TEST_BLOCKED_INDEX") {
+            let root = std::path::PathBuf::from(dir);
+            let doc = root.join("doc");
+            let db = root.join("index.sqlite");
+            let mut backend = super::LocalBackend::new("test", &root, Default::default());
+            backend.index = crate::index::IndexManager::cached_test_index(
+                &root,
+                db.clone(),
+                &[(&doc, "marker\n")],
+            );
+            let writer = rusqlite::Connection::open(db).unwrap();
+            writer.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; SELECT count(*) FROM grepmesh_metadata;").unwrap();
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let callback = Arc::new(move |hits: Vec<super::SearchHit>, _| {
+                    for hit in hits {
+                        if hit.live_rg {
+                            let _ = tx.send(hit);
+                        }
+                    }
+                });
+                let task = tokio::spawn(async move {
+                    backend
+                        .search_text_parallel_streaming(
+                            "marker",
+                            10,
+                            10,
+                            0,
+                            super::SearchMode::Literal,
+                            vec![],
+                            vec![],
+                            Duration::from_secs(5),
+                            None,
+                            Some(callback),
+                        )
+                        .await
+                });
+                let hit = tokio::time::timeout(Duration::from_millis(1200), rx.recv()).await;
+                drop(writer);
+                task.abort();
+                assert!(
+                    hit.is_ok(),
+                    "a live hit was held behind the blocked index lane"
+                );
+            });
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("doc"), "marker\n").unwrap();
+        let rg = temp.path().join("rg");
+        fs::write(
+            &rg,
+            "#!/bin/sh\nprintf './doc:1:marker\\n'\nexec /bin/sleep 3\n",
+        )
+        .unwrap();
+        fs::set_permissions(&rg, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backend::tests::live_hit_is_published_while_index_lane_is_blocked",
+                "--nocapture",
+            ])
+            .env("GREPMESH_TEST_BLOCKED_INDEX", temp.path())
+            .env("GREPMESH_TEST_RG_PATH", rg)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn queued_live_roots_get_their_own_deadline() {
