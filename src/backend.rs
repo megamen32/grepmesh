@@ -2228,6 +2228,40 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn live_excluded_paths_remain_searchable_in_the_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let trash = temp.path().join("trash");
+        std::fs::create_dir(&trash).unwrap();
+        let doc = trash.join("fixture.txt");
+        std::fs::write(&doc, "scanonlyneedle\n").unwrap();
+        let mut backend = super::LocalBackend::new("test", temp.path(), Default::default());
+        backend.index = crate::index::IndexManager::cached_test_index(
+            temp.path(),
+            temp.path().join("index.sqlite"),
+            &[(&doc, "scanonlyneedle\n")],
+        );
+        backend.limits.search_live_exclude_globs = vec!["**/trash/**".into()];
+        let result = backend
+            .search_text_bounded(
+                "scanonlyneedle",
+                10,
+                0,
+                super::SearchMode::Literal,
+                vec![],
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert!(
+            result
+                .hits
+                .iter()
+                .any(|hit| hit.path == doc.display().to_string() && !hit.live_rg),
+            "{result:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn live_scan_skips_overlapping_roots_without_removing_aliases() {
