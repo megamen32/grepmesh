@@ -190,7 +190,11 @@ impl LocalBackend {
                     .push("no authorized local indexed roots available".into());
                 return Ok(outcome);
             }
-            if backend.remote_index.is_some() {
+            if backend
+                .remote_index
+                .as_ref()
+                .is_some_and(|store| request.roots.is_empty() || store.overlaps_local_roots(&roots))
+            {
                 outcome.partial = true;
                 outcome.warnings.push(
                     "ranked remote-index coverage is not implemented; local indexed sources only"
@@ -1251,6 +1255,36 @@ mod tests {
             context_lines: 1,
             overall_timeout: Duration::from_secs(5),
         }
+    }
+
+    #[tokio::test]
+    async fn scoped_ranked_search_ignores_disjoint_remote_coverage() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("local");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("needle.rs");
+        fs::write(&file, "pub fn scoped_needle() {}\n").unwrap();
+        let mut backend = fixture_backend(&root, &[(&file, "pub fn scoped_needle() {}\n")]);
+        backend.remote_index = Some(
+            crate::remote_index::RemoteIndexStore::open(crate::config::RemoteIndexStoreConfig {
+                index_host: "test".into(),
+                path: temp.path().join("remote.sqlite3"),
+                allowed_source_hosts: vec!["other".into()],
+                allowed_roots: std::collections::BTreeMap::from([(
+                    "other".into(),
+                    std::collections::BTreeMap::from([(
+                        "docs".into(),
+                        temp.path().join("elsewhere"),
+                    )]),
+                )]),
+            })
+            .unwrap(),
+        );
+        let mut scoped = request(&root, "scoped needle");
+        scoped.roots = vec![root.display().to_string()];
+        let result = backend.ranked_search_bounded(scoped).await.unwrap();
+        assert!(!result.partial, "{:?}", result.warnings);
+        assert!(!result.hits.is_empty());
     }
 
     #[tokio::test]
