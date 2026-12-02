@@ -1501,7 +1501,7 @@ dependencies = [
 
 [[package]]
 name = "grepmesh"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "anydoc",
  "anyhow",
