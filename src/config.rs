@@ -138,6 +138,9 @@ pub struct LimitsConfig {
     pub overall_timeout_ms: u64,
     #[serde(default = "default_search_budget_ms")]
     pub search_budget_ms: u64,
+    /// Maximum time for the background live ripgrep lane.
+    #[serde(default = "default_search_live_lane_timeout_ms")]
+    pub search_live_lane_timeout_ms: u64,
     /// Signed loopback cloud bridges serve historical corpora whose bounded
     /// scan can exceed a LAN peer's interactive budget. This deadline is
     /// independent of peer_timeout_ms so a slow corpus is reported as a slow
@@ -241,6 +244,9 @@ fn default_peer_timeout_ms() -> u64 {
 fn default_search_budget_ms() -> u64 {
     1_500
 }
+fn default_search_live_lane_timeout_ms() -> u64 {
+    10_000
+}
 fn default_overall_timeout_ms() -> u64 {
     5_000
 }
@@ -275,6 +281,7 @@ impl Default for LimitsConfig {
             peer_timeout_ms: default_peer_timeout_ms(),
             overall_timeout_ms: default_overall_timeout_ms(),
             search_budget_ms: default_search_budget_ms(),
+            search_live_lane_timeout_ms: default_search_live_lane_timeout_ms(),
             cloud_timeout_ms: default_cloud_timeout_ms(),
             max_file_bytes: default_max_file_bytes(),
             search_job_timeout_ms: default_search_job_timeout_ms(),

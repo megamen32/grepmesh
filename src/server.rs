@@ -1034,6 +1034,8 @@ fn compact_job_search_data(data: Value) -> Result<Value> {
         "artifact_id",
         "cursor",
         "pending_hosts",
+        "index_complete",
+        "index_results_pending",
         "next_poll_after_ms",
         "message",
         "lost",

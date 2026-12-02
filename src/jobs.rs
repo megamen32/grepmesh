@@ -18,7 +18,7 @@ const MAX_JOBS: usize = 256;
 const MAX_CURSORS_PER_JOB: usize = 256;
 const DEFAULT_PAGE_SIZE: usize = 32;
 const MAX_PAGE_SIZE: usize = 64;
-const NEXT_POLL_AFTER_MS: u64 = 1_000;
+const NEXT_POLL_AFTER_MS: u64 = 100;
 const MAX_TELEMETRY_RECORDS: usize = 500;
 const MAX_TELEMETRY_BYTES: usize = 2 * 1024 * 1024;
 const TELEMETRY_MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
@@ -75,6 +75,8 @@ struct SearchJob {
     verbose: bool,
     limit: usize,
     pending_hosts: BTreeSet<String>,
+    pending_index_hosts: BTreeSet<String>,
+    index_window_closed: bool,
     host_status: BTreeMap<String, PerHostStatus>,
     results: Vec<SearchHit>,
     seen_results: BTreeSet<(String, String, usize)>,
@@ -92,6 +94,10 @@ struct PersistedSearchJob {
     verbose: bool,
     limit: usize,
     pending_hosts: BTreeSet<String>,
+    #[serde(default)]
+    pending_index_hosts: BTreeSet<String>,
+    #[serde(default)]
+    index_window_closed: bool,
     host_status: BTreeMap<String, PerHostStatus>,
     results: Vec<SearchHit>,
     truncated: bool,
@@ -196,6 +202,8 @@ impl SearchJobs {
                     verbose: args.verbose,
                     limit,
                     pending_hosts: targets.iter().cloned().collect(),
+                    pending_index_hosts: targets.iter().cloned().collect(),
+                    index_window_closed: false,
                     host_status: BTreeMap::new(),
                     results: Vec::new(),
                     seen_results: BTreeSet::new(),
@@ -254,6 +262,25 @@ impl SearchJobs {
             self.complete_telemetry(&job_id, None, true, 0, "complete")?;
         }
         for target in targets {
+            // A stalled optional source cannot hold fresh results indefinitely.
+            // Late pages remain append-only once a live result has been read.
+            let timer_jobs = self.clone();
+            let timer_job_id = job_id.clone();
+            let timer_host = target.clone();
+            let index_wait = Duration::from_millis(service.local.limits.search_budget_ms);
+            tokio::spawn(async move {
+                tokio::time::sleep(index_wait).await;
+                if let Ok(mut entries) = timer_jobs.inner.lock() {
+                    if let Some(job) = entries.get_mut(&timer_job_id) {
+                        if job.pending_index_hosts.remove(&timer_host) {
+                            let _ = timer_jobs.persist(&timer_job_id, job);
+                            timer_jobs
+                                .changes
+                                .send_modify(|revision| *revision = revision.wrapping_add(1));
+                        }
+                    }
+                }
+            });
             let jobs = self.clone();
             let completed_job_id = job_id.clone();
             let service = service.clone();
@@ -326,10 +353,14 @@ impl SearchJobs {
                     } else {
                         let recorder = jobs.clone();
                         let record_job = completed_job_id.clone();
-                        let publish = Arc::new(move |hits: Vec<SearchHit>| {
+                        let record_host = target.clone();
+                        let publish = Arc::new(move |hits: Vec<SearchHit>, index_done: bool| {
                             if let Ok(mut entries) = recorder.inner.lock() {
                                 if let Some(job) = entries.get_mut(&record_job) {
                                     Self::merge_result(job, json!({"results": hits}));
+                                    if index_done {
+                                        job.pending_index_hosts.remove(&record_host);
+                                    }
                                     if let Err(error) = recorder.persist(&record_job, job) {
                                         job.durability_error =
                                             Some(format!("search job durability failure: {error}"));
@@ -390,6 +421,7 @@ impl SearchJobs {
                         return;
                     };
                     job.pending_hosts.remove(&target);
+                    job.pending_index_hosts.remove(&target);
                     match outcome {
                         Ok(result) => Self::merge_result(job, result.data),
                         Err(error) => {
@@ -592,7 +624,7 @@ impl SearchJobs {
         let running = !job.pending_hosts.is_empty();
         // Index rows are append-only. Hold the live suffix until every host has
         // returned or timed out, so later index hits never invalidate a cursor.
-        let visible = if running {
+        let visible = if !job.pending_index_hosts.is_empty() {
             job.results.partition_point(|hit| !hit.live_rg)
         } else {
             job.results.len()
@@ -603,6 +635,9 @@ impl SearchJobs {
             let hit = &job.results[end];
             end += 1;
             page.push(hit.clone());
+        }
+        if page.iter().any(|hit| hit.live_rg) {
+            job.index_window_closed = true;
         }
         let next_cursor = fresh_handle("page")?;
         // A cursor is returned while running even when there is no new result,
@@ -647,6 +682,8 @@ impl SearchJobs {
             "matches": page,
             "host_status": host_status,
             "pending_hosts": job.pending_hosts.iter().cloned().collect::<Vec<_>>(),
+            "index_complete": job.pending_index_hosts.is_empty(),
+            "index_results_pending": end < job.results.partition_point(|hit| !hit.live_rg),
             "hub_task_ids": job.hub_jobs,
         });
         if running || partial {
@@ -658,7 +695,7 @@ impl SearchJobs {
         if running && !all {
             data["next_poll_after_ms"] = Value::from(NEXT_POLL_AFTER_MS);
             data["message"] = Value::String(
-                "Search continues; poll again in 1 second. Поиск продолжается; повторите запрос через 1 секунду.".into(),
+                "Search continues; poll again shortly. Поиск продолжается; повторите запрос немного позже.".into(),
             );
         }
         if !all && (running || end < job.results.len()) {
@@ -693,6 +730,16 @@ impl SearchJobs {
                     continue;
                 };
                 let key = hit.location();
+                if job.index_window_closed {
+                    if job.seen_results.insert(key) {
+                        if job.results.len() < job.limit {
+                            job.results.push(hit);
+                        } else {
+                            job.truncated = true;
+                        }
+                    }
+                    continue;
+                }
                 let first_live = job.results.partition_point(|entry| !entry.live_rg);
                 if job.seen_results.contains(&key) {
                     if hit.live_rg {
@@ -877,6 +924,8 @@ impl PersistedSearchJob {
             verbose: job.verbose,
             limit: job.limit,
             pending_hosts: job.pending_hosts.clone(),
+            pending_index_hosts: job.pending_index_hosts.clone(),
+            index_window_closed: job.index_window_closed,
             host_status: job.host_status.clone(),
             results: job.results.clone(),
             truncated: job.truncated,
@@ -894,6 +943,8 @@ impl PersistedSearchJob {
             verbose: self.verbose,
             limit: self.limit,
             pending_hosts: self.pending_hosts,
+            pending_index_hosts: self.pending_index_hosts,
+            index_window_closed: self.index_window_closed,
             host_status: self.host_status,
             results: self.results,
             seen_results,
@@ -944,6 +995,63 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fresh_results_are_released_after_index_lanes_without_waiting_for_hosts() {
+        let jobs = SearchJobs::default();
+        let id = "job-deadbeef-77";
+        let mut job = SearchJob {
+            created_ms: now_ms(),
+            host_id: "A".into(),
+            verbose: true,
+            limit: 10,
+            pending_hosts: BTreeSet::from(["A".into(), "B".into()]),
+            pending_index_hosts: BTreeSet::from(["B".into()]),
+            index_window_closed: false,
+            host_status: BTreeMap::new(),
+            results: Vec::new(),
+            seen_results: BTreeSet::new(),
+            truncated: false,
+            cursors: BTreeMap::new(),
+            lost: false,
+            durability_error: None,
+            hub_jobs: BTreeMap::new(),
+        };
+        SearchJobs::merge_result(
+            &mut job,
+            json!({"results":[
+                {"host_id":"A","path":"/indexed","line_number":1,"context":[]},
+                {"host_id":"A","path":"/fresh","line_number":1,"context":[],"live_rg":true}
+            ]}),
+        );
+        jobs.inner.lock().unwrap().insert(id.into(), job);
+        let first = jobs.status(id, None, None).unwrap();
+        assert_eq!(first["results"].as_array().unwrap().len(), 1);
+        let cursor = first["cursor"].as_str().unwrap();
+        jobs.inner
+            .lock()
+            .unwrap()
+            .get_mut(id)
+            .unwrap()
+            .pending_index_hosts
+            .clear();
+        let second = jobs.status(id, Some(cursor), None).unwrap();
+        assert_eq!(second["state"], "running");
+        assert_eq!(second["results"][0]["path"], "/fresh");
+        assert_eq!(second["partial"], true);
+        let next = second["cursor"].as_str().unwrap();
+        {
+            let mut entries = jobs.inner.lock().unwrap();
+            let job = entries.get_mut(id).unwrap();
+            SearchJobs::merge_result(
+                job,
+                json!({"results":[
+                    {"host_id":"B","path":"/late-index","line_number":1,"context":[]}
+                ]}),
+            );
+        }
+        let third = jobs.status(id, Some(next), None).unwrap();
+        assert_eq!(third["results"][0]["path"], "/late-index");
+    }
     use super::*;
 
     #[test]
@@ -1074,6 +1182,8 @@ mod tests {
             verbose: true,
             limit: 10,
             pending_hosts: BTreeSet::new(),
+            pending_index_hosts: BTreeSet::new(),
+            index_window_closed: false,
             host_status: BTreeMap::new(),
             results: Vec::new(),
             seen_results: BTreeSet::new(),
@@ -1123,6 +1233,8 @@ mod tests {
                 verbose: true,
                 limit: 10,
                 pending_hosts: BTreeSet::from(["A".into()]),
+                pending_index_hosts: BTreeSet::new(),
+                index_window_closed: false,
                 host_status: BTreeMap::new(),
                 results: Vec::new(),
                 seen_results: BTreeSet::new(),
@@ -1161,6 +1273,8 @@ mod tests {
                 verbose: true,
                 limit: 10,
                 pending_hosts: BTreeSet::from(["A".into()]),
+                pending_index_hosts: BTreeSet::new(),
+                index_window_closed: false,
                 host_status: BTreeMap::new(),
                 results: Vec::new(),
                 seen_results: BTreeSet::new(),
@@ -1189,6 +1303,8 @@ mod tests {
             verbose: true,
             limit: 1,
             pending_hosts: BTreeSet::from(["B".into(), "A".into()]),
+            pending_index_hosts: BTreeSet::new(),
+            index_window_closed: false,
             host_status: BTreeMap::new(),
             results: Vec::new(),
             seen_results: BTreeSet::new(),
@@ -1232,6 +1348,8 @@ mod tests {
                 verbose: true,
                 limit: 10,
                 pending_hosts: BTreeSet::new(),
+                pending_index_hosts: BTreeSet::new(),
+                index_window_closed: false,
                 host_status: BTreeMap::from([(
                     "A".into(),
                     PerHostStatus::partial("A", "one root failed"),
@@ -1306,6 +1424,8 @@ mod tests {
                 verbose: true,
                 limit: 1,
                 pending_hosts: BTreeSet::new(),
+                pending_index_hosts: BTreeSet::new(),
+                index_window_closed: false,
                 host_status: BTreeMap::new(),
                 results: Vec::new(),
                 seen_results: BTreeSet::new(),
