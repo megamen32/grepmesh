@@ -1033,15 +1033,15 @@ impl LocalBackend {
         }
 
         let (sender, mut received) = tokio::sync::mpsc::channel(16);
-        let mut pending_scans = Vec::new();
+        let mut live_excludes = self.exclude_globs.clone();
+        live_excludes.extend(self.limits.search_live_exclude_globs.iter().cloned());
         // Relative path globs can have different meaning for each root.
         let scan_roots = if self.limits.search_live_deduplicate_roots && path_globs.is_empty() {
             dedup_live_scan_roots(&roots)
         } else {
             roots.iter().collect()
         };
-        let mut live_excludes = self.exclude_globs.clone();
-        live_excludes.extend(self.limits.search_live_exclude_globs.iter().cloned());
+        let mut pending_scans = Vec::new();
         for root in scan_roots {
             // A slow root must not consume the whole mesh search budget while
             // other configured roots still have useful indexed/live results.
