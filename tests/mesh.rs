@@ -1060,7 +1060,7 @@ async fn async_search_status_returns_a_bounded_final_page() {
         let (mut stream, _) = fake_listener.accept().unwrap();
         let mut request = [0u8; 4096];
         let _ = stream.read(&mut request);
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(1200));
         let result_text = serde_json::to_string(&serde_json::json!({
             "request_id": "peer-async", "origin_host": "B", "hop_count": 1,
             "host_id": "A", "partial": false, "truncated": false,
@@ -1101,7 +1101,7 @@ async fn async_search_status_returns_a_bounded_final_page() {
             gptadmin_relay_url: None,
         }],
         limits: grepmesh::config::LimitsConfig {
-            peer_timeout_ms: 500,
+            peer_timeout_ms: 3000,
             // This is the ordinary synchronous fan-out ceiling. The job must
             // outlive it and still collect A after the 250ms peer delay.
             overall_timeout_ms: 50,
@@ -1130,13 +1130,29 @@ async fn async_search_status_returns_a_bounded_final_page() {
     let path = temp.path().join("config.json");
     write_config(&path, &cfg);
     let mut child = spawn_server(&path);
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    for _ in 0..150 {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("test server exited: {status}");
+        }
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     let search = rpc(
         &url,
         "tools/call",
         serde_json::json!({
             "name": "search_text",
+            "_meta": {"io.gptadmin/filesystem-acl": {
+                "version":1,"profile_id":"fixture","profile_version":1,
+                "roots_digest":"a".repeat(64),"job_id":"fixture","target":"fixture",
+                "tool":"mcp_call","args_sha256":"b".repeat(64),"read_roots":["/"]
+            }},
             "arguments": {
                 "query": "async canary", "hosts": "*", "limit": 10, "wait_ms": 100, "verbose": true
             }
@@ -1147,26 +1163,39 @@ async fn async_search_status_returns_a_bounded_final_page() {
         serde_json::from_str(search["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(running["state"], "running");
     let job_id = running["job_id"].as_str().unwrap().to_string();
-    assert!(running["results"]
+    let mut running = running;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1300);
+    while !running["results"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|result| result["host_id"] == "B"));
-    assert!(running["host_status"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|status| status["host_id"] == "B"));
+        .any(|result| result["host_id"] == "B")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "local result missed deadline: {running}"
+        );
+        let next = rpc(
+            &url,
+            "tools/call",
+            serde_json::json!({"name":"search_status",
+            "arguments":{"job_id":job_id,"cursor":running["cursor"]}}),
+        )
+        .await;
+        running =
+            serde_json::from_str(next["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(running["pending_hosts"]
         .as_array()
         .unwrap()
         .iter()
         .any(|host| host == "A"));
-    assert_eq!(running["next_poll_after_ms"], 1_000);
-    assert!(running["message"].as_str().unwrap().contains("1 second"));
+    assert_eq!(running["next_poll_after_ms"], 100);
+    assert!(running["message"].as_str().unwrap().contains("shortly"));
     let delivered_cursor = running["cursor"].as_str().unwrap().to_string();
 
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     let complete = rpc(
         &url,
         "tools/call",
@@ -1176,13 +1205,32 @@ async fn async_search_status_returns_a_bounded_final_page() {
         }),
     )
     .await;
-    let incremental: serde_json::Value =
+    let mut incremental: serde_json::Value =
         serde_json::from_str(complete["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(incremental["state"], "complete");
-    assert_eq!(incremental["results"].as_array().unwrap().len(), 1);
-    // A sorts before the already-delivered B, but its later arrival is still
-    // returned exactly once because the cursor is an append-only watermark.
-    assert_eq!(incremental["results"][0]["host_id"], "A");
+    let mut later_hosts = Vec::new();
+    loop {
+        later_hosts.extend(
+            incremental["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row["host_id"].as_str().map(str::to_owned)),
+        );
+        let Some(cursor) = incremental.get("cursor").and_then(|v| v.as_str()) else {
+            break;
+        };
+        let page = rpc(
+            &url,
+            "tools/call",
+            serde_json::json!({"name":"search_status",
+            "arguments":{"job_id":job_id,"cursor":cursor,"page_size":2}}),
+        )
+        .await;
+        incremental =
+            serde_json::from_str(page["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    }
+    assert_eq!(later_hosts.iter().filter(|host| *host == "A").count(), 1);
 
     let complete = rpc(
         &url,

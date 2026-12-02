@@ -622,9 +622,10 @@ impl SearchJobs {
                 .clamp(1, MAX_PAGE_SIZE)
         };
         let running = !job.pending_hosts.is_empty();
-        // Index rows are append-only. Hold the live suffix until every host has
-        // returned or timed out, so later index hits never invalidate a cursor.
-        let visible = if !job.pending_index_hosts.is_empty() {
+        // Once a live page is visible, later pages remain append-only.
+        let visible = if !job.index_window_closed && !job.pending_hosts.is_empty()
+            && job.pending_index_hosts.len() == job.pending_hosts.len()
+        {
             job.results.partition_point(|hit| !hit.live_rg)
         } else {
             job.results.len()
@@ -995,6 +996,8 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn fresh_results_are_released_after_index_lanes_without_waiting_for_hosts() {
         let jobs = SearchJobs::default();
@@ -1025,20 +1028,11 @@ mod tests {
         );
         jobs.inner.lock().unwrap().insert(id.into(), job);
         let first = jobs.status(id, None, None).unwrap();
-        assert_eq!(first["results"].as_array().unwrap().len(), 1);
-        let cursor = first["cursor"].as_str().unwrap();
-        jobs.inner
-            .lock()
-            .unwrap()
-            .get_mut(id)
-            .unwrap()
-            .pending_index_hosts
-            .clear();
-        let second = jobs.status(id, Some(cursor), None).unwrap();
-        assert_eq!(second["state"], "running");
-        assert_eq!(second["results"][0]["path"], "/fresh");
-        assert_eq!(second["partial"], true);
-        let next = second["cursor"].as_str().unwrap();
+        assert_eq!(first["state"], "running");
+        assert_eq!(first["results"][0]["path"], "/indexed");
+        assert_eq!(first["results"][1]["path"], "/fresh");
+        assert_eq!(first["partial"], true);
+        let next = first["cursor"].as_str().unwrap();
         {
             let mut entries = jobs.inner.lock().unwrap();
             let job = entries.get_mut(id).unwrap();
@@ -1049,10 +1043,9 @@ mod tests {
                 ]}),
             );
         }
-        let third = jobs.status(id, Some(next), None).unwrap();
-        assert_eq!(third["results"][0]["path"], "/late-index");
+        let second = jobs.status(id, Some(next), None).unwrap();
+        assert_eq!(second["results"][0]["path"], "/late-index");
     }
-    use super::*;
 
     #[test]
     fn broken_optional_history_cannot_prevent_search_startup() {

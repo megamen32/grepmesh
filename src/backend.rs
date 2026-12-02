@@ -969,6 +969,9 @@ impl LocalBackend {
                 index_done = true;
                 if let Some(publish) = &publish {
                     publish(Vec::new(), true);
+                    if !live.is_empty() {
+                        publish(live.values().cloned().collect(), false);
+                    }
                 }
             }
             if indexed.len() + live.len() >= live_limit && scans.is_some() {
@@ -1003,7 +1006,9 @@ impl LocalBackend {
                 Some(hit) = received.recv(), if scans.is_some() => {
                     let key = hit.location();
                     if !indexed.contains_key(&key) {
-                        if let Some(publish) = &publish { publish(vec![hit.clone()], false); }
+                        if index_done {
+                            if let Some(publish) = &publish { publish(vec![hit.clone()], false); }
+                        }
                         live.insert(key, hit);
                     }
                     continue;
