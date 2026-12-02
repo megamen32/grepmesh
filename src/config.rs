@@ -144,6 +144,9 @@ pub struct LimitsConfig {
     /// Maximum time for the background live ripgrep lane.
     #[serde(default = "default_search_live_lane_timeout_ms")]
     pub search_live_lane_timeout_ms: u64,
+    /// Additional exclusions for live ripgrep only; the index remains searchable.
+    #[serde(default)]
+    pub search_live_exclude_globs: Vec<String>,
     /// Optional small, independently maintained index for latency-sensitive roots.
     #[serde(default)]
     pub hot_index_path: Option<PathBuf>,
@@ -294,6 +297,7 @@ impl Default for LimitsConfig {
             search_budget_ms: default_search_budget_ms(),
             search_index_lane_timeout_ms: default_search_index_lane_timeout_ms(),
             search_live_lane_timeout_ms: default_search_live_lane_timeout_ms(),
+            search_live_exclude_globs: Vec::new(),
             hot_index_path: None,
             hot_index_roots: Vec::new(),
             cloud_timeout_ms: default_cloud_timeout_ms(),
@@ -989,6 +993,18 @@ mod tests {
             assert!(!config.index_enabled);
             assert!(config.index_path.is_none());
         }
+    }
+
+    #[test]
+    fn live_scan_excludes_are_configurable_separately() {
+        let limits: super::LimitsConfig = serde_json::from_value(
+            serde_json::json!({"search_live_exclude_globs": ["**/trash/**"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(limits).unwrap()["search_live_exclude_globs"],
+            serde_json::json!(["**/trash/**"])
+        );
     }
 
     #[test]

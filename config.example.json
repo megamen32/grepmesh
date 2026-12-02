@@ -24,6 +24,7 @@
     "search_budget_ms": 1500,
     "search_index_lane_timeout_ms": 30000,
     "search_live_lane_timeout_ms": 60000,
+    "search_live_exclude_globs": [],
     "hot_index_path": null,
     "hot_index_roots": [],
     "max_file_bytes": 16777216,
