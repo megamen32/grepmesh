@@ -21,6 +21,39 @@ use tokio::{
 
 const MAX_BOUNDED_TEXT_READ_BYTES: usize = 1024 * 1024;
 
+// Ripgrep uses --one-file-system, so an ancestor covers a nested root only
+// when every component is on the same filesystem.
+#[cfg(unix)]
+fn live_root_is_covered(parent: &Path, child: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if parent == child || !child.starts_with(parent) {
+        return false;
+    }
+    let Ok(parent_meta) = fs::metadata(parent) else {
+        return false;
+    };
+    child
+        .ancestors()
+        .take_while(|path| *path != parent)
+        .all(|path| fs::metadata(path).is_ok_and(|metadata| metadata.dev() == parent_meta.dev()))
+}
+
+#[cfg(not(unix))]
+fn live_root_is_covered(_parent: &Path, _child: &Path) -> bool {
+    false
+}
+
+fn dedup_live_scan_roots(roots: &[PathBuf]) -> Vec<&PathBuf> {
+    roots
+        .iter()
+        .filter(|child| {
+            !roots
+                .iter()
+                .any(|parent| live_root_is_covered(parent, child))
+        })
+        .collect()
+}
+
 fn rg_command() -> Option<TokioCommand> {
     #[cfg(test)]
     if let Some(path) = std::env::var_os("GREPMESH_TEST_RG_PATH") {
@@ -1000,13 +1033,22 @@ impl LocalBackend {
         }
 
         let (sender, mut received) = tokio::sync::mpsc::channel(16);
+        let mut live_excludes = self.exclude_globs.clone();
+        live_excludes.extend(self.limits.search_live_exclude_globs.iter().cloned());
+        // Relative path globs can have different meaning for each root.
+        let scan_roots = if self.limits.search_live_deduplicate_roots && path_globs.is_empty() {
+            dedup_live_scan_roots(&roots)
+        } else {
+            roots.iter().collect()
+        };
         let mut pending_scans = Vec::new();
-        for root in &roots {
+        for root in scan_roots {
             // A slow root must not consume the whole mesh search budget while
             // other configured roots still have useful indexed/live results.
             let sender = sender.clone();
             let mode = &mode;
             let path_globs = &path_globs;
+            let live_excludes = &live_excludes;
             pending_scans.push(async move {
                 search_text_impl(
                     &self.host_id,
@@ -1015,7 +1057,7 @@ impl LocalBackend {
                     context_lines,
                     mode,
                     path_globs,
-                    &self.exclude_globs,
+                    live_excludes,
                     self.limits.max_file_bytes,
                     self.limits.max_response_bytes,
                     deadline.min(
@@ -2186,6 +2228,82 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn live_excluded_paths_remain_searchable_in_the_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let trash = temp.path().join("trash");
+        std::fs::create_dir(&trash).unwrap();
+        let doc = trash.join("fixture.txt");
+        std::fs::write(&doc, "scanonlyneedle\n").unwrap();
+        let mut backend = super::LocalBackend::new("test", temp.path(), Default::default());
+        backend.index = crate::index::IndexManager::cached_test_index(
+            temp.path(),
+            temp.path().join("index.sqlite"),
+            &[(&doc, "scanonlyneedle\n")],
+        );
+        backend.limits.search_live_exclude_globs = vec!["**/trash/**".into()];
+        let result = backend
+            .search_text_bounded(
+                "scanonlyneedle",
+                10,
+                0,
+                super::SearchMode::Literal,
+                vec![],
+                vec![],
+            )
+            .await
+            .unwrap();
+        assert!(
+            result
+                .hits
+                .iter()
+                .any(|hit| hit.path == doc.display().to_string() && !hit.live_rg),
+            "{result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_scan_skips_overlapping_roots_without_removing_aliases() {
+        let temp = tempfile::tempdir().unwrap();
+        let child = temp.path().join("projects");
+        std::fs::create_dir(&child).unwrap();
+        let roots = vec![temp.path().to_path_buf(), child.clone()];
+        let scans = super::dedup_live_scan_roots(&roots);
+        assert_eq!(scans, vec![&roots[0]]);
+        let backend = super::LocalBackend {
+            host_id: "test".into(),
+            root: temp.path().to_path_buf(),
+            root_paths: std::collections::BTreeMap::from([
+                ("home".into(), vec![roots[0].clone()]),
+                ("projects".into(), vec![child.clone()]),
+            ]),
+            limits: Default::default(),
+            exclude_globs: Vec::new(),
+            index: crate::index::IndexManager::disabled(),
+            remote_index: None,
+        };
+        assert_eq!(
+            backend.selected_roots(&["projects".into()]).unwrap(),
+            vec![child]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_scan_keeps_nested_roots_on_other_filesystems() {
+        use std::os::unix::fs::MetadataExt;
+        let roots = vec![
+            std::path::PathBuf::from("/"),
+            std::path::PathBuf::from("/proc"),
+        ];
+        if std::fs::metadata(&roots[0]).unwrap().dev()
+            != std::fs::metadata(&roots[1]).unwrap().dev()
+        {
+            assert_eq!(super::dedup_live_scan_roots(&roots).len(), 2);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn live_hit_is_published_while_index_lane_is_blocked() {
