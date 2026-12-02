@@ -1290,9 +1290,7 @@ impl PersistentIndex {
         )
         .map_err(|e| e.to_string())?;
         connection
-            .busy_timeout(
-                deadline.saturating_duration_since(Instant::now()),
-            )
+            .busy_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|e| e.to_string())?;
         connection.progress_handler(256, Some(move || Instant::now() >= deadline));
         connection
@@ -3863,11 +3861,18 @@ mod tests {
         let reader = store.clone();
         let handle = std::thread::spawn(move || {
             let connection = reader.read_connection(Instant::now() + Duration::from_secs(5))?;
-            connection.query_row("SELECT count(*) FROM grepmesh_metadata", [], |row| row.get::<_, i64>(0)).map_err(|error| error.to_string())
+            connection
+                .query_row("SELECT count(*) FROM grepmesh_metadata", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map_err(|error| error.to_string())
         });
         std::thread::sleep(Duration::from_millis(350));
         drop(writer);
-        assert!(handle.join().unwrap().is_ok(), "reader must wait for a transient SQLite lock");
+        assert!(
+            handle.join().unwrap().is_ok(),
+            "reader must wait for a transient SQLite lock"
+        );
     }
 
     #[test]

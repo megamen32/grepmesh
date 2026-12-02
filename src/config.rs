@@ -996,8 +996,13 @@ mod tests {
         let limits = super::LimitsConfig::default();
         let value = serde_json::to_value(&limits).unwrap();
         assert!(value["search_index_lane_timeout_ms"].as_u64().unwrap() > limits.search_budget_ms);
-        let configured: super::LimitsConfig = serde_json::from_value(serde_json::json!({"search_index_lane_timeout_ms": 45000})).unwrap();
-        assert_eq!(serde_json::to_value(configured).unwrap()["search_index_lane_timeout_ms"], 45000);
+        let configured: super::LimitsConfig =
+            serde_json::from_value(serde_json::json!({"search_index_lane_timeout_ms": 45000}))
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(configured).unwrap()["search_index_lane_timeout_ms"],
+            45000
+        );
     }
 
     #[test]
