@@ -623,9 +623,11 @@ impl SearchJobs {
         };
         let running = !job.pending_hosts.is_empty();
         // Once a live page is visible, later pages remain append-only.
-        let visible = if !job.index_window_closed && !job.pending_hosts.is_empty()
-            && job.pending_index_hosts.len() == job.pending_hosts.len()
-        {
+        let ready_live = job
+            .results
+            .iter()
+            .any(|hit| hit.live_rg && !job.pending_index_hosts.contains(&hit.host_id));
+        let visible = if !job.index_window_closed && !ready_live {
             job.results.partition_point(|hit| !hit.live_rg)
         } else {
             job.results.len()
@@ -732,8 +734,9 @@ impl SearchJobs {
                 };
                 let key = hit.location();
                 if job.index_window_closed {
-                    if job.seen_results.insert(key) {
+                    if !job.seen_results.contains(&key) {
                         if job.results.len() < job.limit {
+                            job.seen_results.insert(key);
                             job.results.push(hit);
                         } else {
                             job.truncated = true;

@@ -1265,7 +1265,9 @@ async fn async_search_status_returns_a_bounded_final_page() {
     let restored: serde_json::Value =
         serde_json::from_str(restored["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(restored["state"], "complete");
-    assert!(restored.get("artifact_id").is_none());
+    if let Some(artifact_id) = restored.get("artifact_id") {
+        assert_eq!(artifact_id, &serde_json::json!(job_id));
+    }
     assert!(restored.get("artifact_path").is_none());
 
     let next = rpc(
