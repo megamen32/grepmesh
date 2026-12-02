@@ -523,8 +523,8 @@ fn score_document(
         .map(|index| term_mask(lines[index], terms))
         .unwrap_or_default();
     let passage_mask = best.map(|window| window.mask).unwrap_or_default();
-    // A filename match alone cannot justify returning an unrelated passage.
-    if passage_mask == 0 {
+    // Filename-only matches must cover the whole query, not one generic term.
+    if passage_mask == 0 && path_mask.count_ones() < terms.len() as u32 {
         return None;
     }
     let total_terms = terms.len() as f64;
