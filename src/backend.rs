@@ -714,7 +714,11 @@ impl LocalBackend {
         read_roots: Option<Vec<String>>,
         publish: Option<std::sync::Arc<dyn Fn(Vec<SearchHit>, bool) + Send + Sync>>,
     ) -> Result<SearchOutcome> {
-        let budget = overall_timeout;
+        let budget = if publish.is_some() {
+            overall_timeout
+        } else {
+            overall_timeout.min(Duration::from_millis(self.limits.search_budget_ms))
+        };
         let deadline = Instant::now() + budget;
         let index_deadline =
             Instant::now() + budget.min(Duration::from_millis(self.limits.search_budget_ms));
