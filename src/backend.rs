@@ -1035,7 +1035,7 @@ impl LocalBackend {
         let (sender, mut received) = tokio::sync::mpsc::channel(16);
         let mut pending_scans = Vec::new();
         // Relative path globs can have different meaning for each root.
-        let scan_roots = if path_globs.is_empty() {
+        let scan_roots = if self.limits.search_live_deduplicate_roots && path_globs.is_empty() {
             dedup_live_scan_roots(&roots)
         } else {
             roots.iter().collect()

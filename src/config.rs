@@ -147,6 +147,9 @@ pub struct LimitsConfig {
     /// Additional exclusions for live ripgrep only; the index remains searchable.
     #[serde(default)]
     pub search_live_exclude_globs: Vec<String>,
+    /// Skip nested live scan roots when an ancestor covers the same filesystem.
+    #[serde(default)]
+    pub search_live_deduplicate_roots: bool,
     /// Optional small, independently maintained index for latency-sensitive roots.
     #[serde(default)]
     pub hot_index_path: Option<PathBuf>,
@@ -298,6 +301,7 @@ impl Default for LimitsConfig {
             search_index_lane_timeout_ms: default_search_index_lane_timeout_ms(),
             search_live_lane_timeout_ms: default_search_live_lane_timeout_ms(),
             search_live_exclude_globs: Vec::new(),
+            search_live_deduplicate_roots: false,
             hot_index_path: None,
             hot_index_roots: Vec::new(),
             cloud_timeout_ms: default_cloud_timeout_ms(),
