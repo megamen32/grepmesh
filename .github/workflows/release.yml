@@ -100,7 +100,9 @@ jobs:
             cargo build --release --locked --target "${{ matrix.rust_target }}"
           fi
       - name: Full-feature Linux unit tests
-        if: matrix.target == 'linux-x86_64'
+        # Tagged releases use the targeted pre-merge tests; the full suite
+        # remains on scheduled and manually dispatched builds.
+        if: matrix.target == 'linux-x86_64' && !startsWith(github.ref, 'refs/tags/')
         shell: bash
         run: |
           sudo apt-get update -qq
