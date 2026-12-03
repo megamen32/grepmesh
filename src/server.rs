@@ -829,8 +829,13 @@ async fn call_tool(service: &MeshService, jobs: &SearchJobs, params: Value) -> R
         .pointer("/_meta/io.gptadmin~1filesystem-acl")
         .cloned();
     if service.native_full_access {
-        anyhow::ensure!(delegated_acl.is_none() && arguments.get("filesystem_acl").is_none_or(Value::is_null),
-            "native owner calls use the authenticated connection; omit filesystem_acl");
+        // The owner endpoint is reached through the authenticated native
+        // connection. The shell relay may still attach its legacy ACL metadata
+        // while forwarding the call, but that metadata is not the authority
+        // for this route and must not make an otherwise valid owner call fail.
+        if let Some(object) = arguments.as_object_mut() {
+            object.remove("filesystem_acl");
+        }
     } else {
         apply_filesystem_acl_metadata(name, &mut arguments, delegated_acl)?;
     }
