@@ -54,6 +54,28 @@ fn dedup_live_scan_roots(roots: &[PathBuf]) -> Vec<&PathBuf> {
         .collect()
 }
 
+#[cfg(unix)]
+fn colocated_hot_index_path(index_path: &Path, requested_path: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let index_parent = index_path.parent()?;
+    let index_device = fs::metadata(index_parent).ok()?.dev();
+    let requested_parent = requested_path.parent().unwrap_or_else(|| Path::new("/"));
+    let requested_is_colocated =
+        fs::metadata(requested_parent).is_ok_and(|metadata| metadata.dev() == index_device);
+    if requested_is_colocated {
+        return Some(requested_path.to_path_buf());
+    }
+    requested_path
+        .file_name()
+        .map(|name| index_parent.join(name))
+}
+
+#[cfg(not(unix))]
+fn colocated_hot_index_path(_index_path: &Path, requested_path: &Path) -> Option<PathBuf> {
+    Some(requested_path.to_path_buf())
+}
+
 fn rg_command() -> Option<TokioCommand> {
     #[cfg(test)]
     if let Some(path) = std::env::var_os("GREPMESH_TEST_RG_PATH") {
@@ -403,6 +425,7 @@ impl LocalBackend {
         excludes.extend(limits.index_activity.exclude_globs.clone());
         excludes.sort();
         excludes.dedup();
+        let primary_index_path = index_path.clone();
         let mut index = match index_path {
             Some(index_path) => IndexManager::start(
                 root_paths
@@ -423,7 +446,33 @@ impl LocalBackend {
             ),
             None => IndexManager::disabled(),
         };
-        if let Some(path) = limits.hot_index_path.clone() {
+        let hot_index_path = limits.hot_index_path.as_deref().and_then(|requested| {
+            let Some(primary) = primary_index_path.as_deref() else {
+                tracing::warn!(
+                    requested = %requested.display(),
+                    "hot index disabled because the primary index is disabled"
+                );
+                return None;
+            };
+            let Some(path) = colocated_hot_index_path(primary, requested) else {
+                tracing::warn!(
+                    requested = %requested.display(),
+                    primary = %primary.display(),
+                    "hot index disabled because primary index storage is unavailable"
+                );
+                return None;
+            };
+            if path != requested {
+                tracing::warn!(
+                    requested = %requested.display(),
+                    resolved = %path.display(),
+                    primary = %primary.display(),
+                    "hot index moved beside primary index to avoid SSD writes"
+                );
+            }
+            Some(path)
+        });
+        if let Some(path) = hot_index_path {
             let hot_roots = root_paths
                 .iter()
                 .filter(|(name, _)| limits.hot_index_roots.contains(name))
@@ -2228,6 +2277,34 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn hot_index_uses_primary_storage_when_requested_parent_is_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let primary = temp.path().join("index").join("projects.sqlite3");
+        fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        let requested = temp.path().join("missing-mount").join("docker.sqlite3");
+
+        assert_eq!(
+            colocated_hot_index_path(&primary, &requested),
+            Some(primary.parent().unwrap().join("docker.sqlite3"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hot_index_preserves_requested_path_on_same_filesystem() {
+        let temp = tempfile::tempdir().unwrap();
+        let primary = temp.path().join("index.sqlite3");
+        let requested = temp.path().join("hot.sqlite3");
+
+        assert_eq!(
+            colocated_hot_index_path(&primary, &requested),
+            Some(requested)
+        );
+    }
+
     #[tokio::test]
     async fn live_excluded_paths_remain_searchable_in_the_index() {
         let temp = tempfile::tempdir().unwrap();
