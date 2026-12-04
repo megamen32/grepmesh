@@ -24,7 +24,14 @@ pub use mesh_core::request::{normalize_request, HostsInput, NormalizedRequest};
 use mesh_core::transport::validated_loopback_proxy_url;
 use mesh_core::transport::{is_direct_connect_error, PeerTransport};
 
-fn default_rank() -> bool { true }
+fn default_rank() -> bool {
+    true
+}
+
+fn peer_page_needs_poll(data: &Value) -> bool {
+    data.get("state").and_then(Value::as_str) == Some("running")
+        || data.get("cursor").and_then(Value::as_str).is_some()
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SearchArgs {
@@ -137,7 +144,6 @@ pub struct FindPathsArgs {
 }
 
 pub(crate) const ACL_NEXT_ACTION: &str = "Run mcp.call('hub','access_clients',{action:'whoami'}) in GPTAdmin. For owner-superuser, use the profile-bound GrepMesh full-access MCP connection. For a restricted profile, verify its read_roots cover the requested directory.";
-
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct FindDuplicatesArgs {
@@ -483,17 +489,24 @@ impl MeshService {
             for route in routes.values() {
                 let url = reqwest::Url::parse(&route.url)?;
                 anyhow::ensure!(
-                    url.scheme() == "http" && url.host_str() == Some("127.0.0.1")
-                        && url.port().is_some() && url.username().is_empty()
-                        && url.password().is_none() && url.path() == "/mcp/full"
-                        && url.query().is_none() && url.fragment().is_none(),
+                    url.scheme() == "http"
+                        && url.host_str() == Some("127.0.0.1")
+                        && url.port().is_some()
+                        && url.username().is_empty()
+                        && url.password().is_none()
+                        && url.path() == "/mcp/full"
+                        && url.query().is_none()
+                        && url.fragment().is_none(),
                     "owner peers must use a pinned loopback tunnel to /mcp/full"
                 );
                 anyhow::ensure!(std::env::var(&route.token_env).is_ok_and(|key| key.len() >= 32),
                     "owner peer key is unavailable; load the configured token_env before starting GrepMesh");
             }
             service.owner_routes = Arc::new(routes);
-            service.client = Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build()?;
+            service.client = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?;
         }
         Ok(service)
     }
@@ -595,10 +608,26 @@ impl MeshService {
         args: SearchArgs,
         overall_timeout: Duration,
     ) -> Result<ToolResult> {
-        let budget_ms = args
-            .budget_ms
-            .unwrap_or(self.local.limits.search_budget_ms)
-            .min(self.local.limits.search_budget_ms);
+        self.call_search_streaming(args, overall_timeout, None)
+            .await
+    }
+
+    pub(crate) async fn call_search_streaming(
+        &self,
+        args: SearchArgs,
+        overall_timeout: Duration,
+        publish: Option<std::sync::Arc<dyn Fn(Vec<SearchHit>, bool) + Send + Sync>>,
+    ) -> Result<ToolResult> {
+        let maximum_budget = if publish.is_some() {
+            self.local
+                .limits
+                .search_live_lane_timeout_ms
+                .max(self.local.limits.search_index_lane_timeout_ms)
+                .max(self.local.limits.search_budget_ms)
+        } else {
+            self.local.limits.search_budget_ms
+        };
+        let budget_ms = args.budget_ms.unwrap_or(maximum_budget).min(maximum_budget);
         let explicit_budget = args.budget_ms.is_some();
         let SearchArgs {
             budget_ms: _,
@@ -619,7 +648,10 @@ impl MeshService {
         let read_roots = filesystem_acl
             .as_ref()
             .map(|acl| acl.validate_read().map(|roots| roots.to_vec()))
-            .transpose()?;
+            .transpose()?
+            // The owner connection is already authenticated by its bearer
+            // key; the remote index still needs explicit read roots.
+            .or_else(|| self.native_full_access.then(|| vec!["/".to_owned()]));
         let normalized = normalize_request(
             &self.local.host_id,
             self.known_host_ids(),
@@ -630,10 +662,17 @@ impl MeshService {
         )?;
         // A single archived host reports completed shards at its reader deadline.
         // Explicit caller budgets and ordinary live searches stay bounded.
-        let budget_ms = if !explicit_budget && normalized.hosts.len() == 1
-            && normalized.hosts.iter().all(|host| crate::cloud_transport::is_signed_route(host)) {
+        let budget_ms = if !explicit_budget
+            && normalized.hosts.len() == 1
+            && normalized
+                .hosts
+                .iter()
+                .all(|host| crate::cloud_transport::is_signed_route(host))
+        {
             self.local.limits.cloud_timeout_ms
-        } else { budget_ms };
+        } else {
+            budget_ms
+        };
         let overall_timeout = overall_timeout.min(Duration::from_millis(budget_ms));
         self.claim_request(&normalized.request_id)?;
         let limit = limit
@@ -644,7 +683,9 @@ impl MeshService {
         // Exhausted source/deadline budgets remain explicitly truncated/partial.
         let mode = if !rank && matches!(mode, SearchMode::Ranked) {
             SearchMode::Literal
-        } else { mode };
+        } else {
+            mode
+        };
         let candidate_limit = if rank && limit > 0 {
             self.local.limits.max_results
         } else {
@@ -664,15 +705,19 @@ impl MeshService {
                 filesystem_acl,
                 read_roots,
                 overall_timeout,
+                publish,
             )
             .await?;
         if rank {
             rank_search_hits(&query, &mode, &mut results);
         } else {
             // Do not accidentally inherit a peer's scores when ranking is disabled.
-            for hit in &mut results { hit.score = None; }
+            for hit in &mut results {
+                hit.score = None;
+            }
             results.sort_by(|a, b| {
-                a.host_id.cmp(&b.host_id)
+                a.host_id
+                    .cmp(&b.host_id)
                     .then(a.path.cmp(&b.path))
                     .then(a.line_number.cmp(&b.line_number))
             });
@@ -712,7 +757,11 @@ impl MeshService {
         self.call_find_paths_scoped(args, None).await
     }
 
-    pub(crate) async fn call_find_paths_scoped(&self, args: FindPathsArgs, filesystem_acl: Option<FilesystemAcl>) -> Result<ToolResult> {
+    pub(crate) async fn call_find_paths_scoped(
+        &self,
+        args: FindPathsArgs,
+        filesystem_acl: Option<FilesystemAcl>,
+    ) -> Result<ToolResult> {
         let FindPathsArgs {
             query,
             hosts,
@@ -994,13 +1043,24 @@ impl MeshService {
             .cloned()
             .unwrap_or_else(|| self.local.host_id.clone());
         if target != self.local.host_id && filesystem_acl.is_none() && !self.native_full_access {
-            anyhow::bail!("remote read requires a verified GPTAdmin filesystem ACL. {ACL_NEXT_ACTION}")
+            anyhow::bail!(
+                "remote read requires a verified GPTAdmin filesystem ACL. {ACL_NEXT_ACTION}"
+            )
         }
         let response = if target == self.local.host_id {
-            anyhow::ensure!(source_host.as_deref().is_none_or(|source| source == self.local.host_id),
-                "local read source host mismatch");
-            let read_roots = filesystem_acl.as_ref().map(FilesystemAcl::validate_read).transpose()?;
-            let chunks = self.local.read_text_with_acl_roots(&path, start_line, end_line, read_roots)?;
+            anyhow::ensure!(
+                source_host
+                    .as_deref()
+                    .is_none_or(|source| source == self.local.host_id),
+                "local read source host mismatch"
+            );
+            let read_roots = filesystem_acl
+                .as_ref()
+                .map(FilesystemAcl::validate_read)
+                .transpose()?;
+            let chunks = self
+                .local
+                .read_text_with_acl_roots(&path, start_line, end_line, read_roots)?;
             ReadResponse {
                 source_host: source_host.clone(),
                 request_id: normalized.request_id.clone(),
@@ -1038,12 +1098,22 @@ impl MeshService {
                 )
                 .await?;
             let mut response = decode_tool_result::<ReadResponse>(value)?;
-            anyhow::ensure!(response.host_id == target && response.target_host_id == target
-                && response.host_status.iter().all(|status| status.host_id == target),
-                "remote reader identity mismatch");
-            anyhow::ensure!(response.path == path.to_string_lossy()
-                && source_host.as_deref().is_none_or(|source| response.source_host.as_deref() == Some(source)),
-                "remote reader returned a different source document");
+            anyhow::ensure!(
+                response.host_id == target
+                    && response.target_host_id == target
+                    && response
+                        .host_status
+                        .iter()
+                        .all(|status| status.host_id == target),
+                "remote reader identity mismatch"
+            );
+            anyhow::ensure!(
+                response.path == path.to_string_lossy()
+                    && source_host
+                        .as_deref()
+                        .is_none_or(|source| response.source_host.as_deref() == Some(source)),
+                "remote reader returned a different source document"
+            );
             normalize_host_statuses(&mut response.host_status, response.partial);
             response.host_id = self.local.host_id.clone();
             response.target_host_id = target.clone();
@@ -1303,6 +1373,7 @@ impl MeshService {
         filesystem_acl: Option<FilesystemAcl>,
         read_roots: Option<Vec<String>>,
         overall_timeout: Duration,
+        publish: Option<std::sync::Arc<dyn Fn(Vec<SearchHit>, bool) + Send + Sync>>,
     ) -> Result<(Vec<SearchHit>, Vec<PerHostStatus>, bool, bool)> {
         let mut futures = Vec::new();
         for target in unique_hosts(&normalized.hosts) {
@@ -1316,6 +1387,7 @@ impl MeshService {
             let roots = roots.clone();
             let filesystem_acl = filesystem_acl.clone();
             let read_roots = read_roots.clone();
+            let publish = publish.clone();
             let hop_count = hop_count_for(&service.local.host_id, &target, normalized.hop_count)?;
             futures.push((target.clone(), async move {
                 let result: Result<(Vec<SearchHit>, Vec<PerHostStatus>, bool, bool)> = if target
@@ -1323,7 +1395,7 @@ impl MeshService {
                 {
                     let outcome = service
                         .local
-                        .search_text_parallel(
+                        .search_text_parallel_streaming(
                             &query,
                             candidate_limit,
                             limit,
@@ -1334,6 +1406,7 @@ impl MeshService {
                             // Leave time to serialize the host page and return it to the coordinator.
                             overall_timeout - overall_timeout / 10,
                             read_roots.clone(),
+                            publish,
                         )
                         .await?;
                     let truncated = outcome.truncated;
@@ -1377,7 +1450,7 @@ impl MeshService {
                             "search_text",
                             json!({
                                 "query": query,
-                                "budget_ms": service.local.limits.peer_timeout_ms.min(overall_timeout.as_millis() as u64),
+                                "budget_ms": overall_timeout.as_millis() as u64,
                                 "verbose": true,
                                 "rank": rank,
                                 "hosts": ["local"],
@@ -1390,15 +1463,88 @@ impl MeshService {
                                 "path_globs": path_globs,
                                 "roots": roots,
                                 "filesystem_acl": filesystem_acl,
-                                // Peer requests already run inside the
-                                // caller's bounded search job. Starting a
-                                // second default-500ms job on the peer returns
-                                // an empty partial envelope instead of hits.
-                                "wait_ms": 0,
+                                "wait_ms": 1,
                             }),
                         )
                         .await?;
-                    let response = decode_tool_result::<SearchResponse<SearchHit>>(value)?;
+                    let mut data = decode_tool_result::<Value>(value)?;
+                    let mut collected = Vec::new();
+                    let mut cursor: Option<String> = None;
+                    let deadline = tokio::time::Instant::now() + overall_timeout;
+                    let mut index_done = false;
+                    loop {
+                        if let Some(rows) = data.get("results").and_then(Value::as_array) {
+                            let hits = rows
+                                .iter()
+                                .filter_map(|row| {
+                                    serde_json::from_value::<SearchHit>(row.clone()).ok()
+                                })
+                                .collect::<Vec<_>>();
+                            if let Some(publish) = &publish {
+                                publish(hits.clone(), false);
+                            }
+                            collected.extend(hits);
+                        }
+                        if !index_done
+                            && data.get("index_complete").and_then(Value::as_bool) == Some(true)
+                            && data.get("index_results_pending").and_then(Value::as_bool)
+                                != Some(true)
+                        {
+                            index_done = true;
+                            if let Some(publish) = &publish {
+                                publish(Vec::new(), true);
+                            }
+                        }
+                        if !peer_page_needs_poll(&data) {
+                            break;
+                        }
+                        let job_id = data
+                            .get("job_id")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| anyhow!("peer search omitted job_id"))?
+                            .to_owned();
+                        cursor = data
+                            .get("cursor")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .or(cursor);
+                        if tokio::time::Instant::now() >= deadline {
+                            return Ok((
+                                collected,
+                                vec![PerHostStatus::partial(
+                                    target.clone(),
+                                    "peer search deadline reached",
+                                )],
+                                true,
+                                false,
+                            ));
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let page = service
+                            .call_remote(
+                                &peer,
+                                "search_status",
+                                json!({"job_id":job_id,"cursor":cursor}),
+                            )
+                            .await
+                            .and_then(decode_tool_result::<Value>);
+                        data = match page {
+                            Ok(page) => page,
+                            Err(error) => {
+                                return Ok((
+                                    collected,
+                                    vec![PerHostStatus::partial(
+                                        target.clone(),
+                                        format!("peer search polling failed: {error}"),
+                                    )],
+                                    true,
+                                    false,
+                                ))
+                            }
+                        };
+                    }
+                    let mut response = serde_json::from_value::<SearchResponse<SearchHit>>(data)?;
+                    response.results = collected;
                     let remote_status = if response.host_status.is_empty() {
                         vec![if response.partial {
                             PerHostStatus::partial(target.clone(), "remote response was partial")
@@ -1460,20 +1606,34 @@ impl MeshService {
                         let mut narrowed = BTreeSet::new();
                         for root in service.local.selected_ranked_roots(&roots)? {
                             for path in allowed.iter().map(PathBuf::from) {
-                                let selected = if root.starts_with(&path) { &root }
-                                    else if path.starts_with(&root) { &path }
-                                    else { continue };
+                                let selected = if root.starts_with(&path) {
+                                    &root
+                                } else if path.starts_with(&root) {
+                                    &path
+                                } else {
+                                    continue;
+                                };
                                 if let Ok(canonical) = std::fs::canonicalize(selected) {
-                                    if crate::backend::resolves_within(&canonical, std::slice::from_ref(&root))
-                                        && crate::backend::resolves_within(&canonical, std::slice::from_ref(&path)) {
+                                    if crate::backend::resolves_within(
+                                        &canonical,
+                                        std::slice::from_ref(&root),
+                                    ) && crate::backend::resolves_within(
+                                        &canonical,
+                                        std::slice::from_ref(&path),
+                                    ) {
                                         narrowed.insert(canonical.to_string_lossy().into_owned());
                                     }
                                 }
                             }
                         }
-                        anyhow::ensure!(!narrowed.is_empty(), "requested directories are outside the delegated read roots");
+                        anyhow::ensure!(
+                            !narrowed.is_empty(),
+                            "requested directories are outside the delegated read roots"
+                        );
                         narrowed.into_iter().collect()
-                    } else { roots };
+                    } else {
+                        roots
+                    };
                     let outcome = service
                         .local
                         .find_paths_bounded(&query, limit, roots.clone())
@@ -1613,7 +1773,10 @@ impl MeshService {
             if remaining.is_zero() {
                 partial = true;
                 for host_id in pending_hosts {
-                    statuses.push(PerHostStatus::partial(host_id, "overall timeout; remaining host was not searched"));
+                    statuses.push(PerHostStatus::partial(
+                        host_id,
+                        "overall timeout; remaining host was not searched",
+                    ));
                 }
                 break;
             }
@@ -1647,7 +1810,10 @@ impl MeshService {
                 Err(_) => {
                     partial = true;
                     for host_id in pending_hosts {
-                        statuses.push(PerHostStatus::partial(host_id, "overall timeout; remaining host was not searched"));
+                        statuses.push(PerHostStatus::partial(
+                            host_id,
+                            "overall timeout; remaining host was not searched",
+                        ));
                     }
                     break;
                 }
@@ -1665,14 +1831,18 @@ impl MeshService {
         let mut arguments = arguments;
         // Older and metadata-only peers negotiate their own default matching mode.
         if arguments.get("mode").and_then(Value::as_str) == Some("ranked") {
-            if let Some(fields) = arguments.as_object_mut() { fields.remove("mode"); }
+            if let Some(fields) = arguments.as_object_mut() {
+                fields.remove("mode");
+            }
         }
         if let Some(route) = self.owner_routes.get(&peer.host_id) {
             let key = std::env::var(&route.token_env)?;
             return PeerTransport {
                 peer_auth_token: Some(&key),
                 ..self.peer_transport()
-            }.call_remote_direct(&route.url, tool, arguments).await;
+            }
+            .call_remote_direct(&route.url, tool, arguments)
+            .await;
         }
         if let Some(value) = crate::cloud_transport::call(
             &peer.host_id,
@@ -1690,8 +1860,12 @@ impl MeshService {
                 .gptadmin_client
                 .as_ref()
                 .ok_or_else(|| anyhow!("GPTAdmin relay credentials are not configured"))?
-                .call_relay_with_timeout(&peer.routable_url, tool, arguments,
-                    Duration::from_millis(self.local.limits.peer_timeout_ms))
+                .call_relay_with_timeout(
+                    &peer.routable_url,
+                    tool,
+                    arguments,
+                    Duration::from_millis(self.local.limits.peer_timeout_ms),
+                )
                 .await;
         }
         match self
@@ -1702,8 +1876,14 @@ impl MeshService {
             Err(direct_error) if is_direct_connect_error(&direct_error) => {
                 if let (Some(client), Some(url)) = (&self.gptadmin_client, &peer.gptadmin_relay_url)
                 {
-                    return client.call_relay_with_timeout(url, tool, arguments,
-                        Duration::from_millis(self.local.limits.peer_timeout_ms)).await;
+                    return client
+                        .call_relay_with_timeout(
+                            url,
+                            tool,
+                            arguments,
+                            Duration::from_millis(self.local.limits.peer_timeout_ms),
+                        )
+                        .await;
                 }
                 let proxy_url = peer
                     .gptadmin_proxy_url
@@ -1800,9 +1980,14 @@ fn hop_count_for(local: &str, target: &str, base: u8) -> Result<u8> {
 
 pub fn decode_tool_result<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T> {
     if value.get("isError").and_then(Value::as_bool) == Some(true) {
-        let message = value.pointer("/content/0/text").and_then(Value::as_str)
+        let message = value
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
             .unwrap_or("remote tool failed");
-        return Err(anyhow!("remote tool error: {}", truncate_utf8(message, 500)));
+        return Err(anyhow!(
+            "remote tool error: {}",
+            truncate_utf8(message, 500)
+        ));
     }
     if let Some(content) = value.get("content").and_then(Value::as_array) {
         if let Some(first) = content.first() {
@@ -1833,12 +2018,78 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn authenticated_owner_can_search_configured_remote_index() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("local");
+        std::fs::create_dir(&root).unwrap();
+        let source_root = temp.path().join("remote");
+        let source_path = source_root.join("marker.txt");
+        let store =
+            crate::remote_index::RemoteIndexStore::open(crate::config::RemoteIndexStoreConfig {
+                index_host: "server-44".into(),
+                path: temp.path().join("remote.sqlite3"),
+                allowed_source_hosts: vec!["server-100".into()],
+                allowed_roots: BTreeMap::from([(
+                    "server-100".into(),
+                    BTreeMap::from([("docs".into(), source_root)]),
+                )]),
+            })
+            .unwrap();
+        store
+            .upsert(crate::remote_index::RemoteDocument {
+                source_host: "server-100".into(),
+                root_name: "docs".into(),
+                path: source_path,
+                size: 12,
+                mtime_ns: 1,
+                source_read_authorized: true,
+                body: "owner needle".into(),
+            })
+            .unwrap();
+        let mut local = LocalBackend::new("server-44", &root, Default::default());
+        local.remote_index = Some(store);
+        let mut service = MeshService::new(local, Topology::new("server-44", vec![]));
+        service.native_full_access = true;
+        let args = serde_json::from_value(
+            json!({"query":"owner needle", "hosts":"local", "verbose":true}),
+        )
+        .unwrap();
+        let result = service.call_search(args).await.unwrap();
+        assert!(
+            result.data["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("owner needle"))),
+            "{:?}",
+            result.host_status
+        );
+    }
+
+    #[test]
+    fn peer_poll_continues_until_terminal_page_is_drained() {
+        use serde_json::json;
+        assert!(super::peer_page_needs_poll(&json!({"state":"running"})));
+        assert!(super::peer_page_needs_poll(
+            &json!({"state":"complete","cursor":"next"})
+        ));
+        assert!(!super::peer_page_needs_poll(&json!({"state":"complete"})));
+    }
+
     #[test]
     fn remote_tool_error_is_not_decoded_as_json() {
         let error = super::decode_tool_result::<serde_json::Value>(serde_json::json!({
             "isError": true, "content": [{"type": "text", "text": "signed filesystem ACL required"}]
-        })).unwrap_err();
-        assert_eq!(error.to_string(), "remote tool error: signed filesystem ACL required");
+        }))
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "remote tool error: signed filesystem ACL required"
+        );
     }
 
     use super::*;
@@ -2168,20 +2419,39 @@ mod rank_optout_tests {
     fn rank_is_boolean_opt_out() {
         let defaults: SearchArgs = serde_json::from_value(json!({"query":"needle"})).unwrap();
         assert!(defaults.rank);
-        let disabled: SearchArgs = serde_json::from_value(json!({"query":"needle","rank":false})).unwrap();
+        let disabled: SearchArgs =
+            serde_json::from_value(json!({"query":"needle","rank":false})).unwrap();
         assert!(!disabled.rank);
-        assert!(serde_json::from_value::<SearchArgs>(json!({"query":"needle","rank":"false"})).is_err());
+        assert!(
+            serde_json::from_value::<SearchArgs>(json!({"query":"needle","rank":"false"})).is_err()
+        );
     }
     fn fixture(path: &str, score: Option<f64>) -> SearchHit {
-        SearchHit { score, host_id:"test".into(),path:path.into(),line_number:1,text:"needle".into(),..Default::default() }
+        SearchHit {
+            score,
+            host_id: "test".into(),
+            path: path.into(),
+            line_number: 1,
+            text: "needle".into(),
+            ..Default::default()
+        }
     }
 
     #[test]
     fn compact_results_do_not_merge_distinct_cloud_sources() {
-        let first = SearchHit { host_id: "cloud".into(), source_host: Some("server-100".into()),
-            path: "/shared/a".into(), line_number: 1, text: "first".into(), ..Default::default() };
-        let second = SearchHit { source_host: Some("server-88".into()), text: "second".into(),
-            ..first.clone() };
+        let first = SearchHit {
+            host_id: "cloud".into(),
+            source_host: Some("server-100".into()),
+            path: "/shared/a".into(),
+            line_number: 1,
+            text: "first".into(),
+            ..Default::default()
+        };
+        let second = SearchHit {
+            source_host: Some("server-88".into()),
+            text: "second".into(),
+            ..first.clone()
+        };
         let result = serde_json::to_value(compact_search_results(vec![first, second])).unwrap();
         assert_eq!(result.as_array().unwrap().len(), 2);
         assert_eq!(result[0]["source_host"], "server-100");
@@ -2200,19 +2470,34 @@ mod rank_optout_tests {
 
     #[test]
     fn compact_output_preserves_rank_and_opt_out() {
-        let ranked=compact_search_results(vec![fixture("/a.txt",Some(1.0)),fixture("/z.txt",Some(9.0))]);
-        assert_eq!(ranked[0].path,"/z.txt");
-        let exact=compact_search_results(vec![fixture("/z.txt",None),fixture("/a.txt",None)]);
-        assert_eq!(exact[0].path,"/a.txt");
-        assert!(serde_json::to_value(&exact[0]).unwrap().get("score").is_none());
+        let ranked = compact_search_results(vec![
+            fixture("/a.txt", Some(1.0)),
+            fixture("/z.txt", Some(9.0)),
+        ]);
+        assert_eq!(ranked[0].path, "/z.txt");
+        let exact = compact_search_results(vec![fixture("/z.txt", None), fixture("/a.txt", None)]);
+        assert_eq!(exact[0].path, "/a.txt");
+        assert!(serde_json::to_value(&exact[0])
+            .unwrap()
+            .get("score")
+            .is_none());
     }
     #[test]
     fn rank_does_not_drop_missing_files_ocr_regex_or_short_queries() {
-        for (query,mode) in [("needle",SearchMode::Literal),("needle.*",SearchMode::Regex),("x",SearchMode::Literal)] {
-            let mut hits=vec![fixture("/not-mounted/deleted-history.txt",None),fixture("/not-mounted/scan.pdf",None)];
-            rank_search_hits(query,&mode,&mut hits);
-            assert_eq!(hits.len(),2);
-            assert!(hits.iter().all(|hit| hit.score.is_some_and(|score| score.is_finite())));
+        for (query, mode) in [
+            ("needle", SearchMode::Literal),
+            ("needle.*", SearchMode::Regex),
+            ("x", SearchMode::Literal),
+        ] {
+            let mut hits = vec![
+                fixture("/not-mounted/deleted-history.txt", None),
+                fixture("/not-mounted/scan.pdf", None),
+            ];
+            rank_search_hits(query, &mode, &mut hits);
+            assert_eq!(hits.len(), 2);
+            assert!(hits
+                .iter()
+                .all(|hit| hit.score.is_some_and(|score| score.is_finite())));
         }
     }
 }

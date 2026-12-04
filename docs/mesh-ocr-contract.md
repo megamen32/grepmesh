@@ -1,3 +1,30 @@
+# Mesh-core OCR task addition
+
+1. Image OCR in mesh mode first plans `mesh-task`, `gpu-peers`, then `local`.
+2. The task step is enabled only by `GREPMESH_MESH_CORE_SOCKET`.
+3. It submits `POST /v1/task/run` over the private Unix socket.
+4. The task class is `ocr:image` and the deadline is 30 seconds.
+5. The task id hashes image bytes and the class for retry idempotency.
+6. Completed `result_base64` is decoded into the OCR text returned to indexing.
+7. Socket, HTTP, timeout, malformed, error, and unknown outcomes continue onward.
+8. Existing GPU peer dispatch and its durable pending OCR queue remain the fallback.
+9. Standalone and embedded configurations keep their existing local OCR path.
+10. The 32 MiB input cap and finite request deadlines apply at the task edge.
+
+## Live acceptance, 2026-12-01
+
+On `roomhacker-server-100`, mesh-core `task-fast-dead-20261201` at
+`878faee4fec8e40f46088a7776d4ab1c02fe0434` was built once with the service
+feature and used with `scripts/task-live-check.sh`.
+
+- mesh-core direct task check completed on node B and returned `served_by=B`.
+- GrepMesh with `GREPMESH_MESH_CORE_SOCKET` returned `LIVE MESH OCR B` from node B.
+- After killing B, node A had no `ocr:image` local executor and the same GrepMesh
+  path fell through to existing local OCR, returning `USERIO OCR TEST 123`.
+- The local OCR result used `universal-userio/tests/fixtures/userio-ocr.png`.
+- A separate mesh-core dead-node check returned `served_by=local` in 1.505324s,
+  followed by a cached cooldown response in 0.002615s.
+
 # Mesh GPU OCR contract (active implementation, 2026-10-07)
 
 User outcome: server-100 indexes files and sends OCR work to the best available

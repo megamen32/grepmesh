@@ -183,9 +183,8 @@ async fn named_roots_are_selectable_and_paths_remain_absolute() {
             vec![],
             vec![outside_root.path().display().to_string()],
         )
-        .await
-        .unwrap();
-    assert_eq!(unconfigured_absolute.len(), 1);
+        .await;
+    assert!(unconfigured_absolute.is_err());
 }
 
 #[tokio::test]

@@ -272,9 +272,16 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
     // Peers still authenticate and authorize forwarded calls on their own route.
     let owner_router = match env::var("GREPMESH_FULL_ACCESS_KEY") {
         Ok(key) => {
-            anyhow::ensure!(key.trim() == key && key.len() >= 32, "invalid full-access key");
-            let owner_jobs = SearchJobs::persistent(config.job_store_root().join(".grepmesh-jobs-owner"), &service.local.limits)?;
-            Router::new().route("/mcp/full", post(handle_rpc))
+            anyhow::ensure!(
+                key.trim() == key && key.len() >= 32,
+                "invalid full-access key"
+            );
+            let owner_jobs = SearchJobs::persistent(
+                config.job_store_root().join(".grepmesh-jobs-owner"),
+                &service.local.limits,
+            )?;
+            Router::new()
+                .route("/mcp/full", post(handle_rpc))
                 .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
                 .with_state(AppState {
                     service: Arc::new(service.for_native_owner()?),
@@ -558,6 +565,11 @@ async fn handle_rpc(
     Json(payload): Json<Value>,
 ) -> Response {
     let id = payload.get("id").cloned().unwrap_or(Value::Null);
+    let progress_token = payload.pointer("/params/_meta/progressToken").cloned();
+    let accepts_events = headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("text/event-stream"));
     // Only byte-carrying OCR calls need the raised transport limit. Preserve
     // the former Axum 2 MiB request ceiling for every existing mesh operation.
     let is_ocr = payload.get("method").and_then(Value::as_str) == Some("tools/call")
@@ -619,6 +631,24 @@ async fn handle_rpc(
     };
     if is_notification {
         StatusCode::ACCEPTED.into_response()
+    } else if accepts_events && progress_token.is_some() {
+        let data = response
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .unwrap_or(Value::Null);
+        let hits = data
+            .get("results")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let pending = data
+            .get("pending_hosts")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let notification = json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":progress_token,"progress":hits,"message":format!("{hits} hits, {pending} hosts pending")}});
+        let body =
+            format!("event: message\ndata: {notification}\n\nevent: message\ndata: {response}\n\n");
+        ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
     } else {
         (StatusCode::OK, Json(response)).into_response()
     }
@@ -813,7 +843,18 @@ fn tool_meta(name: &str, description: &str) -> Value {
         "description": description,
         "inputSchema": schema
     });
-    if matches!(name, "federated_search" | "federated_sources" | "search" | "search_text" | "read_text" | "find_paths" | "list_locations" | "list_directory" | "search_status") {
+    if matches!(
+        name,
+        "federated_search"
+            | "federated_sources"
+            | "search"
+            | "search_text"
+            | "read_text"
+            | "find_paths"
+            | "list_locations"
+            | "list_directory"
+            | "search_status"
+    ) {
         metadata["annotations"] = json!({"readOnlyHint": true, "destructiveHint": false});
     }
     metadata
@@ -829,8 +870,10 @@ async fn call_tool(service: &MeshService, jobs: &SearchJobs, params: Value) -> R
         .pointer("/_meta/io.gptadmin~1filesystem-acl")
         .cloned();
     if service.native_full_access {
-        anyhow::ensure!(delegated_acl.is_none() && arguments.get("filesystem_acl").is_none_or(Value::is_null),
-            "native owner calls use the authenticated connection; omit filesystem_acl");
+        anyhow::ensure!(
+            delegated_acl.is_none() && arguments.get("filesystem_acl").is_none_or(Value::is_null),
+            "native owner calls use the authenticated connection; omit filesystem_acl"
+        );
     } else {
         apply_filesystem_acl_metadata(name, &mut arguments, delegated_acl)?;
     }
@@ -882,7 +925,11 @@ async fn call_tool(service: &MeshService, jobs: &SearchJobs, params: Value) -> R
             }
         }
         "find_paths" => {
-            let acl = arguments.get("filesystem_acl").cloned().map(serde_json::from_value).transpose()?;
+            let acl = arguments
+                .get("filesystem_acl")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?;
             service
                 .call_find_paths_scoped(serde_json::from_value(arguments)?, acl)
                 .await?
@@ -940,9 +987,7 @@ fn apply_filesystem_acl_metadata(
 ) -> Result<()> {
     let supported = matches!(name, "search" | "search_text" | "read_text" | "find_paths");
     if delegated_acl.is_some() && !supported {
-        anyhow::bail!(
-            "GPTAdmin filesystem ACL is valid only for GrepMesh search/read_text"
-        )
+        anyhow::bail!("GPTAdmin filesystem ACL is valid only for GrepMesh search/read_text")
     }
     let Some(object) = arguments.as_object_mut() else {
         if delegated_acl.is_some() {
@@ -984,6 +1029,8 @@ fn compact_job_search_data(data: Value) -> Result<Value> {
         "artifact_id",
         "cursor",
         "pending_hosts",
+        "index_complete",
+        "index_results_pending",
         "next_poll_after_ms",
         "message",
         "lost",
@@ -1120,7 +1167,15 @@ fn bound_tool_data(mut data: Value, max_bytes: usize) -> anyhow::Result<Value> {
 mod tests {
     #[test]
     fn retrieval_tools_declare_read_only_annotations() {
-        for name in ["search", "search_text", "read_text", "find_paths", "list_locations", "list_directory", "search_status"] {
+        for name in [
+            "search",
+            "search_text",
+            "read_text",
+            "find_paths",
+            "list_locations",
+            "list_directory",
+            "search_status",
+        ] {
             let meta = super::tool_meta(name, "test");
             assert_eq!(meta["annotations"]["readOnlyHint"], true, "{name}");
             assert_eq!(meta["annotations"]["destructiveHint"], false, "{name}");
@@ -1253,7 +1308,10 @@ mod tests {
             .json(&json!({"jsonrpc":"2.0", "id":2, "method":"server/discover", "params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}))
             .send().await.unwrap().json().await.unwrap();
         assert_eq!(discover["result"]["resultType"], "complete");
-        assert!(discover["result"]["supportedVersions"].as_array().unwrap().contains(&json!("2026-07-28")));
+        assert!(discover["result"]["supportedVersions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("2026-07-28")));
         let denied = client
             .post(format!("http://{address}/mcp"))
             .json(&payload)

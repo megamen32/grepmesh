@@ -138,6 +138,23 @@ pub struct LimitsConfig {
     pub overall_timeout_ms: u64,
     #[serde(default = "default_search_budget_ms")]
     pub search_budget_ms: u64,
+    /// Maximum time for the background index lane.
+    #[serde(default = "default_search_index_lane_timeout_ms")]
+    pub search_index_lane_timeout_ms: u64,
+    /// Maximum time for the background live ripgrep lane.
+    #[serde(default = "default_search_live_lane_timeout_ms")]
+    pub search_live_lane_timeout_ms: u64,
+    /// Additional exclusions for live ripgrep only; the index remains searchable.
+    #[serde(default)]
+    pub search_live_exclude_globs: Vec<String>,
+    /// Skip nested live scan roots when an ancestor covers the same filesystem.
+    #[serde(default)]
+    pub search_live_deduplicate_roots: bool,
+    /// Optional small, independently maintained index for latency-sensitive roots.
+    #[serde(default)]
+    pub hot_index_path: Option<PathBuf>,
+    #[serde(default)]
+    pub hot_index_roots: Vec<String>,
     /// Signed loopback cloud bridges serve historical corpora whose bounded
     /// scan can exceed a LAN peer's interactive budget. This deadline is
     /// independent of peer_timeout_ms so a slow corpus is reported as a slow
@@ -245,6 +262,12 @@ fn default_peer_timeout_ms() -> u64 {
 fn default_search_budget_ms() -> u64 {
     1_500
 }
+fn default_search_index_lane_timeout_ms() -> u64 {
+    30_000
+}
+fn default_search_live_lane_timeout_ms() -> u64 {
+    60_000
+}
 fn default_overall_timeout_ms() -> u64 {
     5_000
 }
@@ -285,6 +308,12 @@ impl Default for LimitsConfig {
             peer_timeout_ms: default_peer_timeout_ms(),
             overall_timeout_ms: default_overall_timeout_ms(),
             search_budget_ms: default_search_budget_ms(),
+            search_index_lane_timeout_ms: default_search_index_lane_timeout_ms(),
+            search_live_lane_timeout_ms: default_search_live_lane_timeout_ms(),
+            search_live_exclude_globs: Vec::new(),
+            search_live_deduplicate_roots: false,
+            hot_index_path: None,
+            hot_index_roots: Vec::new(),
             cloud_timeout_ms: default_cloud_timeout_ms(),
             max_file_bytes: default_max_file_bytes(),
             search_job_timeout_ms: default_search_job_timeout_ms(),
@@ -813,7 +842,19 @@ impl AppConfig {
             anyhow::bail!("remote index requires remote_index_auth_token_env");
         }
         for name in &cfg.limits.index_activity.indexed_roots {
-            anyhow::ensure!(cfg.roots.contains_key(name), "unknown local index root {name}");
+            anyhow::ensure!(
+                cfg.roots.contains_key(name),
+                "unknown local index root {name}"
+            );
+        }
+        for name in &cfg.limits.hot_index_roots {
+            anyhow::ensure!(
+                cfg.roots.contains_key(name),
+                "unknown hot index root {name}"
+            );
+        }
+        if let Some(path) = &cfg.limits.hot_index_path {
+            anyhow::ensure!(path.is_absolute(), "hot_index_path must be absolute");
         }
         if !cfg.index_enabled {
             cfg.index_path = None;
@@ -968,6 +1009,32 @@ mod tests {
             assert!(!config.index_enabled);
             assert!(config.index_path.is_none());
         }
+    }
+
+    #[test]
+    fn live_scan_excludes_are_configurable_separately() {
+        let limits: super::LimitsConfig = serde_json::from_value(
+            serde_json::json!({"search_live_exclude_globs": ["**/trash/**"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(limits).unwrap()["search_live_exclude_globs"],
+            serde_json::json!(["**/trash/**"])
+        );
+    }
+
+    #[test]
+    fn streaming_index_budget_is_configurable_and_longer_than_foreground() {
+        let limits = super::LimitsConfig::default();
+        let value = serde_json::to_value(&limits).unwrap();
+        assert!(value["search_index_lane_timeout_ms"].as_u64().unwrap() > limits.search_budget_ms);
+        let configured: super::LimitsConfig =
+            serde_json::from_value(serde_json::json!({"search_index_lane_timeout_ms": 45000}))
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(configured).unwrap()["search_index_lane_timeout_ms"],
+            45000
+        );
     }
 
     #[test]

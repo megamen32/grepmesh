@@ -148,20 +148,23 @@ async fn peer_dispatch_bypasses_a_poisoned_proxy_and_keeps_bearer_auth() {
     .with_peer_auth_token(Some("peer-test-token".into()));
 
     let result = service
-        .call_search(serde_json::from_value::<SearchArgs>(serde_json::json!({
-            "query": "peer proxy canary",
-            "verbose": true,
-            "hosts": "B",
-            "request_id": "peer-proxy-request",
-            "filesystem_acl": verified_peer_test_acl(),
-            "origin_host": null,
-            "hop_count": null,
-            "limit": 10,
-            "context_lines": 0,
-            "mode": "literal",
-            "path_globs": [],
-            "roots": []
-        })).unwrap())
+        .call_search(
+            serde_json::from_value::<SearchArgs>(serde_json::json!({
+                "query": "peer proxy canary",
+                "verbose": true,
+                "hosts": "B",
+                "request_id": "peer-proxy-request",
+                "filesystem_acl": verified_peer_test_acl(),
+                "origin_host": null,
+                "hop_count": null,
+                "limit": 10,
+                "context_lines": 0,
+                "mode": "literal",
+                "path_globs": [],
+                "roots": []
+            }))
+            .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -259,20 +262,23 @@ async fn peer_dispatch_uses_gptadmin_connect_fallback_only_after_direct_connect_
     .with_peer_auth_token(Some("peer-test-token".into()));
 
     let result = service
-        .call_search(serde_json::from_value::<SearchArgs>(serde_json::json!({
-            "query": "fallback",
-            "verbose": false,
-            "hosts": "B",
-            "request_id": "gptadmin-fallback",
-            "filesystem_acl": verified_peer_test_acl(),
-            "origin_host": null,
-            "hop_count": null,
-            "limit": 10,
-            "context_lines": 0,
-            "mode": "literal",
-            "path_globs": [],
-            "roots": []
-        })).unwrap())
+        .call_search(
+            serde_json::from_value::<SearchArgs>(serde_json::json!({
+                "query": "fallback",
+                "verbose": false,
+                "hosts": "B",
+                "request_id": "gptadmin-fallback",
+                "filesystem_acl": verified_peer_test_acl(),
+                "origin_host": null,
+                "hop_count": null,
+                "limit": 10,
+                "context_lines": 0,
+                "mode": "literal",
+                "path_globs": [],
+                "roots": []
+            }))
+            .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -343,20 +349,23 @@ async fn gptadmin_fallback_rejects_an_oversized_response_while_streaming() {
     );
 
     let result = service
-        .call_search(serde_json::from_value::<SearchArgs>(serde_json::json!({
-            "query": "oversized fallback",
-            "verbose": false,
-            "hosts": "B",
-            "request_id": "gptadmin-fallback-oversized",
-            "filesystem_acl": verified_peer_test_acl(),
-            "origin_host": null,
-            "hop_count": null,
-            "limit": 10,
-            "context_lines": 0,
-            "mode": "literal",
-            "path_globs": [],
-            "roots": []
-        })).unwrap())
+        .call_search(
+            serde_json::from_value::<SearchArgs>(serde_json::json!({
+                "query": "oversized fallback",
+                "verbose": false,
+                "hosts": "B",
+                "request_id": "gptadmin-fallback-oversized",
+                "filesystem_acl": verified_peer_test_acl(),
+                "origin_host": null,
+                "hop_count": null,
+                "limit": 10,
+                "context_lines": 0,
+                "mode": "literal",
+                "path_globs": [],
+                "roots": []
+            }))
+            .unwrap(),
+        )
         .await
         .unwrap();
 
@@ -398,20 +407,23 @@ async fn unreachable_peer_reports_missing_gptadmin_fallback_per_host() {
     );
 
     let result = service
-        .call_search(serde_json::from_value::<SearchArgs>(serde_json::json!({
-            "query": "unreachable",
-            "verbose": false,
-            "hosts": "B",
-            "request_id": "missing-gptadmin-fallback",
-            "filesystem_acl": verified_peer_test_acl(),
-            "origin_host": null,
-            "hop_count": null,
-            "limit": 10,
-            "context_lines": 0,
-            "mode": "literal",
-            "path_globs": [],
-            "roots": []
-        })).unwrap())
+        .call_search(
+            serde_json::from_value::<SearchArgs>(serde_json::json!({
+                "query": "unreachable",
+                "verbose": false,
+                "hosts": "B",
+                "request_id": "missing-gptadmin-fallback",
+                "filesystem_acl": verified_peer_test_acl(),
+                "origin_host": null,
+                "hop_count": null,
+                "limit": 10,
+                "context_lines": 0,
+                "mode": "literal",
+                "path_globs": [],
+                "roots": []
+            }))
+            .unwrap(),
+        )
         .await
         .unwrap();
 

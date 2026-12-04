@@ -153,8 +153,13 @@ impl LocalBackend {
                 if let Ok(canonical) = fs::canonicalize(&root) {
                     // The lexical intersection is checked above. Canonicalize
                     // after that check so an in-scope symlink remains searchable.
-                    if crate::backend::resolves_within(&canonical, std::slice::from_ref(&configured))
-                        && crate::backend::resolves_within(&canonical, std::slice::from_ref(&permitted)) {
+                    if crate::backend::resolves_within(
+                        &canonical,
+                        std::slice::from_ref(&configured),
+                    ) && crate::backend::resolves_within(
+                        &canonical,
+                        std::slice::from_ref(&permitted),
+                    ) {
                         roots.push(canonical);
                     }
                 }
@@ -185,7 +190,11 @@ impl LocalBackend {
                     .push("no authorized local indexed roots available".into());
                 return Ok(outcome);
             }
-            if backend.remote_index.is_some() {
+            if backend
+                .remote_index
+                .as_ref()
+                .is_some_and(|store| request.roots.is_empty() || store.overlaps_local_roots(&roots))
+            {
                 outcome.partial = true;
                 outcome.warnings.push(
                     "ranked remote-index coverage is not implemented; local indexed sources only"
@@ -434,15 +443,31 @@ pub(crate) fn rank_search_hits(
         let body = if hit.context.is_empty() {
             hit.text.clone()
         } else {
-            hit.context.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n")
+            hit.context
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
         };
-        hit.score = Some(if terms.is_empty() { 0.0 } else {
-            score_document(&hit.host_id, std::path::Path::new(&hit.path), &body, &terms, 0, 0)
-                .map(|passage| passage.score).unwrap_or(0.0)
+        hit.score = Some(if terms.is_empty() {
+            0.0
+        } else {
+            score_document(
+                &hit.host_id,
+                std::path::Path::new(&hit.path),
+                &body,
+                &terms,
+                0,
+                0,
+            )
+            .map(|passage| passage.score)
+            .unwrap_or(0.0)
         });
     }
     hits.sort_by(|a, b| {
-        b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0))
+        b.score
+            .unwrap_or(0.0)
+            .total_cmp(&a.score.unwrap_or(0.0))
             .then(a.host_id.cmp(&b.host_id))
             .then(a.path.cmp(&b.path))
             .then(a.line_number.cmp(&b.line_number))
@@ -463,7 +488,13 @@ fn score_document(
     }
     let line_masks = lines
         .iter()
-        .map(|line| if line.len() <= MAX_RANKED_PASSAGE_BYTES { term_mask(line, terms) } else { 0 })
+        .map(|line| {
+            if line.len() <= MAX_RANKED_PASSAGE_BYTES {
+                term_mask(line, terms)
+            } else {
+                0
+            }
+        })
         .collect::<Vec<_>>();
     let body_mask = line_masks.iter().fold(0, |all, line| all | line);
     let path_name = path
@@ -492,6 +523,10 @@ fn score_document(
         .map(|index| term_mask(lines[index], terms))
         .unwrap_or_default();
     let passage_mask = best.map(|window| window.mask).unwrap_or_default();
+    // Filename-only matches must cover the whole query, not one generic term.
+    if passage_mask == 0 && path_mask.count_ones() < terms.len() as u32 {
+        return None;
+    }
     let total_terms = terms.len() as f64;
     let passage_coverage = passage_mask.count_ones() as f64 / total_terms;
     let document_coverage = body_mask.count_ones() as f64 / total_terms;
@@ -640,7 +675,9 @@ fn indexed_tokens(text: &str) -> BTreeSet<String> {
             let mut with_underscore = String::new();
             let mut compact = String::new();
             for part in parts.iter().skip(first).take(8) {
-                if with_underscore.len() + part.len() + usize::from(!with_underscore.is_empty()) > 256 {
+                if with_underscore.len() + part.len() + usize::from(!with_underscore.is_empty())
+                    > 256
+                {
                     break;
                 }
                 if !with_underscore.is_empty() {
@@ -672,9 +709,12 @@ fn best_passage_window(lines: &[&str], line_masks: &[u32]) -> Option<PassageWind
         let mut mask = 0u32;
         let mut passage_bytes = 0usize;
         for end_exclusive in start + 1..=last {
-            passage_bytes = passage_bytes.saturating_add(lines[end_exclusive - 1].len())
+            passage_bytes = passage_bytes
+                .saturating_add(lines[end_exclusive - 1].len())
                 .saturating_add(usize::from(end_exclusive > start + 1));
-            if passage_bytes > MAX_RANKED_PASSAGE_BYTES { break; }
+            if passage_bytes > MAX_RANKED_PASSAGE_BYTES {
+                break;
+            }
             mask |= line_masks[end_exclusive - 1];
             let coverage = mask.count_ones();
             if coverage == 0 {
@@ -839,8 +879,8 @@ fn bounded_passage_bounds(
     // Keep the structural heading/definition when its complete prefix through
     // the anchor fits. Shrinking both ends symmetrically otherwise discards a
     // useful heading even when only trailing context exceeds the byte budget.
-    let preserve_scope_prefix = start == scope_start
-        && text_bytes(start, anchor + 1) <= MAX_RANKED_PASSAGE_BYTES;
+    let preserve_scope_prefix =
+        start == scope_start && text_bytes(start, anchor + 1) <= MAX_RANKED_PASSAGE_BYTES;
     while end.saturating_sub(start) > 1 && text_bytes(start, end) > MAX_RANKED_PASSAGE_BYTES {
         if preserve_scope_prefix && end > anchor + 1 {
             end -= 1;
@@ -876,7 +916,10 @@ fn bounded_passage_bounds(
 mod tests {
     #[test]
     fn long_identifiers_have_bounded_composite_tokens() {
-        let identifier = (0..128).map(|n| format!("part{n}")).collect::<Vec<_>>().join("_");
+        let identifier = (0..128)
+            .map(|n| format!("part{n}"))
+            .collect::<Vec<_>>()
+            .join("_");
         let tokens = super::indexed_tokens(&identifier);
         assert!(tokens.len() < 128 * 18);
         assert!(tokens.contains(&identifier));
@@ -892,23 +935,52 @@ mod tests {
         }
         body.push_str("health route dispatcher\n");
         let terms = query_terms("health route dispatcher").unwrap();
-        let hit = score_document("local", std::path::Path::new("/repo/guide.md"), &body, &terms, 3, 1).unwrap();
-        assert!(hit.text.len() <= 2048, "one result exhausted source context: {}", hit.text.len());
+        let hit = score_document(
+            "local",
+            std::path::Path::new("/repo/guide.md"),
+            &body,
+            &terms,
+            3,
+            1,
+        )
+        .unwrap();
+        assert!(
+            hit.text.len() <= 2048,
+            "one result exhausted source context: {}",
+            hit.text.len()
+        );
         let lines: Vec<_> = body.lines().collect();
         assert_eq!(hit.text, lines[hit.start_line - 1..hit.end_line].join("\n"));
         assert!(hit.text.contains("health route dispatcher"));
-        assert_eq!(hit.citation, format!("/repo/guide.md:{}-{}", hit.start_line, hit.end_line));
+        assert_eq!(
+            hit.citation,
+            format!("/repo/guide.md:{}-{}", hit.start_line, hit.end_line)
+        );
         let encoded = serde_json::to_value(&hit).unwrap();
         assert_eq!(encoded["citation"], hit.citation);
-        assert_eq!(hit.body_sha256, format!("{:x}", Sha256::digest(body.as_bytes())));
+        assert_eq!(
+            hit.body_sha256,
+            format!("{:x}", Sha256::digest(body.as_bytes()))
+        );
     }
 
     #[test]
     fn ranked_compact_passage_avoids_uncitable_huge_line_winner() {
         let body = format!("# History\nunrelated health route dispatcher check {}\n\n## Dispatcher\nhealth route\n", "noise".repeat(1200));
         let terms = query_terms("health route dispatcher check").unwrap();
-        let hit = score_document("local", std::path::Path::new("/repo/guide.md"), &body, &terms, 1, 1).unwrap();
-        assert!(hit.text.contains("## Dispatcher"), "a huge historical line must not hide a compact defining passage");
+        let hit = score_document(
+            "local",
+            std::path::Path::new("/repo/guide.md"),
+            &body,
+            &terms,
+            1,
+            1,
+        )
+        .unwrap();
+        assert!(
+            hit.text.contains("## Dispatcher"),
+            "a huge historical line must not hide a compact defining passage"
+        );
         assert!(hit.text.len() <= 2048);
         assert!(!hit.text.contains("noisenoise"));
     }
@@ -938,6 +1010,23 @@ mod tests {
             vec!["airlock", "bridge", "work"]
         );
     }
+    #[test]
+    fn ranked_passage_must_contain_a_query_term() {
+        let terms = query_terms("aifence-js-executor").unwrap();
+        let result = score_document(
+            "local",
+            std::path::Path::new("/repo/executor.rs"),
+            "unrelated content\n",
+            &terms,
+            0,
+            0,
+        );
+        assert!(
+            result.is_none(),
+            "a filename match must not return an unrelated passage"
+        );
+    }
+
     #[test]
     fn ranked_definition_beats_reference_and_context_has_exact_lines() {
         let terms = query_terms("index repair").unwrap();
@@ -1190,6 +1279,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_ranked_search_ignores_disjoint_remote_coverage() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("local");
+        fs::create_dir(&root).unwrap();
+        let file = root.join("needle.rs");
+        fs::write(&file, "pub fn scoped_needle() {}\n").unwrap();
+        let mut backend = fixture_backend(&root, &[(&file, "pub fn scoped_needle() {}\n")]);
+        backend.remote_index = Some(
+            crate::remote_index::RemoteIndexStore::open(crate::config::RemoteIndexStoreConfig {
+                index_host: "test".into(),
+                path: temp.path().join("remote.sqlite3"),
+                allowed_source_hosts: vec!["other".into()],
+                allowed_roots: std::collections::BTreeMap::from([(
+                    "other".into(),
+                    std::collections::BTreeMap::from([(
+                        "docs".into(),
+                        temp.path().join("elsewhere"),
+                    )]),
+                )]),
+            })
+            .unwrap(),
+        );
+        let mut scoped = request(&root, "scoped needle");
+        scoped.roots = vec![root.display().to_string()];
+        let result = backend.ranked_search_bounded(scoped).await.unwrap();
+        assert!(!result.partial, "{:?}", result.warnings);
+        assert!(!result.hits.is_empty());
+    }
+
+    #[tokio::test]
     async fn ranked_sqlite_acl_precedes_scoring_and_topk() {
         let temp = tempfile::tempdir().unwrap();
         let allowed = temp.path().join("allowed");
@@ -1228,13 +1347,17 @@ mod tests {
             .contains("denied.rs"));
         // Outside-ACL candidates must not influence even relevance scores:
         // otherwise document frequencies become a cross-root side channel.
-        let allowed_only = fixture_backend(&allowed, &[
-            (&good, "pub fn index_repair() {}\n"),
-            (&partial, "pub fn index() {}\n"),
-        ]);
+        let allowed_only = fixture_backend(
+            &allowed,
+            &[
+                (&good, "pub fn index_repair() {}\n"),
+                (&partial, "pub fn index() {}\n"),
+            ],
+        );
         let isolated = allowed_only
             .ranked_search_bounded(request(&allowed, "index repair"))
-            .await.unwrap();
+            .await
+            .unwrap();
         assert_eq!(result.hits[0].score, isolated.hits[0].score);
         assert_eq!(result.hits[1].path, partial.display().to_string());
         assert_eq!(result.hits[1].score, isolated.hits[1].score);
