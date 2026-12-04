@@ -131,6 +131,7 @@ pub struct SearchOutcome {
     pub truncated: bool,
     pub partial: bool,
     pub partial_error: Option<String>,
+    pub failed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -860,6 +861,9 @@ impl LocalBackend {
                 Err(error) => {
                     unresolved_roots = true;
                     tracing::warn!(root = %root.display(), %error, "skipping unresolvable delegated search root");
+                    if root_names.is_empty() && read_roots.is_none() {
+                        resolved_roots.push(root);
+                    }
                 }
             }
         }
@@ -921,6 +925,7 @@ impl LocalBackend {
                             .into_iter()
                             .next()
                             .filter(|_| ranked.partial),
+                        failed: false,
                     })
                 }
                 .boxed(),
@@ -1165,6 +1170,7 @@ impl LocalBackend {
                         }
                     }
                     result.truncated |= page.truncated;
+                    result.failed |= page.failed;
                     if page.partial {
                         let destination = if is_index {
                             &mut index_errors
@@ -1184,6 +1190,7 @@ impl LocalBackend {
                 }
                 Err(error) => {
                     let message = error.to_string();
+                    result.failed |= !is_index;
                     if message.contains("regex parse error:")
                         || message.contains("error parsing glob")
                     {
@@ -1205,6 +1212,7 @@ impl LocalBackend {
             errors.insert("one delegated search root could not be resolved and was skipped".into());
         }
         errors.extend(index_errors);
+        result.failed |= result.hits.is_empty() && unresolved_roots && !errors.is_empty();
         result.partial = !errors.is_empty();
         if result.partial {
             result.partial_error = Some(errors.into_iter().collect::<Vec<_>>().join(", "));
@@ -1309,6 +1317,7 @@ impl LocalBackend {
             truncated,
             partial,
             partial_error,
+            failed: false,
         })
     }
 
@@ -1683,6 +1692,7 @@ async fn search_text_impl(
     // rg invocation and stop as soon as the global match/byte bound is met.
     let byte_limit = (max_response_bytes != 0).then_some(max_response_bytes);
     let mut stopped_early = false;
+    let mut sent_hits = false;
     let mut buffer = [0u8; 8192];
 
     while !stopped_early {
@@ -1739,6 +1749,7 @@ async fn search_text_impl(
                 }
             };
             if let Some(hit) = hit {
+                sent_hits = true;
                 sender.send(hit).await.context("live search cancelled")?;
             }
         }
@@ -1763,6 +1774,7 @@ async fn search_text_impl(
             }
         };
         if let Some(hit) = hit {
+            sent_hits = true;
             sender.send(hit).await.context("live search cancelled")?;
         }
     }
@@ -1817,6 +1829,7 @@ async fn search_text_impl(
         truncated: stopped_early,
         partial,
         partial_error,
+        failed: partial && !sent_hits,
     })
 }
 
@@ -2058,6 +2071,7 @@ async fn find_paths_impl(
                     truncated: false,
                     partial: true,
                     partial_error: Some(diagnostic),
+                    failed: true,
                 });
             }
         } else if !status.success() && status.code() != Some(1) {
@@ -2069,6 +2083,7 @@ async fn find_paths_impl(
         truncated: stopped_early,
         partial: false,
         partial_error: None,
+        failed: false,
     })
 }
 

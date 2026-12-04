@@ -238,11 +238,15 @@ fn userio_cache_root_is_indexed_by_the_regular_pipeline() {
 
     let mut roots = std::collections::BTreeMap::new();
     roots.insert("userio".to_string(), vec![cache.clone()]);
-    let manager = IndexManager::start(
+    let manager = IndexManager::start_with_guard(
         roots,
         Vec::new(),
         16 * 1024 * 1024,
         3_600_000,
+        grepmesh::rebuild_guard::RebuildGuardConfig {
+            min_free_percent: 0.0,
+            max_io_pressure_percent: 0.0,
+        },
         IndexActivityConfig::default(),
         Some(dir.path().join("index.sqlite3")),
         SttConfig::default(),

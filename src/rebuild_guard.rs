@@ -1,7 +1,7 @@
 use std::{fs, path::Path};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct RebuildGuardConfig {
+pub struct RebuildGuardConfig {
     pub min_free_percent: f64,
     pub max_io_pressure_percent: f64,
 }

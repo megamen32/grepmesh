@@ -1411,9 +1411,17 @@ impl MeshService {
                         .await?;
                     let truncated = outcome.truncated;
                     let partial = outcome.partial;
+                    let failed = outcome.failed && outcome.hits.is_empty();
                     Ok((
                         outcome.hits,
-                        vec![if partial {
+                        vec![if failed {
+                            PerHostStatus::failed(
+                                target.clone(),
+                                outcome.partial_error.unwrap_or_else(|| {
+                                    "host search failed".to_string()
+                                }),
+                            )
+                        } else if partial {
                             PerHostStatus::partial(
                                 target.clone(),
                                 outcome.partial_error.unwrap_or_else(|| {
@@ -1427,10 +1435,7 @@ impl MeshService {
                         truncated,
                     ))
                 } else {
-                    if filesystem_acl.is_none()
-                        && !service.native_full_access
-                        && normalized.origin_host.trim().is_empty()
-                    {
+                    if filesystem_acl.is_none() && !service.native_full_access {
                         return Ok((
                             Vec::new(),
                             vec![PerHostStatus::partial(

@@ -24,7 +24,7 @@ pub mod ocr;
 mod ocr_png;
 pub(crate) mod placement_client;
 pub mod ranked;
-pub(crate) mod rebuild_guard;
+pub mod rebuild_guard;
 pub mod remote_index;
 pub mod server;
 pub mod stt;

@@ -168,7 +168,7 @@ impl Harness {
         });
         let local_port = free_port();
         let config = json!({"host_id":"local","bind":format!("127.0.0.1:{}",free_port()),
-            "local_bind":format!("127.0.0.1:{local_port}"),"root":root});
+            "local_bind":format!("127.0.0.1:{local_port}"),"root":root,"index_enabled":false});
         let config_path: PathBuf = temp.path().join("config.json");
         std::fs::write(&config_path, config.to_string()).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_grepmesh-mcp"));

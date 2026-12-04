@@ -1767,7 +1767,7 @@ impl IndexManager {
         )
     }
 
-    pub(crate) fn start_with_guard(
+    pub fn start_with_guard(
         roots: BTreeMap<String, Vec<PathBuf>>,
         excludes: Vec<String>,
         max_file_bytes: u64,

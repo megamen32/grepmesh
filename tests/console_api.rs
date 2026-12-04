@@ -116,6 +116,7 @@ async fn start_console_with_sso(root: &Path, require_sso: bool) -> ConsoleHarnes
         "bind": format!("127.0.0.1:{remote_port}"),
         "local_bind": format!("127.0.0.1:{local_port}"),
         "root": root,
+        "index_enabled": false,
     }))
     .unwrap();
     let config_path = temp.path().join("grepmesh.json");
