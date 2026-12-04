@@ -146,6 +146,11 @@
       "hot_debounce_ms": 60000,
       "hot_cooldown_ms": 21600000,
       "metadata_only_globs": [
+        "**/.local/**",
+        "**/herder-artifacts/**",
+        "**/.shared-session/**",
+        "**/.agent-herder/state.db",
+        "**/.agent-herder/*.lock",
         "**/.tmpbin/**",
         "**/forensics_out/**",
         "**/captcha-train/**",

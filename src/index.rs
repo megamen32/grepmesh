@@ -362,6 +362,9 @@ impl PersistentIndex {
 
     fn connection(&self) -> Result<Connection, String> {
         let connection = Connection::open(&self.path).map_err(|error| error.to_string())?;
+        connection
+            .busy_timeout(Duration::from_secs(10))
+            .map_err(|error| error.to_string())?;
         let mut schema_initialized = self
             .schema_initialized
             .lock()
@@ -3911,6 +3914,17 @@ mod tests {
             handle.join().unwrap().is_ok(),
             "reader must wait for a transient SQLite lock"
         );
+    }
+
+    #[test]
+    fn index_writer_connections_wait_for_transient_sqlite_locks() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = super::PersistentIndex::open(temp.path().join("index.sqlite")).unwrap();
+        let connection = store.connection().unwrap();
+        let timeout_ms: i64 = connection
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout_ms, 10_000);
     }
 
     #[test]
