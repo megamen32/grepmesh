@@ -2,6 +2,7 @@ use crate::{
     backend::IndexState,
     config::{IndexActivityConfig, OcrConfig, SttConfig},
     ocr::OcrEngine,
+    rebuild_guard::{block_reason_for_path, RebuildGuardConfig},
     stt::SttEngine,
 };
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -1705,6 +1706,30 @@ impl IndexManager {
         stt_config: SttConfig,
         ocr_config: OcrConfig,
     ) -> Self {
+        Self::start_with_guard(
+            roots,
+            excludes,
+            max_file_bytes,
+            full_rebuild_min_interval_ms,
+            RebuildGuardConfig::default(),
+            activity_config,
+            persistent_path,
+            stt_config,
+            ocr_config,
+        )
+    }
+
+    pub(crate) fn start_with_guard(
+        roots: BTreeMap<String, Vec<PathBuf>>,
+        excludes: Vec<String>,
+        max_file_bytes: u64,
+        full_rebuild_min_interval_ms: u64,
+        rebuild_guard: RebuildGuardConfig,
+        activity_config: IndexActivityConfig,
+        persistent_path: Option<PathBuf>,
+        stt_config: SttConfig,
+        ocr_config: OcrConfig,
+    ) -> Self {
         let source_policy = match activity_config.source_manifest.as_ref().map(|path| SourcePolicy::load(path, &roots)).transpose() {
             Ok(policy) => policy.map(Arc::new),
             Err(error) => {
@@ -1941,18 +1966,25 @@ impl IndexManager {
                                 current.last_error =
                                     Some(format!("persist full reconciliation marker: {error}"));
                             }
-                            return;
+                            return false;
                         }
                     }
                     *last = Some(completed_ms);
                 }
+                succeeded
             };
             let mut generation = 0;
             let rebuild_requested = (ocr.as_ref().is_none_or(|ocr| ocr.deferred_count() == 0)
                 && rebuild_due(last_full_rebuild_ms))
                 || persistent_state.is_none();
             let guard_hot = activity_has_hot_bucket(&directory_activity, unix_time_ms());
-            if rebuild_requested && guard_hot && persistent_state.is_some() {
+            let resource_guard_reason = persistent_state.as_ref().and_then(|index| {
+                block_reason_for_path(&index.path, rebuild_guard)
+            });
+            if rebuild_requested
+                && (guard_hot || resource_guard_reason.is_some())
+                && persistent_state.is_some()
+            {
                 // An upgrade/restart with an existing database but no prior
                 // activity snapshot bootstraps a conservative cooldown. Keep
                 // serving the durable index and defer the full walk until the
@@ -1962,6 +1994,9 @@ impl IndexManager {
                 }
                 if let Ok(mut current) = state.write() {
                     current.state = IndexState::Ready;
+                    if let Some(reason) = resource_guard_reason.clone() {
+                        current.last_error = Some(reason);
+                    }
                     current.indexed_files = persistent_state
                         .as_ref()
                         .and_then(|index| index.document_count().ok())
@@ -1982,7 +2017,7 @@ impl IndexManager {
                 }
             }
             let mut pending = ocr.as_ref().is_some_and(|ocr| ocr.deferred_count() > 0)
-                || (rebuild_requested && guard_hot);
+                || (rebuild_requested && (guard_hot || resource_guard_reason.is_some()));
             let mut running = BTreeMap::<PathBuf, thread::JoinHandle<()>>::new();
             loop {
                 let finished: Vec<_> = running
@@ -2171,15 +2206,18 @@ impl IndexManager {
                         pending = true;
                     }
                 }
+                let resource_guard_reason = persistent_state.as_ref().and_then(|index| {
+                    block_reason_for_path(&index.path, rebuild_guard)
+                });
                 if pending
                     && running.is_empty()
                     && ocr.as_ref().is_none_or(|ocr| ocr.deferred_count() == 0)
                     && (persistent_state.is_none()
                         || (rebuild_due(last_full_rebuild_ms)
-                            && unix_time_ms() >= activity_delay_until))
+                            && unix_time_ms() >= activity_delay_until
+                            && resource_guard_reason.is_none()))
                 {
-                    run_rebuild(&mut last_full_rebuild_ms, &mut generation);
-                    pending = false;
+                    pending = !run_rebuild(&mut last_full_rebuild_ms, &mut generation);
                 }
             }
         });
@@ -3781,7 +3819,17 @@ mod tests {
         let linked_roots = BTreeMap::from([("source".into(), vec![linked_root])]);
         assert!(SourcePolicy::load(&manifest, &linked_roots).is_err());
         let config = IndexActivityConfig { source_manifest: Some(temp.path().join("missing")), ..Default::default() };
-        let manager = IndexManager::start(roots, vec![], 1024, 1000, config, Some(temp.path().join("never.sqlite")), SttConfig::default(), OcrConfig::default());
+        let manager = IndexManager::start_with_guard(
+            roots,
+            vec![],
+            1024,
+            1000,
+            RebuildGuardConfig::default(),
+            config,
+            Some(temp.path().join("never.sqlite")),
+            SttConfig::default(),
+            OcrConfig::default(),
+        );
         assert!(!manager.is_enabled());
         assert_eq!(manager.status().state, IndexState::Degraded);
         assert!(!temp.path().join("never.sqlite").exists());

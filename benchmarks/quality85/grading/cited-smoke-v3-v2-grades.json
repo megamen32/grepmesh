@@ -1,0 +1,76 @@
+{
+  "schema": "quality85-independent-grades-v2",
+  "trial_count": 2,
+  "complete96": false,
+  "gates": {
+    "grepmesh": {
+      "positive_pass": 1,
+      "positive_total": 1,
+      "passes": {
+        "1": {
+          "natural_language_pass": 1,
+          "natural_language_total": 1,
+          "negative_pass": 0,
+          "negative_total": 0
+        },
+        "2": {
+          "natural_language_pass": 0,
+          "natural_language_total": 0,
+          "negative_pass": 0,
+          "negative_total": 0
+        }
+      },
+      "accepted": false
+    },
+    "xerj": {
+      "positive_pass": 0,
+      "positive_total": 1,
+      "passes": {
+        "1": {
+          "natural_language_pass": 0,
+          "natural_language_total": 1,
+          "negative_pass": 0,
+          "negative_total": 0
+        },
+        "2": {
+          "natural_language_pass": 0,
+          "natural_language_total": 0,
+          "negative_pass": 0,
+          "negative_total": 0
+        }
+      },
+      "accepted": false
+    }
+  },
+  "grades": [
+    {
+      "trial_id": "cited-smoke-v3-v2-xerj-p1-d02",
+      "task_id": "d02",
+      "engine": "xerj",
+      "pass": 1,
+      "class": "natural_language",
+      "answerable": true,
+      "answer_sha256": "bfc2a411ac062e654e9595df46deef14b3d2bce4161f021ab39cb9322b3b5e16",
+      "verdict": "FAIL",
+      "reason_code": "missing_fact",
+      "deterministic_errors": [],
+      "explanation": "A mandatory fact is missing."
+    },
+    {
+      "trial_id": "cited-smoke-v3-v2-grepmesh-p1-d02",
+      "task_id": "d02",
+      "engine": "grepmesh",
+      "pass": 1,
+      "class": "natural_language",
+      "answerable": true,
+      "answer_sha256": "ca4f4d509e6747a38df0ff5f43518b3d529d482927589a66f270051d986d1858",
+      "verdict": "PASS",
+      "reason_code": "supported",
+      "deterministic_errors": [],
+      "explanation": "All required facts and citations supported."
+    }
+  ],
+  "citation_policy": "quality85-citations-v2",
+  "citation_policy_sha256": "3c93d27b24ae05a2a5f5046c01c1411f72aac15dc72889d255e1dbee6e2ec850",
+  "v1_results_unchanged": true
+}

@@ -1,0 +1,79 @@
+{
+  "trial_id": "cited-v3-v2-xerj-p1-a01",
+  "task_id": "a01",
+  "engine": "xerj",
+  "pass": 1,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 17.711,
+  "mcp_calls": 2,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 2,
+  "mcp_calls_completed": 2,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 2,
+  "source_bytes": 5911,
+  "tool_response_bytes": 8699,
+  "usage": [
+    {
+      "input_tokens": 97464,
+      "cached_input_tokens": 71040,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 316,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "46c14473f5186e383371451d08b3b7d87cc936d9edf5656de6f1b3f22eaff97b",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/android-s21/README.md",
+          "start_line": 39,
+          "end_line": 55,
+          "source_sha256": "7f50715d854296120d98d8034a0f0bc8b8127aa66fd6d84139c24939cf250668"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/AGENTS.md",
+          "start_line": 409,
+          "end_line": 422,
+          "source_sha256": "a92549aa73db02dc8748cc7ece6116ac35543c9131a43c642baa2d860c747f66"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/android-s21/README.md",
+          "start_line": 75,
+          "end_line": 87,
+          "source_sha256": "7f50715d854296120d98d8034a0f0bc8b8127aa66fd6d84139c24939cf250668"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/android-s21/README.md",
+          "start_line": 103,
+          "end_line": 116,
+          "source_sha256": "7f50715d854296120d98d8034a0f0bc8b8127aa66fd6d84139c24939cf250668"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/android-s21/README.md",
+          "start_line": 42,
+          "end_line": 57,
+          "source_sha256": "7f50715d854296120d98d8034a0f0bc8b8127aa66fd6d84139c24939cf250668"
+        }
+      ]
+    },
+    {
+      "call": 2,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/AGENTS.md",
+          "start_line": 409,
+          "end_line": 422,
+          "source_sha256": "a92549aa73db02dc8748cc7ece6116ac35543c9131a43c642baa2d860c747f66"
+        }
+      ]
+    }
+  ]
+}

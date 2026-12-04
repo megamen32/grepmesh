@@ -1,0 +1,6 @@
+# Frozen local evidence contains private infrastructure source paths and facts.
+# Keep bytes unchanged for the paired experiment; publish hashes and metrics.
+/contract/tasks.json
+/contract/holdout.json
+/contract/corpus-manifest.json
+/contract/audit.md

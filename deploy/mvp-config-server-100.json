@@ -4,6 +4,7 @@
   "local_bind": "127.0.0.1:9419",
   "peer_auth_token_env": "GREPMESH_PEER_TOKEN",
   "root": "/home/roomhacker",
+  "index_path": "/var/lib/grepmesh-mcp/index-server-100.sqlite3",
   "roots": {
     "home": [
       "/home/roomhacker"
@@ -136,6 +137,8 @@
     "overall_timeout_ms": 20000,
     "peer_timeout_ms": 25000,
     "full_rebuild_min_interval_ms": 604800000,
+    "full_rebuild_min_free_percent": 20.0,
+    "full_rebuild_max_io_pressure_percent": 20.0,
     "index_activity": {
       "window_ms": 60000,
       "hot_event_threshold": 400,

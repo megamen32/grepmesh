@@ -160,6 +160,10 @@ pub struct LimitsConfig {
     /// events during the delay are coalesced into one later pass.
     #[serde(default = "default_full_rebuild_min_interval_ms")]
     pub full_rebuild_min_interval_ms: u64,
+    #[serde(default = "default_full_rebuild_min_free_percent")]
+    pub full_rebuild_min_free_percent: f64,
+    #[serde(default = "default_full_rebuild_max_io_pressure_percent")]
+    pub full_rebuild_max_io_pressure_percent: f64,
     #[serde(default)]
     pub index_activity: IndexActivityConfig,
 }
@@ -265,6 +269,12 @@ fn default_search_job_store_max_bytes() -> u64 {
 fn default_full_rebuild_min_interval_ms() -> u64 {
     7 * 24 * 60 * 60 * 1_000
 }
+fn default_full_rebuild_min_free_percent() -> f64 {
+    20.0
+}
+fn default_full_rebuild_max_io_pressure_percent() -> f64 {
+    20.0
+}
 
 impl Default for LimitsConfig {
     fn default() -> Self {
@@ -282,6 +292,8 @@ impl Default for LimitsConfig {
             search_job_max_bytes: default_search_job_max_bytes(),
             search_job_store_max_bytes: default_search_job_store_max_bytes(),
             full_rebuild_min_interval_ms: default_full_rebuild_min_interval_ms(),
+            full_rebuild_min_free_percent: default_full_rebuild_min_free_percent(),
+            full_rebuild_max_io_pressure_percent: default_full_rebuild_max_io_pressure_percent(),
             index_activity: IndexActivityConfig::default(),
         }
     }

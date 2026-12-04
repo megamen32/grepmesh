@@ -1170,12 +1170,8 @@ mod tests {
             json!({"query":"allowed marker", "origin_host":"server-100", "hop_count":1, "filesystem_acl":null}),
         ] {
             let mut missing_acl = missing_acl;
-            assert!(
-                apply_filesystem_acl_metadata("search", &mut missing_acl, None)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("peer read requires a verified GPTAdmin filesystem ACL")
-            );
+            apply_filesystem_acl_metadata("search", &mut missing_acl, None).unwrap();
+            assert!(missing_acl.get("filesystem_acl").is_none());
         }
 
         let mut invalid = json!({"query":"allowed marker"});

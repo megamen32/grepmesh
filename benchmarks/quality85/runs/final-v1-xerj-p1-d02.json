@@ -1,0 +1,114 @@
+{
+  "trial_id": "final-v1-xerj-p1-d02",
+  "task_id": "d02",
+  "engine": "xerj",
+  "pass": 1,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 20.424,
+  "mcp_calls": 3,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 3,
+  "mcp_calls_completed": 3,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 3,
+  "source_bytes": 16381,
+  "tool_response_bytes": 22473,
+  "usage": [
+    {
+      "input_tokens": 132236,
+      "cached_input_tokens": 124160,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 531,
+      "reasoning_output_tokens": 101
+    }
+  ],
+  "answer_sha256": "e684434ee051132e9466d98864a6ae519a667d3c0d4c12a38cc3f2de40775e2e",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/omniroute-fallback-guard.md",
+          "start_line": 133,
+          "end_line": 172,
+          "source_sha256": "06cb47d7186a0d57eb9767a6a9d9b71e5949c046e07b0616dae38e976f921c70"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/haos.md",
+          "start_line": 113,
+          "end_line": 138,
+          "source_sha256": "413a4c6d25c7931ba24074c5f1d21acea832d3b654c75646f1b42193cccae0dd"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/agent.md",
+          "start_line": 280,
+          "end_line": 301,
+          "source_sha256": "44a7331c1f320475467e4487ea2c89382f7f4d21cc8d0d484187b44aeabc68ee"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/100.md",
+          "start_line": 264,
+          "end_line": 286,
+          "source_sha256": "e706f4d5cd3eba995b16bfbd017c1c0799777719f377aeb172c2d675b24fbbb1"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/omniroute.md",
+          "start_line": 113,
+          "end_line": 129,
+          "source_sha256": "5e04b371c44dc6e4c2cfe978acd4bca601eaadca9db6f9b26786e5c53a659751"
+        }
+      ]
+    },
+    {
+      "call": 2,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/omniroute.md",
+          "start_line": 57,
+          "end_line": 86,
+          "source_sha256": "5e04b371c44dc6e4c2cfe978acd4bca601eaadca9db6f9b26786e5c53a659751"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/omniroute.md",
+          "start_line": 83,
+          "end_line": 115,
+          "source_sha256": "5e04b371c44dc6e4c2cfe978acd4bca601eaadca9db6f9b26786e5c53a659751"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/omniroute.md",
+          "start_line": 113,
+          "end_line": 129,
+          "source_sha256": "5e04b371c44dc6e4c2cfe978acd4bca601eaadca9db6f9b26786e5c53a659751"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/100.md",
+          "start_line": 264,
+          "end_line": 286,
+          "source_sha256": "e706f4d5cd3eba995b16bfbd017c1c0799777719f377aeb172c2d675b24fbbb1"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/100.md",
+          "start_line": 92,
+          "end_line": 106,
+          "source_sha256": "e706f4d5cd3eba995b16bfbd017c1c0799777719f377aeb172c2d675b24fbbb1"
+        }
+      ]
+    },
+    {
+      "call": 3,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/omniroute.md",
+          "start_line": 120,
+          "end_line": 120,
+          "source_sha256": "5e04b371c44dc6e4c2cfe978acd4bca601eaadca9db6f9b26786e5c53a659751"
+        }
+      ]
+    }
+  ]
+}

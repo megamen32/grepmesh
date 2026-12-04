@@ -1,0 +1,62 @@
+{
+  "trial_id": "smoke1-grepmesh-p1-a02",
+  "task_id": "a02",
+  "engine": "grepmesh",
+  "pass": 1,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 91.971,
+  "mcp_calls": 1,
+  "source_bytes": 9389,
+  "tool_response_bytes": 11663,
+  "usage": [
+    {
+      "input_tokens": 72911,
+      "cached_input_tokens": 23168,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 291,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "d2e0428c2c60825defaa375b67f49315c0ca98019d17de7c2cf8e87ba2c4328e",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/android.md",
+          "start_line": 11,
+          "end_line": 31,
+          "source_sha256": "ec83ae1ef7064568456d42993246cb2a4afe05d155dcd996d81d7ba18894437c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/mac-m1.md",
+          "start_line": 58,
+          "end_line": 66,
+          "source_sha256": "a800494d4076a07c9df402d3551064397de248141861865796ae54272ba81fc2"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/access-topology.md",
+          "start_line": 26,
+          "end_line": 43,
+          "source_sha256": "3240c4ec0d28cbd170756dabf7b34990b84bd5b08ac4dbf09eab96dacdd63f9f"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/AGENTS.md",
+          "start_line": 355,
+          "end_line": 365,
+          "source_sha256": "a92549aa73db02dc8748cc7ece6116ac35543c9131a43c642baa2d860c747f66"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/android-s21/README.md",
+          "start_line": 52,
+          "end_line": 131,
+          "source_sha256": "7f50715d854296120d98d8034a0f0bc8b8127aa66fd6d84139c24939cf250668"
+        }
+      ]
+    }
+  ]
+}

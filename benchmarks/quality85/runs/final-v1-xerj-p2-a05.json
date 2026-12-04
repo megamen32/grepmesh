@@ -1,0 +1,68 @@
+{
+  "trial_id": "final-v1-xerj-p2-a05",
+  "task_id": "a05",
+  "engine": "xerj",
+  "pass": 2,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 17.419,
+  "mcp_calls": 1,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 1,
+  "mcp_calls_completed": 1,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 1,
+  "source_bytes": 9696,
+  "tool_response_bytes": 13899,
+  "usage": [
+    {
+      "input_tokens": 72531,
+      "cached_input_tokens": 68224,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 210,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "4a85955479960e5e33b9dd5f1dee40ebfb0f0dc374132902c1845aa389017f06",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/android.md",
+          "start_line": 196,
+          "end_line": 228,
+          "source_sha256": "ec83ae1ef7064568456d42993246cb2a4afe05d155dcd996d81d7ba18894437c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/agentcall-voice.md",
+          "start_line": 104,
+          "end_line": 124,
+          "source_sha256": "9c6d1b217a380d55107e8ce693df482c8b21039982ab3a5d0f0fd99c3eb896dc"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/android.md",
+          "start_line": 44,
+          "end_line": 75,
+          "source_sha256": "ec83ae1ef7064568456d42993246cb2a4afe05d155dcd996d81d7ba18894437c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/android-s21/README.md",
+          "start_line": 1,
+          "end_line": 23,
+          "source_sha256": "7f50715d854296120d98d8034a0f0bc8b8127aa66fd6d84139c24939cf250668"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/android-s21/README.md",
+          "start_line": 106,
+          "end_line": 135,
+          "source_sha256": "7f50715d854296120d98d8034a0f0bc8b8127aa66fd6d84139c24939cf250668"
+        }
+      ]
+    }
+  ]
+}

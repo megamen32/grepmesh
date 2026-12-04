@@ -1,0 +1,68 @@
+{
+  "trial_id": "final-v1-xerj-p2-a01",
+  "task_id": "a01",
+  "engine": "xerj",
+  "pass": 2,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 17.97,
+  "mcp_calls": 1,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 1,
+  "mcp_calls_completed": 1,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 1,
+  "source_bytes": 9152,
+  "tool_response_bytes": 11495,
+  "usage": [
+    {
+      "input_tokens": 78473,
+      "cached_input_tokens": 71296,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 306,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "30ef6fe23dbafc35cb77278c9d86b7bb6476eb39f67240f166fa82ab0fbc89fb",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/android-s21/README.md",
+          "start_line": 20,
+          "end_line": 52,
+          "source_sha256": "7f50715d854296120d98d8034a0f0bc8b8127aa66fd6d84139c24939cf250668"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/AGENTS.md",
+          "start_line": 406,
+          "end_line": 439,
+          "source_sha256": "a92549aa73db02dc8748cc7ece6116ac35543c9131a43c642baa2d860c747f66"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/android-s21/README.md",
+          "start_line": 73,
+          "end_line": 83,
+          "source_sha256": "7f50715d854296120d98d8034a0f0bc8b8127aa66fd6d84139c24939cf250668"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/android-s21/README.md",
+          "start_line": 106,
+          "end_line": 135,
+          "source_sha256": "7f50715d854296120d98d8034a0f0bc8b8127aa66fd6d84139c24939cf250668"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/android-s21/README.md",
+          "start_line": 49,
+          "end_line": 75,
+          "source_sha256": "7f50715d854296120d98d8034a0f0bc8b8127aa66fd6d84139c24939cf250668"
+        }
+      ]
+    }
+  ]
+}

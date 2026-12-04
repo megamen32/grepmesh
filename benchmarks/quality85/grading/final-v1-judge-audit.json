@@ -1,0 +1,37 @@
+{
+  "schema": "quality85-judge-audit-v1",
+  "route": "native-codex",
+  "model": "gpt-6.1-sol",
+  "judge_runs": 12,
+  "judged_answers": 96,
+  "judge_exit_codes": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "measured_usage": {
+    "input_tokens": 703780,
+    "cached_input_tokens": 6272,
+    "cache_write_input_tokens": 0,
+    "output_tokens": 4682,
+    "reasoning_output_tokens": 983
+  },
+  "measured_judge_elapsed_seconds_sum": 257.039,
+  "completed_item_types": {
+    "agent_message": 12
+  },
+  "grade_artifact_sha256": "3287cfaa8d7be69270227f1207a90bdc7e6f716019d9c75d8e1153902079443e",
+  "no_trial_replay": true,
+  "no_judge_replay": true,
+  "holdout_started": false,
+  "monetary_cost": "not measured"
+}

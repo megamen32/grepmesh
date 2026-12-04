@@ -1,0 +1,119 @@
+{
+  "trial_id": "cited-smoke-v3-v2-xerj-p1-d02",
+  "task_id": "d02",
+  "engine": "xerj",
+  "pass": 1,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 19.914,
+  "mcp_calls": 4,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 4,
+  "mcp_calls_completed": 4,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 4,
+  "source_bytes": 12759,
+  "tool_response_bytes": 18866,
+  "usage": [
+    {
+      "input_tokens": 155662,
+      "cached_input_tokens": 125824,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 543,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "bfc2a411ac062e654e9595df46deef14b3d2bce4161f021ab39cb9322b3b5e16",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/100.md",
+          "start_line": 96,
+          "end_line": 110,
+          "source_sha256": "e706f4d5cd3eba995b16bfbd017c1c0799777719f377aeb172c2d675b24fbbb1"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/route-coverage.md",
+          "start_line": 34,
+          "end_line": 54,
+          "source_sha256": "0195ea9a36d33e486b2e985b851e12ff543b811bbb05187324e1076040567f4e"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/router.md",
+          "start_line": 235,
+          "end_line": 249,
+          "source_sha256": "0d2a89accd31e82a0a461c609ff99f64a82067f1135734e368b78b75b8a0ab65"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/omniroute-fallback-guard.md",
+          "start_line": 142,
+          "end_line": 159,
+          "source_sha256": "06cb47d7186a0d57eb9767a6a9d9b71e5949c046e07b0616dae38e976f921c70"
+        }
+      ]
+    },
+    {
+      "call": 2,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/router.md",
+          "start_line": 225,
+          "end_line": 241,
+          "source_sha256": "0d2a89accd31e82a0a461c609ff99f64a82067f1135734e368b78b75b8a0ab65"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/omniroute.md",
+          "start_line": 83,
+          "end_line": 98,
+          "source_sha256": "5e04b371c44dc6e4c2cfe978acd4bca601eaadca9db6f9b26786e5c53a659751"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/router.md",
+          "start_line": 97,
+          "end_line": 111,
+          "source_sha256": "0d2a89accd31e82a0a461c609ff99f64a82067f1135734e368b78b75b8a0ab65"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/haos.md",
+          "start_line": 124,
+          "end_line": 137,
+          "source_sha256": "413a4c6d25c7931ba24074c5f1d21acea832d3b654c75646f1b42193cccae0dd"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/100.md",
+          "start_line": 276,
+          "end_line": 277,
+          "source_sha256": "e706f4d5cd3eba995b16bfbd017c1c0799777719f377aeb172c2d675b24fbbb1"
+        }
+      ]
+    },
+    {
+      "call": 3,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/omniroute.md",
+          "start_line": 86,
+          "end_line": 125,
+          "source_sha256": "5e04b371c44dc6e4c2cfe978acd4bca601eaadca9db6f9b26786e5c53a659751"
+        }
+      ]
+    },
+    {
+      "call": 4,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/omniroute.md",
+          "start_line": 120,
+          "end_line": 150,
+          "source_sha256": "5e04b371c44dc6e4c2cfe978acd4bca601eaadca9db6f9b26786e5c53a659751"
+        }
+      ]
+    }
+  ]
+}

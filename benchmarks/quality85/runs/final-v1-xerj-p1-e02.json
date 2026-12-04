@@ -1,0 +1,68 @@
+{
+  "trial_id": "final-v1-xerj-p1-e02",
+  "task_id": "e02",
+  "engine": "xerj",
+  "pass": 1,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 16.868,
+  "mcp_calls": 1,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 1,
+  "mcp_calls_completed": 1,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 1,
+  "source_bytes": 8730,
+  "tool_response_bytes": 10903,
+  "usage": [
+    {
+      "input_tokens": 72506,
+      "cached_input_tokens": 68224,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 268,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "1a5ee764c1114ee586b7fb59d052fce61564a1fd04effb196096cfb463b6582a",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/superpowers/plans/2026-07-22-central-cookie-auth-haos-fallback.md",
+          "start_line": 1,
+          "end_line": 25,
+          "source_sha256": "eb5e0b88f0b41faeddcefbad1b97a2cd96010b03d8316385b13a48bab6195407"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/ios.md",
+          "start_line": 1,
+          "end_line": 24,
+          "source_sha256": "fc9f4db01bfad1836a9fbe37b3383c86993953e46fadb0e508a185149bcf0463"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/44.md",
+          "start_line": 1,
+          "end_line": 46,
+          "source_sha256": "ab6137d628d25bb27268d772c0fe828e4be870ef8af23d6f8a0c314d6803aded"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/44.md",
+          "start_line": 72,
+          "end_line": 101,
+          "source_sha256": "ab6137d628d25bb27268d772c0fe828e4be870ef8af23d6f8a0c314d6803aded"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/access-topology.md",
+          "start_line": 80,
+          "end_line": 106,
+          "source_sha256": "3240c4ec0d28cbd170756dabf7b34990b84bd5b08ac4dbf09eab96dacdd63f9f"
+        }
+      ]
+    }
+  ]
+}

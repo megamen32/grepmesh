@@ -1,5 +1,6 @@
 use crate::config::{default_exclude_globs, LimitsConfig};
 use crate::index::IndexManager;
+use crate::rebuild_guard::RebuildGuardConfig;
 use anyhow::{anyhow, Context, Result};
 use futures::{stream, FutureExt, StreamExt};
 use globset::Glob;
@@ -308,11 +309,15 @@ impl LocalBackend {
         let mut root_paths = BTreeMap::new();
         root_paths.insert("local".to_string(), vec![root.clone()]);
         let excludes = default_exclude_globs();
-        let index = IndexManager::start(
+        let index = IndexManager::start_with_guard(
             root_paths.clone(),
             excludes.clone(),
             limits.max_file_bytes,
             limits.full_rebuild_min_interval_ms,
+            RebuildGuardConfig {
+                min_free_percent: limits.full_rebuild_min_free_percent,
+                max_io_pressure_percent: limits.full_rebuild_max_io_pressure_percent,
+            },
             limits.index_activity.clone(),
             None,
             crate::config::SttConfig::default(),
@@ -371,13 +376,17 @@ impl LocalBackend {
         excludes.sort();
         excludes.dedup();
         let index = match index_path {
-            Some(index_path) => IndexManager::start(
+            Some(index_path) => IndexManager::start_with_guard(
                 root_paths.iter().filter(|(name, _)| limits.index_activity.indexed_roots.is_empty()
                     || limits.index_activity.indexed_roots.contains(name))
                     .map(|(name, paths)| (name.clone(), paths.clone())).collect(),
                 excludes.clone(),
                 limits.max_file_bytes,
                 limits.full_rebuild_min_interval_ms,
+                RebuildGuardConfig {
+                    min_free_percent: limits.full_rebuild_min_free_percent,
+                    max_io_pressure_percent: limits.full_rebuild_max_io_pressure_percent,
+                },
                 limits.index_activity.clone(),
                 Some(index_path),
                 stt,
@@ -405,11 +414,15 @@ impl LocalBackend {
         self.exclude_globs.extend(excludes);
         self.exclude_globs.sort();
         self.exclude_globs.dedup();
-        self.index = IndexManager::start(
+        self.index = IndexManager::start_with_guard(
             self.root_paths.clone(),
             self.exclude_globs.clone(),
             self.limits.max_file_bytes,
             self.limits.full_rebuild_min_interval_ms,
+            RebuildGuardConfig {
+                min_free_percent: self.limits.full_rebuild_min_free_percent,
+                max_io_pressure_percent: self.limits.full_rebuild_max_io_pressure_percent,
+            },
             self.limits.index_activity.clone(),
             None,
             crate::config::SttConfig::default(),
@@ -431,11 +444,15 @@ impl LocalBackend {
         }
         configured.insert("local".to_string(), vec![self.root.clone()]);
         self.root_paths = configured;
-        self.index = IndexManager::start(
+        self.index = IndexManager::start_with_guard(
             self.root_paths.clone(),
             self.exclude_globs.clone(),
             self.limits.max_file_bytes,
             self.limits.full_rebuild_min_interval_ms,
+            RebuildGuardConfig {
+                min_free_percent: self.limits.full_rebuild_min_free_percent,
+                max_io_pressure_percent: self.limits.full_rebuild_max_io_pressure_percent,
+            },
             self.limits.index_activity.clone(),
             None,
             crate::config::SttConfig::default(),
@@ -855,7 +872,10 @@ impl LocalBackend {
         if let Some(store) = self
             .remote_index
             .clone()
-            .filter(|_| !matches!(mode, SearchMode::Regex) && read_roots.is_some())
+            .filter(|_| {
+                !matches!(mode, SearchMode::Regex)
+                    && (read_roots.is_some() || remote_index_only)
+            })
         {
             let query = query.to_owned();
             let globs = path_globs.clone();

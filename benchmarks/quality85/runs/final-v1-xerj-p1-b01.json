@@ -1,0 +1,219 @@
+{
+  "trial_id": "final-v1-xerj-p1-b01",
+  "task_id": "b01",
+  "engine": "xerj",
+  "pass": 1,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 24.685,
+  "mcp_calls": 6,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 6,
+  "mcp_calls_completed": 6,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 6,
+  "source_bytes": 16371,
+  "tool_response_bytes": 29059,
+  "usage": [
+    {
+      "input_tokens": 225964,
+      "cached_input_tokens": 169728,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 797,
+      "reasoning_output_tokens": 299
+    }
+  ],
+  "answer_sha256": "2955c1e76924bb0ba2b47db17db1cea9243a2704c50bde7483ad3e8e11eed450",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/notify.md",
+          "start_line": 24,
+          "end_line": 38,
+          "source_sha256": "d2abe15f8ced9cedf31bfdbbc85852486aa248de96711957a42ba7f35cd29753"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/communications.md",
+          "start_line": 1,
+          "end_line": 22,
+          "source_sha256": "fee7a164fec049f290bf9666617683c585d512fef473a1bff778478cb1fcff29"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/projects/USERIO-MATRIX-TRANSPORT.md",
+          "start_line": 1,
+          "end_line": 24,
+          "source_sha256": "29f448e087fdfc03872cb0b83e22b1bb8e7d324078240ad48ebf2900e62caf6e"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/AGENTS.md",
+          "start_line": 42,
+          "end_line": 70,
+          "source_sha256": "a92549aa73db02dc8748cc7ece6116ac35543c9131a43c642baa2d860c747f66"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/communications.md",
+          "start_line": 19,
+          "end_line": 45,
+          "source_sha256": "fee7a164fec049f290bf9666617683c585d512fef473a1bff778478cb1fcff29"
+        }
+      ]
+    },
+    {
+      "call": 2,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/projects/MATRIX.md",
+          "start_line": 93,
+          "end_line": 126,
+          "source_sha256": "b829c7e51c6cbd3ec16ce59ffbe40cbf754f6b114b8fdcfa8cc866e113a2186c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/projects/MATRIX.md",
+          "start_line": 33,
+          "end_line": 57,
+          "source_sha256": "b829c7e51c6cbd3ec16ce59ffbe40cbf754f6b114b8fdcfa8cc866e113a2186c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/projects/MATRIX.md",
+          "start_line": 260,
+          "end_line": 294,
+          "source_sha256": "b829c7e51c6cbd3ec16ce59ffbe40cbf754f6b114b8fdcfa8cc866e113a2186c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/projects/USERIO-MATRIX-TRANSPORT.md",
+          "start_line": 1,
+          "end_line": 5,
+          "source_sha256": "29f448e087fdfc03872cb0b83e22b1bb8e7d324078240ad48ebf2900e62caf6e"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/projects/MATRIX.md",
+          "start_line": 186,
+          "end_line": 188,
+          "source_sha256": "b829c7e51c6cbd3ec16ce59ffbe40cbf754f6b114b8fdcfa8cc866e113a2186c"
+        }
+      ]
+    },
+    {
+      "call": 3,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/communications.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "fee7a164fec049f290bf9666617683c585d512fef473a1bff778478cb1fcff29"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/AGENTS.md",
+          "start_line": 42,
+          "end_line": 41,
+          "source_sha256": "a92549aa73db02dc8748cc7ece6116ac35543c9131a43c642baa2d860c747f66"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/projects/USERIO-MATRIX-TRANSPORT.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "29f448e087fdfc03872cb0b83e22b1bb8e7d324078240ad48ebf2900e62caf6e"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/matrix.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "d7dcca2dcc97f72dcc54d4750e89a806799305af13e705ea2984e7244a1592e5"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/communications.md",
+          "start_line": 19,
+          "end_line": 18,
+          "source_sha256": "fee7a164fec049f290bf9666617683c585d512fef473a1bff778478cb1fcff29"
+        }
+      ]
+    },
+    {
+      "call": 4,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/projects/USERIO-MATRIX-TRANSPORT.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "29f448e087fdfc03872cb0b83e22b1bb8e7d324078240ad48ebf2900e62caf6e"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/for-energo-airlock-board.md",
+          "start_line": 46,
+          "end_line": 45,
+          "source_sha256": "95471a60b578ad9f9d693b010d8c73d325c60a0513c0bf0a5001211d8cb89c72"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/projects/MATRIX.md",
+          "start_line": 260,
+          "end_line": 259,
+          "source_sha256": "b829c7e51c6cbd3ec16ce59ffbe40cbf754f6b114b8fdcfa8cc866e113a2186c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/projects/USERIO-MATRIX-TRANSPORT.md",
+          "start_line": 64,
+          "end_line": 63,
+          "source_sha256": "29f448e087fdfc03872cb0b83e22b1bb8e7d324078240ad48ebf2900e62caf6e"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/for-energo-airlock-board.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "95471a60b578ad9f9d693b010d8c73d325c60a0513c0bf0a5001211d8cb89c72"
+        }
+      ]
+    },
+    {
+      "call": 5,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/for-energo-airlock-board.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "95471a60b578ad9f9d693b010d8c73d325c60a0513c0bf0a5001211d8cb89c72"
+        }
+      ]
+    },
+    {
+      "call": 6,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/projects/USERIO-MATRIX-TRANSPORT.md",
+          "start_line": 22,
+          "end_line": 21,
+          "source_sha256": "29f448e087fdfc03872cb0b83e22b1bb8e7d324078240ad48ebf2900e62caf6e"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/projects/USERIO-MATRIX-TRANSPORT.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "29f448e087fdfc03872cb0b83e22b1bb8e7d324078240ad48ebf2900e62caf6e"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/agentcall-voice.md",
+          "start_line": 123,
+          "end_line": 122,
+          "source_sha256": "9c6d1b217a380d55107e8ce693df482c8b21039982ab3a5d0f0fd99c3eb896dc"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/userio-voice.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "11da89c489c477935b160b6a400b31783dfb30f595ece5c574b0a2edf0cef0f5"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/communications.md",
+          "start_line": 19,
+          "end_line": 18,
+          "source_sha256": "fee7a164fec049f290bf9666617683c585d512fef473a1bff778478cb1fcff29"
+        }
+      ]
+    }
+  ]
+}

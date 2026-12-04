@@ -1,0 +1,115 @@
+{
+  "adapter_version": "cited-v3",
+  "source_budget_bytes": 16384,
+  "search_budget_bytes": 8192,
+  "per_search_bytes": 5120,
+  "per_hit_bytes": 1024,
+  "calls_limit": 8,
+  "wall_seconds": 120,
+  "native_top5_order_unchanged": true,
+  "evidence": {
+    "grepmesh": {
+      "actual_query": "How does omniroute-guard decide whether its main route is healthy?",
+      "first_search_source_bytes": 5052,
+      "first_search_results": [
+        {
+          "rank": 1,
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/omniroute-fallback-guard.md",
+          "start_line": 133,
+          "end_line": 150,
+          "match_line": 141
+        },
+        {
+          "rank": 2,
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/omniroute.md",
+          "start_line": 48,
+          "end_line": 61,
+          "match_line": 55
+        },
+        {
+          "rank": 3,
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/100.md",
+          "start_line": 265,
+          "end_line": 278,
+          "match_line": 270
+        },
+        {
+          "rank": 4,
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/noticeplace-health-executor-20261021.md",
+          "start_line": 20,
+          "end_line": 28,
+          "match_line": 24
+        },
+        {
+          "rank": 5,
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/route-coverage.md",
+          "start_line": 133,
+          "end_line": 145,
+          "match_line": 140
+        }
+      ],
+      "first_search_read_remaining": 11332,
+      "read_nonempty": true,
+      "read_path": "/home/roomhacker/ServersAdministartion/docs/runbooks/omniroute-fallback-guard.md",
+      "search_source_bytes_total": 8182,
+      "exhausted_search_explicit": true,
+      "reserved_read_nonempty": true,
+      "ninth_attempt_recorded_rejected": true
+    },
+    "xerj": {
+      "actual_query": "How does omniroute-guard decide whether its main route is healthy?",
+      "first_search_source_bytes": 5006,
+      "first_search_results": [
+        {
+          "rank": 1,
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/100.md",
+          "start_line": 267,
+          "end_line": 279,
+          "match_line": 273
+        },
+        {
+          "rank": 2,
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/haos.md",
+          "start_line": 124,
+          "end_line": 137,
+          "match_line": 130
+        },
+        {
+          "rank": 3,
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/zapret-dpi-desync-20261022.md",
+          "start_line": 1,
+          "end_line": 16,
+          "match_line": 10
+        },
+        {
+          "rank": 4,
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/haos.md",
+          "start_line": 150,
+          "end_line": 164,
+          "match_line": 157
+        },
+        {
+          "rank": 5,
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/100.md",
+          "start_line": 103,
+          "end_line": 115,
+          "match_line": 109
+        }
+      ],
+      "first_search_read_remaining": 11378,
+      "read_nonempty": true,
+      "read_path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/100.md",
+      "search_source_bytes_total": 8174,
+      "exhausted_search_explicit": true,
+      "reserved_read_nonempty": true,
+      "ninth_attempt_recorded_rejected": true
+    }
+  },
+  "harness_files_sha256": {
+    "cited_facade.py": "f9b7a3b8598f7de476d56a2f7c2cf1ff192b45c0d24dea101f1d3b899fd69f71",
+    "compact_facade.py": "a6af73367dceca7d04029c641f5003378c6956494a4c73f96ca45c25f68d17ad",
+    "trials_v3.py": "ca3c4ef133ae84594502579a156f8ac5d17cabc3b78997e9a93fcfc7066f96cd",
+    "preflight_v3.py": "d8c43d1154fe2db508fb277c01b3c543481104dfbc9b988db6739a8682ad9748",
+    "facade.py": "2c2a671114c3463a4ad2ecdc1ed5bcb1ff4de1eb1546f4cad641d488e7b7060b"
+  }
+}

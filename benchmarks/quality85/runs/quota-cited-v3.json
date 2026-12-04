@@ -1,0 +1,46 @@
+{
+  "read_at_utc": "2026-10-29T02:32:11.966433+00:00",
+  "method": "native app-server read-only",
+  "quota": {
+    "ordinaryUsageAllowed": true,
+    "primary": {
+      "usedPercent": 68,
+      "windowDurationMins": 10080,
+      "resetsAt": 1793774157
+    },
+    "credits": {
+      "hasCredits": false,
+      "unlimited": false,
+      "balance": "0"
+    },
+    "spendControlReached": false,
+    "planType": "pro",
+    "rateLimitReachedType": null
+  },
+  "requested_models": [
+    {
+      "model": "gpt-6.1-sol",
+      "hidden": false,
+      "supportedReasoningEfforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra"
+      ]
+    },
+    {
+      "model": "gpt-6-luna",
+      "hidden": false,
+      "supportedReasoningEfforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    }
+  ],
+  "fallback_or_payg_selected": false
+}

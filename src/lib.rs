@@ -23,6 +23,7 @@ mod ocr_png;
 pub mod ocr;
 pub mod remote_index;
 pub mod ranked;
+pub(crate) mod rebuild_guard;
 pub mod server;
 pub mod stt;
 pub mod topology;

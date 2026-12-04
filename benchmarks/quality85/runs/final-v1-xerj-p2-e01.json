@@ -1,0 +1,68 @@
+{
+  "trial_id": "final-v1-xerj-p2-e01",
+  "task_id": "e01",
+  "engine": "xerj",
+  "pass": 2,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 17.116,
+  "mcp_calls": 1,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 1,
+  "mcp_calls_completed": 1,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 1,
+  "source_bytes": 8921,
+  "tool_response_bytes": 11077,
+  "usage": [
+    {
+      "input_tokens": 72907,
+      "cached_input_tokens": 67968,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 250,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "97053e9eec1e33ba3fcec6cf545fe08753ae5d5e7d92df8f83307bc5ecb0dce0",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/access-topology.md",
+          "start_line": 113,
+          "end_line": 130,
+          "source_sha256": "3240c4ec0d28cbd170756dabf7b34990b84bd5b08ac4dbf09eab96dacdd63f9f"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/haos.md",
+          "start_line": 1,
+          "end_line": 35,
+          "source_sha256": "413a4c6d25c7931ba24074c5f1d21acea832d3b654c75646f1b42193cccae0dd"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/superpowers/plans/2026-07-22-autonomous-haos-recovery-edge.md",
+          "start_line": 136,
+          "end_line": 167,
+          "source_sha256": "0fa07cf0ee2360a0a37b8857991237b441b0a9b579de87181c3a269c4b3699a3"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/access-topology.md",
+          "start_line": 106,
+          "end_line": 116,
+          "source_sha256": "3240c4ec0d28cbd170756dabf7b34990b84bd5b08ac4dbf09eab96dacdd63f9f"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/access-topology.md",
+          "start_line": 40,
+          "end_line": 85,
+          "source_sha256": "3240c4ec0d28cbd170756dabf7b34990b84bd5b08ac4dbf09eab96dacdd63f9f"
+        }
+      ]
+    }
+  ]
+}

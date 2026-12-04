@@ -1,0 +1,26 @@
+{
+  "schema": "quality85-independent-judge-receipt-v1",
+  "tag": "cited-smoke-v3-v2",
+  "trial_count": 2,
+  "smoke_only": true,
+  "evaluation_policy": "quality85-citations-v2",
+  "grader_sha256": "8dba9b4afc22e00914d887ecf765dd4c80fd442642ddbf5b2a01e52b47b5ea58",
+  "base_grader_sha256": "64783a7265cefd5ae1fcf307fc18d8490e1938543160da17ce9914f791978508",
+  "tasks_sha256": "07f63ccec62e94b8bf2444d3fb9101bcbdea5a7418c0696a40fe2b973641a0b1",
+  "contract_sha256": "13de57a6fff4b5d0197c7f10e4dcbb237ca5447e11553123415d5edd756d1f67",
+  "quota_catalog_receipt": "../runs/quota-cited-v3.json",
+  "route": "native-codex",
+  "requested_model": "gpt-6.1-sol",
+  "fallback_or_payg_selected": false,
+  "exit": 0,
+  "elapsed_seconds": 13.901,
+  "usage": {
+    "input_tokens": 34724,
+    "cached_input_tokens": 0,
+    "output_tokens": 105
+  },
+  "method": "prepare, judge and finalize frozen v2 functions directly for exactly two new receipts",
+  "old_results_replayed_or_regraded": false,
+  "private_packets_mapping_events_retained": true,
+  "public_results": "cited-smoke-v3-v2-grades.json"
+}

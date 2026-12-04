@@ -1,0 +1,149 @@
+{
+  "trial_id": "final-v1-grepmesh-p1-c02",
+  "task_id": "c02",
+  "engine": "grepmesh",
+  "pass": 1,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 24.842,
+  "mcp_calls": 4,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 4,
+  "mcp_calls_completed": 4,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 4,
+  "source_bytes": 16384,
+  "tool_response_bytes": 23687,
+  "usage": [
+    {
+      "input_tokens": 178981,
+      "cached_input_tokens": 167296,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 638,
+      "reasoning_output_tokens": 34
+    }
+  ],
+  "answer_sha256": "1bf035c4e1128bf63ebd3fe542f4a142836ef23115e68b1410a6440f2ec3a3c6",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/airlock-app-bridge.md",
+          "start_line": 176,
+          "end_line": 191,
+          "source_sha256": "bbb1c98f333569a9b21ffba8d136ab081bc64fcf7393465656d012eb70918c83"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/ports.md",
+          "start_line": 34,
+          "end_line": 64,
+          "source_sha256": "524a675866077bafa8b887520a4ebc2a3445560390efb5e70f9a834b58075a9a"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/notify.md",
+          "start_line": 3,
+          "end_line": 48,
+          "source_sha256": "d2abe15f8ced9cedf31bfdbbc85852486aa248de96711957a42ba7f35cd29753"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/agent-mac-mini.md",
+          "start_line": 1,
+          "end_line": 16,
+          "source_sha256": "2298ee0528df4fdde23235eeae623b42a4ee4269cba0a850ef0abe1d613ddd73"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/agent-mac-m1.md",
+          "start_line": 11,
+          "end_line": 10,
+          "source_sha256": "5efcf3b142480426cbfd82d80fe538a38e1832054ea5a3463fc8521c42601c2d"
+        }
+      ]
+    },
+    {
+      "call": 2,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/ports.md",
+          "start_line": 34,
+          "end_line": 33,
+          "source_sha256": "524a675866077bafa8b887520a4ebc2a3445560390efb5e70f9a834b58075a9a"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/airlock.md",
+          "start_line": 99,
+          "end_line": 98,
+          "source_sha256": "2a217b856515f70955bcd504f9d35ab66d20a8295c55770a9187908f9bb548a6"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/agent-mac-mini.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "2298ee0528df4fdde23235eeae623b42a4ee4269cba0a850ef0abe1d613ddd73"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/notify.md",
+          "start_line": 3,
+          "end_line": 2,
+          "source_sha256": "d2abe15f8ced9cedf31bfdbbc85852486aa248de96711957a42ba7f35cd29753"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/airlock-app-bridge.md",
+          "start_line": 73,
+          "end_line": 72,
+          "source_sha256": "bbb1c98f333569a9b21ffba8d136ab081bc64fcf7393465656d012eb70918c83"
+        }
+      ]
+    },
+    {
+      "call": 3,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/airlock.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "2a217b856515f70955bcd504f9d35ab66d20a8295c55770a9187908f9bb548a6"
+        }
+      ]
+    },
+    {
+      "call": 4,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/ports.md",
+          "start_line": 34,
+          "end_line": 33,
+          "source_sha256": "524a675866077bafa8b887520a4ebc2a3445560390efb5e70f9a834b58075a9a"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/airlock.md",
+          "start_line": 99,
+          "end_line": 98,
+          "source_sha256": "2a217b856515f70955bcd504f9d35ab66d20a8295c55770a9187908f9bb548a6"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/agent-mac-mini.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "2298ee0528df4fdde23235eeae623b42a4ee4269cba0a850ef0abe1d613ddd73"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/fleet-codex-watch-20261007.md",
+          "start_line": 88,
+          "end_line": 87,
+          "source_sha256": "ce9a32483438c80b9146098748967312c89c31868f6a020a9d2da96dc9301002"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/grepmesh.md",
+          "start_line": 1,
+          "end_line": 2,
+          "source_sha256": "fe7c07050eec94327a41964fdcbefb6020403bafcbd747854db30142940f2b7a"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,149 @@
+{
+  "trial_id": "final-v1-xerj-p1-d04",
+  "task_id": "d04",
+  "engine": "xerj",
+  "pass": 1,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 26.895,
+  "mcp_calls": 4,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 4,
+  "mcp_calls_completed": 4,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 4,
+  "source_bytes": 16346,
+  "tool_response_bytes": 29175,
+  "usage": [
+    {
+      "input_tokens": 162228,
+      "cached_input_tokens": 153600,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 486,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "8165e3ab5b362c4644e4dc8f99bd978769d75813c05e55e3b6326a3fda540c5b",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/superpowers/plans/2026-07-22-central-cookie-auth-haos-fallback.md",
+          "start_line": 1,
+          "end_line": 25,
+          "source_sha256": "eb5e0b88f0b41faeddcefbad1b97a2cd96010b03d8316385b13a48bab6195407"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/superpowers/plans/2026-07-22-autonomous-haos-recovery-edge.md",
+          "start_line": 1,
+          "end_line": 22,
+          "source_sha256": "0fa07cf0ee2360a0a37b8857991237b441b0a9b579de87181c3a269c4b3699a3"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/AGENTS.md",
+          "start_line": 323,
+          "end_line": 355,
+          "source_sha256": "a92549aa73db02dc8748cc7ece6116ac35543c9131a43c642baa2d860c747f66"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/100.md",
+          "start_line": 264,
+          "end_line": 286,
+          "source_sha256": "e706f4d5cd3eba995b16bfbd017c1c0799777719f377aeb172c2d675b24fbbb1"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/exmanager.md",
+          "start_line": 24,
+          "end_line": 46,
+          "source_sha256": "fad8cc07943d45fe99a13477247674043b39eac04f9570d8540d25974cd9a662"
+        }
+      ]
+    },
+    {
+      "call": 2,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/noticeplace-review-campaign-20261021.md",
+          "start_line": 284,
+          "end_line": 305,
+          "source_sha256": "89ad4aacf20ab1eb6829371edb2efdfdfc93d2ac74b440fb67ed287cfb0f7ef3"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/noticeplace-review-campaign-20261021.md",
+          "start_line": 670,
+          "end_line": 691,
+          "source_sha256": "89ad4aacf20ab1eb6829371edb2efdfdfc93d2ac74b440fb67ed287cfb0f7ef3"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/system/launch-mechanisms.md",
+          "start_line": 445,
+          "end_line": 444,
+          "source_sha256": "633af57fc72a586352ec9a877f8211e5b2b5e9f6ff9a10d64b52f533e0f37b4b"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/system/launch-mechanisms.md",
+          "start_line": 499,
+          "end_line": 498,
+          "source_sha256": "633af57fc72a586352ec9a877f8211e5b2b5e9f6ff9a10d64b52f533e0f37b4b"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/superpowers/plans/2026-07-22-central-cookie-auth-haos-fallback.md",
+          "start_line": 1,
+          "end_line": 25,
+          "source_sha256": "eb5e0b88f0b41faeddcefbad1b97a2cd96010b03d8316385b13a48bab6195407"
+        }
+      ]
+    },
+    {
+      "call": 3,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/system/launch-mechanisms.md",
+          "start_line": 1313,
+          "end_line": 1317,
+          "source_sha256": "633af57fc72a586352ec9a877f8211e5b2b5e9f6ff9a10d64b52f533e0f37b4b"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/system/launch-mechanisms.md",
+          "start_line": 507,
+          "end_line": 506,
+          "source_sha256": "633af57fc72a586352ec9a877f8211e5b2b5e9f6ff9a10d64b52f533e0f37b4b"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/superpowers/plans/2026-07-22-autonomous-haos-recovery-edge.md",
+          "start_line": 1,
+          "end_line": 2,
+          "source_sha256": "0fa07cf0ee2360a0a37b8857991237b441b0a9b579de87181c3a269c4b3699a3"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/superpowers/plans/2026-07-22-central-cookie-auth-haos-fallback.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "eb5e0b88f0b41faeddcefbad1b97a2cd96010b03d8316385b13a48bab6195407"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/exmanager.md",
+          "start_line": 170,
+          "end_line": 169,
+          "source_sha256": "fad8cc07943d45fe99a13477247674043b39eac04f9570d8540d25974cd9a662"
+        }
+      ]
+    },
+    {
+      "call": 4,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/system/launch-mechanisms.md",
+          "start_line": 1316,
+          "end_line": 1315,
+          "source_sha256": "633af57fc72a586352ec9a877f8211e5b2b5e9f6ff9a10d64b52f533e0f37b4b"
+        }
+      ]
+    }
+  ]
+}

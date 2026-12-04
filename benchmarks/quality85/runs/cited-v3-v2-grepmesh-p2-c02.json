@@ -1,0 +1,123 @@
+{
+  "trial_id": "cited-v3-v2-grepmesh-p2-c02",
+  "task_id": "c02",
+  "engine": "grepmesh",
+  "pass": 2,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 29.639,
+  "mcp_calls": 5,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 5,
+  "mcp_calls_completed": 4,
+  "mcp_calls_errors": 1,
+  "native_mcp_calls_attempted": 5,
+  "source_bytes": 16334,
+  "tool_response_bytes": 27418,
+  "usage": [
+    {
+      "input_tokens": 206169,
+      "cached_input_tokens": 171904,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 702,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "b3c30d1adcb77884cc4b12bb4c402505a12c057c3321e4067b0164209f759e16",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/hermes.md",
+          "start_line": 17,
+          "end_line": 33,
+          "source_sha256": "136d88399a6a1e605a3c3fe00ea0219a5d1bdd7642b2f84829bfa95f1510a59c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/airlock-app-bridge.md",
+          "start_line": 524,
+          "end_line": 533,
+          "source_sha256": "bbb1c98f333569a9b21ffba8d136ab081bc64fcf7393465656d012eb70918c83"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/route-coverage.md",
+          "start_line": 49,
+          "end_line": 67,
+          "source_sha256": "0195ea9a36d33e486b2e985b851e12ff543b811bbb05187324e1076040567f4e"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites.md",
+          "start_line": 43,
+          "end_line": 47,
+          "source_sha256": "dc3cd25e7e224daabc47a942ceffb7789113a7e48181aa91cce9471667dec133"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/airlock.md",
+          "start_line": 65,
+          "end_line": 77,
+          "source_sha256": "2a217b856515f70955bcd504f9d35ab66d20a8295c55770a9187908f9bb548a6"
+        }
+      ]
+    },
+    {
+      "call": 2,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/airlock-app-bridge.md",
+          "start_line": 517,
+          "end_line": 530,
+          "source_sha256": "bbb1c98f333569a9b21ffba8d136ab081bc64fcf7393465656d012eb70918c83"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/ports.md",
+          "start_line": 45,
+          "end_line": 49,
+          "source_sha256": "524a675866077bafa8b887520a4ebc2a3445560390efb5e70f9a834b58075a9a"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/airlock.md",
+          "start_line": 118,
+          "end_line": 133,
+          "source_sha256": "2a217b856515f70955bcd504f9d35ab66d20a8295c55770a9187908f9bb548a6"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/todo.md",
+          "start_line": 69,
+          "end_line": 70,
+          "source_sha256": "ca4472682161c6372938717ea80e2bcb10fdabc2af3fe95790975f5696ccc9a4"
+        }
+      ]
+    },
+    {
+      "call": 3,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/airlock.md",
+          "start_line": 1,
+          "end_line": 64,
+          "source_sha256": "2a217b856515f70955bcd504f9d35ab66d20a8295c55770a9187908f9bb548a6"
+        }
+      ]
+    },
+    {
+      "call": 4,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/airlock-app-bridge.md",
+          "start_line": 430,
+          "end_line": 482,
+          "source_sha256": "bbb1c98f333569a9b21ffba8d136ab081bc64fcf7393465656d012eb70918c83"
+        }
+      ]
+    },
+    {
+      "call": 5,
+      "locators": []
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  "trial_id": "final-v1-grepmesh-p2-d01",
+  "task_id": "d01",
+  "engine": "grepmesh",
+  "pass": 2,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 18.42,
+  "mcp_calls": 2,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 2,
+  "mcp_calls_completed": 2,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 2,
+  "source_bytes": 16378,
+  "tool_response_bytes": 38493,
+  "usage": [
+    {
+      "input_tokens": 110676,
+      "cached_input_tokens": 101888,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 343,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "5a53da9a2443ae6a28a5b5e9ac05164cb85731a8659f188b385cea3455d95416",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/system/launch-mechanisms.md",
+          "start_line": 139,
+          "end_line": 156,
+          "source_sha256": "633af57fc72a586352ec9a877f8211e5b2b5e9f6ff9a10d64b52f533e0f37b4b"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/noticeplace-review-campaign-20261021.md",
+          "start_line": 398,
+          "end_line": 407,
+          "source_sha256": "89ad4aacf20ab1eb6829371edb2efdfdfc93d2ac74b440fb67ed287cfb0f7ef3"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/noticeplace-health-executor-20261021.md",
+          "start_line": 15,
+          "end_line": 14,
+          "source_sha256": "7dd160186cb1a9421360f57939517fc72f3a48df081690c4f1ec56933aa32ed7"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/omniroute-fallback-guard.md",
+          "start_line": 103,
+          "end_line": 102,
+          "source_sha256": "06cb47d7186a0d57eb9767a6a9d9b71e5949c046e07b0616dae38e976f921c70"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/notify.md",
+          "start_line": 3,
+          "end_line": 2,
+          "source_sha256": "d2abe15f8ced9cedf31bfdbbc85852486aa248de96711957a42ba7f35cd29753"
+        }
+      ]
+    },
+    {
+      "call": 2,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/system/launch-mechanisms.md",
+          "start_line": 146,
+          "end_line": 145,
+          "source_sha256": "633af57fc72a586352ec9a877f8211e5b2b5e9f6ff9a10d64b52f533e0f37b4b"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,149 @@
+{
+  "trial_id": "final-v1-grepmesh-p2-b03",
+  "task_id": "b03",
+  "engine": "grepmesh",
+  "pass": 2,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 25.487,
+  "mcp_calls": 4,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 4,
+  "mcp_calls_completed": 4,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 4,
+  "source_bytes": 16379,
+  "tool_response_bytes": 30774,
+  "usage": [
+    {
+      "input_tokens": 177377,
+      "cached_input_tokens": 166272,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 397,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "58dcddb6086d6c50ff507fbf94741d41db11cf11f569e9dd46efb10007d5beab",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/repositories.md",
+          "start_line": 56,
+          "end_line": 73,
+          "source_sha256": "23a3f6f2e1f7ff6e3fc53c3b71b1a8032f320cc163ec677935ab3b557b691823"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/projects/USERIO-MATRIX-TRANSPORT.md",
+          "start_line": 1,
+          "end_line": 70,
+          "source_sha256": "29f448e087fdfc03872cb0b83e22b1bb8e7d324078240ad48ebf2900e62caf6e"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/system/launch-mechanisms.md",
+          "start_line": 136,
+          "end_line": 144,
+          "source_sha256": "633af57fc72a586352ec9a877f8211e5b2b5e9f6ff9a10d64b52f533e0f37b4b"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/communications.md",
+          "start_line": 39,
+          "end_line": 54,
+          "source_sha256": "fee7a164fec049f290bf9666617683c585d512fef473a1bff778478cb1fcff29"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/grepmesh.md",
+          "start_line": 210,
+          "end_line": 224,
+          "source_sha256": "fe7c07050eec94327a41964fdcbefb6020403bafcbd747854db30142940f2b7a"
+        }
+      ]
+    },
+    {
+      "call": 2,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/android.md",
+          "start_line": 121,
+          "end_line": 122,
+          "source_sha256": "ec83ae1ef7064568456d42993246cb2a4afe05d155dcd996d81d7ba18894437c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/repositories.md",
+          "start_line": 56,
+          "end_line": 55,
+          "source_sha256": "23a3f6f2e1f7ff6e3fc53c3b71b1a8032f320cc163ec677935ab3b557b691823"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/grepmesh.md",
+          "start_line": 210,
+          "end_line": 209,
+          "source_sha256": "fe7c07050eec94327a41964fdcbefb6020403bafcbd747854db30142940f2b7a"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/communications.md",
+          "start_line": 6,
+          "end_line": 5,
+          "source_sha256": "fee7a164fec049f290bf9666617683c585d512fef473a1bff778478cb1fcff29"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/crosshub.md",
+          "start_line": 57,
+          "end_line": 56,
+          "source_sha256": "5172b102f6fcfa80299fb6350ce745d0ad31949dd98fdf359749377ea939e1b7"
+        }
+      ]
+    },
+    {
+      "call": 3,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/android.md",
+          "start_line": 121,
+          "end_line": 120,
+          "source_sha256": "ec83ae1ef7064568456d42993246cb2a4afe05d155dcd996d81d7ba18894437c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/projects/USERIO-MATRIX-TRANSPORT.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "29f448e087fdfc03872cb0b83e22b1bb8e7d324078240ad48ebf2900e62caf6e"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/communications.md",
+          "start_line": 55,
+          "end_line": 54,
+          "source_sha256": "fee7a164fec049f290bf9666617683c585d512fef473a1bff778478cb1fcff29"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/repositories.md",
+          "start_line": 56,
+          "end_line": 55,
+          "source_sha256": "23a3f6f2e1f7ff6e3fc53c3b71b1a8032f320cc163ec677935ab3b557b691823"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/ports.md",
+          "start_line": 34,
+          "end_line": 33,
+          "source_sha256": "524a675866077bafa8b887520a4ebc2a3445560390efb5e70f9a834b58075a9a"
+        }
+      ]
+    },
+    {
+      "call": 4,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/android.md",
+          "start_line": 121,
+          "end_line": 120,
+          "source_sha256": "ec83ae1ef7064568456d42993246cb2a4afe05d155dcd996d81d7ba18894437c"
+        }
+      ]
+    }
+  ]
+}

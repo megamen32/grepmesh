@@ -24,6 +24,8 @@
     "search_budget_ms": 1500,
     "max_file_bytes": 16777216,
     "full_rebuild_min_interval_ms": 604800000,
+    "full_rebuild_min_free_percent": 20.0,
+    "full_rebuild_max_io_pressure_percent": 20.0,
     "index_activity": {
       "window_ms": 60000,
       "hot_event_threshold": 300,

@@ -1,0 +1,21 @@
+{
+  "canonical_entries_sha256": "e8686893a7f8d384b87c77f7c46d8790f02aa833033a5930e51d8a7460a8a960",
+  "source_files": 292,
+  "fixture_file_hashes_verified": 292,
+  "grepmesh_body_hashes_verified": 292,
+  "xerj_path_coverage": 292,
+  "xerj_parser_records": 1224,
+  "outside_paths": 0,
+  "missing_paths": [],
+  "xerj_representation": "Native Markdown parser normalizes text. Admission checks frozen input SHA, not normalized chunk SHA. Facade reads physical fixture lines using native passage bounds.",
+  "engines": {
+    "grepmesh": {
+      "binary_sha256": "c74678c61ffd1b421b2200cde097358e3d0876abde71847349c539b8653f634a",
+      "endpoint": "http://127.0.0.1:19432/mcp"
+    },
+    "xerj": {
+      "index": "quality85-oct29-r1-docs",
+      "query_route": "native xerj_search plain string, size5, no manual DSL, no reranker"
+    }
+  }
+}
