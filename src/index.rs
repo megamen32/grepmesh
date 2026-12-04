@@ -804,11 +804,11 @@ impl PersistentIndex {
     }
 
     fn replace_indexed_document(&self, document: &IndexedDocument) -> Result<(), String> {
-        self.replace_indexed_document_with_mode(document, false)
+        retry_sqlite_write(|| self.replace_indexed_document_with_mode(document, false))
     }
 
     fn replace_metadata_only_document(&self, document: &IndexedDocument) -> Result<(), String> {
-        self.replace_indexed_document_with_mode(document, true)
+        retry_sqlite_write(|| self.replace_indexed_document_with_mode(document, true))
     }
 
     fn replace_scanned_document(
@@ -3237,9 +3237,7 @@ fn retry_ocr_path(
                     let _ = ocr.defer_path(&document.path);
                     continue;
                 }
-                match retry_sqlite_write(|| {
-                    persistent.replace_scanned_document(&document, root, metadata_only.as_ref())
-                }) {
+                match persistent.replace_scanned_document(&document, root, metadata_only.as_ref()) {
                     Ok(metadata_only) => {
                         if !metadata_only {
                             ocr.forget_deferred(&document.path);
