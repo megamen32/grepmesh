@@ -26,6 +26,32 @@ type IndexMap = BTreeMap<String, BTreeSet<PathBuf>>;
 type DirectoryScan = (usize, IndexMap, Vec<IndexedDocument>, Vec<PathBuf>);
 const MAX_PENDING_OCR: usize = 65_536;
 const MAX_WATCH_RECOVERY_UNITS: usize = 65_536;
+const SQLITE_WRITE_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(250), Duration::from_secs(1)];
+
+fn retry_sqlite_write<T, F>(mut operation: F) -> Result<T, String>
+where
+    F: FnMut() -> Result<T, String>,
+{
+    for (attempt, delay) in SQLITE_WRITE_RETRY_DELAYS
+        .iter()
+        .copied()
+        .chain(std::iter::once(Duration::ZERO))
+        .enumerate()
+    {
+        match operation() {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if error.contains("database is locked")
+                    && attempt < SQLITE_WRITE_RETRY_DELAYS.len() =>
+            {
+                thread::sleep(delay);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("SQLite write retry sequence always returns")
+}
 
 fn register_watch_root(
     root: &Path,
@@ -3211,7 +3237,9 @@ fn retry_ocr_path(
                     let _ = ocr.defer_path(&document.path);
                     continue;
                 }
-                match persistent.replace_scanned_document(&document, root, metadata_only.as_ref()) {
+                match retry_sqlite_write(|| {
+                    persistent.replace_scanned_document(&document, root, metadata_only.as_ref())
+                }) {
                     Ok(metadata_only) => {
                         if !metadata_only {
                             ocr.forget_deferred(&document.path);
@@ -3925,6 +3953,29 @@ mod tests {
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
             .unwrap();
         assert_eq!(timeout_ms, 10_000);
+    }
+
+    #[test]
+    fn sqlite_lock_retry_retries_only_transient_writer_errors() {
+        let mut attempts = 0;
+        let result = super::retry_sqlite_write(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err("database is locked".to_string())
+            } else {
+                Ok("committed")
+            }
+        });
+        assert_eq!(result.unwrap(), "committed");
+        assert_eq!(attempts, 3);
+
+        let mut permanent_attempts = 0;
+        let result = super::retry_sqlite_write(|| {
+            permanent_attempts += 1;
+            Err::<(), _>("schema is invalid".to_string())
+        });
+        assert_eq!(result.unwrap_err(), "schema is invalid");
+        assert_eq!(permanent_attempts, 1);
     }
 
     #[test]
