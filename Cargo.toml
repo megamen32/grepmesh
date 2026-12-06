@@ -20,6 +20,7 @@ anyhow = "1"
 axum = "0.7"
 clap = { version = "4", features = ["derive"] }
 globset = "0.4"
+regex = "1"
 notify = "6"
 futures = "0.3"
 getrandom = "0.4"

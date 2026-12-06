@@ -1044,6 +1044,8 @@ fn compact_job_search_data(data: Value) -> Result<Value> {
 }
 
 fn tool_content(data: Value, service: &MeshService) -> Result<Value> {
+    // Indexed homes contain credential files; never return secrets in clear.
+    let data = crate::redact::redact_value(data);
     let bounded = bound_tool_data(data, service.local.limits.max_response_bytes)?;
     Ok(json!({
         "content": [{"type": "text", "text": serde_json::to_string(&bounded)?}],
