@@ -111,7 +111,12 @@ impl SourceAdapter for Transcripts {
                 }
             }
             let sessions = best_per_session(drop_boilerplate(candidates));
-            Ok(rank_sessions(sessions, request.limit(), incomplete))
+            Ok(rank_sessions(
+                sessions,
+                request.limit(),
+                incomplete,
+                timed_out,
+            ))
         })
     }
 }
@@ -220,7 +225,12 @@ fn score_text(text: &str, terms: &[String], phrase: &str) -> Option<f64> {
 }
 
 /// Sessions with more matching messages rank higher; newer wins ties.
-fn rank_sessions(sessions: Vec<(Hit, usize)>, limit: usize, timed_out: bool) -> Page {
+fn rank_sessions(
+    sessions: Vec<(Hit, usize)>,
+    limit: usize,
+    partial: bool,
+    timed_out: bool,
+) -> Page {
     let mut hits: Vec<Hit> = sessions
         .into_iter()
         .map(|(mut hit, count)| {
@@ -238,7 +248,7 @@ fn rank_sessions(sessions: Vec<(Hit, usize)>, limit: usize, timed_out: bool) -> 
     hits.truncate(limit);
     Page {
         hits,
-        partial: timed_out,
+        partial,
         truncated,
         timed_out,
     }

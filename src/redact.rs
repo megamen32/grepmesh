@@ -38,7 +38,35 @@ static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Mask secrets in one string; returns the input unchanged when clean.
+/// A multi-line string carries PEM and open-quote state from line to line.
 pub(crate) fn redact_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\n') {
+        return redact_line(text);
+    }
+    let mut state = Open::default();
+    let mut changed = false;
+    let lines: Vec<String> = text
+        .split('\n')
+        .map(|line| {
+            let (next, mask) = step(state, line);
+            state = next;
+            let out = if mask {
+                MASK.to_owned()
+            } else {
+                redact_line(line).into_owned()
+            };
+            changed |= out != line;
+            out
+        })
+        .collect();
+    if changed {
+        std::borrow::Cow::Owned(lines.join("\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+fn redact_line(text: &str) -> std::borrow::Cow<'_, str> {
     let pass = TOKEN.replace_all(text, MASK);
     match ASSIGNMENT.replace_all(&pass, |caps: &regex::Captures| {
         let value = &caps[2];
@@ -120,7 +148,7 @@ static OPEN_QUOTE: LazyLock<Regex> = LazyLock::new(|| {
 
 /// What is still open in one document across its result lines.
 #[derive(Clone, Copy, Default)]
-struct Open {
+pub(crate) struct Open {
     pem: bool,
     quote: Option<char>,
 }
@@ -130,7 +158,7 @@ struct Open {
 /// (path) so interleaved results from other files neither leak nor hide it;
 /// identity fields stay so the caller can still see where the secret lives.
 fn redact_lines(items: Vec<Value>) -> Vec<Value> {
-    let mut open: BTreeMap<Option<String>, Open> = BTreeMap::new();
+    let mut open: BTreeMap<[Option<String>; 3], Open> = BTreeMap::new();
     items
         .into_iter()
         .map(|item| {
@@ -138,7 +166,13 @@ fn redact_lines(items: Vec<Value>) -> Vec<Value> {
             if has_array(&item) {
                 return redact_value(item);
             }
-            let document = item.get("path").and_then(Value::as_str).map(str::to_owned);
+            let field = |key: &str| item.get(key).and_then(Value::as_str).map(str::to_owned);
+            // One document is a path on one host; the same path elsewhere is another.
+            let document = [
+                field("path"),
+                field("source_host").or_else(|| field("host_id")),
+                field("host"),
+            ];
             let state = open.get(&document).copied().unwrap_or_default();
             let text = strings_except_identity(&item).join("\n");
             let (next, mask) = step(state, &text);
@@ -154,7 +188,7 @@ fn redact_lines(items: Vec<Value>) -> Vec<Value> {
 
 /// Pure transition: given what was open before this line, decide whether to
 /// mask it and what stays open after it.
-fn step(state: Open, text: &str) -> (Open, bool) {
+pub(crate) fn step(state: Open, text: &str) -> (Open, bool) {
     let begins = text.contains("-----BEGIN") && text.contains(PEM_BEGIN);
     let pem_inside = state.pem || begins;
     let pem = pem_inside && !text.contains(PEM_END);
@@ -343,5 +377,27 @@ mod tests {
         let sha = "dff15bcbd05193b664563eab3fb94b27921111ca0a14f3bb6ee30be7650646f1";
         let clean = redact_value(json!({"lines":[{"line":1,"text":sha}]}));
         assert_eq!(clean["lines"][0]["text"], sha);
+    }
+
+    #[test]
+    fn multi_line_string_masks_quote_continuation_and_pem_body() {
+        let text = "PASSWORD=\"first\nsecond\"\nok\n-----BEGIN RSA PRIVATE KEY-----\nshort\n-----END RSA PRIVATE KEY-----\nafter";
+        let clean = redact_text(text);
+        assert!(!clean.contains("second"), "{clean}");
+        assert!(!clean.contains("short"), "{clean}");
+        assert!(
+            clean.contains("\nok\n") && clean.ends_with("after"),
+            "{clean}"
+        );
+    }
+
+    #[test]
+    fn same_path_on_another_host_is_another_document() {
+        let value = json!({"results":[
+            {"path":"/k","host_id":"a","data":"-----BEGIN OPENSSH PRIVATE KEY-----"},
+            {"path":"/k","host_id":"b","data":"-----END CERTIFICATE-----"},
+            {"path":"/k","host_id":"a","data":"short"}]});
+        let clean = redact_value(value);
+        assert_eq!(clean["results"][2]["data"], MASK);
     }
 }
