@@ -9,7 +9,47 @@ use std::{
     time::Duration,
 };
 
+/// Credential files never enter the index or live search results.
+pub const SECRET_EXCLUDE_GLOBS: &[&str] = &[
+    "**/.credentials.json",
+    "**/credentials.json",
+    "**/.git-credentials",
+    "**/.netrc",
+    "**/.pgpass",
+    "**/.npmrc",
+    "**/.pypirc",
+    "**/.env",
+    "**/.env.*",
+    "**/*.env",
+    "**/*.env.*",
+    "**/.ssh/**",
+    "**/.gnupg/**",
+    "**/.aws/credentials",
+    "**/.docker/config.json",
+    "**/.kube/config",
+    "**/.config/gh/hosts.yml",
+    "**/.codex/auth.json",
+    "**/auth.json",
+    "**/*.pem",
+    "**/*.key",
+    "**/*.p12",
+    "**/*.pfx",
+    "**/id_rsa*",
+    "**/id_ecdsa*",
+    "**/id_ed25519*",
+    "**/*token*.json",
+    "**/*secret*",
+];
+
 pub fn default_exclude_globs() -> Vec<String> {
+    SECRET_EXCLUDE_GLOBS
+        .iter()
+        .map(|glob| (*glob).to_owned())
+        .chain(base_exclude_globs())
+        .collect()
+}
+
+fn base_exclude_globs() -> Vec<String> {
     [
         "**/captcha_dataset/**",
         "**/captcha-dataset/**",
@@ -1059,6 +1099,32 @@ mod tests {
             if let Some(explicit_path) = explicit_path {
                 assert_eq!(config.index_path.as_deref(), Some(explicit_path.as_path()));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod secret_exclude_tests {
+    #[test]
+    fn credential_files_are_excluded_and_source_files_are_not() {
+        let mut builder = globset::GlobSetBuilder::new();
+        for glob in super::default_exclude_globs() {
+            builder.add(globset::Glob::new(&glob).unwrap());
+        }
+        let set = builder.build().unwrap();
+        for path in [
+            ".claude/.credentials.json",
+            "etc/grepmesh-mcp/peer.env",
+            "project/.env",
+            "project/.env.local",
+            ".ssh/id_ed25519",
+            ".codex/auth.json",
+            "certs/server.key",
+        ] {
+            assert!(set.is_match(path), "{path} must be excluded");
+        }
+        for path in ["src/auth.rs", "docs/oauth.md", "project/env.rs", "README.md"] {
+            assert!(!set.is_match(path), "{path} must stay searchable");
         }
     }
 }
