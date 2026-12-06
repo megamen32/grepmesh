@@ -139,7 +139,9 @@ static KEY_BODY: LazyLock<Regex> = LazyLock::new(|| {
 static OPEN_QUOTE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?i)(?:token|secret|password|passwd|api[_-]?key|private[_-]?key|authorization|cookie)"#,
-        r#"[A-Za-z0-9_-]*["']?\s*[:=]\s*(["'])[^"'\n]*$"#,
+        // The value stays open only if its own quote does not close it; the
+        // other kind of quote may appear inside (`"can't`).
+        r#"[A-Za-z0-9_-]*["']?\s*[:=]\s*(?:(")[^"\n]*|(')[^'\n]*)$"#,
     ))
     .expect("valid open quote regex")
 });
@@ -208,7 +210,8 @@ pub(crate) fn step(state: Open, text: &str) -> (Open, bool) {
         Some(q) => Some(q),
         None => OPEN_QUOTE
             .captures(text)
-            .and_then(|caps| caps[1].chars().next()),
+            .and_then(|caps| caps.get(1).or_else(|| caps.get(2)))
+            .and_then(|quote| quote.as_str().chars().next()),
     };
     // Mixed case keeps hex digests (sha256 is 64 lowercase hex) visible.
     let body = text.lines().any(|line| {
@@ -404,6 +407,19 @@ mod tests {
             {"line":4,"text":"visible"}]}));
         assert_eq!(lines["lines"][2]["text"], MASK);
         assert_eq!(lines["lines"][3]["text"], "visible");
+    }
+
+    #[test]
+    fn other_quote_inside_an_open_value_keeps_it_open() {
+        for (open, inner) in [('"', "can't"), ('\'', "say \"hi")] {
+            let value = json!({"lines":[
+                {"line":1,"text":format!("PASSWORD={open}{inner}")},
+                {"line":2,"text":format!("second part{open}")},
+                {"line":3,"text":"visible"}]});
+            let clean = redact_value(value);
+            assert_eq!(clean["lines"][1]["text"], MASK);
+            assert_eq!(clean["lines"][2]["text"], "visible");
+        }
     }
 
     #[test]
