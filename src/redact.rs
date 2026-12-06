@@ -8,7 +8,7 @@
 
 use regex::Regex;
 use serde_json::Value;
-use std::sync::LazyLock;
+use std::{collections::BTreeMap, sync::LazyLock};
 
 pub(crate) const MASK: &str = "[REDACTED]";
 
@@ -64,6 +64,17 @@ pub(crate) fn redact_text(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Fields that identify a document or host: never rewritten, so callers and
+/// peers can still route and validate the response.
+const IDENTITY_KEYS: &[&str] = &[
+    "path",
+    "host_id",
+    "source_host",
+    "host",
+    "loc",
+    "origin_host",
+];
+
 /// Mask secrets in every string of a JSON value.
 pub(crate) fn redact_value(value: Value) -> Value {
     match value {
@@ -72,9 +83,18 @@ pub(crate) fn redact_value(value: Value) -> Value {
             std::borrow::Cow::Owned(clean) => Value::String(clean),
         },
         Value::Array(items) => Value::Array(redact_lines(items)),
-        Value::Object(map) => {
-            Value::Object(map.into_iter().map(|(k, v)| (k, redact_value(v))).collect())
-        }
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| {
+                    let v = if IDENTITY_KEYS.contains(&k.as_str()) {
+                        v
+                    } else {
+                        redact_value(v)
+                    };
+                    (k, v)
+                })
+                .collect(),
+        ),
         other => other,
     }
 }
@@ -82,36 +102,77 @@ pub(crate) fn redact_value(value: Value) -> Value {
 const PEM_BEGIN: &str = "PRIVATE KEY-----";
 const PEM_END: &str = "-----END ";
 
+/// A line made only of base64 characters and long enough to be a key body
+/// line (PEM lines are 64, OpenSSH 70). Masked even without a visible BEGIN,
+/// because a ranged read or a ranked result can start inside the block.
+static KEY_BODY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*[A-Za-z0-9+/]{60,}={0,2}\s*$").expect("valid key body regex")
+});
+
+/// A secret assignment whose quoted value does not close on this line.
+static OPEN_QUOTE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?i)(?:token|secret|password|passwd|api[_-]?key|private[_-]?key|authorization|cookie)"#,
+        r#"[A-Za-z0-9_-]*["']?\s*[:=]\s*(["'])[^"'\n]*$"#,
+    ))
+    .expect("valid open quote regex")
+});
+
+/// What is still open in one document across its result lines.
+#[derive(Clone, Copy, Default)]
+struct Open {
+    pem: bool,
+    quote: Option<char>,
+}
+
 /// Search results return a file one line per array element, so a private key
-/// body spans elements. Mask every string of an element while a PEM block is
-/// open; paths stay so the caller can still see where the key lives.
+/// or a multi-line quoted secret spans elements. State is kept per document
+/// (path) so interleaved results from other files neither leak nor hide it;
+/// identity fields stay so the caller can still see where the secret lives.
 fn redact_lines(items: Vec<Value>) -> Vec<Value> {
-    let mut open = false;
-    let mut document: Option<String> = None;
+    let mut open: BTreeMap<Option<String>, Open> = BTreeMap::new();
     items
         .into_iter()
         .map(|item| {
-            // Containers recurse; only line-like elements carry PEM state.
+            // Containers recurse; only line-like elements carry state.
             if has_array(&item) {
                 return redact_value(item);
             }
-            // State never crosses from one file's result into another's.
-            let path = item.get("path").and_then(Value::as_str).map(str::to_owned);
-            if path.is_some() && path != document {
-                open = false;
-            }
-            document = path.or(document.take());
-            let text = strings(&item).join("\n");
-            let begins = text.contains("-----BEGIN") && text.contains(PEM_BEGIN);
-            let inside = open || begins;
-            open = inside && !text.contains(PEM_END);
-            if inside {
+            let document = item.get("path").and_then(Value::as_str).map(str::to_owned);
+            let state = open.get(&document).copied().unwrap_or_default();
+            let text = strings_except_identity(&item).join("\n");
+            let (next, mask) = step(state, &text);
+            open.insert(document, next);
+            if mask {
                 mask_all(item)
             } else {
                 redact_value(item)
             }
         })
         .collect()
+}
+
+/// Pure transition: given what was open before this line, decide whether to
+/// mask it and what stays open after it.
+fn step(state: Open, text: &str) -> (Open, bool) {
+    let begins = text.contains("-----BEGIN") && text.contains(PEM_BEGIN);
+    let pem_inside = state.pem || begins;
+    let pem = pem_inside && !text.contains(PEM_END);
+    let quote_inside = state.quote.is_some();
+    let quote = match state.quote {
+        Some(q) if text.contains(q) => None,
+        Some(q) => Some(q),
+        None => OPEN_QUOTE
+            .captures(text)
+            .and_then(|caps| caps[1].chars().next()),
+    };
+    // Mixed case keeps hex digests (sha256 is 64 lowercase hex) visible.
+    let body = text.lines().any(|line| {
+        KEY_BODY.is_match(line)
+            && line.chars().any(|c| c.is_ascii_uppercase())
+            && line.chars().any(|c| c.is_ascii_lowercase())
+    });
+    (Open { pem, quote }, pem_inside || quote_inside || body)
 }
 
 fn has_array(value: &Value) -> bool {
@@ -122,11 +183,15 @@ fn has_array(value: &Value) -> bool {
     }
 }
 
-fn strings(value: &Value) -> Vec<&str> {
+fn strings_except_identity(value: &Value) -> Vec<&str> {
     match value {
         Value::String(text) => vec![text.as_str()],
-        Value::Array(items) => items.iter().flat_map(strings).collect(),
-        Value::Object(map) => map.values().flat_map(strings).collect(),
+        Value::Array(items) => items.iter().flat_map(strings_except_identity).collect(),
+        Value::Object(map) => map
+            .iter()
+            .filter(|(k, _)| !IDENTITY_KEYS.contains(&k.as_str()))
+            .flat_map(|(_, v)| strings_except_identity(v))
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -138,7 +203,7 @@ fn mask_all(value: Value) -> Value {
         Value::Object(map) => Value::Object(
             map.into_iter()
                 .map(|(k, v)| {
-                    let keep = matches!(k.as_str(), "path" | "host_id" | "source_host" | "loc");
+                    let keep = IDENTITY_KEYS.contains(&k.as_str()) || k == "line";
                     (k, if keep { v } else { mask_all(v) })
                 })
                 .collect(),
@@ -237,5 +302,46 @@ mod tests {
             {"path":"/b.md","data":"PRIVATE KEY handling notes"}]});
         let clean = redact_value(value);
         assert_eq!(clean["results"][1]["data"], "PRIVATE KEY handling notes");
+    }
+
+    #[test]
+    fn pem_state_survives_interleaving_with_another_file() {
+        let body = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW";
+        let value = json!({"results":[
+            {"path":"/a.md","data":"-----BEGIN OPENSSH PRIVATE KEY-----"},
+            {"path":"/b.md","data":"notes"},
+            {"path":"/a.md","data":"short body line"}]});
+        let clean = redact_value(value);
+        assert_eq!(clean["results"][1]["data"], "notes");
+        assert_eq!(clean["results"][2]["data"], MASK);
+        // A ranged read that starts inside the block has no BEGIN line.
+        let ranged = redact_value(json!({"lines":[{"line":2,"text":body}]}));
+        assert_eq!(ranged["lines"][0]["text"], MASK);
+    }
+
+    #[test]
+    fn multi_line_quoted_secret_is_masked_until_it_closes() {
+        let value = json!({"lines":[
+            {"line":1,"text":"PASSWORD=\"first part"},
+            {"line":2,"text":"second part\""},
+            {"line":3,"text":"visible"}]});
+        let clean = redact_value(value);
+        assert_eq!(clean["lines"][0]["text"], format!("PASSWORD=\"{MASK}"));
+        assert_eq!(clean["lines"][1]["text"], MASK);
+        assert_eq!(clean["lines"][2]["text"], "visible");
+    }
+
+    #[test]
+    fn identity_fields_are_never_rewritten() {
+        let path = "/srv/token=abcdefgh12345678/notes.md";
+        let clean = redact_value(json!({"path":path,"data":"ok"}));
+        assert_eq!(clean["path"], path);
+    }
+
+    #[test]
+    fn hex_digests_stay_visible() {
+        let sha = "dff15bcbd05193b664563eab3fb94b27921111ca0a14f3bb6ee30be7650646f1";
+        let clean = redact_value(json!({"lines":[{"line":1,"text":sha}]}));
+        assert_eq!(clean["lines"][0]["text"], sha);
     }
 }
