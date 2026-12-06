@@ -32,7 +32,7 @@ static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
         // A quoted value is a secret whatever its length or spaces; an
         // unquoted one needs 8+ characters to spare ordinary code.
         // An unclosed quote masks to the end of the line (multi-line values).
-        r#"("[^"\n]+"?|'[^'\n]+'?|[^\s"',;&]{8,})"#,
+        r#"("(?:[^"\\\n]|\\.)+"?|'(?:[^'\\\n]|\\.)+'?|[^\s"',;&]{8,})"#,
     ))
     .expect("valid assignment regex")
 });
@@ -141,7 +141,7 @@ static OPEN_QUOTE: LazyLock<Regex> = LazyLock::new(|| {
         r#"(?i)(?:token|secret|password|passwd|api[_-]?key|private[_-]?key|authorization|cookie)"#,
         // The value stays open only if its own quote does not close it; the
         // other kind of quote may appear inside (`"can't`).
-        r#"[A-Za-z0-9_-]*["']?\s*[:=]\s*(?:(")[^"\n]*|(')[^'\n]*)$"#,
+        r#"[A-Za-z0-9_-]*["']?\s*[:=]\s*(?:(")(?:[^"\\\n]|\\.)*|(')(?:[^'\\\n]|\\.)*)\\?$"#,
     ))
     .expect("valid open quote regex")
 });
@@ -206,7 +206,7 @@ pub(crate) fn step(state: Open, text: &str) -> (Open, bool) {
     let pem = pem_inside && !text.contains(PEM_END);
     let quote_inside = state.quote.is_some();
     let quote = match state.quote {
-        Some(q) if text.contains(q) => None,
+        Some(q) if closes(text, q) => None,
         Some(q) => Some(q),
         None => OPEN_QUOTE
             .captures(text)
@@ -226,6 +226,17 @@ pub(crate) fn step(state: Open, text: &str) -> (Open, bool) {
         Open { pem, quote, value },
         pem_inside || quote_inside || value_inside || body,
     )
+}
+
+/// Whether `text` holds an unescaped `quote` (not preceded by an odd run of
+/// backslashes).
+fn closes(text: &str, quote: char) -> bool {
+    let mut escaped = false;
+    text.chars().any(|c| {
+        let hit = c == quote && !escaped;
+        escaped = c == '\\' && !escaped;
+        hit
+    })
 }
 
 fn has_array(value: &Value) -> bool {
@@ -417,6 +428,31 @@ mod tests {
                 {"line":2,"text":format!("second part{open}")},
                 {"line":3,"text":"visible"}]});
             let clean = redact_value(value);
+            assert_eq!(clean["lines"][1]["text"], MASK);
+            assert_eq!(clean["lines"][2]["text"], "visible");
+        }
+    }
+
+    #[test]
+    fn escaped_quote_does_not_close_an_open_value() {
+        for q in ['"', '\''] {
+            let value = json!({"lines":[
+                {"line":1,"text":format!("PASSWORD={q}first")},
+                {"line":2,"text":format!("second\\{q}third")},
+                {"line":3,"text":format!("fourth{q}")},
+                {"line":4,"text":"visible"}]});
+            let clean = redact_value(value);
+            assert_eq!(clean["lines"][1]["text"], MASK);
+            assert_eq!(clean["lines"][2]["text"], MASK);
+            assert_eq!(clean["lines"][3]["text"], "visible");
+            assert_eq!(redact_value(clean.clone()), clean);
+            // An escaped quote on the opening line keeps it open too.
+            let value = json!({"lines":[
+                {"line":1,"text":format!("PASSWORD={q}a\\{q}b")},
+                {"line":2,"text":format!("tail{q}")},
+                {"line":3,"text":"visible"}]});
+            let clean = redact_value(value);
+            assert_eq!(clean["lines"][0]["text"], format!("PASSWORD={q}{MASK}{q}"));
             assert_eq!(clean["lines"][1]["text"], MASK);
             assert_eq!(clean["lines"][2]["text"], "visible");
         }
