@@ -66,7 +66,7 @@ pub(crate) fn redact_text(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn redact_line(text: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn redact_line(text: &str) -> std::borrow::Cow<'_, str> {
     let pass = TOKEN.replace_all(text, MASK);
     match ASSIGNMENT.replace_all(&pass, |caps: &regex::Captures| {
         let value = &caps[2];
@@ -144,11 +144,23 @@ static OPEN_QUOTE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid open quote regex")
 });
 
+/// A secret name with its separator and no value: YAML puts the value on the
+/// next line (`password:` then `  hunter2`).
+static DANGLING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?i)(?:token|secret|password|passwd|api[_-]?key|private[_-]?key|authorization|cookie)"#,
+        r#"[A-Za-z0-9_-]*["']?\s*[:=]\s*(?:[|>][-+]?)?\s*$"#,
+    ))
+    .expect("valid dangling assignment regex")
+});
+
 /// What is still open in one document across its result lines.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Open {
     pem: bool,
     quote: Option<char>,
+    /// The previous line named a secret and left its value for this one.
+    value: bool,
 }
 
 /// Search results return a file one line per array element, so a private key
@@ -204,7 +216,13 @@ pub(crate) fn step(state: Open, text: &str) -> (Open, bool) {
             && line.chars().any(|c| c.is_ascii_uppercase())
             && line.chars().any(|c| c.is_ascii_lowercase())
     });
-    (Open { pem, quote }, pem_inside || quote_inside || body)
+    let blank = text.trim().is_empty();
+    let value_inside = state.value && !blank;
+    let value = DANGLING.is_match(text) || (state.value && blank);
+    (
+        Open { pem, quote, value },
+        pem_inside || quote_inside || value_inside || body,
+    )
 }
 
 fn has_array(value: &Value) -> bool {
@@ -373,6 +391,19 @@ mod tests {
             redact_value(json!({"path":path,"target_host_id":"api_key=abcdefgh1234","data":"ok"}));
         assert_eq!(clean["path"], path);
         assert_eq!(clean["target_host_id"], "api_key=abcdefgh1234");
+    }
+
+    #[test]
+    fn value_on_the_next_line_is_masked() {
+        let clean = redact_value(json!({"data":"password:\n  hunter2hunter2\nvisible"}));
+        assert_eq!(clean["data"], format!("password:\n{MASK}\nvisible"));
+        let lines = redact_value(json!({"lines":[
+            {"line":1,"text":"api_key ="},
+            {"line":2,"text":""},
+            {"line":3,"text":"abc"},
+            {"line":4,"text":"visible"}]}));
+        assert_eq!(lines["lines"][2]["text"], MASK);
+        assert_eq!(lines["lines"][3]["text"], "visible");
     }
 
     #[test]

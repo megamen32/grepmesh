@@ -1591,7 +1591,9 @@ impl LocalBackend {
                     text: if secret {
                         crate::redact::MASK.to_owned()
                     } else {
-                        text.to_string()
+                        // Close an opening quote here so the response-level
+                        // pass does not see it as still open.
+                        crate::redact::redact_line(text).into_owned()
                     },
                 });
             }
@@ -3135,6 +3137,22 @@ mod tests {
             "range inside a key"
         );
         assert_eq!(ranged[0].lines[2].text, "after");
+        let quoted = primary.join("quoted.md");
+        std::fs::write(&quoted, b"PASSWORD=\"first\nsecond\"\nvisible\n").unwrap();
+        let read = backend.read_text(&quoted, None, None).unwrap();
+        let texts = |value: &serde_json::Value| -> Vec<String> {
+            value[0]["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|line| line["text"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let once = serde_json::to_value(&read).unwrap();
+        let twice = crate::redact::redact_value(once.clone());
+        assert!(!once.to_string().contains("first"));
+        assert_eq!(texts(&twice)[2], "visible", "response pass keeps visible");
+        assert_eq!(texts(&twice), texts(&once));
         let giant_line = primary.join("giant-line.txt");
         std::fs::write(
             &giant_line,
