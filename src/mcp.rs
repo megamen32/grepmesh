@@ -1417,9 +1417,9 @@ impl MeshService {
                         vec![if failed {
                             PerHostStatus::failed(
                                 target.clone(),
-                                outcome.partial_error.unwrap_or_else(|| {
-                                    "host search failed".to_string()
-                                }),
+                                outcome
+                                    .partial_error
+                                    .unwrap_or_else(|| "host search failed".to_string()),
                             )
                         } else if partial {
                             PerHostStatus::partial(

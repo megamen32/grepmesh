@@ -2072,9 +2072,9 @@ impl IndexManager {
                 && rebuild_due(last_full_rebuild_ms))
                 || persistent_state.is_none();
             let guard_hot = activity_has_hot_bucket(&directory_activity, unix_time_ms());
-            let resource_guard_reason = persistent_state.as_ref().and_then(|index| {
-                block_reason_for_path(&index.path, rebuild_guard)
-            });
+            let resource_guard_reason = persistent_state
+                .as_ref()
+                .and_then(|index| block_reason_for_path(&index.path, rebuild_guard));
             if rebuild_requested
                 && (guard_hot || resource_guard_reason.is_some())
                 && persistent_state.is_some()
@@ -2300,9 +2300,9 @@ impl IndexManager {
                         pending = true;
                     }
                 }
-                let resource_guard_reason = persistent_state.as_ref().and_then(|index| {
-                    block_reason_for_path(&index.path, rebuild_guard)
-                });
+                let resource_guard_reason = persistent_state
+                    .as_ref()
+                    .and_then(|index| block_reason_for_path(&index.path, rebuild_guard));
                 if pending
                     && running.is_empty()
                     && ocr.as_ref().is_none_or(|ocr| ocr.deferred_count() == 0)

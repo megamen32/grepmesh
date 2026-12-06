@@ -8,7 +8,10 @@ pub struct RebuildGuardConfig {
 
 impl Default for RebuildGuardConfig {
     fn default() -> Self {
-        Self { min_free_percent: 20.0, max_io_pressure_percent: 20.0 }
+        Self {
+            min_free_percent: 20.0,
+            max_io_pressure_percent: 20.0,
+        }
     }
 }
 
@@ -83,7 +86,11 @@ pub(crate) fn block_reason_for_path(path: &Path, config: RebuildGuardConfig) -> 
     } else {
         path.parent().unwrap_or(path)
     };
-    block_reason(filesystem_free_percent(filesystem_path), io_pressure_percent(), config)
+    block_reason(
+        filesystem_free_percent(filesystem_path),
+        io_pressure_percent(),
+        config,
+    )
 }
 
 #[cfg(test)]
@@ -98,19 +105,28 @@ mod tests {
 
     #[test]
     fn blocks_when_io_pressure_reaches_configured_threshold() {
-        let config = RebuildGuardConfig { min_free_percent: 20.0, max_io_pressure_percent: 12.0 };
+        let config = RebuildGuardConfig {
+            min_free_percent: 20.0,
+            max_io_pressure_percent: 12.0,
+        };
         let reason = block_reason(Some(50.0), Some(12.0), config);
         assert!(reason.unwrap().contains("I/O pressure is 12.0%"));
     }
 
     #[test]
     fn missing_metrics_do_not_block_without_evidence() {
-        assert_eq!(block_reason(None, None, RebuildGuardConfig::default()), None);
+        assert_eq!(
+            block_reason(None, None, RebuildGuardConfig::default()),
+            None
+        );
     }
 
     #[test]
     fn zero_io_threshold_disables_io_guard() {
-        let config = RebuildGuardConfig { min_free_percent: 20.0, max_io_pressure_percent: 0.0 };
+        let config = RebuildGuardConfig {
+            min_free_percent: 20.0,
+            max_io_pressure_percent: 0.0,
+        };
         assert_eq!(block_reason(Some(50.0), Some(99.0), config), None);
     }
 }

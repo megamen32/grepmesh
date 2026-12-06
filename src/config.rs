@@ -1123,7 +1123,12 @@ mod secret_exclude_tests {
         ] {
             assert!(set.is_match(path), "{path} must be excluded");
         }
-        for path in ["src/auth.rs", "docs/oauth.md", "project/env.rs", "README.md"] {
+        for path in [
+            "src/auth.rs",
+            "docs/oauth.md",
+            "project/env.rs",
+            "README.md",
+        ] {
             assert!(!set.is_match(path), "{path} must stay searchable");
         }
     }
