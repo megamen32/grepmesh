@@ -47,8 +47,13 @@ impl SourceAdapter for Transcripts {
             }
             anyhow::ensure!(!roots.is_empty(), "no transcript roots available");
             // Herder exports retain the original harness JSONL. Ripgrep prefilters
-            // encoded phrases; only decoded message text contributes a hit.
-            let escaped = serde_json::to_string(&request.query)?;
+            // on the most selective term; decoded message text must contain
+            // every term. Hits are ranked and collapsed to one per session so a
+            // single query returns the sessions worth restoring.
+            let terms = query_terms(&request.query);
+            anyhow::ensure!(!terms.is_empty(), "query has no searchable terms");
+            let anchor = anchor_term(&terms);
+            let escaped = serde_json::to_string(anchor)?;
             let mut child = Command::new("rg")
                 .args([
                     "--no-config",
@@ -71,42 +76,129 @@ impl SourceAdapter for Transcripts {
                 .kill_on_drop(true)
                 .spawn()?;
             let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-            let mut page = Page::default();
-            let query = request.query.to_lowercase();
-            let mut seen = BTreeSet::new();
+            let phrase = request.query.trim().to_lowercase();
+            let mut sessions: BTreeMap<String, (Hit, usize)> = BTreeMap::new();
+            let mut timed_out = false;
             loop {
                 let line = match tokio::time::timeout_at(deadline, lines.next_line()).await {
                     Ok(Ok(Some(line))) => line,
                     Ok(Ok(None)) => break,
                     Ok(Err(err)) => return Err(err.into()),
                     Err(_) => {
-                        page.partial = true;
-                        page.timed_out = true;
-                        return Ok(page);
+                        timed_out = true;
+                        break;
                     }
                 };
-                if let Some(hit) = parse_match(&line, &query) {
-                    if !seen.insert(hit.id.clone()) {
-                        continue;
+                if let Some(hit) = parse_match(&line, &terms, &phrase) {
+                    let session = hit.key.clone().unwrap_or_else(|| hit.id.clone());
+                    sessions
+                        .entry(session)
+                        .and_modify(|(best, count)| {
+                            *count += 1;
+                            if hit.score > best.score {
+                                *best = hit.clone();
+                            }
+                        })
+                        .or_insert((hit, 1));
+                    if sessions.len() >= MAX_SESSIONS {
+                        timed_out = true;
+                        break;
                     }
-                    if page.hits.len() == request.limit() {
-                        page.truncated = true;
-                        return Ok(page);
-                    }
-                    page.hits.push(hit);
                 }
             }
-            let status = child.wait().await?;
-            if !matches!(status.code(), Some(0 | 1)) {
-                anyhow::ensure!(!page.hits.is_empty(), "transcript scan failed");
-                page.partial = true;
+            if !timed_out {
+                let status = child.wait().await?;
+                anyhow::ensure!(
+                    matches!(status.code(), Some(0 | 1)) || !sessions.is_empty(),
+                    "transcript scan failed"
+                );
             }
-            Ok(page)
+            Ok(rank_sessions(
+                sessions.into_values().collect(),
+                request.limit(),
+                timed_out,
+            ))
         })
     }
 }
 
-fn parse_match(line: &str, query: &str) -> Option<Hit> {
+/// Stop collecting after this many distinct matching sessions.
+const MAX_SESSIONS: usize = 400;
+
+/// Lowercased, de-duplicated query terms; quotes are ignored.
+fn query_terms(query: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    query
+        .split_whitespace()
+        .map(|term| {
+            term.trim_matches(|c: char| c == '"' || c == '\'')
+                .to_lowercase()
+        })
+        .filter(|term| term.chars().count() >= 2 && seen.insert(term.clone()))
+        .collect()
+}
+
+/// The longest term is usually the most selective ripgrep prefilter.
+fn anchor_term(terms: &[String]) -> &str {
+    terms
+        .iter()
+        .max_by_key(|term| term.chars().count())
+        .map(String::as_str)
+        .unwrap_or_default()
+}
+
+/// Term coverage, capped frequency and an exact-phrase bonus.
+fn score_text(text: &str, terms: &[String], phrase: &str) -> Option<f64> {
+    let counts: Vec<usize> = terms
+        .iter()
+        .map(|term| text.matches(term.as_str()).count())
+        .collect();
+    if counts.iter().any(|count| *count == 0) {
+        return None;
+    }
+    let frequency: f64 = counts.iter().map(|count| (*count).min(4) as f64).sum();
+    let bonus = if terms.len() > 1 && text.contains(phrase) {
+        4.0
+    } else {
+        0.0
+    };
+    Some(frequency / terms.len() as f64 + bonus)
+}
+
+/// Sessions with more matching messages rank higher; newer wins ties.
+fn rank_sessions(sessions: Vec<(Hit, usize)>, limit: usize, timed_out: bool) -> Page {
+    let mut hits: Vec<Hit> = sessions
+        .into_iter()
+        .map(|(mut hit, count)| {
+            hit.score += (count as f64).ln_1p();
+            hit.locator["matches"] = json!(count);
+            hit
+        })
+        .collect();
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| timestamp_key(&b.timestamp).cmp(&timestamp_key(&a.timestamp)))
+    });
+    let truncated = hits.len() > limit;
+    hits.truncate(limit);
+    Page {
+        hits,
+        partial: timed_out,
+        truncated,
+        timed_out,
+    }
+}
+
+fn timestamp_key(value: &Option<Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+fn parse_match(line: &str, terms: &[String], phrase: &str) -> Option<Hit> {
     let event: Value = serde_json::from_str(line).ok()?;
     if event["type"] != "match" {
         return None;
@@ -136,7 +228,14 @@ fn parse_match(line: &str, query: &str) -> Option<Hit> {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let offset = text.to_lowercase().find(query)?;
+    let lower = text.to_lowercase();
+    let score = score_text(&lower, terms, phrase)?;
+    let focus = if lower.contains(phrase) {
+        phrase
+    } else {
+        anchor_term(terms)
+    };
+    let offset = lower.find(focus).unwrap_or(0);
     // Lowercasing may change UTF-8 byte lengths. Use the original text when
     // possible and otherwise keep the excerpt on a valid character boundary.
     let start = text
@@ -163,7 +262,7 @@ fn parse_match(line: &str, query: &str) -> Option<Hit> {
         id: format!("session:{session}:{message_id}"),
         title: title.clone(),
         snippet: excerpt(&text[start..]),
-        score: 0.0,
+        score,
         timestamp: record.get("timestamp").cloned(),
         key: Some(session.to_owned()),
         revision: None,
@@ -209,5 +308,56 @@ mod tests {
             .hits
             .iter()
             .any(|hit| hit.locator["role"] == "assistant"));
+    }
+
+    #[tokio::test]
+    async fn matches_all_terms_in_any_order_and_collapses_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = |uuid: &str, text: &str| {
+            json!({"type":"user","sessionId":"s1","uuid":uuid,"timestamp":"2026-12-01T00:00:00Z",
+                "message":{"role":"user","content":text}})
+        };
+        let other = json!({"type":"assistant","sessionId":"s2","uuid":"x",
+            "message":{"role":"assistant","content":"OAuth only, nothing else"}});
+        std::fs::write(
+            dir.path().join("a.jsonl"),
+            format!(
+                "{}\n{}\n{other}\n",
+                line("m1", "fix the claude.ai OAuth flow in agent-herder"),
+                line(
+                    "m2",
+                    "agent-herder OAuth claude.ai agent-herder OAuth claude.ai"
+                ),
+            ),
+        )
+        .unwrap();
+        let request =
+            serde_json::from_value(json!({"query":"OAuth agent-herder claude.ai"})).unwrap();
+        let page = Transcripts(vec![dir.path().into()])
+            .search(&request, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(
+            page.hits.len(),
+            1,
+            "s2 lacks two terms; s1 collapses to one hit"
+        );
+        assert_eq!(page.hits[0].locator["session_id"], "s1");
+        assert_eq!(page.hits[0].locator["matches"], 2);
+        assert!(
+            page.hits[0].id.ends_with(":m2"),
+            "denser message is the best excerpt"
+        );
+    }
+
+    #[test]
+    fn terms_are_lowercased_deduplicated_and_anchor_is_longest() {
+        let terms = query_terms("OAuth \"oauth\" claude.ai a");
+        assert_eq!(terms, vec!["oauth", "claude.ai"]);
+        assert_eq!(anchor_term(&terms), "claude.ai");
+        assert!(score_text("x claude.ai", &terms, "oauth claude.ai").is_none());
+        let phrase = score_text("oauth claude.ai", &terms, "oauth claude.ai").unwrap();
+        let loose = score_text("claude.ai then oauth", &terms, "oauth claude.ai").unwrap();
+        assert!(phrase > loose);
     }
 }

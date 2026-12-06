@@ -40,16 +40,25 @@ impl Capabilities {
 #[derive(Clone, Debug, Serialize)]
 struct Hit {
     source: &'static str,
+    /// Internal identity for de-duplication; the locator already routes reads.
+    #[serde(skip)]
     id: String,
     title: String,
     snippet: String,
+    #[serde(serialize_with = "round_score")]
     score: f64,
-    timestamp: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    timestamp: Option<Value>,
+    /// Session or repository key; transcripts repeat it in the locator.
+    #[serde(skip)]
     key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     revision: Option<String>,
     locator: Value,
+}
+
+fn round_score<S: serde::Serializer>(score: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_f64((score * 10_000.0).round() / 10_000.0)
 }
 
 #[derive(Clone, Default)]
@@ -63,6 +72,10 @@ struct Page {
 trait SourceAdapter: Sync {
     fn id(&self) -> &'static str;
     fn capabilities(&self) -> Capabilities;
+    /// An unconfigured optional source is skipped without marking the result partial.
+    fn configured(&self) -> bool {
+        true
+    }
     fn search<'a>(&'a self, request: &'a Search, budget: Duration) -> BoxFuture<'a, Result<Page>>;
 }
 
@@ -116,11 +129,11 @@ pub(super) fn search_schema() -> Value {
     json!({
         "type":"object","required":["query"],"additionalProperties":false,
         "properties":{
-            "query":{"type":"string","description":"Literal phrase for transcripts and Hindsight; interpreted by each other backend."},
+            "query":{"type":"string","description":"Words to find. Transcripts match messages containing every word, ranked, one hit per session (locator.session_id restores the session). Hindsight uses the phrase; other backends interpret it."},
             "sources":{"type":"array","uniqueItems":true,"items":{"type":"string","enum":SOURCE_IDS},
                 "description":"Defaults to all sources. Select local sources for an offline query."},
             "limit":{"type":"integer","minimum":1,"maximum":100,"default":20},
-            "budget_ms":{"type":"integer","minimum":1,"maximum":10000,"default":1500},
+            "budget_ms":{"type":"integer","minimum":1,"maximum":10000,"default":DEFAULT_BUDGET_MS},
             "source_budget_ms":{"type":"object","additionalProperties":{"type":"integer","minimum":1},
                 "description":"Shorter per-source deadlines in milliseconds keyed by source ID."},
             "file_roots":{"type":"array","items":{"type":"string"}},
@@ -135,9 +148,29 @@ pub(super) async fn call(service: &MeshService, arguments: Value) -> Result<Valu
     search(&[&transcripts, &hindsight, &github, &files], &request).await
 }
 
+/// A short single-line excerpt: whitespace collapsed, at most 240 characters.
 fn excerpt(text: &str) -> String {
-    text.chars().take(400).collect()
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        if out.chars().count() + word.chars().count() + 1 > EXCERPT_CHARS {
+            let room = EXCERPT_CHARS.saturating_sub(out.chars().count() + 1);
+            if !out.is_empty() && room > 0 {
+                out.push(' ');
+            }
+            out.extend(word.chars().take(room));
+            out.push('…');
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
+
+const EXCERPT_CHARS: usize = 240;
+const DEFAULT_BUDGET_MS: u64 = 4000;
 
 async fn send(request: RequestBuilder, budget: Duration) -> Result<Response> {
     let retry = request.try_clone();
@@ -159,7 +192,10 @@ async fn send(request: RequestBuilder, budget: Duration) -> Result<Response> {
 
 async fn search(sources: &[&dyn SourceAdapter], request: &Search) -> Result<Value> {
     anyhow::ensure!(!request.query.trim().is_empty(), "query must not be empty");
-    let budget = request.budget_ms.unwrap_or(1500).clamp(1, 10_000);
+    let budget = request
+        .budget_ms
+        .unwrap_or(DEFAULT_BUDGET_MS)
+        .clamp(1, 10_000);
     let mut pending = FuturesUnordered::new();
     let mut status = BTreeMap::new();
     if let Some(selected) = &request.sources {
@@ -181,6 +217,10 @@ async fn search(sources: &[&dyn SourceAdapter], request: &Search) -> Result<Valu
         }
         if !source.capabilities().search {
             status.insert(id.to_owned(), json!({"state":"unsupported"}));
+            continue;
+        }
+        if !source.configured() {
+            status.insert(id.to_owned(), json!({"state":"unconfigured"}));
             continue;
         }
         let timeout_ms = request
@@ -216,9 +256,9 @@ async fn search(sources: &[&dyn SourceAdapter], request: &Search) -> Result<Valu
         status.insert(id.to_owned(), entry);
     }
 
-    let partial = status
-        .values()
-        .any(|entry| entry["state"] != "ok" || entry["partial"] == true);
+    let partial = status.values().any(|entry| {
+        !matches!(entry["state"].as_str(), Some("ok" | "unconfigured")) || entry["partial"] == true
+    });
     let (hits, truncated) = merge(pages, request.limit());
     let truncated = truncated || status.values().any(|entry| entry["truncated"] == true);
     Ok(json!({"hits":hits,"source_status":status,"partial":partial,"truncated":truncated}))
@@ -332,5 +372,14 @@ mod tests {
         assert_eq!(result["source_status"]["disabled"]["state"], "unsupported");
         assert_eq!(result["source_status"]["missing"]["state"], "unknown");
         assert_eq!(result["partial"], true);
+    }
+
+    #[test]
+    fn excerpt_is_one_bounded_line() {
+        let text = format!("a\n\n  b {}", "word ".repeat(100));
+        let short = excerpt(&text);
+        assert!(short.starts_with("a b word"));
+        assert!(short.chars().count() <= EXCERPT_CHARS + 1);
+        assert!(!short.contains('\n'));
     }
 }

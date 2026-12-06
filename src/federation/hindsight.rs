@@ -10,6 +10,10 @@ impl SourceAdapter for Hindsight<'_> {
     fn capabilities(&self) -> Capabilities {
         Capabilities::SEARCH
     }
+    fn configured(&self) -> bool {
+        std::env::var_os("GREPMESH_HINDSIGHT_API_URL").is_some()
+            || std::env::var_os("GREPMESH_HINDSIGHT_BANK_URL").is_some()
+    }
 
     fn search<'a>(&'a self, request: &'a Search, budget: Duration) -> BoxFuture<'a, Result<Page>> {
         Box::pin(async move {
@@ -26,19 +30,44 @@ impl SourceAdapter for Hindsight<'_> {
                 format!("{api}/banks")
             };
             let mut banks = self.0.get(banks_url);
-            if let Some(token) = &token { banks = banks.bearer_auth(token); }
-            let banks: Value = send(banks, budget).await?.error_for_status()?.json().await?;
-            let bank_ids = banks["banks"].as_array().ok_or_else(|| anyhow::anyhow!("Hindsight response has no banks array"))?;
+            if let Some(token) = &token {
+                banks = banks.bearer_auth(token);
+            }
+            let banks: Value = send(banks, budget)
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let bank_ids = banks["banks"]
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("Hindsight response has no banks array"))?;
             let mut items = Vec::new();
             for bank in bank_ids {
-                let Some(bank_id) = bank["bank_id"].as_str() else { continue };
+                let Some(bank_id) = bank["bank_id"].as_str() else {
+                    continue;
+                };
                 let encoded = bank_id.replace("%", "%25").replace(":", "%3A");
-                let mut http = self.0.get(format!("{api}/banks/{encoded}/memories/list"))
-                    .query(&[("q", request.query.as_str()), ("limit", &request.limit().to_string())]);
-                if let Some(token) = &token { http = http.bearer_auth(token); }
-                let value: Value = match send(http, budget).await?.error_for_status()?.json().await { Ok(v) => v, Err(_) => continue };
-                if let Some(rows) = value["items"].as_array() { items.extend(rows.iter().cloned()); }
-                if items.len() >= request.limit() { break; }
+                let mut http = self
+                    .0
+                    .get(format!("{api}/banks/{encoded}/memories/list"))
+                    .query(&[
+                        ("q", request.query.as_str()),
+                        ("limit", &request.limit().to_string()),
+                    ]);
+                if let Some(token) = &token {
+                    http = http.bearer_auth(token);
+                }
+                let value: Value = match send(http, budget).await?.error_for_status()?.json().await
+                {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                if let Some(rows) = value["items"].as_array() {
+                    items.extend(rows.iter().cloned());
+                }
+                if items.len() >= request.limit() {
+                    break;
+                }
             }
             return memory_page(json!({"items":items,"total":items.len()}), request.limit());
             /*
