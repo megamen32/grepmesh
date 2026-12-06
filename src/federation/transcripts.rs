@@ -80,6 +80,7 @@ impl SourceAdapter for Transcripts {
             let mut candidates: Vec<Hit> = Vec::new();
             let mut seen = BTreeSet::new();
             let mut timed_out = false;
+            let mut capped = false;
             loop {
                 let line = match tokio::time::timeout_at(deadline, lines.next_line()).await {
                     Ok(Ok(Some(line))) => line,
@@ -97,13 +98,14 @@ impl SourceAdapter for Transcripts {
                     }
                     candidates.push(hit);
                     if candidates.len() >= MAX_CANDIDATES {
-                        timed_out = true;
+                        // Enough candidates: partial, but not a timeout.
+                        capped = true;
                         break;
                     }
                 }
             }
-            let mut incomplete = timed_out;
-            if !timed_out {
+            let mut incomplete = timed_out || capped;
+            if !incomplete {
                 match child.wait().await?.code() {
                     Some(0 | 1) => {}
                     _ if !candidates.is_empty() => incomplete = true,
