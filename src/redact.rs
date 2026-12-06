@@ -32,7 +32,8 @@ static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
         // A quoted value is a secret whatever its length or spaces; an
         // unquoted one needs 8+ characters to spare ordinary code.
         // An unclosed quote masks to the end of the line (multi-line values).
-        r#"("(?:[^"\\\n]|\\.)+"?|'(?:[^'\\\n]|\\.)+'?|[^\s"',;&]{8,})"#,
+        // A bare opening quote at the end of the line starts a multi-line value.
+        r#"("(?:(?:[^"\\\n]|\\.)+"?|$)|'(?:(?:[^'\\\n]|\\.)+'?|$)|[^\s"',;&]{8,})"#,
     ))
     .expect("valid assignment regex")
 });
@@ -455,6 +456,54 @@ mod tests {
             assert_eq!(clean["lines"][0]["text"], format!("PASSWORD={q}{MASK}{q}"));
             assert_eq!(clean["lines"][1]["text"], MASK);
             assert_eq!(clean["lines"][2]["text"], "visible");
+        }
+    }
+
+    #[test]
+    fn bare_opening_quote_starts_a_value() {
+        for q in ['"', '\''] {
+            let value = json!({"lines":[
+                {"line":1,"text":format!("PASSWORD={q}")},
+                {"line":2,"text":format!("secret{q}")},
+                {"line":3,"text":"visible"}]});
+            let clean = redact_value(value);
+            assert_eq!(clean["lines"][0]["text"], format!("PASSWORD={q}{MASK}{q}"));
+            assert_eq!(clean["lines"][1]["text"], MASK);
+            assert_eq!(clean["lines"][2]["text"], "visible");
+            assert_eq!(redact_value(clean.clone()), clean);
+        }
+        assert_eq!(redact_text(r#"password = """#), r#"password = """#);
+    }
+
+    #[test]
+    fn second_pass_is_a_no_op_for_mixed_line_shapes() {
+        let shapes = [
+            "PASSWORD=\"",
+            "PASSWORD='",
+            "PASSWORD=\"a\\\"b",
+            "token: 'can\"t",
+            "secret\"",
+            "x'",
+            "password:",
+            "api_key = abcdefgh1234",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "-----END OPENSSH PRIVATE KEY-----",
+            "",
+            "visible",
+        ];
+        for a in shapes {
+            for b in shapes {
+                for c in shapes {
+                    let lines = json!({"lines":[
+                        {"line":1,"text":a},{"line":2,"text":b},
+                        {"line":3,"text":c},{"line":4,"text":"visible"}]});
+                    let once = redact_value(lines);
+                    assert_eq!(redact_value(once.clone()), once, "{a:?} {b:?} {c:?}");
+                    let text = format!("{a}\n{b}\n{c}\nvisible");
+                    let once = redact_text(&text).into_owned();
+                    assert_eq!(redact_text(&once), once, "{a:?} {b:?} {c:?}");
+                }
+            }
         }
     }
 
