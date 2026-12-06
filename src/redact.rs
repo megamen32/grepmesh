@@ -76,15 +76,12 @@ fn redact_line(text: &str) -> std::borrow::Cow<'_, str> {
             .filter(|c| matches!(c, '"' | '\''))
             .map(String::from)
             .unwrap_or_default();
-        let close = if !open.is_empty() && value.len() > 1 && value.ends_with(open.as_str()) {
-            open.clone()
-        } else {
-            String::new()
-        };
         if value.trim_matches(|c| c == '"' || c == '\'') == MASK {
             caps[0].to_owned()
         } else {
-            format!("{}{open}{MASK}{close}", &caps[1])
+            // Always emit a closed value: a dangling quote would make a second
+            // pass treat the following lines as still inside the secret.
+            format!("{}{open}{MASK}{open}", &caps[1])
         }
     }) {
         std::borrow::Cow::Borrowed(_) => pass,
@@ -101,6 +98,7 @@ const IDENTITY_KEYS: &[&str] = &[
     "host",
     "loc",
     "origin_host",
+    "target_host_id",
 ];
 
 /// Mask secrets in every string of a JSON value.
@@ -325,7 +323,7 @@ mod tests {
     fn unclosed_quote_masks_to_end_of_line() {
         assert_eq!(
             redact_text(r#"PASSWORD="first line of value"#),
-            format!(r#"PASSWORD="{MASK}"#)
+            format!(r#"PASSWORD="{MASK}""#)
         );
     }
 
@@ -360,16 +358,21 @@ mod tests {
             {"line":2,"text":"second part\""},
             {"line":3,"text":"visible"}]});
         let clean = redact_value(value);
-        assert_eq!(clean["lines"][0]["text"], format!("PASSWORD=\"{MASK}"));
+        assert_eq!(clean["lines"][0]["text"], format!("PASSWORD=\"{MASK}\""));
         assert_eq!(clean["lines"][1]["text"], MASK);
         assert_eq!(clean["lines"][2]["text"], "visible");
+        // Peers redact too: a second pass must not hide visible lines.
+        let twice = redact_value(clean.clone());
+        assert_eq!(twice, clean);
     }
 
     #[test]
     fn identity_fields_are_never_rewritten() {
         let path = "/srv/token=abcdefgh12345678/notes.md";
-        let clean = redact_value(json!({"path":path,"data":"ok"}));
+        let clean =
+            redact_value(json!({"path":path,"target_host_id":"api_key=abcdefgh1234","data":"ok"}));
         assert_eq!(clean["path"], path);
+        assert_eq!(clean["target_host_id"], "api_key=abcdefgh1234");
     }
 
     #[test]
