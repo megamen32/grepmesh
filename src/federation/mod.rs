@@ -129,7 +129,7 @@ pub(super) fn search_schema() -> Value {
     json!({
         "type":"object","required":["query"],"additionalProperties":false,
         "properties":{
-            "query":{"type":"string","description":"Words to find. Transcripts match messages containing every word, ranked, one hit per session (locator.session_id restores the session). Hindsight uses the phrase; other backends interpret it."},
+            "query":{"type":"string","description":"Words to find. Transcripts match messages containing every word of two or more characters (shorter words are ignored), ranked, one hit per session (locator.session_id restores the session). Hindsight uses the phrase; other backends interpret it."},
             "sources":{"type":"array","uniqueItems":true,"items":{"type":"string","enum":SOURCE_IDS},
                 "description":"Defaults to all sources. Select local sources for an offline query."},
             "limit":{"type":"integer","minimum":1,"maximum":100,"default":20},
@@ -150,6 +150,7 @@ pub(super) async fn call(service: &MeshService, arguments: Value) -> Result<Valu
 
 /// A short single-line excerpt: whitespace collapsed, at most 240 characters.
 fn excerpt(text: &str) -> String {
+    let text = crate::redact::redact_text(text);
     let mut out = String::new();
     for word in text.split_whitespace() {
         if out.chars().count() + word.chars().count() + 1 > EXCERPT_CHARS {

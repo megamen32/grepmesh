@@ -78,6 +78,7 @@ impl SourceAdapter for Transcripts {
             let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
             let phrase = request.query.trim().to_lowercase();
             let mut candidates: Vec<Hit> = Vec::new();
+            let mut seen = BTreeSet::new();
             let mut timed_out = false;
             loop {
                 let line = match tokio::time::timeout_at(deadline, lines.next_line()).await {
@@ -90,6 +91,10 @@ impl SourceAdapter for Transcripts {
                     }
                 };
                 if let Some(hit) = parse_match(&line, &terms, &phrase) {
+                    // A Herder export repeats the native JSONL message.
+                    if !seen.insert(hit.id.clone()) {
+                        continue;
+                    }
                     candidates.push(hit);
                     if candidates.len() >= MAX_CANDIDATES {
                         timed_out = true;
@@ -97,15 +102,16 @@ impl SourceAdapter for Transcripts {
                     }
                 }
             }
+            let mut incomplete = timed_out;
             if !timed_out {
-                let status = child.wait().await?;
-                anyhow::ensure!(
-                    matches!(status.code(), Some(0 | 1)) || !candidates.is_empty(),
-                    "transcript scan failed"
-                );
+                match child.wait().await?.code() {
+                    Some(0 | 1) => {}
+                    _ if !candidates.is_empty() => incomplete = true,
+                    _ => anyhow::bail!("transcript scan failed"),
+                }
             }
             let sessions = best_per_session(drop_boilerplate(candidates));
-            Ok(rank_sessions(sessions, request.limit(), timed_out))
+            Ok(rank_sessions(sessions, request.limit(), incomplete))
         })
     }
 }
@@ -153,7 +159,8 @@ fn best_per_session(candidates: Vec<Hit>) -> Vec<(Hit, usize)> {
         match sessions.get_mut(&session) {
             Some((best, count)) => {
                 *count += 1;
-                if hit.score > best.score {
+                let newer = timestamp_key(&hit.timestamp) > timestamp_key(&best.timestamp);
+                if hit.score > best.score || (hit.score == best.score && newer) {
                     *best = hit;
                 }
             }
@@ -200,7 +207,7 @@ fn score_text(text: &str, terms: &[String], phrase: &str) -> Option<f64> {
         .iter()
         .map(|term| text.matches(term.as_str()).count())
         .collect();
-    if counts.iter().any(|count| *count == 0) {
+    if counts.contains(&0) {
         return None;
     }
     let frequency: f64 = counts.iter().map(|count| (*count).min(4) as f64).sum();
@@ -275,6 +282,9 @@ fn parse_match(line: &str, terms: &[String], phrase: &str) -> Option<Hit> {
             .collect::<Vec<_>>()
             .join("\n")
     };
+    // Redact the whole message before excerpting so a cut cannot leave a
+    // partial credential below the detector's length threshold.
+    let text = crate::redact::redact_text(&text).into_owned();
     let trimmed = text.trim_start();
     if trimmed.starts_with('<')
         || trimmed.starts_with("# AGENTS.md instructions")
@@ -446,5 +456,27 @@ mod tests {
             .collect();
         assert_eq!(sessions, vec![json!("d")]);
         assert!(page.hits[0].revision.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_same_message_in_two_files_counts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let message = |uuid: &str| {
+            json!({"type":"user","sessionId":"s","uuid":uuid,
+                "message":{"role":"user","content":"retry fallback"}})
+            .to_string()
+        };
+        std::fs::write(
+            dir.path().join("a.jsonl"),
+            format!("{}\n{}\n", message("m1"), message("m2")),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("b.jsonl"), format!("{}\n", message("m1"))).unwrap();
+        let request = serde_json::from_value(json!({"query":"retry fallback"})).unwrap();
+        let page = Transcripts(vec![dir.path().into()])
+            .search(&request, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(page.hits[0].locator["matches"], 2);
     }
 }
