@@ -60,8 +60,8 @@ impl SourceAdapter for Transcripts {
                     "--json",
                     "--hidden",
                     "--no-ignore",
-                    "--sortr",
-                    "path",
+                    // No --sort: sorting forces one thread and timed out on
+                    // 1.3 GB of Codex logs. Recency is applied when ranking.
                     "--glob",
                     "*.jsonl",
                     "-i",
@@ -77,7 +77,7 @@ impl SourceAdapter for Transcripts {
                 .spawn()?;
             let mut lines = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
             let phrase = request.query.trim().to_lowercase();
-            let mut sessions: BTreeMap<String, (Hit, usize)> = BTreeMap::new();
+            let mut candidates: Vec<Hit> = Vec::new();
             let mut timed_out = false;
             loop {
                 let line = match tokio::time::timeout_at(deadline, lines.next_line()).await {
@@ -90,17 +90,8 @@ impl SourceAdapter for Transcripts {
                     }
                 };
                 if let Some(hit) = parse_match(&line, &terms, &phrase) {
-                    let session = hit.key.clone().unwrap_or_else(|| hit.id.clone());
-                    sessions
-                        .entry(session)
-                        .and_modify(|(best, count)| {
-                            *count += 1;
-                            if hit.score > best.score {
-                                *best = hit.clone();
-                            }
-                        })
-                        .or_insert((hit, 1));
-                    if sessions.len() >= MAX_SESSIONS {
+                    candidates.push(hit);
+                    if candidates.len() >= MAX_CANDIDATES {
                         timed_out = true;
                         break;
                     }
@@ -109,21 +100,77 @@ impl SourceAdapter for Transcripts {
             if !timed_out {
                 let status = child.wait().await?;
                 anyhow::ensure!(
-                    matches!(status.code(), Some(0 | 1)) || !sessions.is_empty(),
+                    matches!(status.code(), Some(0 | 1)) || !candidates.is_empty(),
                     "transcript scan failed"
                 );
             }
-            Ok(rank_sessions(
-                sessions.into_values().collect(),
-                request.limit(),
-                timed_out,
-            ))
+            let sessions = best_per_session(drop_boilerplate(candidates));
+            Ok(rank_sessions(sessions, request.limit(), timed_out))
         })
     }
 }
 
-/// Stop collecting after this many distinct matching sessions.
-const MAX_SESSIONS: usize = 400;
+/// Stop collecting after this many matching messages.
+const MAX_CANDIDATES: usize = 4000;
+/// Text repeated in this many sessions is injected boilerplate, not memory.
+const BOILERPLATE_SESSIONS: usize = 3;
+/// Longer messages are pasted instructions or logs, not conversation.
+const MAX_MESSAGE_CHARS: usize = 12_000;
+
+/// Remove messages whose exact text recurs across sessions (system prompts,
+/// AGENTS.md dumps, standing instructions pasted into every session).
+fn drop_boilerplate(candidates: Vec<Hit>) -> Vec<Hit> {
+    let mut sessions_by_text: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for hit in &candidates {
+        if let (Some(digest), Some(session)) = (hit.revision.as_deref(), hit.key.as_deref()) {
+            sessions_by_text.entry(digest).or_default().insert(session);
+        }
+    }
+    let boilerplate: BTreeSet<String> = sessions_by_text
+        .into_iter()
+        .filter(|(_, sessions)| sessions.len() >= BOILERPLATE_SESSIONS)
+        .map(|(digest, _)| digest.to_owned())
+        .collect();
+    candidates
+        .into_iter()
+        .filter(|hit| {
+            hit.revision
+                .as_ref()
+                .is_none_or(|digest| !boilerplate.contains(digest))
+        })
+        .map(|hit| Hit {
+            revision: None,
+            ..hit
+        })
+        .collect()
+}
+
+/// Keep the best message of each session and count its matching messages.
+fn best_per_session(candidates: Vec<Hit>) -> Vec<(Hit, usize)> {
+    let mut sessions: BTreeMap<String, (Hit, usize)> = BTreeMap::new();
+    for hit in candidates {
+        let session = hit.key.clone().unwrap_or_else(|| hit.id.clone());
+        match sessions.get_mut(&session) {
+            Some((best, count)) => {
+                *count += 1;
+                if hit.score > best.score {
+                    *best = hit;
+                }
+            }
+            None => {
+                sessions.insert(session, (hit, 1));
+            }
+        }
+    }
+    sessions.into_values().collect()
+}
+
+fn text_digest(text: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
 
 /// Lowercased, de-duplicated query terms; quotes are ignored.
 fn query_terms(query: &str) -> Vec<String> {
@@ -228,6 +275,13 @@ fn parse_match(line: &str, terms: &[String], phrase: &str) -> Option<Hit> {
             .collect::<Vec<_>>()
             .join("\n")
     };
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('<')
+        || trimmed.starts_with("# AGENTS.md instructions")
+        || text.chars().count() > MAX_MESSAGE_CHARS
+    {
+        return None;
+    }
     let lower = text.to_lowercase();
     let score = score_text(&lower, terms, phrase)?;
     let focus = if lower.contains(phrase) {
@@ -265,7 +319,8 @@ fn parse_match(line: &str, terms: &[String], phrase: &str) -> Option<Hit> {
         score,
         timestamp: record.get("timestamp").cloned(),
         key: Some(session.to_owned()),
-        revision: None,
+        // Carries the text digest until boilerplate filtering clears it.
+        revision: Some(text_digest(&text)),
         locator: json!({"path":path,"line":line_number,"session_id":session,"role":role}),
     })
 }
@@ -359,5 +414,37 @@ mod tests {
         let phrase = score_text("oauth claude.ai", &terms, "oauth claude.ai").unwrap();
         let loose = score_text("claude.ai then oauth", &terms, "oauth claude.ai").unwrap();
         assert!(phrase > loose);
+    }
+
+    #[tokio::test]
+    async fn text_repeated_across_sessions_is_dropped_as_boilerplate() {
+        let dir = tempfile::tempdir().unwrap();
+        let message = |session: &str, text: &str| {
+            json!({"type":"user","sessionId":session,"uuid":format!("{session}-m"),
+                "message":{"role":"user","content":text}})
+            .to_string()
+        };
+        let mut lines: Vec<String> = ["a", "b", "c"]
+            .iter()
+            .map(|session| message(session, "standing rule: retry with fallback"))
+            .collect();
+        lines.push(message("d", "design the retry and fallback chain"));
+        lines.push(message(
+            "e",
+            "<environment_context>retry fallback</environment_context>",
+        ));
+        std::fs::write(dir.path().join("x.jsonl"), lines.join("\n") + "\n").unwrap();
+        let request = serde_json::from_value(json!({"query":"retry fallback"})).unwrap();
+        let page = Transcripts(vec![dir.path().into()])
+            .search(&request, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let sessions: Vec<_> = page
+            .hits
+            .iter()
+            .map(|hit| hit.locator["session_id"].clone())
+            .collect();
+        assert_eq!(sessions, vec![json!("d")]);
+        assert!(page.hits[0].revision.is_none());
     }
 }
