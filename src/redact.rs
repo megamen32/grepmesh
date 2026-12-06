@@ -31,7 +31,8 @@ static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
         r#"[A-Za-z0-9_-]*["']?\s*[:=]\s*(?:Bearer\s+|Basic\s+)?)"#,
         // A quoted value is a secret whatever its length or spaces; an
         // unquoted one needs 8+ characters to spare ordinary code.
-        r#"("[^"\n]+"|'[^'\n]+'|[^\s"',;&]{8,})"#,
+        // An unclosed quote masks to the end of the line (multi-line values).
+        r#"("[^"\n]+"?|'[^'\n]+'?|[^\s"',;&]{8,})"#,
     ))
     .expect("valid assignment regex")
 });
@@ -41,16 +42,21 @@ pub(crate) fn redact_text(text: &str) -> std::borrow::Cow<'_, str> {
     let pass = TOKEN.replace_all(text, MASK);
     match ASSIGNMENT.replace_all(&pass, |caps: &regex::Captures| {
         let value = &caps[2];
-        let quote = value
+        let open = value
             .chars()
             .next()
             .filter(|c| matches!(c, '"' | '\''))
             .map(String::from)
             .unwrap_or_default();
+        let close = if !open.is_empty() && value.len() > 1 && value.ends_with(open.as_str()) {
+            open.clone()
+        } else {
+            String::new()
+        };
         if value.trim_matches(|c| c == '"' || c == '\'') == MASK {
             caps[0].to_owned()
         } else {
-            format!("{}{quote}{MASK}{quote}", &caps[1])
+            format!("{}{open}{MASK}{close}", &caps[1])
         }
     }) {
         std::borrow::Cow::Borrowed(_) => pass,
@@ -81,6 +87,7 @@ const PEM_END: &str = "-----END ";
 /// open; paths stay so the caller can still see where the key lives.
 fn redact_lines(items: Vec<Value>) -> Vec<Value> {
     let mut open = false;
+    let mut document: Option<String> = None;
     items
         .into_iter()
         .map(|item| {
@@ -88,6 +95,12 @@ fn redact_lines(items: Vec<Value>) -> Vec<Value> {
             if has_array(&item) {
                 return redact_value(item);
             }
+            // State never crosses from one file's result into another's.
+            let path = item.get("path").and_then(Value::as_str).map(str::to_owned);
+            if path.is_some() && path != document {
+                open = false;
+            }
+            document = path.or(document.take());
             let text = strings(&item).join("\n");
             let begins = text.contains("-----BEGIN") && text.contains(PEM_BEGIN);
             let inside = open || begins;
@@ -207,5 +220,22 @@ mod tests {
         assert_eq!(lines[2]["line"], 3);
         assert_eq!(lines[4]["text"], "after");
         assert!(!clean.to_string().contains("b3BlbnNzaC1"));
+    }
+
+    #[test]
+    fn unclosed_quote_masks_to_end_of_line() {
+        assert_eq!(
+            redact_text(r#"PASSWORD="first line of value"#),
+            format!(r#"PASSWORD="{MASK}"#)
+        );
+    }
+
+    #[test]
+    fn pem_state_does_not_cross_into_another_file() {
+        let value = json!({"results":[
+            {"path":"/a.md","data":"-----BEGIN OPENSSH PRIVATE KEY-----"},
+            {"path":"/b.md","data":"PRIVATE KEY handling notes"}]});
+        let clean = redact_value(value);
+        assert_eq!(clean["results"][1]["data"], "PRIVATE KEY handling notes");
     }
 }
