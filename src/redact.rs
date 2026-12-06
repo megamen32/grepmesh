@@ -160,8 +160,35 @@ static DANGLING: LazyLock<Regex> = LazyLock::new(|| {
 pub(crate) struct Open {
     pem: bool,
     quote: Option<char>,
-    /// The previous line named a secret and left its value for this one.
-    value: bool,
+    /// A line named a secret and left its value for the lines after it.
+    value: Option<Pending>,
+}
+
+/// A secret value that continues after its name's line.
+#[derive(Clone, Copy)]
+pub(crate) struct Pending {
+    /// Indentation of the line holding the name.
+    indent: usize,
+    /// A more-indented line already continued it, so it is a block (YAML
+    /// `|`, `>` or a plain multi-line scalar) that ends at a dedent.
+    block: bool,
+}
+
+fn indent_of(text: &str) -> usize {
+    text.len() - text.trim_start().len()
+}
+
+/// Advance a pending value over one line: `(still pending, line is value)`.
+fn continue_value(pending: Option<Pending>, text: &str) -> (Option<Pending>, bool) {
+    match pending {
+        None => (None, false),
+        Some(p) if text.trim().is_empty() => (Some(p), false),
+        Some(p) if indent_of(text) > p.indent => (Some(Pending { block: true, ..p }), true),
+        // First value line at the same indent: a one-line value.
+        Some(Pending { block: false, .. }) => (None, true),
+        // A dedent ends the block; this line is ordinary text.
+        Some(Pending { block: true, .. }) => (None, false),
+    }
 }
 
 /// Search results return a file one line per array element, so a private key
@@ -218,9 +245,15 @@ pub(crate) fn step(state: Open, text: &str) -> (Open, bool) {
             && line.chars().any(|c| c.is_ascii_uppercase())
             && line.chars().any(|c| c.is_ascii_lowercase())
     });
-    let blank = text.trim().is_empty();
-    let value_inside = state.value && !blank;
-    let value = DANGLING.is_match(text) || (state.value && blank);
+    let (pending, value_inside) = continue_value(state.value, text);
+    let value = if DANGLING.is_match(text) && !value_inside {
+        Some(Pending {
+            indent: indent_of(text),
+            block: false,
+        })
+    } else {
+        pending
+    };
     (
         Open { pem, quote, value },
         pem_inside || quote_inside || value_inside || body,
@@ -483,6 +516,8 @@ mod tests {
             "secret\"",
             "x'",
             "password:",
+            "  token: >-",
+            "    folded",
             "api_key = abcdefgh1234",
             "PASSWORD=\"ghp_abcdefghijklmnopqrst",
             "token='ghp_abcdefghijklmnopqrst",
@@ -505,6 +540,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn yaml_block_value_is_masked_until_dedent() {
+        let text = "db:\n  password: |\n    firstsecret\n\n    secondsecret\n  user: bob\nvisible";
+        assert_eq!(
+            redact_text(text),
+            format!("db:\n  password: |\n{MASK}\n\n{MASK}\n  user: bob\nvisible")
+        );
+        let lines: Vec<Value> = text
+            .split('\n')
+            .enumerate()
+            .map(|(i, t)| json!({"line": i + 1, "text": t}))
+            .collect();
+        let clean = redact_value(json!({ "lines": lines }));
+        assert_eq!(clean["lines"][4]["text"], MASK);
+        assert_eq!(clean["lines"][5]["text"], "  user: bob");
+        assert_eq!(redact_value(clean.clone()), clean);
     }
 
     #[test]
