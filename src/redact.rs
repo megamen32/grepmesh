@@ -77,13 +77,11 @@ pub(crate) fn redact_line(text: &str) -> std::borrow::Cow<'_, str> {
             .filter(|c| matches!(c, '"' | '\''))
             .map(String::from)
             .unwrap_or_default();
-        if value.trim_matches(|c| c == '"' || c == '\'') == MASK {
-            caps[0].to_owned()
-        } else {
-            // Always emit a closed value: a dangling quote would make a second
-            // pass treat the following lines as still inside the secret.
-            format!("{}{open}{MASK}{open}", &caps[1])
-        }
+        // Always emit a closed value, even when a token inside was already
+        // masked: a dangling quote would make a second pass treat the
+        // following lines as still inside the secret. Re-masking a masked
+        // value yields the same text, so this stays idempotent.
+        format!("{}{open}{MASK}{open}", &caps[1])
     }) {
         std::borrow::Cow::Borrowed(_) => pass,
         std::borrow::Cow::Owned(owned) => std::borrow::Cow::Owned(owned),
@@ -486,6 +484,8 @@ mod tests {
             "x'",
             "password:",
             "api_key = abcdefgh1234",
+            "PASSWORD=\"ghp_abcdefghijklmnopqrst",
+            "token='ghp_abcdefghijklmnopqrst",
             "-----BEGIN OPENSSH PRIVATE KEY-----",
             "-----END OPENSSH PRIVATE KEY-----",
             "",
