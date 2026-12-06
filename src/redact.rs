@@ -150,7 +150,9 @@ static OPEN_QUOTE: LazyLock<Regex> = LazyLock::new(|| {
 static DANGLING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?i)(?:token|secret|password|passwd|api[_-]?key|private[_-]?key|authorization|cookie)"#,
-        r#"[A-Za-z0-9_-]*["']?\s*[:=]\s*(?:[|>][-+]?)?\s*$"#,
+        // YAML block header: `|` or `>` with optional indent and chomping
+        // indicators in either order, then an optional comment.
+        r#"[A-Za-z0-9_-]*["']?\s*[:=]\s*(?:[|>](?:[1-9][-+]?|[-+][1-9]?)?)?\s*(?:#.*)?$"#,
     ))
     .expect("valid dangling assignment regex")
 });
@@ -517,6 +519,7 @@ mod tests {
             "x'",
             "password:",
             "  token: >-",
+            "secret: |2 # note",
             "    folded",
             "api_key = abcdefgh1234",
             "PASSWORD=\"ghp_abcdefghijklmnopqrst",
@@ -558,6 +561,27 @@ mod tests {
         assert_eq!(clean["lines"][4]["text"], MASK);
         assert_eq!(clean["lines"][5]["text"], "  user: bob");
         assert_eq!(redact_value(clean.clone()), clean);
+    }
+
+    #[test]
+    fn yaml_block_header_with_indicators_or_comment_starts_a_value() {
+        for header in ["| # note", "|2", ">-", ">+1 # folded", "|2-"] {
+            let text = format!("password: {header}\n  firstsecret\n  secondsecret\nvisible");
+            assert_eq!(
+                redact_text(&text),
+                format!("password: {header}\n{MASK}\n{MASK}\nvisible"),
+                "{header}"
+            );
+            let lines: Vec<Value> = text
+                .split('\n')
+                .enumerate()
+                .map(|(i, t)| json!({"line": i + 1, "text": t}))
+                .collect();
+            let clean = redact_value(json!({ "lines": lines }));
+            assert_eq!(clean["lines"][2]["text"], MASK, "{header}");
+            assert_eq!(clean["lines"][3]["text"], "visible", "{header}");
+            assert_eq!(redact_value(clean.clone()), clean, "{header}");
+        }
     }
 
     #[test]
