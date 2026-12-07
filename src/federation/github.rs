@@ -32,17 +32,12 @@ impl SourceAdapter for Github<'_> {
             // and concurrent duplicate queries off the search quota.
             let mut state = STATE.get_or_init(Mutex::default).lock().await;
             let token = TOKEN.get_or_init(|| std::env::var("GREPMESH_GITHUB_TOKEN").ok());
+            let query = scoped_query(&request.query, std::env::var("GREPMESH_GITHUB_SCOPE").ok());
             let mut pages = Vec::new();
             let mut error = None;
             for kind in ["issues", "repositories"] {
                 let endpoint_budget = budget.saturating_sub(Duration::from_millis(10)) / 2;
-                let fetch = self.fetch(
-                    &mut state,
-                    token.as_deref(),
-                    kind,
-                    &request.query,
-                    endpoint_budget,
-                );
+                let fetch = self.fetch(&mut state, token.as_deref(), kind, &query, endpoint_budget);
                 match tokio::time::timeout(endpoint_budget, fetch).await {
                     Ok(Ok(page)) => pages.push(page),
                     Ok(Err(err)) => error = Some(err),
@@ -137,6 +132,23 @@ impl Github<'_> {
     }
 }
 
+/// Restrict GitHub search to the owner's code (for example `user:octocat`)
+/// unless the query already carries its own owner qualifier.
+fn scoped_query(query: &str, scope: Option<String>) -> String {
+    let scope = scope
+        .map(|scope| scope.trim().to_owned())
+        .filter(|scope| !scope.is_empty());
+    let qualified = query.split_whitespace().any(|word| {
+        ["user:", "org:", "repo:"]
+            .iter()
+            .any(|prefix| word.starts_with(prefix))
+    });
+    match scope {
+        Some(scope) if !qualified => format!("{query} {scope}"),
+        _ => query.to_owned(),
+    }
+}
+
 fn retry_delay(status: StatusCode, headers: &HeaderMap) -> Option<Duration> {
     let number = |name| headers.get(name)?.to_str().ok()?.parse::<u64>().ok();
     let exhausted = number("x-ratelimit-remaining") == Some(0);
@@ -228,5 +240,16 @@ mod tests {
             retry_delay(StatusCode::UNAUTHORIZED, &HeaderMap::new()),
             None
         );
+    }
+
+    #[test]
+    fn scope_is_added_unless_query_names_an_owner() {
+        let scope = Some("user:me".to_owned());
+        assert_eq!(super::scoped_query("retry", scope.clone()), "retry user:me");
+        assert_eq!(
+            super::scoped_query("retry repo:a/b", scope),
+            "retry repo:a/b"
+        );
+        assert_eq!(super::scoped_query("retry", None), "retry");
     }
 }

@@ -815,26 +815,31 @@ async fn black_box_two_process_peer_fanout_and_partial_results() {
         path["host"] == "B" && path["path"].as_str().unwrap().ends_with("b-canary.txt")
     }));
 
-    let read_remote = rpc(&url_a, "tools/call", serde_json::json!({
-        "name": "read_text",
-        "_meta": {"io.gptadmin/filesystem-acl": {
-            "version": 1,
-            "profile_id": "fixture",
-            "profile_version": 1,
-            "roots_digest": "a".repeat(64),
-            "job_id": "fixture",
-            "target": "fixture",
-            "tool": "mcp_call",
-            "args_sha256": "b".repeat(64),
-            "read_roots": [root_b]
-        }},
-        "arguments": {
-            "host": "B",
-            "path": root_b.join("b-canary.txt"),
-            "start_line": 1,
-            "end_line": 1
-        }
-    })).await;
+    let read_remote = rpc(
+        &url_a,
+        "tools/call",
+        serde_json::json!({
+            "name": "read_text",
+            "_meta": {"io.gptadmin/filesystem-acl": {
+                "version": 1,
+                "profile_id": "fixture",
+                "profile_version": 1,
+                "roots_digest": "a".repeat(64),
+                "job_id": "fixture",
+                "target": "fixture",
+                "tool": "mcp_call",
+                "args_sha256": "b".repeat(64),
+                "read_roots": [root_b]
+            }},
+            "arguments": {
+                "host": "B",
+                "path": root_b.join("b-canary.txt"),
+                "start_line": 1,
+                "end_line": 1
+            }
+        }),
+    )
+    .await;
     let read_value: serde_json::Value = serde_json::from_str(
         read_remote["result"]["content"][0]["text"]
             .as_str()

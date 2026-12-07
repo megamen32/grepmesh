@@ -1554,6 +1554,9 @@ impl LocalBackend {
         let mut line_number = 0usize;
         let mut bytes_read = 0usize;
         let mut line = String::new();
+        // Secret state is tracked from line 1, so a range that starts inside a
+        // private key or a multi-line quoted secret is masked as well.
+        let mut secret_state = crate::redact::Open::default();
         loop {
             if requested_end.is_some_and(|end| line_number >= end) {
                 break;
@@ -1575,15 +1578,23 @@ impl LocalBackend {
                 ));
             }
             line_number = line_number.saturating_add(1);
+            let text = if let Some(without_lf) = line.strip_suffix('\n') {
+                without_lf.strip_suffix('\r').unwrap_or(without_lf)
+            } else {
+                line.as_str()
+            };
+            let (next, secret) = crate::redact::step(secret_state, text);
+            secret_state = next;
             if line_number >= start {
-                let text = if let Some(without_lf) = line.strip_suffix('\n') {
-                    without_lf.strip_suffix('\r').unwrap_or(without_lf)
-                } else {
-                    line.as_str()
-                };
                 selected_lines.push(MatchLine {
                     line_number,
-                    text: text.to_string(),
+                    text: if secret {
+                        crate::redact::MASK.to_owned()
+                    } else {
+                        // Close an opening quote here so the response-level
+                        // pass does not see it as still open.
+                        crate::redact::redact_line(text).into_owned()
+                    },
                 });
             }
         }
@@ -3113,6 +3124,35 @@ mod tests {
             .expect("a bounded line read must not decode bytes beyond its window");
         assert_eq!(preview[0].lines[0].text, "first line");
         assert!(backend.read_text(&partial, None, None).is_err());
+        let key = primary.join("notes.md");
+        std::fs::write(
+            &key,
+            b"-----BEGIN OPENSSH PRIVATE KEY-----\nshortbody\n-----END OPENSSH PRIVATE KEY-----\nafter\n",
+        )
+        .unwrap();
+        let ranged = backend.read_text(&key, Some(2), Some(4)).unwrap();
+        assert_eq!(
+            ranged[0].lines[0].text,
+            crate::redact::MASK,
+            "range inside a key"
+        );
+        assert_eq!(ranged[0].lines[2].text, "after");
+        let quoted = primary.join("quoted.md");
+        std::fs::write(&quoted, b"PASSWORD=\"first\nsecond\"\nvisible\n").unwrap();
+        let read = backend.read_text(&quoted, None, None).unwrap();
+        let texts = |value: &serde_json::Value| -> Vec<String> {
+            value[0]["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|line| line["text"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let once = serde_json::to_value(&read).unwrap();
+        let twice = crate::redact::redact_value(once.clone());
+        assert!(!once.to_string().contains("first"));
+        assert_eq!(texts(&twice)[2], "visible", "response pass keeps visible");
+        assert_eq!(texts(&twice), texts(&once));
         let giant_line = primary.join("giant-line.txt");
         std::fs::write(
             &giant_line,
