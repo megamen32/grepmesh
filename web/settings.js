@@ -115,7 +115,8 @@
     const ocr = { ...(current?.ocr || {}), enabled: ocrEnabled.checked, pdf_fallback: ocrPdfFallback.checked, det_model: ocrDetModel.value, rec_model: ocrRecModel.value, dict: ocrDict.value };
     try {
       const result = await request("/api/settings", { method: "POST", body: JSON.stringify({ stt, ocr, redaction: redactionValues() }) });
-      note.textContent = result.index_pass_required ? "Saved. Secret-file indexing applies on the next index pass." : "Saved.";
+      const saved = result.warning ? `Applied, but not saved: ${result.warning}` : "Saved.";
+      note.textContent = result.index_pass_required ? `${saved} Secret-file indexing applies on the next index pass.` : saved;
       await load();
     } catch (error) {
       note.textContent = `Save failed: ${error.message}`;

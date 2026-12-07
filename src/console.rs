@@ -407,11 +407,7 @@ async fn save_settings(State(state): State<ConsoleState>, Json(request): Json<Va
         Ok(bytes) => bytes,
         Err(error) => return bad_request(format!("serialize settings: {error}")),
     };
-    let tmp = path.with_extension("json.tmp");
-    if let Err(error) = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &path)) {
-        let _ = std::fs::remove_file(&tmp);
-        return bad_request(format!("save settings: {error}"));
-    }
+    let persist_error = persist_config(&path, &bytes).err();
     let mut config = match state.config.lock() {
         Ok(config) => config,
         Err(_) => return bad_request("settings lock is unavailable"),
@@ -420,7 +416,28 @@ async fn save_settings(State(state): State<ConsoleState>, Json(request): Json<Va
     if let Ok(mut policy) = state.redaction_policy.write() {
         *policy = compiled;
     }
-    Json(json!({"ok": true, "restart_required": false, "index_pass_required": true, "config_path": path})).into_response()
+    Json(json!({
+        "ok": true,
+        "persisted": persist_error.is_none(),
+        "warning": persist_error.map(|error| format!("applied at runtime only; save to {} failed: {error}", path.display())),
+        "restart_required": false,
+        "index_pass_required": true,
+        "config_path": path
+    }))
+    .into_response()
+}
+
+/// Atomic replace when the directory is writable; otherwise rewrite the file in
+/// place, so a service that may edit only its config file can still persist.
+fn persist_config(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    match std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, path)) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(path, bytes)
+        }
+    }
 }
 
 async fn redaction_test(Json(request): Json<Value>) -> Response {
