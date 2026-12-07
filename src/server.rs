@@ -35,6 +35,10 @@ struct AppState {
 }
 
 pub async fn run_server(mut config: AppConfig) -> Result<()> {
+    let redaction_policy = Arc::new(std::sync::RwLock::new(
+        crate::redact::compile_policy(&config.redaction)
+            .map_err(|error| anyhow!("invalid redaction policy: {error}"))?,
+    ));
     let peer_auth_token = config
         .peer_auth_token_env
         .as_deref()
@@ -170,7 +174,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
             .activity_bucket_roots
             .extend(source.roots.values().flatten().cloned());
     }
-    let mut local = LocalBackend::from_config_with_ingestion(
+    let mut local = LocalBackend::from_config_with_ingestion_and_index_secret_files(
         config.host_id.clone(),
         config.root.clone(),
         index_limits,
@@ -183,6 +187,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
         },
         config.stt.clone(),
         config.ocr.clone(),
+        config.redaction.index_secret_files,
     );
     let remote_index_store = config
         .remote_index_store
@@ -210,6 +215,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
     }
     let service = Arc::new(
         MeshService::new(local, topology)
+            .with_redaction_policy(Arc::clone(&redaction_policy))
             .with_peer_auth_token(peer_auth_token.clone())
             .with_gptadmin_client(topology_client.clone()),
     );
@@ -320,6 +326,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
             console_jobs,
             backup_catalog,
             console_config,
+            Arc::clone(&redaction_policy),
         ));
         tokio::try_join!(
             axum::serve(listener, remote_app),
@@ -332,6 +339,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
                 console_jobs,
                 backup_catalog,
                 console_config,
+                Arc::clone(&redaction_policy),
             ));
         }
         axum::serve(listener, remote_app).await?;
@@ -1045,7 +1053,8 @@ fn compact_job_search_data(data: Value) -> Result<Value> {
 
 fn tool_content(data: Value, service: &MeshService) -> Result<Value> {
     // Indexed homes contain credential files; never return secrets in clear.
-    let data = crate::redact::redact_value(data);
+    let policy = service.redaction_policy_snapshot();
+    let data = crate::redact::redact_mcp_value(data, &policy);
     let bounded = bound_tool_data(data, service.local.limits.max_response_bytes)?;
     Ok(json!({
         "content": [{"type": "text", "text": serde_json::to_string(&bounded)?}],

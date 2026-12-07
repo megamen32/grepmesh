@@ -453,6 +453,7 @@ struct OwnerPeerRoute {
 pub struct MeshService {
     pub local: LocalBackend,
     pub topology: Arc<RwLock<Topology>>,
+    pub(crate) redaction_policy: crate::redact::SharedRedactionPolicy,
     pub client: Client,
     pub(crate) native_full_access: bool,
     owner_routes: Arc<BTreeMap<String, OwnerPeerRoute>>,
@@ -466,6 +467,7 @@ impl MeshService {
         Self {
             local,
             topology: Arc::new(RwLock::new(topology)),
+            redaction_policy: Arc::new(RwLock::new(crate::redact::default_policy())),
             // Peer URLs are private mesh routes. They must not inherit a
             // desktop or launchd HTTP proxy that cannot reach the peer LAN.
             client: Client::builder()
@@ -478,6 +480,21 @@ impl MeshService {
             gptadmin_client: None,
             seen_requests: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         }
+    }
+
+    pub(crate) fn with_redaction_policy(
+        mut self,
+        policy: crate::redact::SharedRedactionPolicy,
+    ) -> Self {
+        self.redaction_policy = policy;
+        self
+    }
+
+    pub(crate) fn redaction_policy_snapshot(&self) -> crate::redact::CompiledRedactionPolicy {
+        self.redaction_policy
+            .read()
+            .map(|policy| policy.clone())
+            .unwrap_or_else(|_| crate::redact::default_policy())
     }
 
     /// This service instance is mounted only behind the full-access key.
@@ -1011,6 +1028,16 @@ impl MeshService {
     }
 
     pub async fn call_read_text(&self, args: ReadTextArgs) -> Result<ToolResult> {
+        let policy = self.redaction_policy_snapshot();
+        let redaction = policy.mcp_masks().then_some(&policy);
+        self.call_read_text_with_redaction(args, redaction).await
+    }
+
+    pub(crate) async fn call_read_text_with_redaction(
+        &self,
+        args: ReadTextArgs,
+        redaction: Option<&crate::redact::CompiledRedactionPolicy>,
+    ) -> Result<ToolResult> {
         let ReadTextArgs {
             host,
             source_host,
@@ -1060,7 +1087,7 @@ impl MeshService {
                 .transpose()?;
             let chunks = self
                 .local
-                .read_text_with_acl_roots(&path, start_line, end_line, read_roots)?;
+                .read_text_with_acl_roots(&path, start_line, end_line, read_roots, redaction)?;
             ReadResponse {
                 source_host: source_host.clone(),
                 request_id: normalized.request_id.clone(),

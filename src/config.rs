@@ -42,9 +42,15 @@ pub const SECRET_EXCLUDE_GLOBS: &[&str] = &[
 ];
 
 pub fn default_exclude_globs() -> Vec<String> {
-    SECRET_EXCLUDE_GLOBS
-        .iter()
-        .map(|glob| (*glob).to_owned())
+    default_exclude_globs_for(false)
+}
+
+pub fn default_exclude_globs_for(index_secret_files: bool) -> Vec<String> {
+    let secrets =
+        (!index_secret_files).then(|| SECRET_EXCLUDE_GLOBS.iter().map(|glob| (*glob).to_owned()));
+    secrets
+        .into_iter()
+        .flatten()
         .chain(base_exclude_globs())
         .collect()
 }
@@ -766,6 +772,8 @@ pub struct AppConfig {
     pub compute: ComputeConfig,
     #[serde(default)]
     pub userio: UserioConfig,
+    #[serde(default)]
+    pub redaction: RedactionConfig,
     #[serde(default = "default_topology_ttl_ms")]
     pub topology_ttl_ms: u64,
     #[serde(skip)]
@@ -833,6 +841,45 @@ fn default_index_path_for(host_id: &str, root: &Path) -> Option<PathBuf> {
 
 fn default_topology_ttl_ms() -> u64 {
     30_000
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum McpRedactionMode {
+    Mask,
+    Off,
+}
+
+impl Default for McpRedactionMode {
+    fn default() -> Self {
+        Self::Mask
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsoleRedactionMode {
+    Mask,
+    RevealOnRequest,
+    Off,
+}
+
+impl Default for ConsoleRedactionMode {
+    fn default() -> Self {
+        Self::RevealOnRequest
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct RedactionConfig {
+    #[serde(default)]
+    pub mcp: McpRedactionMode,
+    #[serde(default)]
+    pub console: ConsoleRedactionMode,
+    #[serde(default)]
+    pub extra_patterns: Vec<String>,
+    #[serde(default)]
+    pub index_secret_files: bool,
 }
 
 impl AppConfig {
@@ -921,7 +968,15 @@ impl AppConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_exclude_globs, AppConfig};
+    use super::{default_exclude_globs, default_exclude_globs_for, AppConfig};
+
+    #[test]
+    fn index_secret_files_omits_only_the_builtin_secret_globs() {
+        let secret = "**/.env".to_owned();
+        assert!(default_exclude_globs_for(false).contains(&secret));
+        assert!(!default_exclude_globs_for(true).contains(&secret));
+        assert!(default_exclude_globs_for(true).contains(&"**/target/**".to_owned()));
+    }
 
     #[test]
     fn operational_job_store_does_not_change_search_roots() {

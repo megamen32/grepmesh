@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const api = Object.freeze({ catalog: "/api/catalog", browse: "/api/browse", search: "/api/search", searchEvents: "/api/search/events", preview: "/api/preview", backup: "/api/backup/availability" });
+  const api = Object.freeze({ catalog: "/api/catalog", browse: "/api/browse", search: "/api/search", searchEvents: "/api/search/events", preview: "/api/preview", settings: "/api/settings", backup: "/api/backup/availability" });
   const $ = (id) => document.getElementById(id);
   const markdownRenderer = typeof markdownit === "function" ? markdownit({ html: false, linkify: false, typographer: false }) : null;
   const dom = {
@@ -11,7 +11,7 @@
     matchNavigation: $("match-navigation"), matchPosition: $("match-position"), previousMatch: $("previous-match"), nextMatch: $("next-match"),
     fileEditor: $("file-editor-dialog"), fileEditorTitle: $("file-editor-title"), fileEditorClose: $("file-editor-close"), fileEditorSidebar: $("file-editor-sidebar"), fileEditorMain: $("file-editor-main"),
   };
-  const state = { catalog: null, selected: null, selectedHost: "", selectedRoot: null, browseTarget: null, hostRootView: false, results: [], matches: [], matchIndex: -1, mode: "browse", sort: "name", direction: 1, history: [], historyIndex: -1, statuses: [], telemetry: [], bookmarks: readBookmarks(), viewVersion: 0, previewBody: null, previewEntry: null, previewPayload: null, previewPayloads: {}, previewMode: "source", fileEditorReturnParent: null };
+  const state = { catalog: null, selected: null, selectedHost: "", selectedRoot: null, browseTarget: null, hostRootView: false, results: [], matches: [], matchIndex: -1, mode: "browse", sort: "name", direction: 1, history: [], historyIndex: -1, statuses: [], telemetry: [], bookmarks: readBookmarks(), viewVersion: 0, previewBody: null, previewEntry: null, previewPayload: null, previewPayloads: {}, previewMode: "source", fileEditorReturnParent: null, redaction: { console: "reveal_on_request" }, reveal: false };
 
   function text(value) { return value == null ? "" : String(value); }
   function pick(object, keys, fallback = undefined) { for (const key of keys) if (object && object[key] !== undefined && object[key] !== null) return object[key]; return fallback; }
@@ -29,6 +29,7 @@
     if (!response.ok) throw new Error(pick(body, ["error", "message"], `Request failed (${response.status}).`));
     return body;
   }
+  async function loadRedaction() { try { const data = await request(api.settings); state.redaction = data.redaction || { console: "reveal_on_request" }; } catch { state.redaction = { console: "reveal_on_request" }; } }
   function catalogEntries(payload) {
     const source = dataOf(payload); const rawHosts = pick(source, ["hosts", "nodes", "available_hosts"], []);
     const hosts = (Array.isArray(rawHosts) ? rawHosts : []).map((entry) => ({ id: text(typeof entry === "string" ? entry : pick(entry, ["id", "host_id", "host"])), label: text(typeof entry === "string" ? entry : pick(entry, ["label", "name", "host_id", "id"])), health: text(typeof entry === "string" ? "unknown" : pick(entry, ["health"], "unknown")), lastError: text(typeof entry === "string" ? "" : pick(entry, ["last_error"], "")), roots: Array.isArray(entry?.roots) ? entry.roots.map((root) => ({ host: text(typeof root === "string" ? pick(entry, ["id", "host_id", "host"]) : pick(root, ["host", "host_id"], pick(entry, ["id", "host_id", "host"]))), path: text(typeof root === "string" ? root : pick(root, ["path", "root", "id"])), name: text(typeof root === "string" ? root : pick(root, ["name", "label", "path", "root", "id"])) })).filter((root) => root.host && root.path) : [] })).filter((entry) => entry.id);
@@ -164,7 +165,7 @@
     let current=payload;if(version===state.viewVersion)renderSearch(current);
     if(pick(dataOf(current),["state"],"")!=="running")return current;
     const jobId=dataOf(current).job_id;if(!jobId)throw new Error("The local API did not return a search job ID.");
-    const response=await fetch(api.searchEvents,{method:"POST",headers:{Accept:"text/event-stream","Content-Type":"application/json"},body:JSON.stringify({job_id:jobId})});
+    const response=await fetch(api.searchEvents,{method:"POST",headers:{Accept:"text/event-stream","Content-Type":"application/json"},body:JSON.stringify({job_id:jobId,reveal:state.reveal})});
     if(!response.ok||!response.body)throw new Error("Search event stream is unavailable.");
     const reader=response.body.getReader(),decoder=new TextDecoder();let buffer="";
     try { for(;;) { const part=await reader.read();if(part.done)break;buffer+=decoder.decode(part.value,{stream:true});if(buffer.length>8*1024*1024)throw new Error("Search event is too large.");let end;
@@ -175,7 +176,7 @@
   async function performSearch(event) {
     event.preventDefault();const query=dom.query.value.trim();if(!query){dom.query.focus();setSearchState("error","Enter text or a pattern before searching.");return;}
     const version=++state.viewVersion;showFiles();dom.button.disabled=true;dom.button.firstElementChild.textContent="Searching";setSearchState("running","Идёт поиск…");dom.count.textContent="Идёт поиск…";state.results=[];state.selected=null;resetPreview();renderSearchProgress();renderHostFailures([]);
-    try{const body={query};if(state.selectedHost)body.hosts=state.selectedHost;if(state.browseTarget){body.hosts=state.browseTarget.host;body.roots=[state.browseTarget.path];}await streamSearch(await request(api.search,{method:"POST",body:JSON.stringify(body)}),version);}
+    try{const body={query,reveal:state.reveal};if(state.selectedHost)body.hosts=state.selectedHost;if(state.browseTarget){body.hosts=state.browseTarget.host;body.roots=[state.browseTarget.path];}await streamSearch(await request(api.search,{method:"POST",body:JSON.stringify(body)}),version);}
     catch(error){if(version===state.viewVersion){dom.count.textContent="Unavailable";setSearchState("error",`Search failed: ${errorMessage(error)}`);clear(dom.results).append(element("div","empty-results","Search unavailable."));}}
     finally{dom.button.disabled=false;dom.button.firstElementChild.textContent="Search";loadTelemetry();}
   }
@@ -218,6 +219,14 @@
     body.append(code);
     code.scrollTop=matchRow&&Number.isFinite(matchRow.offsetTop)&&Number.isFinite(code.clientHeight)?Math.max(0,matchRow.offsetTop-Math.floor(code.clientHeight/2)):0;
   }
+  async function toggleSecrets() {
+    const entry = state.previewEntry;
+    if (!entry) return;
+    state.reveal = !state.reveal;
+    state.previewPayload = null;
+    state.previewPayloads = {};
+    await loadFilePreview(entry);
+  }
   function renderFilePreview() {
     const body=state.previewBody, entry=state.previewEntry, view=state.previewMode==="rendered"?"document":sourcePreviewView(entry), payload=state.previewPayloads[view]||state.previewPayload;
     if(!body||!entry||!payload)return;
@@ -234,6 +243,7 @@
     const useTabs=supported&&(type!=="markdown"||Boolean(markdownRenderer));
     {
       const editorIsOpen=dom.fileEditor.open,toolbar=element("div","preview-toolbar"),editor=element("button","preview-editor-open",editorIsOpen?"Close editor":"↗ Open in editor");editor.type="button";editor.setAttribute("aria-label",editorIsOpen?"Close file editor view":"Open file in editor view");editor.addEventListener("click",editorIsOpen?closeFileEditor:openFileEditor);toolbar.append(editor);
+      if(state.redaction.console==="reveal_on_request"){const secrets=element("button","preview-editor-open",state.reveal?"Hide secrets":"Show secrets");secrets.type="button";secrets.setAttribute("aria-pressed",String(state.reveal));secrets.addEventListener("click",()=>{toggleSecrets();});toolbar.append(secrets);}
       const tabs=element("div","preview-tabs");tabs.setAttribute("role","tablist");tabs.setAttribute("aria-label","File preview mode");
       if(useTabs){
       for(const [mode,label] of [["rendered","Rendered"],["source","Source"]]){const tab=element("button","",label);tab.type="button";tab.setAttribute("aria-pressed",String(state.previewMode===mode));tab.disabled=mode==="rendered"&&!canRender;tab.addEventListener("click",()=>{if(!tab.disabled)loadPreviewMode(mode);});tabs.append(tab);}
@@ -253,7 +263,7 @@
     let taskId;
     for(let attempt=0;attempt<8;attempt++) {
       if(!isCurrent())return null;
-      const payload=await request(api.preview,{method:"POST",body:JSON.stringify({preview_id:entry.previewId,view,...(taskId?{continuation_task_id:taskId}:{})})});
+      const payload=await request(api.preview,{method:"POST",body:JSON.stringify({preview_id:entry.previewId,view,reveal:state.reveal,...(taskId?{continuation_task_id:taskId}:{})})});
       if(dataOf(payload).state!=="running")return payload;
       const next=dataOf(payload).task_id;
       if(typeof next!=="string"||!next||(taskId&&taskId!==next))throw new Error("Preview task identity changed; read was not resubmitted.");
@@ -378,8 +388,8 @@
   $("bookmark-current").addEventListener("click",()=>{const target=state.browseTarget;if(!target)return;const index=state.bookmarks.findIndex(item=>item.host===target.host && item.path===target.path);if(index>=0)state.bookmarks.splice(index,1);else state.bookmarks.push({host:target.host,path:target.path});saveBookmarks();});
   $("toggle-inspector").addEventListener("click",()=>document.querySelector(".finder-window").classList.toggle("hide-inspector"));
   dom.fileEditorClose.addEventListener("click",closeFileEditor);
-  dom.fileEditor.addEventListener("close",()=>{if(state.previewBody&&state.fileEditorReturnParent){const details=state.fileEditorReturnParent.querySelector(".detail-panel");if(details)state.fileEditorReturnParent.insertBefore(state.previewBody,details);else state.fileEditorReturnParent.append(state.previewBody);}state.fileEditorReturnParent=null;if(state.previewPayload)renderFilePreview();dom.fileEditorMain.replaceChildren();});
+  dom.fileEditor.addEventListener("close",()=>{if(state.previewBody&&state.fileEditorReturnParent){const details=state.fileEditorReturnParent.querySelector(".detail-panel");if(details)state.fileEditorReturnParent.insertBefore(state.previewBody,details);else state.fileEditorReturnParent.append(state.previewBody);}state.fileEditorReturnParent=null;state.reveal=false;state.previewPayload=null;state.previewPayloads={};if(state.previewEntry)loadFilePreview(state.previewEntry);dom.fileEditorMain.replaceChildren();});
   document.querySelectorAll("[data-sort]").forEach(button=>button.addEventListener("click",()=>{state.direction=state.sort === button.dataset.sort ? -state.direction : 1;state.sort=button.dataset.sort;document.querySelectorAll("[data-sort]").forEach(item=>{item.setAttribute("aria-sort",item.dataset.sort===state.sort ? state.direction===1 ? "ascending" : "descending" : "none");item.lastElementChild.textContent=item.dataset.sort===state.sort ? state.direction===1 ? "⌃" : "⌄" : "";});if(state.mode === "browse")renderBrowseEntries(state.results);else renderResults(state.results);}));
-  dom.form.addEventListener("submit", performSearch); dom.locations.addEventListener("click", selectLocation); dom.refresh.addEventListener("click", () => { loadCatalog(); loadBackup(); loadHostStatus(); loadTelemetry(); }); renderPath();renderBookmarks();loadCatalog();loadBackup();loadHostStatus();loadTelemetry();
+  dom.form.addEventListener("submit", performSearch); dom.locations.addEventListener("click", selectLocation); dom.refresh.addEventListener("click", () => { loadCatalog(); loadBackup(); loadHostStatus(); loadTelemetry(); loadRedaction(); }); renderPath();renderBookmarks();loadRedaction();loadCatalog();loadBackup();loadHostStatus();loadTelemetry();
   if(typeof setInterval === "function")setInterval(()=>{if(!document.hidden)loadHostStatus();},15000);
 })();

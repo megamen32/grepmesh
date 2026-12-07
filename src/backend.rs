@@ -1,4 +1,4 @@
-use crate::config::{default_exclude_globs, LimitsConfig};
+use crate::config::{default_exclude_globs, default_exclude_globs_for, LimitsConfig};
 use crate::index::IndexManager;
 use crate::rebuild_guard::RebuildGuardConfig;
 use anyhow::{anyhow, Context, Result};
@@ -398,13 +398,37 @@ impl LocalBackend {
         stt: crate::config::SttConfig,
         ocr: crate::config::OcrConfig,
     ) -> Self {
+        Self::from_config_with_ingestion_and_index_secret_files(
+            host_id,
+            root,
+            limits,
+            roots,
+            exclude_globs,
+            index_path,
+            stt,
+            ocr,
+            false,
+        )
+    }
+
+    pub fn from_config_with_ingestion_and_index_secret_files(
+        host_id: impl Into<String>,
+        root: impl Into<PathBuf>,
+        limits: LimitsConfig,
+        roots: BTreeMap<String, Vec<PathBuf>>,
+        exclude_globs: Vec<String>,
+        index_path: Option<PathBuf>,
+        stt: crate::config::SttConfig,
+        ocr: crate::config::OcrConfig,
+        index_secret_files: bool,
+    ) -> Self {
         let root = root.into();
         let mut root_paths = roots
             .into_iter()
             .filter(|(_, paths)| !paths.is_empty())
             .collect::<BTreeMap<_, _>>();
         root_paths.insert("local".to_string(), vec![root.clone()]);
-        let mut excludes = default_exclude_globs();
+        let mut excludes = default_exclude_globs_for(index_secret_files);
         excludes.extend(exclude_globs);
         excludes.extend(limits.index_activity.exclude_globs.clone());
         excludes.sort();
@@ -1505,7 +1529,18 @@ impl LocalBackend {
         start_line: Option<usize>,
         end_line: Option<usize>,
     ) -> Result<Vec<ReadChunk>> {
-        self.read_text_with_acl_roots(path, start_line, end_line, None)
+        let policy = crate::redact::default_policy();
+        self.read_text_with_redaction(path, start_line, end_line, Some(&policy))
+    }
+
+    pub(crate) fn read_text_with_redaction(
+        &self,
+        path: &Path,
+        start_line: Option<usize>,
+        end_line: Option<usize>,
+        redaction: Option<&crate::redact::CompiledRedactionPolicy>,
+    ) -> Result<Vec<ReadChunk>> {
+        self.read_text_with_acl_roots(path, start_line, end_line, None, redaction)
     }
 
     pub(crate) fn read_text_with_acl_roots(
@@ -1514,6 +1549,7 @@ impl LocalBackend {
         start_line: Option<usize>,
         end_line: Option<usize>,
         read_roots: Option<&[String]>,
+        redaction: Option<&crate::redact::CompiledRedactionPolicy>,
     ) -> Result<Vec<ReadChunk>> {
         // Search defaults may omit the primary root when named roots exist.
         // Reading a selected result is authorized against every configured root.
@@ -1588,12 +1624,12 @@ impl LocalBackend {
             if line_number >= start {
                 selected_lines.push(MatchLine {
                     line_number,
-                    text: if secret {
+                    text: if redaction.is_some() && secret {
                         crate::redact::MASK.to_owned()
+                    } else if let Some(policy) = redaction {
+                        crate::redact::redact_text_with_policy(text, policy).into_owned()
                     } else {
-                        // Close an opening quote here so the response-level
-                        // pass does not see it as still open.
-                        crate::redact::redact_line(text).into_owned()
+                        text.to_owned()
                     },
                 });
             }

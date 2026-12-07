@@ -7,7 +7,7 @@
 use crate::{
     backend::MatchLine,
     backup_catalog::{read_fixture_availability, BackupCatalogConfig},
-    config::{AppConfig, SttConfig},
+    config::{AppConfig, RedactionConfig},
     gptadmin::{BrowserAuthorizationError, BrowserIdentity, BrowserTaskClient},
     jobs::SearchJobs,
     mcp::{
@@ -50,6 +50,7 @@ struct ConsoleState {
     jobs: SearchJobs,
     backup_catalog: Option<BackupCatalogConfig>,
     config: Arc<Mutex<AppConfig>>,
+    redaction_policy: crate::redact::SharedRedactionPolicy,
     previews: Arc<Mutex<BTreeMap<String, PreviewTarget>>>,
     browser_sso_required: bool,
     browser_hub: Option<BrowserTaskClient>,
@@ -75,17 +76,19 @@ struct PreviewTarget {
 
 /// Browser-only routes. The caller deliberately mounts this router exclusively
 /// on the loopback listener rather than adding it to the MCP app.
-pub fn router(
+pub(crate) fn router(
     service: Arc<MeshService>,
     jobs: SearchJobs,
     backup_catalog: Option<BackupCatalogConfig>,
     config: AppConfig,
+    redaction_policy: crate::redact::SharedRedactionPolicy,
 ) -> Router {
     let state = ConsoleState {
         service,
         jobs,
         backup_catalog,
         config: Arc::new(Mutex::new(config)),
+        redaction_policy,
         previews: Arc::new(Mutex::new(BTreeMap::new())),
         browser_sso_required: std::env::var("GREPMESH_BROWSER_REQUIRE_SSO")
             .is_ok_and(|value| value != "0"),
@@ -108,6 +111,7 @@ pub fn router(
         .route("/ui/settings", get(settings_page))
         .route("/ui/settings.js", get(settings_script))
         .route("/api/settings", get(settings).post(save_settings))
+        .route("/api/redaction/test", post(redaction_test))
         .route("/api/catalog", get(catalog))
         .route("/api/host-status", get(host_status))
         .route("/api/telemetry", get(telemetry))
@@ -189,7 +193,7 @@ async fn require_browser_sso(
             }
             return Json(data).into_response();
         }
-        "/api/settings" | "/ui/settings" | "/api/browse" | "/api/backup/availability" => {
+        "/api/browse" | "/api/backup/availability" => {
             return browser_error(
                 StatusCode::FORBIDDEN,
                 "this browser session supports search and file previews",
@@ -361,43 +365,45 @@ async fn settings(State(state): State<ConsoleState>) -> Response {
         "index_path": config.index_path,
         "stt": config.stt,
         "ocr": config.ocr,
+        "redaction": config.redaction,
         "config_path": config.config_path,
-        "restart_required_for_changes": true
+        "restart_required_for_changes": false
     }))
     .into_response()
 }
 
 async fn save_settings(State(state): State<ConsoleState>, Json(request): Json<Value>) -> Response {
-    let stt: SttConfig = match request.get("stt") {
-        Some(value) => match serde_json::from_value(value.clone()) {
-            Ok(stt) => stt,
-            Err(error) => return bad_request(format!("invalid stt settings: {error}")),
-        },
-        None => match state.config.lock() {
-            Ok(config) => config.stt.clone(),
-            Err(_) => return bad_request("settings lock is unavailable"),
-        },
-    };
-    let ocr = match request.get("ocr") {
-        Some(value) => match serde_json::from_value(value.clone()) {
-            Ok(ocr) => ocr,
-            Err(error) => return bad_request(format!("invalid OCR settings: {error}")),
-        },
-        None => match state.config.lock() {
-            Ok(config) => config.ocr.clone(),
-            Err(_) => return bad_request("settings lock is unavailable"),
-        },
-    };
-    let mut config = match state.config.lock() {
-        Ok(config) => config,
+    let current = match state.config.lock() {
+        Ok(config) => config.clone(),
         Err(_) => return bad_request("settings lock is unavailable"),
     };
-    let Some(path) = config.config_path.clone() else {
+    let mut next = current;
+    if let Some(value) = request.get("stt") {
+        next.stt = match serde_json::from_value(value.clone()) {
+            Ok(stt) => stt,
+            Err(error) => return bad_request(format!("invalid stt settings: {error}")),
+        };
+    }
+    if let Some(value) = request.get("ocr") {
+        next.ocr = match serde_json::from_value(value.clone()) {
+            Ok(ocr) => ocr,
+            Err(error) => return bad_request(format!("invalid OCR settings: {error}")),
+        };
+    }
+    if let Some(value) = request.get("redaction") {
+        next.redaction = match serde_json::from_value(value.clone()) {
+            Ok(redaction) => redaction,
+            Err(error) => return bad_request(format!("invalid redaction settings: {error}")),
+        };
+    }
+    let compiled = match crate::redact::compile_policy(&next.redaction) {
+        Ok(policy) => policy,
+        Err(error) => return bad_request(format!("invalid extra_patterns regex: {error}")),
+    };
+    let Some(path) = next.config_path.clone() else {
         return bad_request("this GrepMesh instance was not started from a writable config file");
     };
-    config.stt = stt;
-    config.ocr = ocr;
-    let bytes = match serde_json::to_vec_pretty(&*config) {
+    let bytes = match serde_json::to_vec_pretty(&next) {
         Ok(bytes) => bytes,
         Err(error) => return bad_request(format!("serialize settings: {error}")),
     };
@@ -406,7 +412,38 @@ async fn save_settings(State(state): State<ConsoleState>, Json(request): Json<Va
         let _ = std::fs::remove_file(&tmp);
         return bad_request(format!("save settings: {error}"));
     }
-    Json(json!({"ok": true, "restart_required": true, "config_path": path})).into_response()
+    let mut config = match state.config.lock() {
+        Ok(config) => config,
+        Err(_) => return bad_request("settings lock is unavailable"),
+    };
+    *config = next;
+    if let Ok(mut policy) = state.redaction_policy.write() {
+        *policy = compiled;
+    }
+    Json(json!({"ok": true, "restart_required": false, "index_pass_required": true, "config_path": path})).into_response()
+}
+
+async fn redaction_test(Json(request): Json<Value>) -> Response {
+    let Some(text) = request.get("text").and_then(Value::as_str) else {
+        return bad_request("text is required");
+    };
+    let Some(policy_value) = request.get("policy") else {
+        return bad_request("policy is required");
+    };
+    let policy: RedactionConfig = match serde_json::from_value(policy_value.clone()) {
+        Ok(policy) => policy,
+        Err(error) => return bad_request(format!("invalid redaction settings: {error}")),
+    };
+    let compiled = match crate::redact::compile_policy(&policy) {
+        Ok(policy) => policy,
+        Err(error) => return bad_request(format!("invalid extra_patterns regex: {error}")),
+    };
+    let masked = if compiled.console_masks(false) {
+        crate::redact::redact_text_with_policy(text, &compiled).into_owned()
+    } else {
+        text.to_owned()
+    };
+    Json(json!({"text": masked})).into_response()
 }
 
 async fn stylesheet() -> impl IntoResponse {
@@ -570,6 +607,10 @@ async fn search(
     if let Err(error) = reject_browser_metadata(&request) {
         return error;
     }
+    let reveal = request
+        .get("reveal")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if let Some(object) = request.as_object_mut() {
         object.insert("verbose".into(), Value::Bool(true));
     }
@@ -633,6 +674,7 @@ async fn search(
             }
             match state.jobs.snapshot(&job_id) {
                 Ok(mut data) => {
+                    data = redact_console_data(&state, data, reveal);
                     issue_preview_handles(&state, &mut data, owner);
                     Json(data).into_response()
                 }
@@ -674,6 +716,10 @@ async fn search_status(
     if let Err(error) = reject_browser_metadata(&request) {
         return error;
     }
+    let reveal = request
+        .get("reveal")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let Some(job_id) = request.get("job_id").and_then(Value::as_str) else {
         return bad_request("job_id is required");
     };
@@ -693,6 +739,7 @@ async fn search_status(
             .map(|value| value as usize),
     ) {
         Ok(mut data) => {
+            data = redact_console_data(&state, data, reveal);
             issue_preview_handles(&state, &mut data, hub.and_then(|hub| hub.identity().ok()));
             Json(data).into_response()
         }
@@ -708,6 +755,10 @@ async fn search_events(
     if let Err(error) = reject_browser_metadata(&request) {
         return error;
     }
+    let reveal = request
+        .get("reveal")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let Some(job_id) = request
         .get("job_id")
         .and_then(Value::as_str)
@@ -726,8 +777,8 @@ async fn search_events(
     // observes the existing owned job and never admits another search.
     let receiver = state.jobs.subscribe();
     let stream = futures::stream::unfold(
-        (state, job_id, receiver, hub, true, false),
-        |(state, job_id, mut receiver, hub, first, done)| async move {
+        (state, job_id, receiver, hub, reveal, true, false),
+        |(state, job_id, mut receiver, hub, reveal, first, done)| async move {
             if done {
                 return None;
             }
@@ -761,6 +812,7 @@ async fn search_events(
             } else {
                 json!({"state":"failed","partial":true,"error":"browser authorization failed or changed"})
             };
+            data = redact_console_data(&state, data, reveal);
             let done = data.get("state").and_then(Value::as_str) != Some("running");
             if authorized {
                 issue_preview_handles(
@@ -774,7 +826,7 @@ async fn search_events(
                 .unwrap_or_else(|_| Event::default().data("{\"state\":\"failed\"}"));
             Some((
                 Ok::<_, std::convert::Infallible>(event),
-                (state, job_id, receiver, hub, false, done),
+                (state, job_id, receiver, hub, reveal, false, done),
             ))
         },
     );
@@ -804,6 +856,10 @@ async fn preview(
     if let Err(error) = reject_browser_metadata(&request) {
         return error;
     }
+    let reveal = request
+        .get("reveal")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let hub = match request_browser(&state, &browser) {
         Ok(hub) => hub,
         Err(error) => return error,
@@ -841,7 +897,11 @@ async fn preview(
     if hub.is_none() && view == "match" && !target.match_lines.is_empty() {
         preview_target.line_number = target.match_lines[0].line_number;
         let data = json!({"chunks": [{"lines": target.match_lines}]});
-        return Json(bounded_preview(data, &preview_target)).into_response();
+        return Json(bounded_preview(
+            redact_console_data(&state, data, reveal),
+            &preview_target,
+        ))
+        .into_response();
     }
     if view == "window" {
         preview_target.line_number = target
@@ -934,22 +994,29 @@ async fn preview(
         }
         state
             .service
-            .call_read_text(ReadTextArgs {
-                source_host: None,
-                host: target.host.clone(),
-                path: target.path.clone().into(),
-                start_line: Some(preview_target.line_number.max(1)),
-                end_line: Some(end_line),
-                request_id: None,
-                origin_host: None,
-                hop_count: None,
-                filesystem_acl: None,
-            })
+            .call_read_text_with_redaction(
+                ReadTextArgs {
+                    source_host: None,
+                    host: target.host.clone(),
+                    path: target.path.clone().into(),
+                    start_line: Some(preview_target.line_number.max(1)),
+                    end_line: Some(end_line),
+                    request_id: None,
+                    origin_host: None,
+                    hop_count: None,
+                    filesystem_acl: None,
+                },
+                None,
+            )
             .await
             .map(|result| result.data)
     };
     match read_result {
-        Ok(data) => Json(bounded_preview(data, &preview_target)).into_response(),
+        Ok(data) => Json(bounded_preview(
+            redact_console_data(&state, data, reveal),
+            &preview_target,
+        ))
+        .into_response(),
         Err(err) if err.downcast_ref::<BrowserAuthorizationError>().is_some() => {
             authorization_error(&err)
         }
@@ -966,7 +1033,8 @@ async fn preview(
             let mut fallback_target = target.clone();
             fallback_target.line_number = target.match_lines[0].line_number;
             let data = json!({"chunks": [{"lines": target.match_lines.clone()}]});
-            let mut preview = bounded_preview(data, &fallback_target);
+            let mut preview =
+                bounded_preview(redact_console_data(&state, data, reveal), &fallback_target);
             if view == "document" {
                 preview["document_fallback"] = Value::Bool(true);
             } else {
@@ -1167,6 +1235,19 @@ fn take_preview_target(state: &ConsoleState, preview_id: &str) -> Option<Preview
 
 fn prune_preview_handles(previews: &mut BTreeMap<String, PreviewTarget>) {
     previews.retain(|_, target| target.created.elapsed() < PREVIEW_HANDLE_TTL);
+}
+
+fn redact_console_data(state: &ConsoleState, data: Value, reveal: bool) -> Value {
+    let policy = state
+        .redaction_policy
+        .read()
+        .map(|policy| policy.clone())
+        .unwrap_or_else(|_| crate::redact::default_policy());
+    if policy.console_masks(reveal) {
+        crate::redact::redact_value_with_policy(data, &policy)
+    } else {
+        data
+    }
 }
 
 fn fresh_preview_id() -> String {

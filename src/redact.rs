@@ -6,11 +6,56 @@
 //! values and leave structure, paths and line numbers intact so the caller can
 //! still see *where* a credential lives.
 
+use crate::config::{ConsoleRedactionMode, McpRedactionMode, RedactionConfig};
 use regex::Regex;
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock, RwLock},
+};
 
 pub(crate) const MASK: &str = "[REDACTED]";
+
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledRedactionPolicy {
+    pub(crate) mcp: McpRedactionMode,
+    pub(crate) console: ConsoleRedactionMode,
+    pub(crate) extra_patterns: Vec<Regex>,
+}
+
+pub(crate) type SharedRedactionPolicy = Arc<RwLock<CompiledRedactionPolicy>>;
+
+pub(crate) fn compile_policy(
+    config: &RedactionConfig,
+) -> Result<CompiledRedactionPolicy, regex::Error> {
+    Ok(CompiledRedactionPolicy {
+        mcp: config.mcp.clone(),
+        console: config.console.clone(),
+        extra_patterns: config
+            .extra_patterns
+            .iter()
+            .map(|pattern| Regex::new(pattern))
+            .collect::<Result<_, _>>()?,
+    })
+}
+
+pub(crate) fn default_policy() -> CompiledRedactionPolicy {
+    compile_policy(&RedactionConfig::default()).expect("default redaction policy is valid")
+}
+
+impl CompiledRedactionPolicy {
+    pub(crate) fn mcp_masks(&self) -> bool {
+        matches!(self.mcp, McpRedactionMode::Mask)
+    }
+
+    pub(crate) fn console_masks(&self, reveal: bool) -> bool {
+        match self.console {
+            ConsoleRedactionMode::Mask => true,
+            ConsoleRedactionMode::RevealOnRequest => !reveal,
+            ConsoleRedactionMode::Off => false,
+        }
+    }
+}
 
 /// Standalone token shapes: JWTs and well-known provider key prefixes.
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
@@ -41,8 +86,22 @@ static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
 /// Mask secrets in one string; returns the input unchanged when clean.
 /// A multi-line string carries PEM and open-quote state from line to line.
 pub(crate) fn redact_text(text: &str) -> std::borrow::Cow<'_, str> {
+    redact_text_with_patterns(text, &[])
+}
+
+pub(crate) fn redact_text_with_policy<'a>(
+    text: &'a str,
+    policy: &CompiledRedactionPolicy,
+) -> std::borrow::Cow<'a, str> {
+    redact_text_with_patterns(text, &policy.extra_patterns)
+}
+
+fn redact_text_with_patterns<'a>(
+    text: &'a str,
+    extra_patterns: &[Regex],
+) -> std::borrow::Cow<'a, str> {
     if !text.contains('\n') {
-        return redact_line(text);
+        return redact_line_with_patterns(text, extra_patterns);
     }
     let mut state = Open::default();
     let mut changed = false;
@@ -54,7 +113,7 @@ pub(crate) fn redact_text(text: &str) -> std::borrow::Cow<'_, str> {
             let out = if mask {
                 MASK.to_owned()
             } else {
-                redact_line(line).into_owned()
+                redact_line_with_patterns(line, extra_patterns).into_owned()
             };
             changed |= out != line;
             out
@@ -68,8 +127,15 @@ pub(crate) fn redact_text(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub(crate) fn redact_line(text: &str) -> std::borrow::Cow<'_, str> {
+    redact_line_with_patterns(text, &[])
+}
+
+fn redact_line_with_patterns<'a>(
+    text: &'a str,
+    extra_patterns: &[Regex],
+) -> std::borrow::Cow<'a, str> {
     let pass = TOKEN.replace_all(text, MASK);
-    match ASSIGNMENT.replace_all(&pass, |caps: &regex::Captures| {
+    let assignment = ASSIGNMENT.replace_all(&pass, |caps: &regex::Captures| {
         let value = &caps[2];
         let open = value
             .chars()
@@ -82,9 +148,20 @@ pub(crate) fn redact_line(text: &str) -> std::borrow::Cow<'_, str> {
         // following lines as still inside the secret. Re-masking a masked
         // value yields the same text, so this stays idempotent.
         format!("{}{open}{MASK}{open}", &caps[1])
-    }) {
-        std::borrow::Cow::Borrowed(_) => pass,
-        std::borrow::Cow::Owned(owned) => std::borrow::Cow::Owned(owned),
+    });
+    let mut value = assignment.into_owned();
+    let mut changed = value != text;
+    for pattern in extra_patterns {
+        let replaced = pattern.replace_all(&value, MASK);
+        if replaced.as_ref() != value {
+            changed = true;
+            value = replaced.into_owned();
+        }
+    }
+    if changed {
+        std::borrow::Cow::Owned(value)
+    } else {
+        std::borrow::Cow::Borrowed(text)
     }
 }
 
@@ -102,19 +179,35 @@ const IDENTITY_KEYS: &[&str] = &[
 
 /// Mask secrets in every string of a JSON value.
 pub(crate) fn redact_value(value: Value) -> Value {
+    redact_value_with_patterns(value, &[])
+}
+
+pub(crate) fn redact_value_with_policy(value: Value, policy: &CompiledRedactionPolicy) -> Value {
+    redact_value_with_patterns(value, &policy.extra_patterns)
+}
+
+pub(crate) fn redact_mcp_value(value: Value, policy: &CompiledRedactionPolicy) -> Value {
+    if policy.mcp_masks() {
+        redact_value_with_policy(value, policy)
+    } else {
+        value
+    }
+}
+
+fn redact_value_with_patterns(value: Value, extra_patterns: &[Regex]) -> Value {
     match value {
-        Value::String(text) => match redact_text(&text) {
+        Value::String(text) => match redact_text_with_patterns(&text, extra_patterns) {
             std::borrow::Cow::Borrowed(_) => Value::String(text),
             std::borrow::Cow::Owned(clean) => Value::String(clean),
         },
-        Value::Array(items) => Value::Array(redact_lines(items)),
+        Value::Array(items) => Value::Array(redact_lines(items, extra_patterns)),
         Value::Object(map) => Value::Object(
             map.into_iter()
                 .map(|(k, v)| {
                     let v = if IDENTITY_KEYS.contains(&k.as_str()) {
                         v
                     } else {
-                        redact_value(v)
+                        redact_value_with_patterns(v, extra_patterns)
                     };
                     (k, v)
                 })
@@ -197,14 +290,14 @@ fn continue_value(pending: Option<Pending>, text: &str) -> (Option<Pending>, boo
 /// or a multi-line quoted secret spans elements. State is kept per document
 /// (path) so interleaved results from other files neither leak nor hide it;
 /// identity fields stay so the caller can still see where the secret lives.
-fn redact_lines(items: Vec<Value>) -> Vec<Value> {
+fn redact_lines(items: Vec<Value>, extra_patterns: &[Regex]) -> Vec<Value> {
     let mut open: BTreeMap<[Option<String>; 3], Open> = BTreeMap::new();
     items
         .into_iter()
         .map(|item| {
             // Containers recurse; only line-like elements carry state.
             if has_array(&item) {
-                return redact_value(item);
+                return redact_value_with_patterns(item, extra_patterns);
             }
             let field = |key: &str| item.get(key).and_then(Value::as_str).map(str::to_owned);
             // One document is a path on one host; the same path elsewhere is another.
@@ -220,7 +313,7 @@ fn redact_lines(items: Vec<Value>) -> Vec<Value> {
             if mask {
                 mask_all(item)
             } else {
-                redact_value(item)
+                redact_value_with_patterns(item, extra_patterns)
             }
         })
         .collect()
@@ -313,6 +406,71 @@ fn mask_all(value: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_defaults_match_current_behavior() {
+        let config: RedactionConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(config.mcp, McpRedactionMode::Mask);
+        assert_eq!(config.console, ConsoleRedactionMode::RevealOnRequest);
+        assert!(config.extra_patterns.is_empty());
+        assert!(!config.index_secret_files);
+        let policy = compile_policy(&config).unwrap();
+        assert!(policy.mcp_masks());
+        assert!(policy.console_masks(false));
+        assert!(!policy.console_masks(true));
+    }
+
+    #[test]
+    fn extra_patterns_are_applied_to_masked_values() {
+        let policy = compile_policy(&RedactionConfig {
+            extra_patterns: vec!["customer-[0-9]+".to_owned()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            redact_text_with_policy("customer-123 and PASSWORD=abcdefgh", &policy),
+            "[REDACTED] and PASSWORD=[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn invalid_extra_pattern_is_rejected() {
+        let error = compile_policy(&RedactionConfig {
+            extra_patterns: vec!["[".to_owned()],
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("unclosed"));
+    }
+
+    #[test]
+    fn reveal_is_honoured_only_for_console_reveal_mode() {
+        let reveal = compile_policy(&RedactionConfig::default()).unwrap();
+        assert!(!reveal.console_masks(true));
+        let mask = compile_policy(&RedactionConfig {
+            console: ConsoleRedactionMode::Mask,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(mask.console_masks(true));
+        let off = compile_policy(&RedactionConfig {
+            console: ConsoleRedactionMode::Off,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!off.console_masks(false));
+    }
+
+    #[test]
+    fn mcp_off_does_not_mask_values() {
+        let policy = compile_policy(&RedactionConfig {
+            mcp: McpRedactionMode::Off,
+            ..Default::default()
+        })
+        .unwrap();
+        let value = serde_json::json!({"text":"PASSWORD=abcdefgh"});
+        assert_eq!(redact_mcp_value(value.clone(), &policy), value);
+    }
     use serde_json::json;
 
     #[test]
