@@ -220,8 +220,9 @@
     code.scrollTop=matchRow&&Number.isFinite(matchRow.offsetTop)&&Number.isFinite(code.clientHeight)?Math.max(0,matchRow.offsetTop-Math.floor(code.clientHeight/2)):0;
   }
   async function toggleSecrets() {
-    const entry = state.previewEntry;
-    if (!entry) return;
+    // previewEntry is a copy; loadFilePreview checks identity with state.selected.
+    const entry = state.selected;
+    if (!entry || !state.previewEntry) return;
     state.reveal = !state.reveal;
     state.previewPayload = null;
     state.previewPayloads = {};
