@@ -10,7 +10,7 @@ use notify::{
     event::{CreateKind, ModifyKind, RenameMode},
     EventKind, RecommendedWatcher, RecursiveMode, Watcher,
 };
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{ffi, params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -306,6 +306,27 @@ pub struct CacheBodyCompactionBatch {
 }
 
 impl PersistentIndex {
+    fn enable_persistent_wal(connection: &Connection) -> Result<(), String> {
+        let mut enabled = 1i32;
+        // SAFETY: the connection owns a live sqlite3 handle for this call;
+        // main is NUL-terminated and enabled is a valid mutable integer pointer.
+        let result = unsafe {
+            ffi::sqlite3_file_control(
+                connection.handle(),
+                c"main".as_ptr(),
+                ffi::SQLITE_FCNTL_PERSIST_WAL,
+                (&mut enabled as *mut i32).cast(),
+            )
+        };
+        if result == ffi::SQLITE_OK {
+            Ok(())
+        } else {
+            Err(format!(
+                "SQLite persistent WAL file-control failed with code {result}"
+            ))
+        }
+    }
+
     fn source_allows_file(&self, path: &Path) -> bool {
         self.source_policy
             .as_ref()
@@ -437,6 +458,7 @@ impl PersistentIndex {
                 .map_err(|error| error.to_string())?;
             *schema_initialized = true;
         }
+        Self::enable_persistent_wal(&connection)?;
         Ok(connection)
     }
 
@@ -445,6 +467,7 @@ impl PersistentIndex {
         connection
             .busy_timeout(Duration::from_secs(10))
             .map_err(|error| error.to_string())?;
+        Self::enable_persistent_wal(&connection)?;
         Ok(connection)
     }
 
@@ -1322,6 +1345,7 @@ impl PersistentIndex {
         connection
             .busy_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|e| e.to_string())?;
+        Self::enable_persistent_wal(&connection)?;
         connection.progress_handler(256, Some(move || Instant::now() >= deadline));
         connection
             .execute_batch("BEGIN DEFERRED;")
@@ -3951,6 +3975,34 @@ mod tests {
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
             .unwrap();
         assert_eq!(timeout_ms, 10_000);
+    }
+
+    #[test]
+    fn persistent_wal_sidecars_survive_the_last_connection_close() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("index.sqlite");
+        let store = super::PersistentIndex::open(path.clone()).unwrap();
+        let connection = store.connection().unwrap();
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO grepmesh_metadata(key,value) VALUES('persist-wal','1')",
+                [],
+            )
+            .unwrap();
+        let wal = PathBuf::from(format!("{}-wal", path.display()));
+        let shm = PathBuf::from(format!("{}-shm", path.display()));
+        assert!(wal.is_file());
+        assert!(shm.is_file());
+        drop(connection);
+        drop(store);
+        assert!(
+            wal.is_file(),
+            "persistent WAL must not be unlinked at last close"
+        );
+        assert!(
+            shm.is_file(),
+            "persistent SHM must not be unlinked at last close"
+        );
     }
 
     #[test]
