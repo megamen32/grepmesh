@@ -194,6 +194,7 @@ struct ScanContext<'a> {
     stt: Option<&'a SttEngine>,
     ocr: Option<&'a OcrEngine>,
     persistent: Option<&'a PersistentIndex>,
+    persistent_reader: Option<&'a Connection>,
     metadata_only: Option<&'a GlobSet>,
 }
 
@@ -830,8 +831,24 @@ impl PersistentIndex {
         retry_sqlite_write(|| self.replace_indexed_document_with_mode(document, false))
     }
 
-    fn replace_metadata_only_document(&self, document: &IndexedDocument) -> Result<(), String> {
-        retry_sqlite_write(|| self.replace_indexed_document_with_mode(document, true))
+    fn replace_indexed_document_with_connection(
+        &self,
+        connection: &mut Connection,
+        document: &IndexedDocument,
+    ) -> Result<(), String> {
+        retry_sqlite_write(|| {
+            self.replace_indexed_document_with_mode_on(connection, document, false)
+        })
+    }
+
+    fn replace_metadata_only_document_with_connection(
+        &self,
+        connection: &mut Connection,
+        document: &IndexedDocument,
+    ) -> Result<(), String> {
+        retry_sqlite_write(|| {
+            self.replace_indexed_document_with_mode_on(connection, document, true)
+        })
     }
 
     fn replace_scanned_document(
@@ -840,12 +857,28 @@ impl PersistentIndex {
         root: &Path,
         metadata_only: Option<&GlobSet>,
     ) -> Result<bool, String> {
+        let mut connection = self.connection()?;
+        self.replace_scanned_document_with_connection(
+            &mut connection,
+            document,
+            root,
+            metadata_only,
+        )
+    }
+
+    fn replace_scanned_document_with_connection(
+        &self,
+        connection: &mut Connection,
+        document: &IndexedDocument,
+        root: &Path,
+        metadata_only: Option<&GlobSet>,
+    ) -> Result<bool, String> {
         let metadata_only =
             metadata_only.is_some_and(|matcher| excluded(&document.path, root, matcher));
         if metadata_only {
-            self.replace_metadata_only_document(document)?;
+            self.replace_metadata_only_document_with_connection(connection, document)?;
         } else {
-            self.replace_indexed_document(document)?;
+            self.replace_indexed_document_with_connection(connection, document)?;
         }
         Ok(metadata_only)
     }
@@ -855,10 +888,23 @@ impl PersistentIndex {
         document: &IndexedDocument,
         preserve_existing_body: bool,
     ) -> Result<(), String> {
+        let mut connection = self.connection()?;
+        self.replace_indexed_document_with_mode_on(
+            &mut connection,
+            document,
+            preserve_existing_body,
+        )
+    }
+
+    fn replace_indexed_document_with_mode_on(
+        &self,
+        connection: &mut Connection,
+        document: &IndexedDocument,
+        preserve_existing_body: bool,
+    ) -> Result<(), String> {
         if !self.source_allows_file(&document.path) {
             return Err("source-only manifest denies document ingestion".into());
         }
-        let mut connection = self.connection()?;
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
@@ -1057,6 +1103,16 @@ impl PersistentIndex {
         mtime_ns: u128,
     ) -> Result<Option<String>, String> {
         let connection = self.connection()?;
+        self.cached_body_with_connection(&connection, path, size, mtime_ns)
+    }
+
+    fn cached_body_with_connection(
+        &self,
+        connection: &Connection,
+        path: &Path,
+        size: u64,
+        mtime_ns: u128,
+    ) -> Result<Option<String>, String> {
         let mut statement = connection
             .prepare(
                 "SELECT CASE WHEN cache.body='' THEN documents.body ELSE cache.body END \
@@ -1136,12 +1192,29 @@ impl PersistentIndex {
         self.remove_document_with_empty(path, None)
     }
 
+    fn remove_document_with_connection(
+        &self,
+        connection: &mut Connection,
+        path: &Path,
+    ) -> Result<(), String> {
+        self.remove_document_with_empty_on(connection, path, None)
+    }
+
     fn remove_document_with_empty(
         &self,
         path: &Path,
         empty: Option<(u64, u128)>,
     ) -> Result<(), String> {
         let mut connection = self.connection()?;
+        self.remove_document_with_empty_on(&mut connection, path, empty)
+    }
+
+    fn remove_document_with_empty_on(
+        &self,
+        connection: &mut Connection,
+        path: &Path,
+        empty: Option<(u64, u128)>,
+    ) -> Result<(), String> {
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
@@ -2827,6 +2900,13 @@ fn reconcile_new_subtrees(
         .iter()
         .map(|root| fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
         .collect::<Vec<_>>();
+    let mut batch_connection = match persistent.connection() {
+        Ok(connection) => connection,
+        Err(error) => {
+            tracing::warn!(error = %error, "new subtree index connection failed");
+            return;
+        }
+    };
     for raw_path in paths {
         if raw_path
             .ancestors()
@@ -2870,11 +2950,13 @@ fn reconcile_new_subtrees(
                 Some(persistent),
                 metadata_only.as_ref(),
                 false,
+                Some(&batch_connection),
             ) {
                 Ok((_, _, documents, children)) => {
                     units.extend(children);
                     for document in documents {
-                        match persistent.replace_scanned_document(
+                        match persistent.replace_scanned_document_with_connection(
+                            &mut batch_connection,
                             &document,
                             root,
                             metadata_only.as_ref(),
@@ -3010,6 +3092,16 @@ fn reconcile_event_paths(
             return;
         }
     }
+    let mut batch_connection = match persistent.connection() {
+        Ok(connection) => connection,
+        Err(error) => {
+            tracing::warn!(error = %error, "incremental index connection failed");
+            if let Ok(mut current) = snapshot.write() {
+                current.last_error = Some(format!("incremental index connection: {error}"));
+            }
+            return;
+        }
+    };
     for path in paths {
         let Some((root, canonical_root)) = configured_roots
             .iter()
@@ -3024,7 +3116,7 @@ fn reconcile_event_paths(
             .unwrap_or_else(|_| path.clone());
         let path = logical_path.as_path();
         if !persistent.source_allows_file(path) {
-            let _ = persistent.remove_document(path);
+            let _ = persistent.remove_document_with_connection(&mut batch_connection, path);
             if let Some(ocr) = ocr {
                 ocr.forget_deferred(path);
             }
@@ -3056,7 +3148,7 @@ fn reconcile_event_paths(
             2_000
         };
         if is_activity_excluded {
-            let _ = persistent.remove_document(path);
+            let _ = persistent.remove_document_with_connection(&mut batch_connection, path);
             continue;
         }
         if excluded(path, root, &matcher) {
@@ -3064,7 +3156,7 @@ fn reconcile_event_paths(
         }
         if !path.is_file() {
             if !path.exists() {
-                let _ = persistent.remove_document(path);
+                let _ = persistent.remove_document_with_connection(&mut batch_connection, path);
             }
             continue;
         }
@@ -3084,7 +3176,10 @@ fn reconcile_event_paths(
                     size: metadata.len(),
                     mtime_ns: metadata_mtime_ns(&metadata),
                 };
-                let _ = persistent.replace_metadata_only_document(&document);
+                let _ = persistent.replace_metadata_only_document_with_connection(
+                    &mut batch_connection,
+                    &document,
+                );
                 stats.last_indexed_ms = now;
             }
             continue;
@@ -3100,15 +3195,17 @@ fn reconcile_event_paths(
             Some(persistent),
             metadata_only.as_ref(),
             false,
+            Some(&batch_connection),
         ) {
             Ok((_, _, documents, _)) if documents.is_empty() => {
                 if !ocr.is_some_and(|engine| engine.is_deferred(path)) {
-                    let _ = persistent.remove_document(path);
+                    let _ = persistent.remove_document_with_connection(&mut batch_connection, path);
                 }
             }
             Ok((_, _, documents, _)) => {
                 for document in documents {
-                    match persistent.replace_scanned_document(
+                    match persistent.replace_scanned_document_with_connection(
+                        &mut batch_connection,
                         &document,
                         root,
                         metadata_only.as_ref(),
@@ -3252,6 +3349,7 @@ fn retry_ocr_path(
         Some(persistent),
         metadata_only.as_ref(),
         true,
+        None,
     ) {
         Ok((_, _, documents, _)) => {
             for document in documents {
@@ -3360,6 +3458,7 @@ fn rebuild_index(
                 rebuild.persistent,
                 metadata_only.as_ref(),
                 false,
+                None,
             );
             let (unit_count, next, documents, children) = match result {
                 Ok(result) => result,
@@ -3468,6 +3567,7 @@ fn build_root_index(
         stt: None,
         ocr: None,
         persistent: None,
+        persistent_reader: None,
         metadata_only: None,
     };
     let count = walk(&root.to_path_buf(), &context, &mut map, &mut documents)?;
@@ -3485,6 +3585,7 @@ fn scan_directory_unit(
     persistent: Option<&PersistentIndex>,
     metadata_only: Option<&GlobSet>,
     dispatch_mesh: bool,
+    persistent_reader: Option<&Connection>,
 ) -> Result<DirectoryScan, String> {
     if persistent.is_some_and(|index| !index.source_allows_unit(unit)) {
         return Ok((0, BTreeMap::new(), Vec::new(), Vec::new()));
@@ -3523,6 +3624,7 @@ fn scan_directory_unit(
             stt,
             ocr,
             persistent,
+            persistent_reader,
             metadata_only,
         };
         let count = walk(&unit.to_path_buf(), &context, &mut map, &mut documents)?;
@@ -3688,7 +3790,13 @@ fn walk(
             .persistent
             .filter(|_| context.ocr.is_none_or(|ocr| !ocr.is_deferred(path)))
         {
-            if let Ok(Some(body)) = persistent.cached_body(path, size, mtime_ns) {
+            let cached = match context.persistent_reader {
+                Some(connection) => {
+                    persistent.cached_body_with_connection(connection, path, size, mtime_ns)
+                }
+                None => persistent.cached_body(path, size, mtime_ns),
+            };
+            if let Ok(Some(body)) = cached {
                 if context.build_candidates {
                     for gram in trigrams(&body.to_ascii_lowercase()) {
                         map.entry(gram).or_default().insert(path.clone());
@@ -3978,6 +4086,40 @@ mod tests {
     }
 
     #[test]
+    fn event_batch_connection_serves_cache_write_and_remove() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("batch.txt");
+        fs::write(&path, "EVENT_BATCH_CONNECTION_TOKEN").unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let document = IndexedDocument {
+            path: path.clone(),
+            body: "EVENT_BATCH_CONNECTION_TOKEN".into(),
+            size: metadata.len(),
+            mtime_ns: metadata_mtime_ns(&metadata),
+        };
+        let store = PersistentIndex::open(temp.path().join("index.sqlite")).unwrap();
+        let mut connection = store.connection().unwrap();
+        assert!(!store
+            .replace_scanned_document_with_connection(&mut connection, &document, &root, None,)
+            .unwrap());
+        assert_eq!(
+            store
+                .cached_body_with_connection(&connection, &path, document.size, document.mtime_ns,)
+                .unwrap(),
+            Some(document.body.clone())
+        );
+        store
+            .remove_document_with_connection(&mut connection, &path)
+            .unwrap();
+        assert!(store
+            .candidates("EVENT_BATCH_CONNECTION_TOKEN")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn persistent_wal_sidecars_survive_the_last_connection_close() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("index.sqlite");
@@ -4091,6 +4233,7 @@ mod tests {
                 Some(&index),
                 None,
                 false,
+                None,
             )
             .unwrap();
             for document in documents {
@@ -4117,6 +4260,7 @@ mod tests {
             Some(&index),
             None,
             false,
+            None,
         )
         .unwrap();
         assert!(documents.is_empty());
@@ -4548,6 +4692,7 @@ mod tests {
             Some(&store),
             None,
             false,
+            None,
         )
         .unwrap();
         assert!(documents.is_empty());
@@ -4566,6 +4711,7 @@ mod tests {
             Some(&store),
             None,
             false,
+            None,
         )
         .unwrap();
         assert!(documents.is_empty());
@@ -4598,6 +4744,7 @@ mod tests {
             stt: None,
             ocr: Some(&ocr),
             persistent: Some(&store),
+            persistent_reader: None,
             metadata_only: None,
         };
         complete_empty_ocr(&path, &context, &ocr, Some(&before)).unwrap();
@@ -4637,6 +4784,7 @@ mod tests {
             Some(&store),
             Some(&metadata),
             false,
+            None,
         )
         .unwrap();
         assert!(documents.is_empty());
@@ -4679,6 +4827,7 @@ mod tests {
                 Some(&index),
                 None,
                 false,
+                None,
             )
             .unwrap();
             assert!(documents.is_empty());
@@ -4830,6 +4979,7 @@ mod tests {
             Some(&index),
             Some(&metadata),
             false,
+            None,
         )
         .unwrap();
         assert!(
@@ -5049,6 +5199,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
             )
             .unwrap();
             count += unit_count;
@@ -5151,6 +5302,7 @@ mod tests {
             stt: None,
             ocr: Some(&ocr),
             persistent: Some(&index),
+            persistent_reader: None,
             metadata_only: None,
         };
         let connection = index.connection().unwrap();
