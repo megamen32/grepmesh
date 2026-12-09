@@ -642,17 +642,26 @@ impl SearchJobs {
         if page.iter().any(|hit| hit.live_rg) {
             job.index_window_closed = true;
         }
-        let next_cursor = fresh_handle("page")?;
-        // A cursor is returned while running even when there is no new result,
-        // so the next poll cannot replay an earlier batch.
-        if !all && (running || end < job.results.len()) {
-            job.cursors.insert(next_cursor.clone(), end);
-            while job.cursors.len() > MAX_CURSORS_PER_JOB {
-                if let Some(oldest) = job.cursors.keys().next().cloned() {
-                    job.cursors.remove(&oldest);
+        // Polls at the same offset must not burn through the cursor budget.
+        let next_cursor = if !all && (running || end < job.results.len()) {
+            let existing = job
+                .cursors
+                .iter()
+                .find_map(|(handle, offset)| (*offset == end).then(|| handle.clone()));
+            Some(match existing {
+                Some(handle) => handle,
+                None => {
+                    let handle = fresh_handle("page")?;
+                    while job.cursors.len() >= MAX_CURSORS_PER_JOB {
+                        job.cursors.pop_first();
+                    }
+                    job.cursors.insert(handle.clone(), end);
+                    handle
                 }
-            }
-        }
+            })
+        } else {
+            None
+        };
         let host_status = job
             .host_status
             .values()
@@ -701,7 +710,7 @@ impl SearchJobs {
                 "Search continues; poll again shortly. Поиск продолжается; повторите запрос немного позже.".into(),
             );
         }
-        if !all && (running || end < job.results.len()) {
+        if let Some(next_cursor) = next_cursor {
             data["cursor"] = Value::String(next_cursor);
         }
         if let Err(error) = self.persist(job_id, job) {
@@ -1275,16 +1284,24 @@ mod tests {
                 results: Vec::new(),
                 seen_results: BTreeSet::new(),
                 truncated: false,
-                cursors: BTreeMap::new(),
+                cursors: (1..=MAX_CURSORS_PER_JOB)
+                    .map(|offset| (format!("z-old-{offset:04}"), offset))
+                    .collect(),
                 lost: false,
                 durability_error: None,
                 hub_jobs: BTreeMap::new(),
             },
         );
         drop(entries);
+        let mut cursor = None;
         for _ in 0..(MAX_CURSORS_PER_JOB + 32) {
-            let status = jobs.status(job_id, None, None).unwrap();
+            let status = jobs.status(job_id, cursor.as_deref(), None).unwrap();
             assert_eq!(status["state"], "running");
+            let next = status["cursor"].as_str().unwrap();
+            if let Some(previous) = &cursor {
+                assert_eq!(next, previous, "an idle poll must reuse its cursor");
+            }
+            cursor = Some(next.to_owned());
         }
         assert!(jobs.inner.lock().unwrap()[job_id].cursors.len() <= MAX_CURSORS_PER_JOB);
     }
