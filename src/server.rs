@@ -1319,6 +1319,27 @@ mod tests {
             remote_index_auth_token: None,
             require_peer_auth: true,
         };
+        // A shared owner bearer is not a child OAuth identity.
+        let mut owner_state = state.clone();
+        owner_state.service = Arc::new(state.service.for_native_owner().unwrap());
+        let discover = handle_rpc_inner(
+            owner_state.clone(),
+            json!({"jsonrpc":"2.0","id":1,"method":"server/discover"}),
+        )
+        .await
+        .unwrap();
+        assert!(discover
+            .pointer("/result/capabilities/extensions/io.modelcontextprotocol~1tasks")
+            .is_none());
+        for method in ["tasks/get", "tasks/update", "tasks/cancel", "subscriptions/listen"] {
+            let response = handle_rpc_inner(
+                owner_state.clone(),
+                json!({"jsonrpc":"2.0","id":1,"method":method,"params":{"taskId":"job-test"}}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response["error"]["code"], -32601);
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let app = build_app(state);
