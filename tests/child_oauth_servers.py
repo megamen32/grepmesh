@@ -7,6 +7,8 @@ import pathlib
 import signal
 import subprocess
 import time
+import urllib.error
+import urllib.request
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--manifest", required=True)
@@ -48,6 +50,8 @@ try:
         env = os.environ.copy()
         env.pop("GREPMESH_FULL_ACCESS_KEY", None)
         env.pop("GREPMESH_OWNER_PEERS", None)
+        # Two children share a two-CPU scope; host CPU count is not their budget.
+        env["TOKIO_WORKER_THREADS"] = "2"
         for key in ("GREPMESH_MCP_OAUTH_ISSUER", "GREPMESH_MCP_OAUTH_INTROSPECTION_URL",
                     "GREPMESH_MCP_OAUTH_CA_FILE", "GREPMESH_MCP_OAUTH_ALLOWED_CLIENT_IDS"):
             env[key] = manifest[key]
@@ -57,7 +61,31 @@ try:
         log = os.fdopen(fd, "wb", buffering=0)
         logs.append(log)
         processes.append(subprocess.Popen([binary, "--config", str(config)], env=env, stdout=log, stderr=log))
-    print(f"STARTED child-a=127.0.0.1:{args.port_a}/mcp/child child-b=127.0.0.1:{args.port_b}/mcp/child", flush=True)
+    deadline = time.monotonic() + 30
+    pending = {args.port_a, args.port_b}
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    while pending and not stop:
+        if any(process.poll() is not None for process in processes):
+            raise RuntimeError("isolated child exited before readiness")
+        for port in tuple(pending):
+            request = urllib.request.Request(f"http://127.0.0.1:{port}/mcp/child", data=b"{}",
+                                             headers={"Content-Type": "application/json"})
+            try:
+                opener.open(request, timeout=0.5).close()
+            except urllib.error.HTTPError as error:
+                if error.code == 401:
+                    pending.remove(port)
+            except OSError:
+                pass
+        if pending and time.monotonic() >= deadline:
+            raise RuntimeError("isolated children did not become ready")
+        if pending:
+            time.sleep(0.1)
+    if stop:
+        raise RuntimeError("supervisor stopped before readiness")
+    if any(process.poll() is not None for process in processes):
+        raise RuntimeError("isolated child exited before readiness")
+    print(f"READY child-a=127.0.0.1:{args.port_a}/mcp/child child-b=127.0.0.1:{args.port_b}/mcp/child", flush=True)
     while not stop:
         for process in processes:
             if process.poll() is not None:
