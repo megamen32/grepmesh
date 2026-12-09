@@ -1115,6 +1115,20 @@ fn validate_transport_headers(headers: &HeaderMap, payload: &Value) -> anyhow::R
                 return Err(anyhow::anyhow!("Mcp-Name header does not match tool name"));
             }
         }
+        if matches!(method, "tasks/get" | "tasks/update" | "tasks/cancel") {
+            let task_id = payload
+                .pointer("/params/taskId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("taskId is required"))?;
+            let mirrored_name = headers
+                .get("mcp-name")
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| anyhow::anyhow!("Mcp-Name header is required for task requests"))?;
+            if mirrored_name != task_id {
+                return Err(anyhow::anyhow!("Mcp-Name header does not match taskId"));
+            }
+        }
     }
     Ok(())
 }
@@ -1196,6 +1210,21 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn task_requests_require_matching_mcp_name() {
+        for method in ["tasks/get", "tasks/update", "tasks/cancel"] {
+            let payload = json!({"method":method,"params":{"taskId":"task-a"}});
+            let mut headers = HeaderMap::new();
+            headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+            headers.insert("mcp-method", method.parse().unwrap());
+            assert!(validate_transport_headers(&headers, &payload).is_err());
+            headers.insert("mcp-name", "task-b".parse().unwrap());
+            assert!(validate_transport_headers(&headers, &payload).is_err());
+            headers.insert("mcp-name", "task-a".parse().unwrap());
+            assert!(validate_transport_headers(&headers, &payload).is_ok());
+        }
+    }
 
     fn filesystem_acl_fixture(root: &str) -> Value {
         json!({
