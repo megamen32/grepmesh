@@ -341,6 +341,12 @@ impl PersistentIndex {
     }
 
     pub fn open(path: PathBuf) -> Result<Self, String> {
+        let store = Self::open_for_service(path)?;
+        store.backfill_cache_from_fts()?;
+        Ok(store)
+    }
+
+    fn open_for_service(path: PathBuf) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
         }
@@ -352,7 +358,6 @@ impl PersistentIndex {
         store.connection()?;
         store.migrate_cache_update_trigger()?;
         store.migrate_document_rows()?;
-        store.backfill_cache_from_fts()?;
         Ok(store)
     }
 
@@ -1942,7 +1947,7 @@ impl IndexManager {
             .and_then(|path| fs::metadata(path).ok())
             .is_some_and(|metadata| metadata.len() > 0);
         let mut persistent =
-            persistent_path.and_then(|path| match PersistentIndex::open(path.clone()) {
+            persistent_path.and_then(|path| match PersistentIndex::open_for_service(path.clone()) {
                 Ok(index) => Some(index),
                 Err(error) => {
                     if let Ok(mut current) = state.write() {
@@ -1996,6 +2001,12 @@ impl IndexManager {
         let thread_pending_store_error = pending_store_error.clone();
         let manager_ocr = ocr.clone();
         thread::spawn(move || {
+            // Existing FTS rows are searchable while the worker repairs the extraction cache.
+            if let Some(index) = &persistent_state {
+                if let Err(error) = index.backfill_cache_from_fts() {
+                    tracing::warn!(error = %error, "backfill index extraction cache failed");
+                }
+            }
             let index_storage_path = persistent_state.as_ref().map(|index| index.path.clone());
             let mut directory_activity = persistent_state
                 .as_ref()
@@ -5785,6 +5796,37 @@ mod tests {
             .unwrap();
         assert_eq!(bodies, vec!["needle initial"]);
         assert!(reader.execute("DELETE FROM grepmesh_metadata", []).is_err());
+    }
+
+    #[test]
+    fn serving_opens_the_index_without_backfilling_the_extraction_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.sqlite");
+        let document = dir.path().join("existing.txt");
+        fs::write(&document, "searchable migration marker").unwrap();
+        let index = PersistentIndex::open(db.clone()).unwrap();
+        index
+            .replace_document(&document, "searchable migration marker")
+            .unwrap();
+        index
+            .connection()
+            .unwrap()
+            .execute("DELETE FROM grepmesh_extraction_cache", [])
+            .unwrap();
+
+        let index = PersistentIndex::open_for_service(db).unwrap();
+        assert_eq!(index.candidates("migration").unwrap(), vec![document]);
+        let connection = index.connection().unwrap();
+        let count = || {
+            connection
+                .query_row("SELECT count(*) FROM grepmesh_extraction_cache", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count(), 0);
+        index.backfill_cache_from_fts().unwrap();
+        assert_eq!(count(), 1);
     }
 
     #[test]
