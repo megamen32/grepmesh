@@ -17,6 +17,7 @@ ocr-coreml = ["ocr", "oar-ocr/coreml", "dep:ort", "ort/coreml"]
 [dependencies]
 mesh-core = { git = "https://github.com/megamen32/mesh-core.git", rev = "5337d33", features = ["transport"] }
 anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 axum = "0.7"
 clap = { version = "4", features = ["derive"] }
 globset = "0.4"

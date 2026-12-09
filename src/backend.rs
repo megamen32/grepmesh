@@ -684,6 +684,10 @@ impl LocalBackend {
         Ok(roots)
     }
 
+    pub(crate) fn has_named_root(&self, name: &str) -> bool {
+        self.root_paths.contains_key(name)
+    }
+
     fn selected_roots(&self, names: &[String]) -> Result<Vec<PathBuf>> {
         let mut roots = self.default_search_roots();
         if !names.is_empty() {

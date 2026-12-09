@@ -301,6 +301,20 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
         Err(env::VarError::NotPresent) => Router::new(),
         Err(e) => return Err(e.into()),
     };
+    let child_router = if env::var_os("GREPMESH_MCP_OAUTH_ISSUER").is_some() {
+        anyhow::ensure!(
+            local_bind.is_some() || remote_bind.ip().is_loopback(),
+            "child OAuth endpoint requires a loopback listener"
+        );
+        let verifier = crate::child_task_auth::ChildTaskVerifier::from_env()?;
+        let child_jobs = SearchJobs::persistent(
+            config.job_store_root().join(".grepmesh-jobs-child"),
+            &service.local.limits,
+        )?;
+        crate::child_tasks::ChildTasks::router(Arc::clone(&service), child_jobs, verifier)
+    } else {
+        Router::new()
+    };
     let mut remote_app = build_app(AppState {
         service: Arc::clone(&service),
         compute: Arc::clone(&compute),
@@ -321,6 +335,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
             require_peer_auth: false,
         })
         .merge(owner_router)
+        .merge(child_router)
         .merge(crate::console::router(
             console_service,
             console_jobs,
@@ -334,13 +349,17 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
         )?;
     } else {
         if remote_bind.ip().is_loopback() {
-            remote_app = remote_app.merge(owner_router).merge(crate::console::router(
-                console_service,
-                console_jobs,
-                backup_catalog,
-                console_config,
-                Arc::clone(&redaction_policy),
-            ));
+            remote_app =
+                remote_app
+                    .merge(owner_router)
+                    .merge(child_router)
+                    .merge(crate::console::router(
+                        console_service,
+                        console_jobs,
+                        backup_catalog,
+                        console_config,
+                        Arc::clone(&redaction_policy),
+                    ));
         }
         axum::serve(listener, remote_app).await?;
     }
@@ -759,7 +778,7 @@ fn negotiate_protocol_version(params: &Value) -> String {
     }
 }
 
-fn tool_meta(name: &str, description: &str) -> Value {
+pub(crate) fn tool_meta(name: &str, description: &str) -> Value {
     let hosts = json!({
         "anyOf": [
             {"type": "string", "enum": ["local", "*"]},
@@ -1028,7 +1047,7 @@ fn apply_filesystem_acl_metadata(
     Ok(())
 }
 
-fn compact_job_search_data(data: Value) -> Result<Value> {
+pub(crate) fn compact_job_search_data(data: Value) -> Result<Value> {
     let envelope = data.clone();
     let mut compact = compact_search_response_data(data)?;
     for field in [
@@ -1051,7 +1070,7 @@ fn compact_job_search_data(data: Value) -> Result<Value> {
     Ok(compact)
 }
 
-fn tool_content(data: Value, service: &MeshService) -> Result<Value> {
+pub(crate) fn tool_content(data: Value, service: &MeshService) -> Result<Value> {
     // Indexed homes contain credential files; never return secrets in clear.
     let policy = service.redaction_policy_snapshot();
     let data = crate::redact::redact_mcp_value(data, &policy);
@@ -1062,7 +1081,10 @@ fn tool_content(data: Value, service: &MeshService) -> Result<Value> {
     }))
 }
 
-fn validate_transport_headers(headers: &HeaderMap, payload: &Value) -> anyhow::Result<()> {
+pub(crate) fn validate_transport_headers(
+    headers: &HeaderMap,
+    payload: &Value,
+) -> anyhow::Result<()> {
     let Some(version) = headers.get("mcp-protocol-version") else {
         return Ok(());
     };
@@ -1133,7 +1155,7 @@ fn validate_transport_headers(headers: &HeaderMap, payload: &Value) -> anyhow::R
     Ok(())
 }
 
-fn validate_origin(headers: &HeaderMap) -> anyhow::Result<()> {
+pub(crate) fn validate_origin(headers: &HeaderMap) -> anyhow::Result<()> {
     let Some(origin) = headers.get("origin") else {
         return Ok(());
     };
@@ -1331,7 +1353,12 @@ mod tests {
         assert!(discover
             .pointer("/result/capabilities/extensions/io.modelcontextprotocol~1tasks")
             .is_none());
-        for method in ["tasks/get", "tasks/update", "tasks/cancel", "subscriptions/listen"] {
+        for method in [
+            "tasks/get",
+            "tasks/update",
+            "tasks/cancel",
+            "subscriptions/listen",
+        ] {
             let response = handle_rpc_inner(
                 owner_state.clone(),
                 json!({"jsonrpc":"2.0","id":1,"method":method,"params":{"taskId":"job-test"}}),

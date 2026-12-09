@@ -1,5 +1,7 @@
 pub mod backend;
 pub mod backup_catalog;
+mod child_task_auth;
+mod child_tasks;
 pub mod cloud_export;
 mod cloud_transport;
 pub mod compute;

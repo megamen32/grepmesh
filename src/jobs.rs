@@ -1,5 +1,6 @@
 use crate::{
     backend::{HostSearchState, PerHostStatus, SearchHit},
+    child_task_auth::{TaskGrant, TaskReceipt},
     config::LimitsConfig,
     mcp::{HostsInput, MeshService, SearchArgs},
 };
@@ -69,8 +70,19 @@ struct JobPersistence {
     store_max_bytes: u64,
 }
 
+pub(crate) struct TaskDetails {
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub ttl_ms: u64,
+    pub cancelled: bool,
+}
+
 struct SearchJob {
     created_ms: u64,
+    updated_ms: u64,
+    task_receipt: Option<TaskReceipt>,
+    cancelled: bool,
+    workers: Vec<tokio::task::AbortHandle>,
     host_id: String,
     verbose: bool,
     limit: usize,
@@ -90,6 +102,12 @@ struct SearchJob {
 #[derive(Serialize, Deserialize)]
 struct PersistedSearchJob {
     created_ms: u64,
+    #[serde(default)]
+    updated_ms: u64,
+    #[serde(default)]
+    task_receipt: Option<TaskReceipt>,
+    #[serde(default)]
+    cancelled: bool,
     host_id: String,
     verbose: bool,
     limit: usize,
@@ -162,7 +180,16 @@ impl SearchJobs {
     }
 
     pub fn start(&self, service: MeshService, args: SearchArgs) -> Result<String> {
-        self.start_internal(service, args, None)
+        self.start_internal(service, args, None, None)
+    }
+
+    pub(crate) fn start_task(
+        &self,
+        service: MeshService,
+        args: SearchArgs,
+        receipt: TaskReceipt,
+    ) -> Result<String> {
+        self.start_internal(service, args, None, Some(receipt))
     }
 
     pub(crate) fn start_browser(
@@ -171,7 +198,7 @@ impl SearchJobs {
         args: SearchArgs,
         hub: crate::gptadmin::BrowserTaskClient,
     ) -> Result<String> {
-        self.start_internal(service, args, Some(hub))
+        self.start_internal(service, args, Some(hub), None)
     }
 
     fn start_internal(
@@ -179,6 +206,7 @@ impl SearchJobs {
         service: MeshService,
         args: SearchArgs,
         hub: Option<crate::gptadmin::BrowserTaskClient>,
+        task_receipt: Option<TaskReceipt>,
     ) -> Result<String> {
         let started = Instant::now();
         let started_ms = now_ms();
@@ -198,6 +226,10 @@ impl SearchJobs {
                 job_id.clone(),
                 SearchJob {
                     created_ms: now_ms(),
+                    updated_ms: now_ms(),
+                    task_receipt,
+                    cancelled: false,
+                    workers: Vec::new(),
                     host_id: service.local.host_id.clone(),
                     verbose: args.verbose,
                     limit,
@@ -273,6 +305,7 @@ impl SearchJobs {
                 if let Ok(mut entries) = timer_jobs.inner.lock() {
                     if let Some(job) = entries.get_mut(&timer_job_id) {
                         if job.pending_index_hosts.remove(&timer_host) {
+                            job.updated_ms = now_ms();
                             let _ = timer_jobs.persist(&timer_job_id, job);
                             timer_jobs
                                 .changes
@@ -293,7 +326,7 @@ impl SearchJobs {
             host_args.origin_host = None;
             host_args.hop_count = None;
             host_args.verbose = true;
-            tokio::spawn(async move {
+            let worker = tokio::spawn(async move {
                 let host_started = Instant::now();
                 let timeout = Duration::from_millis(service.local.limits.search_job_timeout_ms);
                 let operation = async {
@@ -357,6 +390,10 @@ impl SearchJobs {
                         let publish = Arc::new(move |hits: Vec<SearchHit>, index_done: bool| {
                             if let Ok(mut entries) = recorder.inner.lock() {
                                 if let Some(job) = entries.get_mut(&record_job) {
+                                    if job.cancelled {
+                                        return;
+                                    }
+                                    job.updated_ms = now_ms();
                                     Self::merge_result(job, json!({"results": hits}));
                                     if index_done {
                                         job.pending_index_hosts.remove(&record_host);
@@ -420,6 +457,10 @@ impl SearchJobs {
                     let Some(job) = entries.get_mut(&completed_job_id) else {
                         return;
                     };
+                    if job.cancelled {
+                        return;
+                    }
+                    job.updated_ms = now_ms();
                     job.pending_hosts.remove(&target);
                     job.pending_index_hosts.remove(&target);
                     match outcome {
@@ -466,6 +507,17 @@ impl SearchJobs {
                         .send_modify(|revision| *revision = revision.wrapping_add(1));
                 };
             });
+            if let Ok(mut entries) = self.inner.lock() {
+                if let Some(job) = entries.get_mut(&job_id) {
+                    if job.cancelled {
+                        worker.abort();
+                    } else {
+                        job.workers.push(worker.abort_handle());
+                    }
+                } else {
+                    worker.abort();
+                }
+            }
         }
         Ok(job_id)
     }
@@ -571,6 +623,61 @@ impl SearchJobs {
 
     pub(crate) fn snapshot(&self, job_id: &str) -> Result<Value> {
         self.status_inner(job_id, None, None, true)
+    }
+
+    pub(crate) fn task_details(&self, job_id: &str, grant: &TaskGrant) -> Result<TaskDetails> {
+        let _ = self.snapshot(job_id)?;
+        let jobs = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("search job lock poisoned"))?;
+        let job = jobs
+            .get(job_id)
+            .filter(|job| {
+                job.task_receipt
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.authorized_by(grant))
+            })
+            .ok_or_else(|| anyhow::anyhow!("task expired or not found"))?;
+        Ok(TaskDetails {
+            created_ms: job.created_ms,
+            updated_ms: job.updated_ms.max(job.created_ms),
+            ttl_ms: self
+                .persistence
+                .as_ref()
+                .map(|p| p.ttl_ms)
+                .unwrap_or(300_000),
+            cancelled: job.cancelled,
+        })
+    }
+
+    pub(crate) fn cancel_task(&self, job_id: &str, grant: &TaskGrant) -> Result<()> {
+        let _ = self.snapshot(job_id)?;
+        let mut jobs = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("search job lock poisoned"))?;
+        let job = jobs
+            .get_mut(job_id)
+            .filter(|job| {
+                job.task_receipt
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.authorized_by(grant))
+            })
+            .ok_or_else(|| anyhow::anyhow!("task expired or not found"))?;
+        if !job.pending_hosts.is_empty() {
+            job.cancelled = true;
+            job.pending_hosts.clear();
+            job.pending_index_hosts.clear();
+            job.updated_ms = now_ms();
+            for worker in job.workers.drain(..) {
+                worker.abort();
+            }
+            self.persist(job_id, job)?;
+            self.changes
+                .send_modify(|revision| *revision = revision.wrapping_add(1));
+        }
+        Ok(())
     }
 
     fn status_inner(
@@ -804,7 +911,11 @@ impl SearchJobs {
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         for id in expired {
-            jobs.remove(&id);
+            if let Some(job) = jobs.remove(&id) {
+                for worker in job.workers {
+                    worker.abort();
+                }
+            }
             self.delete_artifact(&id)?;
         }
         while jobs.len() > MAX_JOBS {
@@ -813,7 +924,11 @@ impl SearchJobs {
                 .min_by_key(|(_, job)| job.created_ms)
                 .map(|(id, _)| id.clone());
             if let Some(id) = oldest {
-                jobs.remove(&id);
+                if let Some(job) = jobs.remove(&id) {
+                    for worker in job.workers {
+                        worker.abort();
+                    }
+                }
                 self.delete_artifact(&id)?;
             } else {
                 break;
@@ -933,6 +1048,9 @@ impl PersistedSearchJob {
     fn from_job(job: &SearchJob) -> Self {
         Self {
             created_ms: job.created_ms,
+            updated_ms: job.updated_ms,
+            task_receipt: job.task_receipt.clone(),
+            cancelled: job.cancelled,
             host_id: job.host_id.clone(),
             verbose: job.verbose,
             limit: job.limit,
@@ -952,6 +1070,10 @@ impl PersistedSearchJob {
         let seen_results = self.results.iter().map(SearchHit::location).collect();
         SearchJob {
             created_ms: self.created_ms,
+            updated_ms: self.updated_ms.max(self.created_ms),
+            task_receipt: self.task_receipt,
+            cancelled: self.cancelled,
+            workers: Vec::new(),
             host_id: self.host_id,
             verbose: self.verbose,
             limit: self.limit,
@@ -1016,6 +1138,10 @@ mod tests {
         let id = "job-deadbeef-77";
         let mut job = SearchJob {
             created_ms: now_ms(),
+            updated_ms: now_ms(),
+            task_receipt: None,
+            cancelled: false,
+            workers: Vec::new(),
             host_id: "A".into(),
             verbose: true,
             limit: 10,
@@ -1183,6 +1309,10 @@ mod tests {
     fn merge_preserves_same_path_from_different_cloud_sources() {
         let mut job = SearchJob {
             created_ms: now_ms(),
+            updated_ms: now_ms(),
+            task_receipt: None,
+            cancelled: false,
+            workers: Vec::new(),
             host_id: "cloud".into(),
             verbose: true,
             limit: 10,
@@ -1234,6 +1364,10 @@ mod tests {
             job_id.into(),
             SearchJob {
                 created_ms: now_ms().saturating_sub(1_001),
+                updated_ms: now_ms(),
+                task_receipt: None,
+                cancelled: false,
+                workers: Vec::new(),
                 host_id: "A".into(),
                 verbose: true,
                 limit: 10,
@@ -1265,6 +1399,64 @@ mod tests {
         assert!(!artifact.exists());
     }
 
+    #[tokio::test]
+    async fn persisted_task_cancellation_requires_current_receipt_owner() {
+        use crate::child_task_auth::{TaskGrant, TaskIdentity, TaskReceipt};
+        let temp = tempfile::tempdir().unwrap();
+        let jobs =
+            SearchJobs::persistent(temp.path().to_path_buf(), &LimitsConfig::default()).unwrap();
+        let grant = TaskGrant {
+            identity: TaskIdentity {
+                issuer: "https://issuer.example".into(),
+                subject: "a".into(),
+                client_id: "app".into(),
+                audience: "https://child.example/mcp".into(),
+                grant_id: "grant-a".into(),
+            },
+            revision: 1,
+            root_ids: vec!["docs".into()],
+            expires_at: u64::MAX,
+        };
+        let task = TaskReceipt::new(&grant, &["docs".into()]).unwrap();
+        let worker = tokio::spawn(async { tokio::time::sleep(Duration::from_secs(60)).await });
+        let id = "job-deadbeef-4";
+        let mut job = SearchJob {
+            created_ms: now_ms(),
+            updated_ms: now_ms(),
+            task_receipt: Some(task),
+            cancelled: false,
+            workers: vec![worker.abort_handle()],
+            host_id: "A".into(),
+            verbose: true,
+            limit: 10,
+            pending_hosts: BTreeSet::from(["A".into()]),
+            pending_index_hosts: BTreeSet::new(),
+            index_window_closed: false,
+            host_status: BTreeMap::new(),
+            results: Vec::new(),
+            seen_results: BTreeSet::new(),
+            truncated: false,
+            cursors: BTreeMap::new(),
+            lost: false,
+            durability_error: None,
+            hub_jobs: BTreeMap::new(),
+        };
+        jobs.persist(id, &mut job).unwrap();
+        jobs.inner.lock().unwrap().insert(id.into(), job);
+        let mut other = grant.clone();
+        other.identity.subject = "b".into();
+        assert!(jobs.cancel_task(id, &other).is_err());
+        assert!(jobs.is_running(id));
+        jobs.cancel_task(id, &grant).unwrap();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        let restored =
+            SearchJobs::persistent(temp.path().to_path_buf(), &LimitsConfig::default()).unwrap();
+        assert!(restored.task_details(id, &grant).unwrap().cancelled);
+        let mut reduced = grant.clone();
+        reduced.root_ids = vec!["other".into()];
+        assert!(restored.task_details(id, &reduced).is_err());
+    }
+
     #[test]
     fn polling_flood_keeps_only_the_cursor_cap() {
         let jobs = SearchJobs::default();
@@ -1274,6 +1466,10 @@ mod tests {
             job_id.into(),
             SearchJob {
                 created_ms: now_ms(),
+                updated_ms: now_ms(),
+                task_receipt: None,
+                cancelled: false,
+                workers: Vec::new(),
                 host_id: "A".into(),
                 verbose: true,
                 limit: 10,
@@ -1312,6 +1508,10 @@ mod tests {
         let job_id = "job-deadbeef-3";
         let mut job = SearchJob {
             created_ms: now_ms(),
+            updated_ms: now_ms(),
+            task_receipt: None,
+            cancelled: false,
+            workers: Vec::new(),
             host_id: "B".into(),
             verbose: true,
             limit: 1,
@@ -1357,6 +1557,10 @@ mod tests {
             job_id.into(),
             SearchJob {
                 created_ms: now_ms(),
+                updated_ms: now_ms(),
+                task_receipt: None,
+                cancelled: false,
+                workers: Vec::new(),
                 host_id: "A".into(),
                 verbose: true,
                 limit: 10,
@@ -1433,6 +1637,10 @@ mod tests {
             job_id.into(),
             SearchJob {
                 created_ms: now_ms(),
+                updated_ms: now_ms(),
+                task_receipt: None,
+                cancelled: false,
+                workers: Vec::new(),
                 host_id: "A".into(),
                 verbose: true,
                 limit: 1,
