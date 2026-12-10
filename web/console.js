@@ -29,14 +29,71 @@
     if (!response.ok) throw new Error(pick(body, ["error", "message"], `Request failed (${response.status}).`));
     return body;
   }
+  function physicalHostId(id) {
+    const suffixes = ["-cloud-text", "-cloud-ocr", "-yadisk", "-cloud-full"];
+    for (const base of ["server-100", "server-44", "server-88"]) {
+      if (id === base || suffixes.some((suffix) => id === base + suffix)) return base;
+    }
+    return id;
+  }
+  function hostHealthRank(health) {
+    return { healthy: 3, degraded: 2, unknown: 1, offline: 0 }[health] ?? 1;
+  }
   async function loadRedaction() { try { const data = await request(api.settings); state.redaction = data.redaction || { console: "reveal_on_request" }; } catch { state.redaction = { console: "reveal_on_request" }; } if(state.previewPayload)renderFilePreview(); }
   function catalogEntries(payload) {
-    const source = dataOf(payload); const rawHosts = pick(source, ["hosts", "nodes", "available_hosts"], []);
-    const hosts = (Array.isArray(rawHosts) ? rawHosts : []).map((entry) => ({ id: text(typeof entry === "string" ? entry : pick(entry, ["id", "host_id", "host"])), label: text(typeof entry === "string" ? entry : pick(entry, ["label", "name", "host_id", "id"])), health: text(typeof entry === "string" ? "unknown" : pick(entry, ["health"], "unknown")), lastError: text(typeof entry === "string" ? "" : pick(entry, ["last_error"], "")), roots: Array.isArray(entry?.roots) ? entry.roots.map((root) => ({ host: text(typeof root === "string" ? pick(entry, ["id", "host_id", "host"]) : pick(root, ["host", "host_id"], pick(entry, ["id", "host_id", "host"]))), path: text(typeof root === "string" ? root : pick(root, ["path", "root", "id"])), name: text(typeof root === "string" ? root : pick(root, ["name", "label", "path", "root", "id"])) })).filter((root) => root.host && root.path) : [] })).filter((entry) => entry.id);
+    const source = dataOf(payload);
+    const rawHosts = pick(source, ["hosts", "nodes", "available_hosts"], []);
+    const groups = new Map();
+    const rootsFor = (entry, rawId) => Array.isArray(entry?.roots)
+      ? entry.roots.map((root) => ({
+          host: text(typeof root === "string" ? rawId : pick(root, ["host", "host_id"], rawId)),
+          path: text(typeof root === "string" ? root : pick(root, ["path", "root", "id"])),
+          name: text(typeof root === "string" ? root : pick(root, ["name", "label", "path", "root", "id"]))
+        })).filter((root) => root.host && root.path)
+      : [];
+    for (const entry of (Array.isArray(rawHosts) ? rawHosts : [])) {
+      const rawId = text(typeof entry === "string" ? entry : pick(entry, ["id", "host_id", "host"]));
+      if (!rawId) continue;
+      const id = physicalHostId(rawId);
+      const health = text(typeof entry === "string" ? "unknown" : pick(entry, ["health"], "unknown"));
+      const group = groups.get(id) || {
+        id,
+        label: text(typeof entry === "string" ? id : pick(entry, ["label", "name"], id)),
+        health: "unknown",
+        lastError: "",
+        roots: [],
+        searchHosts: [],
+        sources: []
+      };
+      const firstSource = group.searchHosts.length === 0;
+      if (!group.searchHosts.includes(rawId)) group.searchHosts.push(rawId);
+      if (rawId !== id && !group.sources.includes(rawId)) group.sources.push(rawId);
+      if (firstSource || hostHealthRank(health) > hostHealthRank(group.health)) group.health = health;
+      const error = text(typeof entry === "string" ? "" : pick(entry, ["last_error"], ""));
+      if (health === "offline" && error) group.lastError = error;
+      group.roots.push(...rootsFor(entry, rawId));
+      groups.set(id, group);
+    }
+    const hosts = [...groups.values()].map((host) => ({
+      ...host,
+      roots: host.roots.filter((root, index, items) =>
+        items.findIndex((candidate) => candidate.host === root.host && candidate.path === root.path) === index)
+    }));
     const rootValues = pick(source, ["roots", "available_roots"], []);
     const roots = hosts.flatMap((host) => host.roots);
-    if (!roots.length) { const host = hosts.length === 1 ? hosts[0].id : ""; roots.push(...(Array.isArray(rootValues) ? rootValues : []).map((entry) => ({ host: text(typeof entry === "string" ? host : pick(entry, ["host", "host_id"], host)), path: text(typeof entry === "string" ? entry : pick(entry, ["id", "path", "root"])), name: text(typeof entry === "string" ? entry : pick(entry, ["name", "label", "path", "root", "id"])) })).filter((root) => root.path)); }
-    return { hosts, roots: roots.filter((root, index, items) => items.findIndex((candidate) => candidate.host === root.host && candidate.path === root.path) === index) };
+    if (!roots.length) {
+      const fallbackHost = hosts.length === 1 ? hosts[0].id : "";
+      roots.push(...(Array.isArray(rootValues) ? rootValues : []).map((entry) => ({
+        host: text(typeof entry === "string" ? fallbackHost : pick(entry, ["host", "host_id"], fallbackHost)),
+        path: text(typeof entry === "string" ? entry : pick(entry, ["id", "path", "root"])),
+        name: text(typeof entry === "string" ? entry : pick(entry, ["name", "label", "path", "root", "id"]))
+      })).filter((root) => root.path));
+    }
+    return {
+      hosts,
+      roots: roots.filter((root, index, items) =>
+        items.findIndex((candidate) => candidate.host === root.host && candidate.path === root.path) === index)
+    };
   }
   function visibleRoots() {
     const host = state.catalog?.hosts.find((item) => item.id === state.selectedHost);
@@ -176,7 +233,7 @@
   async function performSearch(event) {
     event.preventDefault();const query=dom.query.value.trim();if(!query){dom.query.focus();setSearchState("error","Enter text or a pattern before searching.");return;}
     const version=++state.viewVersion;showFiles();dom.button.disabled=true;dom.button.firstElementChild.textContent="Searching";setSearchState("running","Идёт поиск…");dom.count.textContent="Идёт поиск…";state.results=[];state.selected=null;resetPreview();renderSearchProgress();renderHostFailures([]);
-    try{const body={query};if(state.reveal)body.reveal=true;if(state.selectedHost)body.hosts=state.selectedHost;if(state.browseTarget){body.hosts=state.browseTarget.host;body.roots=[state.browseTarget.path];}await streamSearch(await request(api.search,{method:"POST",body:JSON.stringify(body)}),version);}
+    try{const body={query};if(state.reveal)body.reveal=true;if(state.selectedHost){const host=state.catalog?.hosts.find((item)=>item.id===state.selectedHost);const searchHosts=host?.searchHosts || [state.selectedHost];body.hosts=searchHosts.length===1 ? searchHosts[0] : searchHosts;}else if(state.catalog?.hosts?.length){body.hosts=[...new Set(state.catalog.hosts.flatMap((host)=>host.searchHosts || [host.id]))];}if(state.browseTarget){body.hosts=state.browseTarget.host;body.roots=[state.browseTarget.path];}await streamSearch(await request(api.search,{method:"POST",body:JSON.stringify(body)}),version);}
     catch(error){if(version===state.viewVersion){dom.count.textContent="Unavailable";setSearchState("error",`Search failed: ${errorMessage(error)}`);clear(dom.results).append(element("div","empty-results","Search unavailable."));}}
     finally{dom.button.disabled=false;dom.button.firstElementChild.textContent="Search";loadTelemetry();}
   }

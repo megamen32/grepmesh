@@ -213,3 +213,31 @@ test("status polling recovers offline host health and locations without replacin
 test("older recovered node without roots requests one catalog refresh",async()=>{let catalogs=0;const f=fixture({responses:{"/api/catalog":()=>{catalogs++;return{hosts:[{id:"server-100",health:"offline",roots:catalogs>1 ? ["/etc"] : []}]};},"/api/host-status":{nodes:[{host_id:"server-100",index_state:"Ready"}],host_status:[{host_id:"server-100",ok:true}]}}});await settle();await settle();assert.equal(catalogs,2);assert.match(content(f.nodes["locations-sidebar"]),/etc/);assert.match(content(f.nodes["host-sidebar"]),/healthy/);f.pollStatus();await settle();assert.equal(catalogs,2);});
 test("bookmark opened before catalog enables allowed breadcrumbs when roots arrive",async()=>{let finishCatalog;const storage=new Map([["grepmesh.bookmarks",JSON.stringify([{host:"server-100",path:"/Users/operator/Documents/work"}])]]);const f=fixture({storage,responses:{"/api/catalog":()=>new Promise(resolve=>finishCatalog=resolve),"/api/host-status":{nodes:[]}}});await settle();f.nodes["bookmarks-sidebar"].children[0].children[0].click();await settle();assert.equal(f.nodes.breadcrumbs.children.find(node=>node.textContent==="Documents").disabled,true);const before=names(f);finishCatalog({hosts:[{id:"server-100",roots:["/Users/operator/Documents"]}]});await settle();assert.equal(f.nodes.breadcrumbs.children.find(node=>node.textContent==="Documents").disabled,false);assert.equal(f.nodes["browser-heading"].textContent,"work");assert.deepEqual(names(f),before);f.nodes.breadcrumbs.children.find(node=>node.textContent==="Documents").click();await settle();assert.equal(JSON.parse(f.requests.filter(item=>item.url==="/api/browse").at(-1).options.body).path,"/Users/operator/Documents");});
 test("status root hydration refreshes breadcrumb permissions",async()=>{let status={nodes:[],host_status:[{host_id:"server-100",ok:false}]};const storage=new Map([["grepmesh.bookmarks",JSON.stringify([{host:"server-100",path:"/etc/folder"}])]]);const f=fixture({storage,catalog:{hosts:[{id:"server-100",health:"offline",roots:[]}]},responses:{"/api/host-status":()=>status}});await settle();f.nodes["bookmarks-sidebar"].children[0].children[0].click();await settle();assert.equal(f.nodes.breadcrumbs.children.find(node=>node.textContent==="etc").disabled,true);status={nodes:[{host_id:"server-100",roots:["/etc"],index_state:"Ready"}],host_status:[{host_id:"server-100",ok:true}]};f.pollStatus();await settle();assert.equal(f.nodes.breadcrumbs.children.find(node=>node.textContent==="etc").disabled,false);assert.equal(f.nodes["browser-heading"].textContent,"folder");});
+
+test("basic view groups service sources under one physical device", async () => {
+  const f = fixture({
+    catalog: {
+      hosts: [
+        {id: "server-100", label: "server-100", health: "healthy", roots: ["/home"]},
+        {id: "server-100-cloud-text", label: "server-100 cloud text", health: "healthy", roots: ["/home"]},
+        {id: "server-100-cloud-ocr", label: "server-100 OCR", health: "healthy", roots: ["/ocr"]},
+        {id: "server-44", label: "server-44", health: "healthy", roots: ["/data"]}
+      ]
+    },
+    responses: {
+      "/api/search": {state: "complete", results: []}
+    }
+  });
+  await settle();
+  const visible = f.nodes["host-sidebar"].children.map((node) => content(node)).join(" ");
+  assert.match(visible, /server-100/);
+  assert.match(visible, /server-44/);
+  assert.doesNotMatch(visible, /cloud text|OCR/);
+  const server = f.nodes["host-sidebar"].children.find((node) => content(node).includes("server-100"));
+  server.click();
+  f.nodes.query.value = "needle";
+  f.nodes["search-form"].dispatch("submit");
+  await settle();
+  const body = JSON.parse(f.requests.find((request) => request.url === "/api/search").options.body);
+  assert.deepEqual(body.hosts, ["server-100", "server-100-cloud-text", "server-100-cloud-ocr"]);
+});
