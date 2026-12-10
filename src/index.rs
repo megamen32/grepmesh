@@ -1947,15 +1947,17 @@ impl IndexManager {
             .and_then(|path| fs::metadata(path).ok())
             .is_some_and(|metadata| metadata.len() > 0);
         let mut persistent =
-            persistent_path.and_then(|path| match PersistentIndex::open_for_service(path.clone()) {
-                Ok(index) => Some(index),
-                Err(error) => {
-                    if let Ok(mut current) = state.write() {
-                        current.state = IndexState::Degraded;
-                        current.last_error =
-                            Some(format!("open persistent index {}: {error}", path.display()));
+            persistent_path.and_then(|path| {
+                match PersistentIndex::open_for_service(path.clone()) {
+                    Ok(index) => Some(index),
+                    Err(error) => {
+                        if let Ok(mut current) = state.write() {
+                            current.state = IndexState::Degraded;
+                            current.last_error =
+                                Some(format!("open persistent index {}: {error}", path.display()));
+                        }
+                        None
                     }
-                    None
                 }
             });
         if let Some(policy) = source_policy {
@@ -5819,9 +5821,11 @@ mod tests {
         let connection = index.connection().unwrap();
         let count = || {
             connection
-                .query_row("SELECT count(*) FROM grepmesh_extraction_cache", [], |row| {
-                    row.get::<_, i64>(0)
-                })
+                .query_row(
+                    "SELECT count(*) FROM grepmesh_extraction_cache",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
                 .unwrap()
         };
         assert_eq!(count(), 0);
