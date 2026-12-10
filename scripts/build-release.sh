@@ -23,6 +23,7 @@ runtime_args=()
 if [[ "$target" == linux-x86_64 ]]; then
   "$repo_root/scripts/build-linux-compatible.sh"
   binary="$repo_root/.tmp/linux-compatible-package/grepmesh-mcp"
+  CARGO_TARGET_DIR="$repo_root/.tmp/release-target" cargo build --release --locked --no-default-features --bin grepmesh --manifest-path "$repo_root/Cargo.toml"
   runtime_args=(--runtime-dir "$repo_root/.tmp/linux-compatible-package")
 else
   export CARGO_TARGET_DIR="$repo_root/.tmp/release-target"
@@ -43,12 +44,14 @@ if [[ "$target" == macos-aarch64 ]]; then
   python3 "$repo_root/scripts/package-release.py" \
     --target "$target" \
     --binary "$binary" \
+    --cli "$repo_root/.tmp/release-target/release/grepmesh" \
     --rg "$rg_bin" \
     --output "$out"
 else
   python3 "$repo_root/scripts/package-release.py" \
     --target "$target" \
     --binary "$binary" \
+    --cli "$repo_root/.tmp/release-target/release/grepmesh" \
     --rg "$rg_bin" \
     --output "$out" "${runtime_args[@]}"
 fi

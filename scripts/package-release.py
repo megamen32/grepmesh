@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create a GrepMesh platform archive from native grepmesh-mcp and rg binaries."""
+"""Create a GrepMesh platform archive from native server, CLI and rg binaries."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--target", choices=TARGETS, required=True)
     parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--rg", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--runtime-dir", type=Path, help="Companion lib/, licenses/ and ONNX manifest")
@@ -35,9 +36,10 @@ def main() -> int:
     archive_name, archive_type, service_template = TARGETS[args.target]
     repo_root = Path(__file__).resolve().parent.parent
     binary_name = "grepmesh-mcp.exe" if args.target.startswith("windows-") else "grepmesh-mcp"
+    cli_name = "grepmesh.exe" if args.target.startswith("windows-") else "grepmesh"
     rg_name = "rg.exe" if args.target.startswith("windows-") else "rg"
 
-    for path in (args.binary, args.rg):
+    for path in (args.binary, args.cli, args.rg):
         if not path.is_file():
             raise SystemExit(f"required binary is missing: {path}")
 
@@ -53,6 +55,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="grepmesh-package-", dir=temp_root) as temp_dir:
         stage = Path(temp_dir)
         shutil.copy2(args.binary, stage / binary_name)
+        shutil.copy2(args.cli, stage / cli_name)
         shutil.copy2(args.rg, stage / rg_name)
         if args.runtime_dir:
             if args.target not in ("linux-x86_64", "macos-x86_64"):
