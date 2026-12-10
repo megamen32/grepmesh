@@ -1,0 +1,583 @@
+{
+  "seed": 20261029,
+  "concurrency": 2,
+  "harness_preflight_sha256": "6288e6f5d45ba10c620e3cbcd89a2da988eec2f579e75983488c7aa105042086",
+  "schedule": [
+    {
+      "order": 1,
+      "task_id": "f01",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 2,
+      "task_id": "c01",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 3,
+      "task_id": "c02",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 4,
+      "task_id": "c02",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 5,
+      "task_id": "a02",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 6,
+      "task_id": "f02",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 7,
+      "task_id": "a01",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 8,
+      "task_id": "a03",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 9,
+      "task_id": "e03",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 10,
+      "task_id": "a05",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 11,
+      "task_id": "b02",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 12,
+      "task_id": "a03",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 13,
+      "task_id": "e04",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 14,
+      "task_id": "c03",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 15,
+      "task_id": "b03",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 16,
+      "task_id": "b01",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 17,
+      "task_id": "b05",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 18,
+      "task_id": "b05",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 19,
+      "task_id": "e02",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 20,
+      "task_id": "c05",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 21,
+      "task_id": "d01",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 22,
+      "task_id": "d02",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 23,
+      "task_id": "d03",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 24,
+      "task_id": "c05",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 25,
+      "task_id": "b03",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 26,
+      "task_id": "f03",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 27,
+      "task_id": "f02",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 28,
+      "task_id": "a03",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 29,
+      "task_id": "f01",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 30,
+      "task_id": "b01",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 31,
+      "task_id": "c03",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 32,
+      "task_id": "c05",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 33,
+      "task_id": "f04",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 34,
+      "task_id": "a02",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 35,
+      "task_id": "c03",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 36,
+      "task_id": "d04",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 37,
+      "task_id": "f02",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 38,
+      "task_id": "b05",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 39,
+      "task_id": "d03",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 40,
+      "task_id": "a02",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 41,
+      "task_id": "a01",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 42,
+      "task_id": "a05",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 43,
+      "task_id": "a01",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 44,
+      "task_id": "a01",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 45,
+      "task_id": "d04",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 46,
+      "task_id": "d04",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 47,
+      "task_id": "e04",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 48,
+      "task_id": "f03",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 49,
+      "task_id": "e04",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 50,
+      "task_id": "d02",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 51,
+      "task_id": "e02",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 52,
+      "task_id": "a03",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 53,
+      "task_id": "b01",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 54,
+      "task_id": "d02",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 55,
+      "task_id": "f03",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 56,
+      "task_id": "d01",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 57,
+      "task_id": "f01",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 58,
+      "task_id": "d01",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 59,
+      "task_id": "b03",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 60,
+      "task_id": "c02",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 61,
+      "task_id": "e03",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 62,
+      "task_id": "a05",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 63,
+      "task_id": "e01",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 64,
+      "task_id": "b05",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 65,
+      "task_id": "c01",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 66,
+      "task_id": "f04",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 67,
+      "task_id": "a02",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 68,
+      "task_id": "f04",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 69,
+      "task_id": "d01",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 70,
+      "task_id": "e02",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 71,
+      "task_id": "f01",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 72,
+      "task_id": "b02",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 73,
+      "task_id": "d04",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 74,
+      "task_id": "b03",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 75,
+      "task_id": "d02",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 76,
+      "task_id": "f04",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 77,
+      "task_id": "e01",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 78,
+      "task_id": "c01",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 79,
+      "task_id": "c01",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 80,
+      "task_id": "d03",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 81,
+      "task_id": "e03",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 82,
+      "task_id": "c02",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 83,
+      "task_id": "e01",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 84,
+      "task_id": "e02",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 85,
+      "task_id": "b02",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 86,
+      "task_id": "a05",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 87,
+      "task_id": "f02",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 88,
+      "task_id": "e04",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 89,
+      "task_id": "c05",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 90,
+      "task_id": "e03",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 91,
+      "task_id": "b02",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 92,
+      "task_id": "f03",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 93,
+      "task_id": "e01",
+      "engine": "xerj",
+      "pass": 2
+    },
+    {
+      "order": 94,
+      "task_id": "d03",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 95,
+      "task_id": "b01",
+      "engine": "grepmesh",
+      "pass": 2
+    },
+    {
+      "order": 96,
+      "task_id": "c03",
+      "engine": "grepmesh",
+      "pass": 2
+    }
+  ]
+}

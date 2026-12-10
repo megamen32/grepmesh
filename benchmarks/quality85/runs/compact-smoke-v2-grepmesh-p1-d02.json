@@ -1,0 +1,108 @@
+{
+  "trial_id": "compact-smoke-v2-grepmesh-p1-d02",
+  "task_id": "d02",
+  "engine": "grepmesh",
+  "pass": 1,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 26.601,
+  "mcp_calls": 3,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 3,
+  "mcp_calls_completed": 3,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 3,
+  "source_bytes": 16250,
+  "tool_response_bytes": 31317,
+  "usage": [
+    {
+      "input_tokens": 127658,
+      "cached_input_tokens": 108544,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 446,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "d096770571456f856dfaa452fc40a7430eefa71265a36809c6f167eba58aba81",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/agent-mac-m1.md",
+          "start_line": 59,
+          "end_line": 72,
+          "source_sha256": "5efcf3b142480426cbfd82d80fe538a38e1832054ea5a3463fc8521c42601c2d"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/vusa.md",
+          "start_line": 233,
+          "end_line": 249,
+          "source_sha256": "af3fa774802e8541822eca0f1471204d0ed0cd36ddf5c69578d1973a7b7d7375"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/whisper.md",
+          "start_line": 43,
+          "end_line": 57,
+          "source_sha256": "995e0ff1d0cb92a9180d23676cef12c4b12beabe1a1c8461616659703588849b"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/route-coverage.md",
+          "start_line": 61,
+          "end_line": 77,
+          "source_sha256": "0195ea9a36d33e486b2e985b851e12ff543b811bbb05187324e1076040567f4e"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/omniroute-fallback-guard.md",
+          "start_line": 142,
+          "end_line": 159,
+          "source_sha256": "06cb47d7186a0d57eb9767a6a9d9b71e5949c046e07b0616dae38e976f921c70"
+        }
+      ]
+    },
+    {
+      "call": 2,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/qwen-tts88.md",
+          "start_line": 94,
+          "end_line": 111,
+          "source_sha256": "4c4097d9d4cfe71ad20c50e0ab2e34702a0f38908486be898ef12f2fd0da5e9f"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/android.md",
+          "start_line": 138,
+          "end_line": 151,
+          "source_sha256": "ec83ae1ef7064568456d42993246cb2a4afe05d155dcd996d81d7ba18894437c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/whisper.md",
+          "start_line": 43,
+          "end_line": 57,
+          "source_sha256": "995e0ff1d0cb92a9180d23676cef12c4b12beabe1a1c8461616659703588849b"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/android-s21/README.md",
+          "start_line": 170,
+          "end_line": 172,
+          "source_sha256": "7f50715d854296120d98d8034a0f0bc8b8127aa66fd6d84139c24939cf250668"
+        }
+      ]
+    },
+    {
+      "call": 3,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/omniroute-fallback-guard.md",
+          "start_line": 1,
+          "end_line": 97,
+          "source_sha256": "06cb47d7186a0d57eb9767a6a9d9b71e5949c046e07b0616dae38e976f921c70"
+        }
+      ]
+    }
+  ]
+}

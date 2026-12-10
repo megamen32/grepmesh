@@ -1,0 +1,97 @@
+{
+  "trial_id": "cited-v3-v2-xerj-p1-a05",
+  "task_id": "a05",
+  "engine": "xerj",
+  "pass": 1,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 18.813,
+  "mcp_calls": 2,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 2,
+  "mcp_calls_completed": 2,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 2,
+  "source_bytes": 8188,
+  "tool_response_bytes": 13665,
+  "usage": [
+    {
+      "input_tokens": 107653,
+      "cached_input_tokens": 71040,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 268,
+      "reasoning_output_tokens": 122
+    }
+  ],
+  "answer_sha256": "8b99e5a09522a6a5b222e4a916803402fda39ca35490f2dcb5e761c807613b8b",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/android.md",
+          "start_line": 189,
+          "end_line": 205,
+          "source_sha256": "ec83ae1ef7064568456d42993246cb2a4afe05d155dcd996d81d7ba18894437c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/xerj.md",
+          "start_line": 38,
+          "end_line": 49,
+          "source_sha256": "94b9a1d00c7f68c28f0dc1b08caa0d54ac07dcdd2b3c2646a2a28f61ecf7bb58"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/android.md",
+          "start_line": 39,
+          "end_line": 52,
+          "source_sha256": "ec83ae1ef7064568456d42993246cb2a4afe05d155dcd996d81d7ba18894437c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/mac-m1.md",
+          "start_line": 83,
+          "end_line": 98,
+          "source_sha256": "a800494d4076a07c9df402d3551064397de248141861865796ae54272ba81fc2"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/android-s21/README.md",
+          "start_line": 11,
+          "end_line": 25,
+          "source_sha256": "7f50715d854296120d98d8034a0f0bc8b8127aa66fd6d84139c24939cf250668"
+        }
+      ]
+    },
+    {
+      "call": 2,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/mac-mini.md",
+          "start_line": 18,
+          "end_line": 24,
+          "source_sha256": "c21ca90a1ad3630fc05ea8054b7fa8f1ec18a8a05397298de80055ea259edb34"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/mac-m1.md",
+          "start_line": 83,
+          "end_line": 98,
+          "source_sha256": "a800494d4076a07c9df402d3551064397de248141861865796ae54272ba81fc2"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/mcode.md",
+          "start_line": 8,
+          "end_line": 10,
+          "source_sha256": "4105c457fb2b315bd41c914b6498e096a4342dea41fdca8847133f36eca75ff3"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/mac-m1.md",
+          "start_line": 63,
+          "end_line": 67,
+          "source_sha256": "a800494d4076a07c9df402d3551064397de248141861865796ae54272ba81fc2"
+        }
+      ]
+    }
+  ]
+}

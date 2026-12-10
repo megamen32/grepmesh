@@ -1,0 +1,114 @@
+{
+  "trial_id": "final-v1-grepmesh-p1-e01",
+  "task_id": "e01",
+  "engine": "grepmesh",
+  "pass": 1,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 27.65,
+  "mcp_calls": 3,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 3,
+  "mcp_calls_completed": 3,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 3,
+  "source_bytes": 16285,
+  "tool_response_bytes": 20695,
+  "usage": [
+    {
+      "input_tokens": 131724,
+      "cached_input_tokens": 123904,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 369,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "8ea2230de58b2c5bfbe18922881ebf54506c58584607b4e18764c59b35c73248",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/superpowers/plans/2026-07-22-autonomous-haos-recovery-edge.md",
+          "start_line": 132,
+          "end_line": 148,
+          "source_sha256": "0fa07cf0ee2360a0a37b8857991237b441b0a9b579de87181c3a269c4b3699a3"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/superpowers/plans/2026-07-22-central-cookie-auth-haos-fallback.md",
+          "start_line": 74,
+          "end_line": 86,
+          "source_sha256": "eb5e0b88f0b41faeddcefbad1b97a2cd96010b03d8316385b13a48bab6195407"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/vusa.md",
+          "start_line": 36,
+          "end_line": 54,
+          "source_sha256": "af3fa774802e8541822eca0f1471204d0ed0cd36ddf5c69578d1973a7b7d7375"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/access-topology.md",
+          "start_line": 10,
+          "end_line": 25,
+          "source_sha256": "3240c4ec0d28cbd170756dabf7b34990b84bd5b08ac4dbf09eab96dacdd63f9f"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/agentmemory.md",
+          "start_line": 32,
+          "end_line": 84,
+          "source_sha256": "6bdd14e189b3f72e9307a46d713faa057f5855bbd98d67f558c5879259a9a32a"
+        }
+      ]
+    },
+    {
+      "call": 2,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/superpowers/plans/2026-07-22-central-cookie-auth-haos-fallback.md",
+          "start_line": 74,
+          "end_line": 86,
+          "source_sha256": "eb5e0b88f0b41faeddcefbad1b97a2cd96010b03d8316385b13a48bab6195407"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/haos.md",
+          "start_line": 87,
+          "end_line": 117,
+          "source_sha256": "413a4c6d25c7931ba24074c5f1d21acea832d3b654c75646f1b42193cccae0dd"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/ports.md",
+          "start_line": 7,
+          "end_line": 19,
+          "source_sha256": "524a675866077bafa8b887520a4ebc2a3445560390efb5e70f9a834b58075a9a"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/router.md",
+          "start_line": 236,
+          "end_line": 256,
+          "source_sha256": "0d2a89accd31e82a0a461c609ff99f64a82067f1135734e368b78b75b8a0ab65"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/access-topology.md",
+          "start_line": 116,
+          "end_line": 130,
+          "source_sha256": "3240c4ec0d28cbd170756dabf7b34990b84bd5b08ac4dbf09eab96dacdd63f9f"
+        }
+      ]
+    },
+    {
+      "call": 3,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/access-topology.md",
+          "start_line": 19,
+          "end_line": 23,
+          "source_sha256": "3240c4ec0d28cbd170756dabf7b34990b84bd5b08ac4dbf09eab96dacdd63f9f"
+        }
+      ]
+    }
+  ]
+}

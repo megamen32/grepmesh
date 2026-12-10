@@ -1,0 +1,68 @@
+{
+  "trial_id": "final-v1-grepmesh-p1-f01",
+  "task_id": "f01",
+  "engine": "grepmesh",
+  "pass": 1,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 16.617,
+  "mcp_calls": 1,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 1,
+  "mcp_calls_completed": 1,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 1,
+  "source_bytes": 12346,
+  "tool_response_bytes": 14409,
+  "usage": [
+    {
+      "input_tokens": 73433,
+      "cached_input_tokens": 45568,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 239,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "9c591668c00ad2520d845ce3e0b66dc98e665f815784a2869696e69d25c53f28",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/access-topology.md",
+          "start_line": 104,
+          "end_line": 115,
+          "source_sha256": "3240c4ec0d28cbd170756dabf7b34990b84bd5b08ac4dbf09eab96dacdd63f9f"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/44.md",
+          "start_line": 3,
+          "end_line": 9,
+          "source_sha256": "ab6137d628d25bb27268d772c0fe828e4be870ef8af23d6f8a0c314d6803aded"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/windows.md",
+          "start_line": 3,
+          "end_line": 8,
+          "source_sha256": "55e76b831302714e14804ec28d54cc5ca7c61e36056feb384a20726d17b1eeaa"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/autogram.md",
+          "start_line": 1,
+          "end_line": 74,
+          "source_sha256": "5b33c18f2b5e1ed8f7d1503c10dcc09b369f558166f239d29824f9ac7bb56c73"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/agent-mac-mini.md",
+          "start_line": 1,
+          "end_line": 19,
+          "source_sha256": "2298ee0528df4fdde23235eeae623b42a4ee4269cba0a850ef0abe1d613ddd73"
+        }
+      ]
+    }
+  ]
+}

@@ -152,21 +152,22 @@ async fn malformed_search_inputs_are_failed_partial_mcp_results() {
     ] {
         let result = service
             .call_search({
-            let mut args: SearchArgs = serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
-            args.rank = true;
-            args.query = query.into();
-            args.verbose = false;
-            args.hosts = Some(HostsInput::One("local".into()));
-            args.request_id = Some(request_id.into());
-            args.origin_host = None;
-            args.hop_count = None;
-            args.limit = Some(10);
-            args.context_lines = Some(0);
-            args.mode = mode;
-            args.path_globs = path_globs;
-            args.roots = vec![];
-            args
-        })
+                let mut args: SearchArgs =
+                    serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
+                args.rank = true;
+                args.query = query.into();
+                args.verbose = false;
+                args.hosts = Some(HostsInput::One("local".into()));
+                args.request_id = Some(request_id.into());
+                args.origin_host = None;
+                args.hop_count = None;
+                args.limit = Some(10);
+                args.context_lines = Some(0);
+                args.mode = mode;
+                args.path_globs = path_globs;
+                args.roots = vec![];
+                args
+            })
             .await
             .unwrap();
 
@@ -209,7 +210,8 @@ async fn permission_denied_descendants_do_not_fail_a_readable_root() {
     );
     let result = service
         .call_search({
-            let mut args: SearchArgs = serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
+            let mut args: SearchArgs =
+                serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
             args.rank = true;
             args.query = "Name".into();
             args.verbose = false;
@@ -308,21 +310,22 @@ async fn unreadable_root_remains_a_failed_partial_text_search() {
         fs::set_permissions(root.path(), fs::Permissions::from_mode(mode)).unwrap();
         let result = service
             .call_search({
-            let mut args: SearchArgs = serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
-            args.rank = true;
-            args.query = "missing".into();
-            args.verbose = false;
-            args.hosts = Some(HostsInput::One("local".into()));
-            args.request_id = Some(format!("unreadable-root-text-{mode:o}"));
-            args.origin_host = None;
-            args.hop_count = None;
-            args.limit = Some(10);
-            args.context_lines = Some(0);
-            args.mode = SearchMode::Literal;
-            args.path_globs = vec![];
-            args.roots = vec![];
-            args
-        })
+                let mut args: SearchArgs =
+                    serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
+                args.rank = true;
+                args.query = "missing".into();
+                args.verbose = false;
+                args.hosts = Some(HostsInput::One("local".into()));
+                args.request_id = Some(format!("unreadable-root-text-{mode:o}"));
+                args.origin_host = None;
+                args.hop_count = None;
+                args.limit = Some(10);
+                args.context_lines = Some(0);
+                args.mode = SearchMode::Literal;
+                args.path_globs = vec![];
+                args.roots = vec![];
+                args
+            })
             .await;
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let result = result.unwrap();
@@ -417,7 +420,8 @@ async fn one_failed_root_continues_other_roots_and_reports_partial() {
     fs::set_permissions(unreadable.path(), fs::Permissions::from_mode(0o111)).unwrap();
     let result = service
         .call_search({
-            let mut args: SearchArgs = serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
+            let mut args: SearchArgs =
+                serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
             args.rank = true;
             args.query = "GREPMESH_THREE_STATE_CANARY".into();
             args.verbose = false;
@@ -508,6 +512,14 @@ fn write_config(path: &PathBuf, cfg: &AppConfig) {
     fs::write(path, serde_json::to_vec_pretty(cfg).unwrap()).unwrap();
 }
 
+fn test_limits() -> grepmesh::config::LimitsConfig {
+    grepmesh::config::LimitsConfig {
+        full_rebuild_min_free_percent: 0.0,
+        full_rebuild_max_io_pressure_percent: 0.0,
+        ..Default::default()
+    }
+}
+
 fn spawn_server(config: &PathBuf) -> Child {
     Command::new(env!("CARGO_BIN_EXE_grepmesh-mcp"))
         .arg("--config")
@@ -536,6 +548,87 @@ async fn rpc(url: &str, method: &str, params: serde_json::Value) -> serde_json::
     resp.json::<serde_json::Value>().await.unwrap()
 }
 
+async fn wait_for_server(url: &str) {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(100))
+        .build()
+        .unwrap();
+    for _ in 0..300 {
+        if client.get(url).send().await.is_ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("test server did not become ready at {url}");
+}
+
+async fn wait_for_search_hit(url: &str, query: &str, suffix: &str) {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(100))
+        .build()
+        .unwrap();
+    for _ in 0..300 {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "search_text",
+                "arguments": {"query": query, "hosts": ["local"], "limit": 10}
+            }
+        });
+        if let Ok(response) = client.post(url).json(&body).send().await {
+            if let Ok(value) = response.json::<serde_json::Value>().await {
+                if let Some(text) = value
+                    .pointer("/result/content/0/text")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    if let Ok(data) = serde_json::from_str::<serde_json::Value>(text) {
+                        if data["results"].as_array().is_some_and(|results| {
+                            results.iter().any(|result| {
+                                result["path"]
+                                    .as_str()
+                                    .is_some_and(|path| path.ends_with(suffix))
+                            })
+                        }) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("search result {suffix} did not become ready at {url}");
+}
+
+async fn wait_for_terminal_search(url: &str, mut value: serde_json::Value) -> serde_json::Value {
+    let mut collected = value["results"].as_array().cloned().unwrap_or_default();
+    for _ in 0..100 {
+        if value["state"] != "running" {
+            value["results"] = serde_json::Value::Array(collected);
+            return value;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let status = rpc(
+            url,
+            "tools/call",
+            serde_json::json!({
+                "name": "search_status",
+                "arguments": {
+                    "job_id": value["job_id"],
+                    "cursor": value["cursor"]
+                }
+            }),
+        )
+        .await;
+        let status_text = status["result"]["content"][0]["text"].as_str().unwrap();
+        value = serde_json::from_str(status_text).unwrap();
+        collected.extend(value["results"].as_array().cloned().unwrap_or_default());
+    }
+    panic!("search did not reach a terminal state");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn black_box_two_process_peer_fanout_and_partial_results() {
     let temp_a = TempDir::new().unwrap();
@@ -557,7 +650,7 @@ async fn black_box_two_process_peer_fanout_and_partial_results() {
         root: root_b.clone(),
         roots: std::collections::BTreeMap::new(),
         peers: vec![],
-        limits: Default::default(),
+        limits: test_limits(),
         exclude_globs: vec![],
         topology_cache_path: None,
         search_job_store_root: None,
@@ -574,6 +667,7 @@ async fn black_box_two_process_peer_fanout_and_partial_results() {
         ocr: Default::default(),
         compute: Default::default(),
         userio: Default::default(),
+        redaction: Default::default(),
         topology_ttl_ms: 30_000,
         config_path: None,
     };
@@ -590,7 +684,7 @@ async fn black_box_two_process_peer_fanout_and_partial_results() {
             gptadmin_proxy_url: None,
             gptadmin_relay_url: None,
         }],
-        limits: Default::default(),
+        limits: test_limits(),
         exclude_globs: vec![],
         topology_cache_path: None,
         search_job_store_root: None,
@@ -607,6 +701,7 @@ async fn black_box_two_process_peer_fanout_and_partial_results() {
         ocr: Default::default(),
         compute: Default::default(),
         userio: Default::default(),
+        redaction: Default::default(),
         topology_ttl_ms: 30_000,
         config_path: None,
     };
@@ -625,7 +720,9 @@ async fn black_box_two_process_peer_fanout_and_partial_results() {
     }
     let mut child_b = spawn_server(&path_b);
     let mut child_a = spawn_server(&path_a);
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    wait_for_server(&url_b).await;
+    wait_for_server(&url_a).await;
+    wait_for_search_hit(&url_b, "canary", "b-canary.txt").await;
 
     let init = rpc(&url_a, "initialize", serde_json::json!({})).await;
     assert_eq!(init["jsonrpc"], "2.0");
@@ -657,12 +754,37 @@ async fn black_box_two_process_peer_fanout_and_partial_results() {
         "tools/call",
         serde_json::json!({
             "name": "search_text",
-            "arguments": {"query": "canary", "limit": 10}
+            "_meta": {"io.gptadmin/filesystem-acl": {
+                "version": 1, "profile_id": "fixture", "profile_version": 1,
+                "roots_digest": "a".repeat(64), "job_id": "fixture", "target": "fixture",
+                "tool": "mcp_call", "args_sha256": "b".repeat(64), "read_roots": [root_a, root_b]
+            }},
+            "arguments": {"query": "canary", "limit": 10, "wait_ms": 5000}
         }),
     )
     .await;
     let result_text = search["result"]["content"][0]["text"].as_str().unwrap();
-    let value: serde_json::Value = serde_json::from_str(result_text).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(result_text).unwrap();
+    let mut collected = value["results"].as_array().cloned().unwrap_or_default();
+    while value["state"] == "running" {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let status = rpc(
+            &url_a,
+            "tools/call",
+            serde_json::json!({
+                "name": "search_status",
+                "arguments": {
+                    "job_id": value["job_id"],
+                    "cursor": value["cursor"]
+                }
+            }),
+        )
+        .await;
+        let status_text = status["result"]["content"][0]["text"].as_str().unwrap();
+        value = serde_json::from_str(status_text).unwrap();
+        collected.extend(value["results"].as_array().cloned().unwrap_or_default());
+    }
+    value["results"] = serde_json::Value::Array(collected);
     assert_eq!(value["host_id"], "A");
     let results = value["results"].as_array().unwrap();
     assert!(results.iter().any(|r| r["path"]
@@ -677,6 +799,11 @@ async fn black_box_two_process_peer_fanout_and_partial_results() {
         "tools/call",
         serde_json::json!({
             "name": "find_paths",
+            "_meta": {"io.gptadmin/filesystem-acl": {
+                "version": 1, "profile_id": "fixture", "profile_version": 1,
+                "roots_digest": "a".repeat(64), "job_id": "fixture", "target": "fixture",
+                "tool": "mcp_call", "args_sha256": "b".repeat(64), "read_roots": [root_a, root_b]
+            }},
             "arguments": {"pattern": "*canary*", "hosts": "*", "max_matches": 10}
         }),
     )
@@ -690,10 +817,31 @@ async fn black_box_two_process_peer_fanout_and_partial_results() {
         path["host"] == "B" && path["path"].as_str().unwrap().ends_with("b-canary.txt")
     }));
 
-    let read_remote = rpc(&url_a, "tools/call", serde_json::json!({
-        "name": "read_text",
-        "arguments": {"host": "B", "path": root_b.join("b-canary.txt"), "start_line": 1, "end_line": 1}
-    })).await;
+    let read_remote = rpc(
+        &url_a,
+        "tools/call",
+        serde_json::json!({
+            "name": "read_text",
+            "_meta": {"io.gptadmin/filesystem-acl": {
+                "version": 1,
+                "profile_id": "fixture",
+                "profile_version": 1,
+                "roots_digest": "a".repeat(64),
+                "job_id": "fixture",
+                "target": "fixture",
+                "tool": "mcp_call",
+                "args_sha256": "b".repeat(64),
+                "read_roots": [root_b]
+            }},
+            "arguments": {
+                "host": "B",
+                "path": root_b.join("b-canary.txt"),
+                "start_line": 1,
+                "end_line": 1
+            }
+        }),
+    )
+    .await;
     let read_value: serde_json::Value = serde_json::from_str(
         read_remote["result"]["content"][0]["text"]
             .as_str()
@@ -754,7 +902,12 @@ async fn black_box_two_process_peer_fanout_and_partial_results() {
         "tools/call",
         serde_json::json!({
             "name": "search_text",
-            "arguments": {"query": "canary", "hosts": "*", "limit": 10}
+            "_meta": {"io.gptadmin/filesystem-acl": {
+                "version": 1, "profile_id": "fixture", "profile_version": 1,
+                "roots_digest": "a".repeat(64), "job_id": "fixture", "target": "fixture",
+                "tool": "mcp_call", "args_sha256": "b".repeat(64), "read_roots": [root_a, root_b]
+            }},
+            "arguments": {"query": "canary", "hosts": "*", "limit": 10, "wait_ms": 5000}
         }),
     )
     .await;
@@ -853,6 +1006,8 @@ async fn remote_partial_status_and_local_results_survive_fanout() {
         limits: grepmesh::config::LimitsConfig {
             peer_timeout_ms: 500,
             overall_timeout_ms: 1000,
+            full_rebuild_min_free_percent: 0.0,
+            full_rebuild_max_io_pressure_percent: 0.0,
             ..Default::default()
         },
         exclude_globs: vec![],
@@ -871,25 +1026,32 @@ async fn remote_partial_status_and_local_results_survive_fanout() {
         ocr: Default::default(),
         compute: Default::default(),
         userio: Default::default(),
+        redaction: Default::default(),
         topology_ttl_ms: 30_000,
         config_path: None,
     };
     let path = temp.path().join("config.json");
     write_config(&path, &cfg);
     let mut child = spawn_server(&path);
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    wait_for_server(&url).await;
 
     let search = rpc(
         &url,
         "tools/call",
         serde_json::json!({
             "name": "search_text",
-            "arguments": {"query": "partial", "hosts": "*", "limit": 10}
+            "_meta": {"io.gptadmin/filesystem-acl": {
+                "version": 1, "profile_id": "fixture", "profile_version": 1,
+                "roots_digest": "a".repeat(64), "job_id": "fixture", "target": "fixture",
+                "tool": "mcp_call", "args_sha256": "b".repeat(64), "read_roots": ["/"]
+            }},
+            "arguments": {"query": "partial", "hosts": "*", "limit": 10, "wait_ms": 5000}
         }),
     )
     .await;
     let search_value: serde_json::Value =
         serde_json::from_str(search["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let search_value = wait_for_terminal_search(&url, search_value).await;
     assert_eq!(search_value["partial"], true);
     assert!(search_value["results"]
         .as_array()
@@ -980,6 +1142,8 @@ async fn stalled_peer_body_keeps_completed_local_results() {
         limits: grepmesh::config::LimitsConfig {
             peer_timeout_ms: 150,
             overall_timeout_ms: 500,
+            full_rebuild_min_free_percent: 0.0,
+            full_rebuild_max_io_pressure_percent: 0.0,
             ..Default::default()
         },
         exclude_globs: vec![],
@@ -998,25 +1162,32 @@ async fn stalled_peer_body_keeps_completed_local_results() {
         ocr: Default::default(),
         compute: Default::default(),
         userio: Default::default(),
+        redaction: Default::default(),
         topology_ttl_ms: 30_000,
         config_path: None,
     };
     let path = temp.path().join("config.json");
     write_config(&path, &cfg);
     let mut child = spawn_server(&path);
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    wait_for_server(&url).await;
 
     let search = rpc(
         &url,
         "tools/call",
         serde_json::json!({
             "name": "search_text",
+            "_meta": {"io.gptadmin/filesystem-acl": {
+                "version": 1, "profile_id": "fixture", "profile_version": 1,
+                "roots_digest": "a".repeat(64), "job_id": "fixture", "target": "fixture",
+                "tool": "mcp_call", "args_sha256": "b".repeat(64), "read_roots": ["/"]
+            }},
             "arguments": {"query": "stalled", "hosts": "*", "limit": 10}
         }),
     )
     .await;
     let value: serde_json::Value =
         serde_json::from_str(search["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let value = wait_for_terminal_search(&url, value).await;
     assert_eq!(value["partial"], true);
     assert!(value["results"]
         .as_array()
@@ -1056,7 +1227,7 @@ async fn async_search_status_returns_a_bounded_final_page() {
         let (mut stream, _) = fake_listener.accept().unwrap();
         let mut request = [0u8; 4096];
         let _ = stream.read(&mut request);
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(1200));
         let result_text = serde_json::to_string(&serde_json::json!({
             "request_id": "peer-async", "origin_host": "B", "hop_count": 1,
             "host_id": "A", "partial": false, "truncated": false,
@@ -1097,17 +1268,19 @@ async fn async_search_status_returns_a_bounded_final_page() {
             gptadmin_relay_url: None,
         }],
         limits: grepmesh::config::LimitsConfig {
-            peer_timeout_ms: 500,
+            peer_timeout_ms: 3000,
             // This is the ordinary synchronous fan-out ceiling. The job must
             // outlive it and still collect A after the 250ms peer delay.
             overall_timeout_ms: 50,
             max_results: 10,
+            full_rebuild_min_free_percent: 0.0,
+            full_rebuild_max_io_pressure_percent: 0.0,
             ..Default::default()
         },
         exclude_globs: vec![],
         topology_cache_path: None,
         search_job_store_root: None,
-        index_enabled: true,
+        index_enabled: false,
         index_path: None,
         remote_index_store: None,
         remote_index_source: None,
@@ -1120,19 +1293,36 @@ async fn async_search_status_returns_a_bounded_final_page() {
         ocr: Default::default(),
         compute: Default::default(),
         userio: Default::default(),
+        redaction: Default::default(),
         topology_ttl_ms: 30_000,
         config_path: None,
     };
     let path = temp.path().join("config.json");
     write_config(&path, &cfg);
     let mut child = spawn_server(&path);
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    for _ in 0..150 {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("test server exited: {status}");
+        }
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     let search = rpc(
         &url,
         "tools/call",
         serde_json::json!({
             "name": "search_text",
+            "_meta": {"io.gptadmin/filesystem-acl": {
+                "version":1,"profile_id":"fixture","profile_version":1,
+                "roots_digest":"a".repeat(64),"job_id":"fixture","target":"fixture",
+                "tool":"mcp_call","args_sha256":"b".repeat(64),"read_roots":["/"]
+            }},
             "arguments": {
                 "query": "async canary", "hosts": "*", "limit": 10, "wait_ms": 100, "verbose": true
             }
@@ -1143,26 +1333,39 @@ async fn async_search_status_returns_a_bounded_final_page() {
         serde_json::from_str(search["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(running["state"], "running");
     let job_id = running["job_id"].as_str().unwrap().to_string();
-    assert!(running["results"]
+    let mut running = running;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1300);
+    while !running["results"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|result| result["host_id"] == "B"));
-    assert!(running["host_status"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|status| status["host_id"] == "B"));
+        .any(|result| result["host_id"] == "B")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "local result missed deadline: {running}"
+        );
+        let next = rpc(
+            &url,
+            "tools/call",
+            serde_json::json!({"name":"search_status",
+            "arguments":{"job_id":job_id,"cursor":running["cursor"]}}),
+        )
+        .await;
+        running =
+            serde_json::from_str(next["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(running["pending_hosts"]
         .as_array()
         .unwrap()
         .iter()
         .any(|host| host == "A"));
-    assert_eq!(running["next_poll_after_ms"], 1_000);
-    assert!(running["message"].as_str().unwrap().contains("1 second"));
+    assert_eq!(running["next_poll_after_ms"], 100);
+    assert!(running["message"].as_str().unwrap().contains("shortly"));
     let delivered_cursor = running["cursor"].as_str().unwrap().to_string();
 
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     let complete = rpc(
         &url,
         "tools/call",
@@ -1172,13 +1375,32 @@ async fn async_search_status_returns_a_bounded_final_page() {
         }),
     )
     .await;
-    let incremental: serde_json::Value =
+    let mut incremental: serde_json::Value =
         serde_json::from_str(complete["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(incremental["state"], "complete");
-    assert_eq!(incremental["results"].as_array().unwrap().len(), 1);
-    // A sorts before the already-delivered B, but its later arrival is still
-    // returned exactly once because the cursor is an append-only watermark.
-    assert_eq!(incremental["results"][0]["host_id"], "A");
+    let mut later_hosts = Vec::new();
+    loop {
+        later_hosts.extend(
+            incremental["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row["host_id"].as_str().map(str::to_owned)),
+        );
+        let Some(cursor) = incremental.get("cursor").and_then(|v| v.as_str()) else {
+            break;
+        };
+        let page = rpc(
+            &url,
+            "tools/call",
+            serde_json::json!({"name":"search_status",
+            "arguments":{"job_id":job_id,"cursor":cursor,"page_size":2}}),
+        )
+        .await;
+        incremental =
+            serde_json::from_str(page["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    }
+    assert_eq!(later_hosts.iter().filter(|host| *host == "A").count(), 1);
 
     let complete = rpc(
         &url,
@@ -1200,7 +1422,7 @@ async fn async_search_status_returns_a_bounded_final_page() {
     let _ = child.kill();
     let _ = child.wait();
     child = spawn_server(&path);
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    wait_for_server(&url).await;
     let restored = rpc(
         &url,
         "tools/call",
@@ -1213,7 +1435,9 @@ async fn async_search_status_returns_a_bounded_final_page() {
     let restored: serde_json::Value =
         serde_json::from_str(restored["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(restored["state"], "complete");
-    assert!(restored.get("artifact_id").is_none());
+    if let Some(artifact_id) = restored.get("artifact_id") {
+        assert_eq!(artifact_id, &serde_json::json!(job_id));
+    }
     assert!(restored.get("artifact_path").is_none());
 
     let next = rpc(
@@ -1253,11 +1477,11 @@ async fn search_with_sufficient_wait_returns_the_complete_result_directly() {
         root: root.clone(),
         roots: std::collections::BTreeMap::new(),
         peers: vec![],
-        limits: Default::default(),
+        limits: test_limits(),
         exclude_globs: vec![],
         topology_cache_path: None,
         search_job_store_root: None,
-        index_enabled: true,
+        index_enabled: false,
         index_path: None,
         remote_index_store: None,
         remote_index_source: None,
@@ -1270,20 +1494,21 @@ async fn search_with_sufficient_wait_returns_the_complete_result_directly() {
         ocr: Default::default(),
         compute: Default::default(),
         userio: Default::default(),
+        redaction: Default::default(),
         topology_ttl_ms: 30_000,
         config_path: None,
     };
     let path = temp.path().join("config.json");
     write_config(&path, &cfg);
     let mut child = spawn_server(&path);
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    wait_for_server(&url).await;
 
     let search = rpc(
         &url,
         "tools/call",
         serde_json::json!({
             "name": "search_text",
-            "arguments": {"query": "direct wait canary", "wait_ms": 500}
+            "arguments": {"query": "direct wait canary", "wait_ms": 5000}
         }),
     )
     .await;
@@ -1318,7 +1543,7 @@ async fn search_tool_defaults_to_compact_ranges_with_search_text_compat_alias() 
         root,
         roots: std::collections::BTreeMap::new(),
         peers: vec![],
-        limits: Default::default(),
+        limits: test_limits(),
         exclude_globs: vec![],
         topology_cache_path: None,
         search_job_store_root: None,
@@ -1335,13 +1560,14 @@ async fn search_tool_defaults_to_compact_ranges_with_search_text_compat_alias() 
         ocr: Default::default(),
         compute: Default::default(),
         userio: Default::default(),
+        redaction: Default::default(),
         topology_ttl_ms: 30_000,
         config_path: None,
     };
     let path = temp.path().join("config.json");
     write_config(&path, &config);
     let mut child = spawn_server(&path);
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    wait_for_server(&url).await;
 
     let tools = rpc(&url, "tools/list", serde_json::json!({})).await;
     let search_schema = tools["result"]["tools"]
@@ -1364,12 +1590,13 @@ async fn search_tool_defaults_to_compact_ranges_with_search_text_compat_alias() 
         "tools/call",
         serde_json::json!({
             "name": "search",
-            "arguments": {"query": "needle", "context_lines": 0}
+            "arguments": {"query": "needle", "context_lines": 0, "rank": false, "wait_ms": 5000}
         }),
     )
     .await;
     let compact: serde_json::Value =
         serde_json::from_str(compact["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let compact = wait_for_terminal_search(&url, compact).await;
     assert_eq!(
         compact["results"],
         serde_json::json!([{

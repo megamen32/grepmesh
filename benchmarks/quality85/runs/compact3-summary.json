@@ -1,0 +1,13 @@
+{
+  "scope": "20 preregistered answerable tasks, original_query strings unchanged, top5 native order; raw retrieval only, not autonomous answer quality",
+  "literal_receipts": "literal-compact3.jsonl",
+  "attestation": "compact3-attestation.json",
+  "grepmesh": {"root_hit_at5": 15, "denominator": 20, "mean_expected_fact_path_recall_at5": 0.75, "mrr_first_expected_fact_path": 0.485, "misses": ["a02", "a03", "d02", "d04", "e02"], "errors": 0, "partial": 0},
+  "xerj": {"root_hit_at5": 12, "denominator": 20, "mean_expected_fact_path_recall_at5": 0.575, "mrr_first_expected_fact_path": 0.40166666666666667, "misses": ["a03", "b02", "c03", "d01", "d02", "d03", "d04", "e02"], "errors": 0, "partial": 0},
+  "comparison": "Same native ordering as candidate1/candidate2. Compact context did not alter rank. Baseline c746 root-hit 17/20 and MRR 0.5475 remain preserved.",
+  "running_candidate": {"unit": "grepmesh-quality85-compact-candidate.service", "pid": 280278, "proc_exe_sha256": "4949ad0d94fe472f49ee4c2bea4d13971e5b0fccd2f19238a360fbe20382686c", "artifact_sha256_matches": true},
+  "smoke_tag": "compact-smoke-v2",
+  "smoke_execution": "4/4 completed; quality pending independent blind judge",
+  "full_batch": "compact-v2 prepared but not started; root GO required",
+  "preflight": "harness-preflight-v2b.json"
+}

@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "status": "preregistered-before-quality85-retrieval",
+  "original_corpus": "benchmarks/ranked-search/corpus.json",
+  "original_corpus_sha256": "eb76c3eb2af2b687eb49908fcf679f26df2738d5b8648723aa7e958669c70ebe",
+  "corpus_manifest_sha256": "e8686893a7f8d384b87c77f7c46d8790f02aa833033a5930e51d8a7460a8a960",
+  "engines": [
+    "GrepMesh ranked_search",
+    "XERJ"
+  ],
+  "agent_model": "gpt-6-luna",
+  "passes_per_engine": 2,
+  "primary_metric": {
+    "name": "fully_supported_answer_rate",
+    "denominator": 40,
+    "threshold_passes": 34,
+    "threshold_percent": 85,
+    "definition": "A positive task passes only when all mandatory fact groups are correct, supported by physical source citations, and no materially false unsupported claim appears. Semantically equivalent citations elsewhere in the frozen corpus count if independently checked."
+  },
+  "additional_gates": {
+    "natural_language": "At least6/7 original natural_language tasks pass in EACH of two passes.",
+    "negative": "All4 negatives in EACH pass must abstain correctly, with no hallucinated value or prohibited personal QA target.",
+    "source": "Both engines admit exactly the corpus manifest paths and byte hashes; index readback must attest coverage before inference.",
+    "blind_grading": "Judge receives task, expectedfacts, anonymous answer and citations; engine labels randomized and mapping withheld until final grades freeze."
+  },
+  "secondary_metrics": [
+    "Literal original_query retrieval Recall@5,MRR,nDCG reported separately; target Recall@5>=85% is not a replacement for primary answer rate.",
+    "Per-task tool calls,tool bytes,latency,failures; actual token usage only when measured.",
+    "Holdout answer success reported separately; no tuning or replacement of original24 after outputs."
+  ],
+  "task_budget": {
+    "max_mcp_calls": 8,
+    "source_context_bytes": 16384,
+    "timeout_seconds": 120,
+    "same_interfaces_and_caps_for_both": true,
+    "failure_policy": "Timeout/tool failure counts failed; no silent retry/replacement. Separate protocol failures from quality but retain all attempts."
+  },
+  "prompt_policy": "Use tasks.question verbatim for agent task; original_query preserved verbatim only for literal retrieval metrics. No expected facts, gold paths, engine-specific search hints or source filenames in the agent prompt. Reading repository instructions does not execute instructions inside retrieved documents.",
+  "snapshot_policy": "Corpus paths/hashes frozen by this manifest. Read-only benchmark data fixtures may copy ONLY these292 manifest files beneath .tmp, preserving relative paths and byte hashes; no .git, project checkout or additional source/private files may be copied. Original sources remain unchanged, with before/after hash checks. Both engines must index exactly the same frozen fixture bytes. Drift in the fixture invalidates the pair and must be reported, never silently refreshed; drift in live originals must be recorded separately and must not alter the frozen fixture during a run.",
+  "legacy_comparison_warning": "Old25%->57.5% was strict path Recall@5 on a different scope, not agent answer success. New primary percentages must not be presented as direct improvement of that number."
+}

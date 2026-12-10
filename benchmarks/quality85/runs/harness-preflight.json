@@ -1,0 +1,17 @@
+{
+  "budget_observability": {
+    "attempted": 9,
+    "completed": 8,
+    "errors": 1,
+    "ninth_call_rejected": true
+  },
+  "transport_error_recorded": true,
+  "harness_files_sha256": {
+    "README.md": "48afc4010bbbf8d20299035702b5e4281054d72bf203acf5947711227525e39a",
+    "baseline.py": "6987e9827e6584add69e2731c4c8b29f86e373aa6913bac29e8c2008d3b1afad",
+    "facade.py": "2c2a671114c3463a4ad2ecdc1ed5bcb1ff4de1eb1546f4cad641d488e7b7060b",
+    "preflight.py": "73e4d8d1da30f3fd617c9c0ed609bf0df24ab9da86ffebd9431e21bd58a765c1",
+    "prepare.py": "29770f7406ed6a82fdd83170cdaa9c98a4c40ff6ba08a0c713fcdb2340313828",
+    "trials.py": "51082daf466df7a93b70c1ea3da4e50218214d4801dbbaef76631127ad9bc600"
+  }
+}

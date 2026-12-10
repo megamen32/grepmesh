@@ -1,0 +1,149 @@
+{
+  "trial_id": "final-v1-grepmesh-p2-b02",
+  "task_id": "b02",
+  "engine": "grepmesh",
+  "pass": 2,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 24.895,
+  "mcp_calls": 4,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 4,
+  "mcp_calls_completed": 4,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 4,
+  "source_bytes": 16380,
+  "tool_response_bytes": 31050,
+  "usage": [
+    {
+      "input_tokens": 162635,
+      "cached_input_tokens": 148352,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 369,
+      "reasoning_output_tokens": 37
+    }
+  ],
+  "answer_sha256": "01d71242fe6cd3a5befbdd6d001c419890b3e64bd3d24cba1024274ffadb0ee5",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/ports.md",
+          "start_line": 34,
+          "end_line": 64,
+          "source_sha256": "524a675866077bafa8b887520a4ebc2a3445560390efb5e70f9a834b58075a9a"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/communications.md",
+          "start_line": 6,
+          "end_line": 21,
+          "source_sha256": "fee7a164fec049f290bf9666617683c585d512fef473a1bff778478cb1fcff29"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/system/launch-mechanisms.md",
+          "start_line": 859,
+          "end_line": 867,
+          "source_sha256": "633af57fc72a586352ec9a877f8211e5b2b5e9f6ff9a10d64b52f533e0f37b4b"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/android.md",
+          "start_line": 32,
+          "end_line": 67,
+          "source_sha256": "ec83ae1ef7064568456d42993246cb2a4afe05d155dcd996d81d7ba18894437c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/AGENTS.md",
+          "start_line": 59,
+          "end_line": 58,
+          "source_sha256": "a92549aa73db02dc8748cc7ece6116ac35543c9131a43c642baa2d860c747f66"
+        }
+      ]
+    },
+    {
+      "call": 2,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/ports.md",
+          "start_line": 34,
+          "end_line": 33,
+          "source_sha256": "524a675866077bafa8b887520a4ebc2a3445560390efb5e70f9a834b58075a9a"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/crosshub.md",
+          "start_line": 57,
+          "end_line": 56,
+          "source_sha256": "5172b102f6fcfa80299fb6350ce745d0ad31949dd98fdf359749377ea939e1b7"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/discussion-club.md",
+          "start_line": 29,
+          "end_line": 30,
+          "source_sha256": "c6eb3b5a33e9481d6b30fe9aaef99722571f7ae3e525fb0ed722c540eceedfc5"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/router.md",
+          "start_line": 257,
+          "end_line": 256,
+          "source_sha256": "0d2a89accd31e82a0a461c609ff99f64a82067f1135734e368b78b75b8a0ab65"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/zapret-dpi-desync-20261022.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "01e3a7431fe5ff67bf50ee9f9301a8cc10671d0436ad1d4963126f452bfb992e"
+        }
+      ]
+    },
+    {
+      "call": 3,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/communications.md",
+          "start_line": 55,
+          "end_line": 54,
+          "source_sha256": "fee7a164fec049f290bf9666617683c585d512fef473a1bff778478cb1fcff29"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/ports.md",
+          "start_line": 34,
+          "end_line": 33,
+          "source_sha256": "524a675866077bafa8b887520a4ebc2a3445560390efb5e70f9a834b58075a9a"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/android.md",
+          "start_line": 32,
+          "end_line": 31,
+          "source_sha256": "ec83ae1ef7064568456d42993246cb2a4afe05d155dcd996d81d7ba18894437c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/AGENTS.md",
+          "start_line": 59,
+          "end_line": 58,
+          "source_sha256": "a92549aa73db02dc8748cc7ece6116ac35543c9131a43c642baa2d860c747f66"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/agentcall-voice.md",
+          "start_line": 77,
+          "end_line": 76,
+          "source_sha256": "9c6d1b217a380d55107e8ce693df482c8b21039982ab3a5d0f0fd99c3eb896dc"
+        }
+      ]
+    },
+    {
+      "call": 4,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/agentcall-voice.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "9c6d1b217a380d55107e8ce693df482c8b21039982ab3a5d0f0fd99c3eb896dc"
+        }
+      ]
+    }
+  ]
+}

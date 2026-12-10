@@ -150,9 +150,8 @@ async fn named_roots_are_selectable_and_paths_remain_absolute() {
             vec![],
             vec!["missing".into()],
         )
-        .await
-        .unwrap();
-    assert_eq!(unknown.len(), 1);
+        .await;
+    assert!(unknown.is_err());
 
     let project = home.path().join("project");
     fs::create_dir_all(&project).unwrap();
@@ -184,9 +183,8 @@ async fn named_roots_are_selectable_and_paths_remain_absolute() {
             vec![],
             vec![outside_root.path().display().to_string()],
         )
-        .await
-        .unwrap();
-    assert_eq!(unconfigured_absolute.len(), 1);
+        .await;
+    assert!(unconfigured_absolute.is_err());
 }
 
 #[tokio::test]
@@ -269,7 +267,11 @@ fn configured_index_path_receives_scanned_documents_and_reconciles_deletes() {
     let backend = LocalBackend::from_config(
         "A",
         root.path(),
-        Default::default(),
+        LimitsConfig {
+            full_rebuild_min_free_percent: 0.0,
+            full_rebuild_max_io_pressure_percent: 0.0,
+            ..Default::default()
+        },
         BTreeMap::new(),
         vec![],
         Some(db.clone()),
@@ -292,6 +294,39 @@ fn configured_index_path_receives_scanned_documents_and_reconciles_deletes() {
         .candidates("PERSISTENT_INDEX_TOKEN")
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn full_rebuild_is_deferred_when_the_resource_guard_blocks_it() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("grepmesh-index.sqlite");
+    let document = root.path().join("guarded.txt");
+    fs::write(&document, "RESOURCE_GUARD_TOKEN\n").unwrap();
+
+    let backend = LocalBackend::from_config(
+        "A",
+        root.path(),
+        LimitsConfig {
+            full_rebuild_min_free_percent: 100.0,
+            full_rebuild_max_io_pressure_percent: 0.0,
+            ..Default::default()
+        },
+        BTreeMap::new(),
+        vec![],
+        Some(db.clone()),
+    );
+    wait_until_ready(&backend);
+
+    assert!(PersistentIndex::open(db)
+        .unwrap()
+        .candidates("RESOURCE_GUARD_TOKEN")
+        .unwrap()
+        .is_empty());
+    assert!(backend
+        .index
+        .status()
+        .last_error
+        .is_some_and(|error| error.contains("full index rebuild deferred")));
 }
 
 #[test]
@@ -340,12 +375,14 @@ fn watcher_updates_files_incrementally_without_bypassing_the_full_rebuild_interv
 }
 
 #[test]
-fn hot_directories_switch_to_metadata_only_and_report_activity() {
+fn hot_directories_keep_full_text_and_report_activity() {
     let root = tempfile::tempdir().unwrap();
     let db = root.path().join("grepmesh-index.sqlite");
     let hot = root.path().join("hot");
     fs::create_dir(&hot).unwrap();
     let limits = LimitsConfig {
+        full_rebuild_min_free_percent: 0.0,
+        full_rebuild_max_io_pressure_percent: 0.0,
         index_activity: IndexActivityConfig {
             hot_event_threshold: 1,
             hot_changed_bytes_threshold: u64::MAX,
@@ -380,30 +417,25 @@ fn hot_directories_switch_to_metadata_only_and_report_activity() {
         .find(|entry| entry.path == hot.display().to_string())
         .expect("hot directory telemetry");
     assert!(activity.hot);
-    assert!(activity.metadata_only);
+    assert!(!activity.metadata_only);
     assert_eq!(activity.debounce_ms, 60_000);
     assert!(activity.events >= 1);
     assert!(activity.changed_bytes >= fs::metadata(&document).unwrap().len());
-    assert!(PersistentIndex::open(db.clone())
-        .unwrap()
-        .candidates("HOT_CONTENT_MUST_NOT_BE_INDEXED")
-        .unwrap()
-        .is_empty());
-    // The metadata-only candidate lands with the event reconcile, which can
-    // lag the telemetry under suite load; wait for it deterministically.
+    // The full-text candidate lands with the event reconcile, which can lag
+    // the telemetry under suite load. Poll for it with a bounded deadline.
     let candidate_deadline = std::time::Instant::now() + Duration::from_secs(10);
     while std::time::Instant::now() < candidate_deadline
         && PersistentIndex::open(db.clone())
             .unwrap()
-            .candidates("hot-file.txt")
+            .candidates("HOT_CONTENT_MUST_NOT_BE_INDEXED")
             .unwrap()
             .is_empty()
     {
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(!PersistentIndex::open(db)
+    assert!(!PersistentIndex::open(db.clone())
         .unwrap()
-        .candidates("hot-file.txt")
+        .candidates("HOT_CONTENT_MUST_NOT_BE_INDEXED")
         .unwrap()
         .is_empty());
 
@@ -429,7 +461,7 @@ fn hot_directories_switch_to_metadata_only_and_report_activity() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(cached_size_after, cached_size_before);
+    assert_ne!(cached_size_after, cached_size_before);
 }
 
 #[test]
@@ -449,6 +481,8 @@ fn manual_activity_policy_applies_during_full_rebuild() {
     )
     .unwrap();
     let limits = LimitsConfig {
+        full_rebuild_min_free_percent: 0.0,
+        full_rebuild_max_io_pressure_percent: 0.0,
         index_activity: IndexActivityConfig {
             metadata_only_globs: vec!["downloads/**".into()],
             exclude_globs: vec!["scratch/**".into()],

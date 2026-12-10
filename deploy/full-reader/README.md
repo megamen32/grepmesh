@@ -23,7 +23,14 @@ It does not export, reindex, remove archives, or claim post-snapshot freshness.
 
 ## Install
 
-Coordinate one runtime writer and hold the project's release lease.
+Coordinate one runtime writer. For GrepMesh releases, the canonical Git tags
+and GitHub Actions runs are the release authority; there is no separate release
+registry. Before publishing, check for active release runs and for the intended
+tag and release. After the reviewed commit is merged, create its version tag
+without force or overwrite. A tag push starts publication. Publishers outside
+GitHub must coordinate against the same tag and run state and must not publish
+independently. The release job does not cancel a running publication, but GitHub
+may replace a pending run in a concurrency group; do not queue concurrent releases.
 Copy this directory to a durable release directory on each target.
 On server88, stage the reviewed reader code, then run:
 

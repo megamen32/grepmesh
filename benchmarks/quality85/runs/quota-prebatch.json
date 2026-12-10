@@ -1,0 +1,14 @@
+{
+  "read_at_utc_date": "2026-10-29",
+  "method": "native Codex app-server account/rateLimits/read",
+  "ordinaryUsageAllowed": true,
+  "planType": "pro",
+  "primary_usedPercent": 60,
+  "primary_windowDurationMins": 10080,
+  "primary_resetsAt": 1793774157,
+  "hasCredits": false,
+  "unlimitedCredits": false,
+  "spendControlReached": false,
+  "fallback_or_payg_selected": false,
+  "requested_model": "gpt-6-luna"
+}

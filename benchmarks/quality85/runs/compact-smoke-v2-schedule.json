@@ -1,0 +1,31 @@
+{
+  "seed": 20261029,
+  "concurrency": 2,
+  "harness_preflight_sha256": "0fb6f7c4a1f662ab305e7ffbb3fe9b97cdf5825d5d3fc945394c82be51344118",
+  "schedule": [
+    {
+      "order": 1,
+      "task_id": "d02",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 2,
+      "task_id": "c02",
+      "engine": "xerj",
+      "pass": 1
+    },
+    {
+      "order": 3,
+      "task_id": "c02",
+      "engine": "grepmesh",
+      "pass": 1
+    },
+    {
+      "order": 4,
+      "task_id": "d02",
+      "engine": "xerj",
+      "pass": 1
+    }
+  ]
+}

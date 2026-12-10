@@ -1,0 +1,90 @@
+{
+  "trial_id": "final-v1-xerj-p1-d01",
+  "task_id": "d01",
+  "engine": "xerj",
+  "pass": 1,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 23.088,
+  "mcp_calls": 3,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 3,
+  "mcp_calls_completed": 3,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 3,
+  "source_bytes": 16268,
+  "tool_response_bytes": 37046,
+  "usage": [
+    {
+      "input_tokens": 129886,
+      "cached_input_tokens": 123392,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 582,
+      "reasoning_output_tokens": 205
+    }
+  ],
+  "answer_sha256": "4dddcabb4ceb2374a3b43ae73df293d0039159eef310892b7e7d2bb633c88313",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/system/launch-mechanisms.md",
+          "start_line": 886,
+          "end_line": 897,
+          "source_sha256": "633af57fc72a586352ec9a877f8211e5b2b5e9f6ff9a10d64b52f533e0f37b4b"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/system/launch-mechanisms.md",
+          "start_line": 145,
+          "end_line": 147,
+          "source_sha256": "633af57fc72a586352ec9a877f8211e5b2b5e9f6ff9a10d64b52f533e0f37b4b"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/system/launch-mechanisms.md",
+          "start_line": 1040,
+          "end_line": 1050,
+          "source_sha256": "633af57fc72a586352ec9a877f8211e5b2b5e9f6ff9a10d64b52f533e0f37b4b"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/system/launch-mechanisms.md",
+          "start_line": 906,
+          "end_line": 918,
+          "source_sha256": "633af57fc72a586352ec9a877f8211e5b2b5e9f6ff9a10d64b52f533e0f37b4b"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/noticeplace-review-campaign-20261021.md",
+          "start_line": 822,
+          "end_line": 843,
+          "source_sha256": "89ad4aacf20ab1eb6829371edb2efdfdfc93d2ac74b440fb67ed287cfb0f7ef3"
+        }
+      ]
+    },
+    {
+      "call": 2,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/system/launch-mechanisms.md",
+          "start_line": 888,
+          "end_line": 912,
+          "source_sha256": "633af57fc72a586352ec9a877f8211e5b2b5e9f6ff9a10d64b52f533e0f37b4b"
+        }
+      ]
+    },
+    {
+      "call": 3,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/system/launch-mechanisms.md",
+          "start_line": 913,
+          "end_line": 912,
+          "source_sha256": "633af57fc72a586352ec9a877f8211e5b2b5e9f6ff9a10d64b52f533e0f37b4b"
+        }
+      ]
+    }
+  ]
+}

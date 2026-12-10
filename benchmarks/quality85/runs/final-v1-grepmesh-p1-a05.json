@@ -1,0 +1,68 @@
+{
+  "trial_id": "final-v1-grepmesh-p1-a05",
+  "task_id": "a05",
+  "engine": "grepmesh",
+  "pass": 1,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 16.618,
+  "mcp_calls": 1,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 1,
+  "mcp_calls_completed": 1,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 1,
+  "source_bytes": 16359,
+  "tool_response_bytes": 22632,
+  "usage": [
+    {
+      "input_tokens": 74488,
+      "cached_input_tokens": 68224,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 180,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "f59a500470fae25818405e9fdd3103a8dffee9869f20fe2f8ba2ffecc22601a6",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/xerj.md",
+          "start_line": 23,
+          "end_line": 60,
+          "source_sha256": "94b9a1d00c7f68c28f0dc1b08caa0d54ac07dcdd2b3c2646a2a28f61ecf7bb58"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/mcode.md",
+          "start_line": 1,
+          "end_line": 16,
+          "source_sha256": "4105c457fb2b315bd41c914b6498e096a4342dea41fdca8847133f36eca75ff3"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/android.md",
+          "start_line": 32,
+          "end_line": 111,
+          "source_sha256": "ec83ae1ef7064568456d42993246cb2a4afe05d155dcd996d81d7ba18894437c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/agent-mac-m1.md",
+          "start_line": 352,
+          "end_line": 431,
+          "source_sha256": "5efcf3b142480426cbfd82d80fe538a38e1832054ea5a3463fc8521c42601c2d"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/crosshub.md",
+          "start_line": 1,
+          "end_line": 8,
+          "source_sha256": "5172b102f6fcfa80299fb6350ce745d0ad31949dd98fdf359749377ea939e1b7"
+        }
+      ]
+    }
+  ]
+}

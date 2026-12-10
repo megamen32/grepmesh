@@ -51,16 +51,36 @@ async fn search_event_stream_returns_all_matches_without_pages() {
     use futures::StreamExt;
     let fixture = tempfile::tempdir().unwrap();
     for n in 0..40 {
-        fs::write(fixture.path().join(format!("file-{n:02}.txt")), "stream_fixture_marker\n").unwrap();
+        fs::write(
+            fixture.path().join(format!("file-{n:02}.txt")),
+            "stream_fixture_marker\n",
+        )
+        .unwrap();
     }
     let harness = start_console(fixture.path()).await;
     let client = Client::new();
-    let search: Value = client.post(format!("{}/api/search", harness.local_base))
-        .json(&json!({"query":"stream_fixture_marker", "limit":64})).send().await.unwrap().json().await.unwrap();
-    let job = search["job_id"].as_str().expect("search must retain its task ID");
-    let response = client.post(format!("{}/api/search/events", harness.local_base))
-        .json(&json!({"job_id":job})).send().await.unwrap();
-    assert!(response.headers()["content-type"].to_str().unwrap().starts_with("text/event-stream"));
+    let search: Value = client
+        .post(format!("{}/api/search", harness.local_base))
+        .json(&json!({"query":"stream_fixture_marker", "limit":64}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let job = search["job_id"]
+        .as_str()
+        .expect("search must retain its task ID");
+    let response = client
+        .post(format!("{}/api/search/events", harness.local_base))
+        .json(&json!({"job_id":job}))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("text/event-stream"));
     let mut bytes = response.bytes_stream();
     let mut buffer = String::new();
     let final_state = tokio::time::timeout(Duration::from_secs(10), async {
@@ -70,12 +90,16 @@ async fn search_event_stream_returns_all_matches_without_pages() {
                 let event = buffer.drain(..end + 2).collect::<String>();
                 if let Some(line) = event.lines().find_map(|line| line.strip_prefix("data: ")) {
                     let data: Value = serde_json::from_str(line).unwrap();
-                    if data["state"] != "running" { return data; }
+                    if data["state"] != "running" {
+                        return data;
+                    }
                 }
             }
         }
         panic!("search event stream ended before completion")
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert_eq!(final_state["state"], "complete");
     assert_eq!(final_state["results"].as_array().unwrap().len(), 40);
     assert!(final_state.get("cursor").is_none());
@@ -92,6 +116,7 @@ async fn start_console_with_sso(root: &Path, require_sso: bool) -> ConsoleHarnes
         "bind": format!("127.0.0.1:{remote_port}"),
         "local_bind": format!("127.0.0.1:{local_port}"),
         "root": root,
+        "index_enabled": false,
     }))
     .unwrap();
     let config_path = temp.path().join("grepmesh.json");
@@ -100,7 +125,10 @@ async fn start_console_with_sso(root: &Path, require_sso: bool) -> ConsoleHarnes
     let child = Command::new(env!("CARGO_BIN_EXE_grepmesh-mcp"))
         .arg("--config")
         .arg(config_path)
-        .env("GREPMESH_BROWSER_REQUIRE_SSO", if require_sso { "1" } else { "0" })
+        .env(
+            "GREPMESH_BROWSER_REQUIRE_SSO",
+            if require_sso { "1" } else { "0" },
+        )
         .env_remove("GREPMESH_BROWSER_HUB_TOKEN")
         .env_remove("GREPMESH_BROWSER_SHELL_TARGETS")
         .env_remove("GREPMESH_BROWSER_HUB_URL")
@@ -127,10 +155,19 @@ async fn protected_console_denies_missing_cookie_and_forged_identity() {
     let fixture = tempfile::tempdir().unwrap();
     let harness = start_console_with_sso(fixture.path(), true).await;
     let client = Client::new();
-    for path in ["/api/search", "/api/search/status", "/api/search/events", "/api/preview"] {
-        let response = client.post(format!("{}{path}", harness.local_base))
+    for path in [
+        "/api/search",
+        "/api/search/status",
+        "/api/search/events",
+        "/api/preview",
+    ] {
+        let response = client
+            .post(format!("{}{path}", harness.local_base))
             .header("X-GPTAdmin-User", "admin")
-            .json(&json!({})).send().await.unwrap();
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
     }
 }
@@ -152,7 +189,8 @@ async fn browser_search_rejects_client_supplied_acl_over_http() {
     let fixture = tempfile::tempdir().unwrap();
     let harness = start_console(fixture.path()).await;
     let client = Client::new();
-    let forged = client.post(format!("{}/api/search", harness.local_base))
+    let forged = client
+        .post(format!("{}/api/search", harness.local_base))
         .json(&json!({
             "query": "needle",
             "filesystem_acl": {
@@ -161,10 +199,17 @@ async fn browser_search_rejects_client_supplied_acl_over_http() {
                 "target": "shell:host", "tool": "mcp_call",
                 "args_sha256": "b".repeat(64), "read_roots": ["/tmp"]
             }
-        })).send().await.unwrap();
+        }))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(forged.status(), StatusCode::FORBIDDEN);
-    let ordinary = client.post(format!("{}/api/search", harness.local_base))
-        .json(&json!({"query": "needle"})).send().await.unwrap();
+    let ordinary = client
+        .post(format!("{}/api/search", harness.local_base))
+        .json(&json!({"query": "needle"}))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(ordinary.status(), StatusCode::OK);
 }
 

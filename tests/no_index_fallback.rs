@@ -24,7 +24,8 @@ async fn no_index_search_uses_rg_and_returns_a_match() {
 
     let result = service
         .call_search({
-            let mut args: SearchArgs = serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
+            let mut args: SearchArgs =
+                serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
             args.rank = true;
             args.query = "NO_INDEX_CANARY_TOKEN".into();
             args.verbose = false;
@@ -65,7 +66,8 @@ async fn no_index_rg_spawn_failure_is_a_concrete_partial_mcp_result() {
 
     let result = service
         .call_search({
-            let mut args: SearchArgs = serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
+            let mut args: SearchArgs =
+                serde_json::from_value(serde_json::json!({"query":"fixture"})).unwrap();
             args.rank = true;
             args.query = "NO_INDEX_FALLBACK_TOKEN".into();
             args.verbose = false;

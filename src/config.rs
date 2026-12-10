@@ -9,7 +9,53 @@ use std::{
     time::Duration,
 };
 
+/// Credential files never enter the index or live search results.
+pub const SECRET_EXCLUDE_GLOBS: &[&str] = &[
+    "**/.credentials.json",
+    "**/credentials.json",
+    "**/.git-credentials",
+    "**/.netrc",
+    "**/.pgpass",
+    "**/.npmrc",
+    "**/.pypirc",
+    "**/.env",
+    "**/.env.*",
+    "**/*.env",
+    "**/*.env.*",
+    "**/.ssh/**",
+    "**/.gnupg/**",
+    "**/.aws/credentials",
+    "**/.docker/config.json",
+    "**/.kube/config",
+    "**/.config/gh/hosts.yml",
+    "**/.codex/auth.json",
+    "**/auth.json",
+    "**/*.pem",
+    "**/*.key",
+    "**/*.p12",
+    "**/*.pfx",
+    "**/id_rsa*",
+    "**/id_ecdsa*",
+    "**/id_ed25519*",
+    "**/*token*.json",
+    "**/*secret*",
+];
+
 pub fn default_exclude_globs() -> Vec<String> {
+    default_exclude_globs_for(false)
+}
+
+pub fn default_exclude_globs_for(index_secret_files: bool) -> Vec<String> {
+    let secrets =
+        (!index_secret_files).then(|| SECRET_EXCLUDE_GLOBS.iter().map(|glob| (*glob).to_owned()));
+    secrets
+        .into_iter()
+        .flatten()
+        .chain(base_exclude_globs())
+        .collect()
+}
+
+fn base_exclude_globs() -> Vec<String> {
     [
         "**/captcha_dataset/**",
         "**/captcha-dataset/**",
@@ -138,6 +184,23 @@ pub struct LimitsConfig {
     pub overall_timeout_ms: u64,
     #[serde(default = "default_search_budget_ms")]
     pub search_budget_ms: u64,
+    /// Maximum time for the background index lane.
+    #[serde(default = "default_search_index_lane_timeout_ms")]
+    pub search_index_lane_timeout_ms: u64,
+    /// Maximum time for the background live ripgrep lane.
+    #[serde(default = "default_search_live_lane_timeout_ms")]
+    pub search_live_lane_timeout_ms: u64,
+    /// Additional exclusions for live ripgrep only; the index remains searchable.
+    #[serde(default)]
+    pub search_live_exclude_globs: Vec<String>,
+    /// Skip nested live scan roots when an ancestor covers the same filesystem.
+    #[serde(default)]
+    pub search_live_deduplicate_roots: bool,
+    /// Optional small, independently maintained index for latency-sensitive roots.
+    #[serde(default)]
+    pub hot_index_path: Option<PathBuf>,
+    #[serde(default)]
+    pub hot_index_roots: Vec<String>,
     /// Signed loopback cloud bridges serve historical corpora whose bounded
     /// scan can exceed a LAN peer's interactive budget. This deadline is
     /// independent of peer_timeout_ms so a slow corpus is reported as a slow
@@ -160,6 +223,10 @@ pub struct LimitsConfig {
     /// events during the delay are coalesced into one later pass.
     #[serde(default = "default_full_rebuild_min_interval_ms")]
     pub full_rebuild_min_interval_ms: u64,
+    #[serde(default = "default_full_rebuild_min_free_percent")]
+    pub full_rebuild_min_free_percent: f64,
+    #[serde(default = "default_full_rebuild_max_io_pressure_percent")]
+    pub full_rebuild_max_io_pressure_percent: f64,
     #[serde(default)]
     pub index_activity: IndexActivityConfig,
 }
@@ -241,6 +308,12 @@ fn default_peer_timeout_ms() -> u64 {
 fn default_search_budget_ms() -> u64 {
     1_500
 }
+fn default_search_index_lane_timeout_ms() -> u64 {
+    30_000
+}
+fn default_search_live_lane_timeout_ms() -> u64 {
+    60_000
+}
 fn default_overall_timeout_ms() -> u64 {
     5_000
 }
@@ -265,6 +338,12 @@ fn default_search_job_store_max_bytes() -> u64 {
 fn default_full_rebuild_min_interval_ms() -> u64 {
     7 * 24 * 60 * 60 * 1_000
 }
+fn default_full_rebuild_min_free_percent() -> f64 {
+    20.0
+}
+fn default_full_rebuild_max_io_pressure_percent() -> f64 {
+    20.0
+}
 
 impl Default for LimitsConfig {
     fn default() -> Self {
@@ -275,6 +354,12 @@ impl Default for LimitsConfig {
             peer_timeout_ms: default_peer_timeout_ms(),
             overall_timeout_ms: default_overall_timeout_ms(),
             search_budget_ms: default_search_budget_ms(),
+            search_index_lane_timeout_ms: default_search_index_lane_timeout_ms(),
+            search_live_lane_timeout_ms: default_search_live_lane_timeout_ms(),
+            search_live_exclude_globs: Vec::new(),
+            search_live_deduplicate_roots: false,
+            hot_index_path: None,
+            hot_index_roots: Vec::new(),
             cloud_timeout_ms: default_cloud_timeout_ms(),
             max_file_bytes: default_max_file_bytes(),
             search_job_timeout_ms: default_search_job_timeout_ms(),
@@ -282,6 +367,8 @@ impl Default for LimitsConfig {
             search_job_max_bytes: default_search_job_max_bytes(),
             search_job_store_max_bytes: default_search_job_store_max_bytes(),
             full_rebuild_min_interval_ms: default_full_rebuild_min_interval_ms(),
+            full_rebuild_min_free_percent: default_full_rebuild_min_free_percent(),
+            full_rebuild_max_io_pressure_percent: default_full_rebuild_max_io_pressure_percent(),
             index_activity: IndexActivityConfig::default(),
         }
     }
@@ -685,6 +772,8 @@ pub struct AppConfig {
     pub compute: ComputeConfig,
     #[serde(default)]
     pub userio: UserioConfig,
+    #[serde(default)]
+    pub redaction: RedactionConfig,
     #[serde(default = "default_topology_ttl_ms")]
     pub topology_ttl_ms: u64,
     #[serde(skip)]
@@ -754,6 +843,45 @@ fn default_topology_ttl_ms() -> u64 {
     30_000
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum McpRedactionMode {
+    Mask,
+    Off,
+}
+
+impl Default for McpRedactionMode {
+    fn default() -> Self {
+        Self::Mask
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsoleRedactionMode {
+    Mask,
+    RevealOnRequest,
+    Off,
+}
+
+impl Default for ConsoleRedactionMode {
+    fn default() -> Self {
+        Self::RevealOnRequest
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct RedactionConfig {
+    #[serde(default)]
+    pub mcp: McpRedactionMode,
+    #[serde(default)]
+    pub console: ConsoleRedactionMode,
+    #[serde(default)]
+    pub extra_patterns: Vec<String>,
+    #[serde(default)]
+    pub index_secret_files: bool,
+}
+
 impl AppConfig {
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self> {
         let bytes = fs::read(path.as_ref())
@@ -801,7 +929,19 @@ impl AppConfig {
             anyhow::bail!("remote index requires remote_index_auth_token_env");
         }
         for name in &cfg.limits.index_activity.indexed_roots {
-            anyhow::ensure!(cfg.roots.contains_key(name), "unknown local index root {name}");
+            anyhow::ensure!(
+                cfg.roots.contains_key(name),
+                "unknown local index root {name}"
+            );
+        }
+        for name in &cfg.limits.hot_index_roots {
+            anyhow::ensure!(
+                cfg.roots.contains_key(name),
+                "unknown hot index root {name}"
+            );
+        }
+        if let Some(path) = &cfg.limits.hot_index_path {
+            anyhow::ensure!(path.is_absolute(), "hot_index_path must be absolute");
         }
         if !cfg.index_enabled {
             cfg.index_path = None;
@@ -828,7 +968,15 @@ impl AppConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_exclude_globs, AppConfig};
+    use super::{default_exclude_globs, default_exclude_globs_for, AppConfig};
+
+    #[test]
+    fn index_secret_files_omits_only_the_builtin_secret_globs() {
+        let secret = "**/.env".to_owned();
+        assert!(default_exclude_globs_for(false).contains(&secret));
+        assert!(!default_exclude_globs_for(true).contains(&secret));
+        assert!(default_exclude_globs_for(true).contains(&"**/target/**".to_owned()));
+    }
 
     #[test]
     fn operational_job_store_does_not_change_search_roots() {
@@ -959,6 +1107,32 @@ mod tests {
     }
 
     #[test]
+    fn live_scan_excludes_are_configurable_separately() {
+        let limits: super::LimitsConfig = serde_json::from_value(
+            serde_json::json!({"search_live_exclude_globs": ["**/trash/**"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(limits).unwrap()["search_live_exclude_globs"],
+            serde_json::json!(["**/trash/**"])
+        );
+    }
+
+    #[test]
+    fn streaming_index_budget_is_configurable_and_longer_than_foreground() {
+        let limits = super::LimitsConfig::default();
+        let value = serde_json::to_value(&limits).unwrap();
+        assert!(value["search_index_lane_timeout_ms"].as_u64().unwrap() > limits.search_budget_ms);
+        let configured: super::LimitsConfig =
+            serde_json::from_value(serde_json::json!({"search_index_lane_timeout_ms": 45000}))
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(configured).unwrap()["search_index_lane_timeout_ms"],
+            45000
+        );
+    }
+
+    #[test]
     fn enabled_index_defaults_or_preserves_its_path() {
         let directory = tempfile::tempdir().unwrap();
         for (name, explicit_path) in [
@@ -980,6 +1154,37 @@ mod tests {
             if let Some(explicit_path) = explicit_path {
                 assert_eq!(config.index_path.as_deref(), Some(explicit_path.as_path()));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod secret_exclude_tests {
+    #[test]
+    fn credential_files_are_excluded_and_source_files_are_not() {
+        let mut builder = globset::GlobSetBuilder::new();
+        for glob in super::default_exclude_globs() {
+            builder.add(globset::Glob::new(&glob).unwrap());
+        }
+        let set = builder.build().unwrap();
+        for path in [
+            ".claude/.credentials.json",
+            "etc/grepmesh-mcp/peer.env",
+            "project/.env",
+            "project/.env.local",
+            ".ssh/id_ed25519",
+            ".codex/auth.json",
+            "certs/server.key",
+        ] {
+            assert!(set.is_match(path), "{path} must be excluded");
+        }
+        for path in [
+            "src/auth.rs",
+            "docs/oauth.md",
+            "project/env.rs",
+            "README.md",
+        ] {
+            assert!(!set.is_match(path), "{path} must stay searchable");
         }
     }
 }

@@ -1,0 +1,114 @@
+{
+  "adapter_version": "compact-v2",
+  "source_budget_bytes": 16384,
+  "search_budget_bytes": 8192,
+  "per_search_bytes": 5120,
+  "per_hit_bytes": 1024,
+  "calls_limit": 8,
+  "wall_seconds": 120,
+  "native_top5_order_unchanged": true,
+  "evidence": {
+    "grepmesh": {
+      "actual_query": "How does omniroute-guard decide whether its main route is healthy?",
+      "first_search_source_bytes": 4949,
+      "first_search_results": [
+        {
+          "rank": 1,
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/100.md",
+          "start_line": 267,
+          "end_line": 279,
+          "match_line": 273
+        },
+        {
+          "rank": 2,
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/omniroute.md",
+          "start_line": 51,
+          "end_line": 65,
+          "match_line": 58
+        },
+        {
+          "rank": 3,
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/vusa.md",
+          "start_line": 236,
+          "end_line": 250,
+          "match_line": 243
+        },
+        {
+          "rank": 4,
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/gptadmin.md",
+          "start_line": 12,
+          "end_line": 25,
+          "match_line": 19
+        },
+        {
+          "rank": 5,
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/whisper.md",
+          "start_line": 43,
+          "end_line": 57,
+          "match_line": 50
+        }
+      ],
+      "first_search_read_remaining": 11435,
+      "read_nonempty": true,
+      "read_path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/100.md",
+      "search_source_bytes_total": 8159,
+      "exhausted_search_explicit": true,
+      "reserved_read_nonempty": true,
+      "ninth_attempt_recorded_rejected": true
+    },
+    "xerj": {
+      "actual_query": "How does omniroute-guard decide whether its main route is healthy?",
+      "first_search_source_bytes": 5006,
+      "first_search_results": [
+        {
+          "rank": 1,
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/100.md",
+          "start_line": 267,
+          "end_line": 279,
+          "match_line": 273
+        },
+        {
+          "rank": 2,
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/haos.md",
+          "start_line": 124,
+          "end_line": 137,
+          "match_line": 130
+        },
+        {
+          "rank": 3,
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/zapret-dpi-desync-20261022.md",
+          "start_line": 1,
+          "end_line": 16,
+          "match_line": 10
+        },
+        {
+          "rank": 4,
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/haos.md",
+          "start_line": 150,
+          "end_line": 164,
+          "match_line": 157
+        },
+        {
+          "rank": 5,
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/100.md",
+          "start_line": 103,
+          "end_line": 115,
+          "match_line": 109
+        }
+      ],
+      "first_search_read_remaining": 11378,
+      "read_nonempty": true,
+      "read_path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/100.md",
+      "search_source_bytes_total": 8174,
+      "exhausted_search_explicit": true,
+      "reserved_read_nonempty": true,
+      "ninth_attempt_recorded_rejected": true
+    }
+  },
+  "harness_files_sha256": {
+    "compact_facade.py": "a6af73367dceca7d04029c641f5003378c6956494a4c73f96ca45c25f68d17ad",
+    "trials_v2.py": "fa3a9c5d2929cbacad63b1ea56816569c624984680a69bc3b43fc906656b8b74",
+    "preflight_v2.py": "b4c926c95b6516fcb8d5b28bac6a16e34c1710ca160f7226fdee20cf807adae8",
+    "facade.py": "2c2a671114c3463a4ad2ecdc1ed5bcb1ff4de1eb1546f4cad641d488e7b7060b"
+  }
+}

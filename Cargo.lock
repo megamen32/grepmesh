@@ -1501,7 +1501,7 @@ dependencies = [
 
 [[package]]
 name = "grepmesh"
-version = "0.2.10"
+version = "0.2.23"
 dependencies = [
  "anydoc",
  "anyhow",
@@ -1522,6 +1522,7 @@ dependencies = [
  "ort",
  "png",
  "rayon",
+ "regex",
  "reqwest",
  "rusqlite",
  "serde",

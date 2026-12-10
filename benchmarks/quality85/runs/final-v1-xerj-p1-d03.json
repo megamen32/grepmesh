@@ -1,0 +1,247 @@
+{
+  "trial_id": "final-v1-xerj-p1-d03",
+  "task_id": "d03",
+  "engine": "xerj",
+  "pass": 1,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 30.003,
+  "mcp_calls": 8,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 8,
+  "mcp_calls_completed": 8,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 8,
+  "source_bytes": 16363,
+  "tool_response_bytes": 28553,
+  "usage": [
+    {
+      "input_tokens": 292116,
+      "cached_input_tokens": 248192,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 620,
+      "reasoning_output_tokens": 143
+    }
+  ],
+  "answer_sha256": "e8adec55b55fac195e1ae80b11a77096bf1198d634cd2966a587971b38ccbe2b",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/for-energo-airlock-board.md",
+          "start_line": 1,
+          "end_line": 22,
+          "source_sha256": "95471a60b578ad9f9d693b010d8c73d325c60a0513c0bf0a5001211d8cb89c72"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/generated-nginx/ts_cache_8889.md",
+          "start_line": 1,
+          "end_line": 25,
+          "source_sha256": "e5b2c8f3106dfea5d246acf40afe477994f86062edd20290376d7e99b60587fc"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/generated-nginx/http_redirects.md",
+          "start_line": 1,
+          "end_line": 24,
+          "source_sha256": "98d0382ecd6b4518a1152c8f6a5a66c8dd9f32eee35b298a6002c864950e5915"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/generated-nginx/swarm.bezrabotnyi.com.md",
+          "start_line": 1,
+          "end_line": 24,
+          "source_sha256": "fc4fa278cf510243a630eb05dad960e115483cd3b325aa8c354fde2499a80e0b"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/generated-nginx/android.bezrabotnyi.com.md",
+          "start_line": 1,
+          "end_line": 24,
+          "source_sha256": "059cc5803958e731b62f08eae65fc5798d615163af0e7b95c8c595351adc2cd9"
+        }
+      ]
+    },
+    {
+      "call": 2,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/for-energo-airlock-board.md",
+          "start_line": 1,
+          "end_line": 22,
+          "source_sha256": "95471a60b578ad9f9d693b010d8c73d325c60a0513c0bf0a5001211d8cb89c72"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/generated-nginx/ts_cache_8889.md",
+          "start_line": 1,
+          "end_line": 25,
+          "source_sha256": "e5b2c8f3106dfea5d246acf40afe477994f86062edd20290376d7e99b60587fc"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/generated-nginx/http_redirects.md",
+          "start_line": 1,
+          "end_line": 24,
+          "source_sha256": "98d0382ecd6b4518a1152c8f6a5a66c8dd9f32eee35b298a6002c864950e5915"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/generated-nginx/swarm.bezrabotnyi.com.md",
+          "start_line": 1,
+          "end_line": 24,
+          "source_sha256": "fc4fa278cf510243a630eb05dad960e115483cd3b325aa8c354fde2499a80e0b"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/generated-nginx/android.bezrabotnyi.com.md",
+          "start_line": 1,
+          "end_line": 24,
+          "source_sha256": "059cc5803958e731b62f08eae65fc5798d615163af0e7b95c8c595351adc2cd9"
+        }
+      ]
+    },
+    {
+      "call": 3,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/generated-nginx/ts_cache_8889.md",
+          "start_line": 1,
+          "end_line": 11,
+          "source_sha256": "e5b2c8f3106dfea5d246acf40afe477994f86062edd20290376d7e99b60587fc"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/generated-nginx/http_redirects.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "98d0382ecd6b4518a1152c8f6a5a66c8dd9f32eee35b298a6002c864950e5915"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/generated-nginx/swarm.bezrabotnyi.com.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "fc4fa278cf510243a630eb05dad960e115483cd3b325aa8c354fde2499a80e0b"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/generated-nginx/android.bezrabotnyi.com.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "059cc5803958e731b62f08eae65fc5798d615163af0e7b95c8c595351adc2cd9"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/generated-nginx/login.bezrabotnyi.com.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "ecc553162b60b34fa68cde0dd84a4a15efbab0303ac033e18993e2fb3518bf05"
+        }
+      ]
+    },
+    {
+      "call": 4,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/shtatno.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "3cb7b113f54fb4eb3c64fd03976fa413454a873cfd9e67967c891db7a4f647f7"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/hermes.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "136d88399a6a1e605a3c3fe00ea0219a5d1bdd7642b2f84829bfa95f1510a59c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/for-energo-airlock-board.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "95471a60b578ad9f9d693b010d8c73d325c60a0513c0bf0a5001211d8cb89c72"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/os.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "49b7f02bdca25ce2434548da4d83e454b21d3a7bb95c4eb6de5973886d4cb5db"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/AGENTS.md",
+          "start_line": 406,
+          "end_line": 405,
+          "source_sha256": "a92549aa73db02dc8748cc7ece6116ac35543c9131a43c642baa2d860c747f66"
+        }
+      ]
+    },
+    {
+      "call": 5,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/omniroute-fallback-guard.md",
+          "start_line": 65,
+          "end_line": 64,
+          "source_sha256": "06cb47d7186a0d57eb9767a6a9d9b71e5949c046e07b0616dae38e976f921c70"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/omniroute-no-auto-gpt.md",
+          "start_line": 98,
+          "end_line": 97,
+          "source_sha256": "77dee54d70c3ea99504a8c5147c207a136ba4a7d723c69939956c17659a238ac"
+        }
+      ]
+    },
+    {
+      "call": 6,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/omniroute-fallback-guard.md",
+          "start_line": 65,
+          "end_line": 64,
+          "source_sha256": "06cb47d7186a0d57eb9767a6a9d9b71e5949c046e07b0616dae38e976f921c70"
+        }
+      ]
+    },
+    {
+      "call": 7,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/omniroute-fallback-guard.md",
+          "start_line": 70,
+          "end_line": 69,
+          "source_sha256": "06cb47d7186a0d57eb9767a6a9d9b71e5949c046e07b0616dae38e976f921c70"
+        }
+      ]
+    },
+    {
+      "call": 8,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/omniroute.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "5e04b371c44dc6e4c2cfe978acd4bca601eaadca9db6f9b26786e5c53a659751"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/omniroute.md",
+          "start_line": 176,
+          "end_line": 175,
+          "source_sha256": "5e04b371c44dc6e4c2cfe978acd4bca601eaadca9db6f9b26786e5c53a659751"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/shtatno.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "3cb7b113f54fb4eb3c64fd03976fa413454a873cfd9e67967c891db7a4f647f7"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/88.md",
+          "start_line": 163,
+          "end_line": 162,
+          "source_sha256": "9d0846e438fa5f9b495fa7db1c18f5003c7a21c47a803b60178af3d06b907672"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/hermes.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "136d88399a6a1e605a3c3fe00ea0219a5d1bdd7642b2f84829bfa95f1510a59c"
+        }
+      ]
+    }
+  ]
+}

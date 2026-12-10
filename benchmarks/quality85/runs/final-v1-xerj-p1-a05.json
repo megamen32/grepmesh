@@ -1,0 +1,103 @@
+{
+  "trial_id": "final-v1-xerj-p1-a05",
+  "task_id": "a05",
+  "engine": "xerj",
+  "pass": 1,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 15.613,
+  "mcp_calls": 2,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 2,
+  "mcp_calls_completed": 2,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 2,
+  "source_bytes": 16379,
+  "tool_response_bytes": 27146,
+  "usage": [
+    {
+      "input_tokens": 101718,
+      "cached_input_tokens": 49408,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 212,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "5169db0fe9888dce357ec75fa09c9c2684a47abc16215ebd0e0bf914b2047ad7",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/agentcall-voice.md",
+          "start_line": 104,
+          "end_line": 124,
+          "source_sha256": "9c6d1b217a380d55107e8ce693df482c8b21039982ab3a5d0f0fd99c3eb896dc"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/android.md",
+          "start_line": 44,
+          "end_line": 75,
+          "source_sha256": "ec83ae1ef7064568456d42993246cb2a4afe05d155dcd996d81d7ba18894437c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/xerj.md",
+          "start_line": 37,
+          "end_line": 61,
+          "source_sha256": "94b9a1d00c7f68c28f0dc1b08caa0d54ac07dcdd2b3c2646a2a28f61ecf7bb58"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/mac-mini.md",
+          "start_line": 1,
+          "end_line": 21,
+          "source_sha256": "c21ca90a1ad3630fc05ea8054b7fa8f1ec18a8a05397298de80055ea259edb34"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/projects/MATRIX.md",
+          "start_line": 290,
+          "end_line": 322,
+          "source_sha256": "b829c7e51c6cbd3ec16ce59ffbe40cbf754f6b114b8fdcfa8cc866e113a2186c"
+        }
+      ]
+    },
+    {
+      "call": 2,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/mac-m1.md",
+          "start_line": 90,
+          "end_line": 124,
+          "source_sha256": "a800494d4076a07c9df402d3551064397de248141861865796ae54272ba81fc2"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/mac-m1.md",
+          "start_line": 63,
+          "end_line": 94,
+          "source_sha256": "a800494d4076a07c9df402d3551064397de248141861865796ae54272ba81fc2"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/agentcall-voice.md",
+          "start_line": 104,
+          "end_line": 124,
+          "source_sha256": "9c6d1b217a380d55107e8ce693df482c8b21039982ab3a5d0f0fd99c3eb896dc"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/android.md",
+          "start_line": 196,
+          "end_line": 195,
+          "source_sha256": "ec83ae1ef7064568456d42993246cb2a4afe05d155dcd996d81d7ba18894437c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/android-s21/README.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "7f50715d854296120d98d8034a0f0bc8b8127aa66fd6d84139c24939cf250668"
+        }
+      ]
+    }
+  ]
+}

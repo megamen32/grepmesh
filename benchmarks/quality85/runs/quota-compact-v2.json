@@ -1,0 +1,17 @@
+{
+  "checked_at": "2026-10-29T01:02:58.299477+00:00",
+  "method": "native Codex app-server account/rateLimits/read and model/list includeHidden=true",
+  "ordinaryUsageAllowed": true,
+  "planType": "pro",
+  "primary": {"usedPercent": 65, "windowDurationMins": 10080, "resetsAt": 1793774157},
+  "secondary": null,
+  "credits": {"hasCredits": false, "unlimited": false, "balance": "0"},
+  "spendControlReached": false,
+  "requested_model": "gpt-6-luna",
+  "catalog_present": true,
+  "catalog_hidden": false,
+  "catalog_default_reasoning_effort": "medium",
+  "judge_catalog": {"model": "gpt-6.1-sol", "present": true, "hidden": false, "defaultReasoningEffort": "low", "inputModalities": ["text", "image"]},
+  "fallback_or_payg_selected": false,
+  "note": "Observation, not reservation; secondary window absent/unknown. No auth values recorded."
+}

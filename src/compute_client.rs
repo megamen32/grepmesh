@@ -139,7 +139,10 @@ fn device_statuses(value: Value) -> Vec<ComputeStatus> {
         serde_json::from_value(value).ok().into_iter().collect()
     }
 }
-pub(crate) fn task_descriptor(bytes: &[u8], input_type: &str) -> mesh_core::placement::TaskDescriptor {
+pub(crate) fn task_descriptor(
+    bytes: &[u8],
+    input_type: &str,
+) -> mesh_core::placement::TaskDescriptor {
     #[cfg(feature = "ocr")]
     let dimensions = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -419,9 +422,7 @@ impl ComputeClient {
                 Ok(value) => value,
                 Err(error) if error.is::<InvalidOcrInput>() => {
                     tracing::info!(worker_host = %peer.host_id, input = %path.display(), backend = %status.backend, elapsed_ms = started.elapsed().as_millis() as u64, "mesh OCR processing failed");
-                    return Err(anyhow!(OcrRecognitionFailure {
-                        attempts: 1
-                    }));
+                    return Err(anyhow!(OcrRecognitionFailure { attempts: 1 }));
                 }
                 Err(error) if error.is::<WorkerBusy>() => {
                     self.statuses.remove(&peer_key(&peer));
@@ -477,19 +478,30 @@ impl ComputeClient {
         let socket = std::env::var("MESH_CORE_SOCKET").ok()?;
         let task = task?;
         let measured = crate::placement_client::load_table();
-        let nodes = candidates.iter().map(|(_, status)| {
-            measured.get(&status.host_id).cloned().unwrap_or_else(|| crate::placement_client::fallback_node(status))
-        }).collect();
+        let nodes = candidates
+            .iter()
+            .map(|(_, status)| {
+                measured
+                    .get(&status.host_id)
+                    .cloned()
+                    .unwrap_or_else(|| crate::placement_client::fallback_node(status))
+            })
+            .collect();
         let request = crate::placement_client::PlacementRequest {
-            task: task.clone(), nodes,
+            task: task.clone(),
+            nodes,
             hop_info: mesh_core::placement::HopInfo {
-                local_host_id: std::env::var("MESH_LOCAL_HOST_ID").unwrap_or_default(), hop_count: 0,
-            }, failed_nodes: failed_nodes.to_vec(),
+                local_host_id: std::env::var("MESH_LOCAL_HOST_ID").unwrap_or_default(),
+                hop_count: 0,
+            },
+            failed_nodes: failed_nodes.to_vec(),
         };
         let result = crate::placement_client::place(&socket, &request).ok()?;
         let next = result.next?;
         tracing::info!(task_id = %task.task_id, chosen_node = %next.node_id, reasons = ?result.ranked.iter().find(|r| r.node_id == next.node_id).map(|r| &r.reasons), failed_nodes = ?failed_nodes, "mesh-core placement selected OCR worker");
-        candidates.iter().position(|(_, status)| status.host_id == next.node_id)
+        candidates
+            .iter()
+            .position(|(_, status)| status.host_id == next.node_id)
     }
 
     fn mark_failed(&mut self, peer: &PeerConfig) {
@@ -748,8 +760,14 @@ mod tests {
 
     #[test]
     fn task_id_is_stable_for_same_document_class_and_page_range() {
-        assert_eq!(stable_task_id(Path::new("doc.pdf"), "ocr:pdf:bytes:1m"), stable_task_id(Path::new("doc.pdf"), "ocr:pdf:bytes:1m"));
-        assert_ne!(stable_task_id(Path::new("doc-a.pdf"), "ocr:pdf:bytes:1m"), stable_task_id(Path::new("doc-b.pdf"), "ocr:pdf:bytes:1m"));
+        assert_eq!(
+            stable_task_id(Path::new("doc.pdf"), "ocr:pdf:bytes:1m"),
+            stable_task_id(Path::new("doc.pdf"), "ocr:pdf:bytes:1m")
+        );
+        assert_ne!(
+            stable_task_id(Path::new("doc-a.pdf"), "ocr:pdf:bytes:1m"),
+            stable_task_id(Path::new("doc-b.pdf"), "ocr:pdf:bytes:1m")
+        );
     }
 
     #[test]

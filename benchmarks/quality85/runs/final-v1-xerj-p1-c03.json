@@ -1,0 +1,195 @@
+{
+  "trial_id": "final-v1-xerj-p1-c03",
+  "task_id": "c03",
+  "engine": "xerj",
+  "pass": 1,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 19.526,
+  "mcp_calls": 6,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 6,
+  "mcp_calls_completed": 6,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 6,
+  "source_bytes": 16377,
+  "tool_response_bytes": 27765,
+  "usage": [
+    {
+      "input_tokens": 225862,
+      "cached_input_tokens": 212224,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 426,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "6ecfbc981ac4180e46474a2cbb023d34e19a91bf895bab95dc58ba0b5ae75e51",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/superpowers/plans/2026-07-26-nanokvm-management-mcp-skill.md",
+          "start_line": 17,
+          "end_line": 50,
+          "source_sha256": "5555ead28a0450d53ff4b9c7941c18e430e29c752b2e97371b5164a84f0aaa0c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/airlock.md",
+          "start_line": 185,
+          "end_line": 211,
+          "source_sha256": "2a217b856515f70955bcd504f9d35ab66d20a8295c55770a9187908f9bb548a6"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/communications.md",
+          "start_line": 19,
+          "end_line": 45,
+          "source_sha256": "fee7a164fec049f290bf9666617683c585d512fef473a1bff778478cb1fcff29"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/superpowers/plans/2026-07-26-nanokvm-management-mcp-skill.md",
+          "start_line": 43,
+          "end_line": 43,
+          "source_sha256": "5555ead28a0450d53ff4b9c7941c18e430e29c752b2e97371b5164a84f0aaa0c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/airlock-demo-vm.md",
+          "start_line": 1,
+          "end_line": 32,
+          "source_sha256": "fa77c3baeb466fd0793cdce9326c2e6ef113241aa52db12489fc31542336fe50"
+        }
+      ]
+    },
+    {
+      "call": 2,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/todo.md",
+          "start_line": 57,
+          "end_line": 84,
+          "source_sha256": "ca4472682161c6372938717ea80e2bcb10fdabc2af3fe95790975f5696ccc9a4"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/airlock-demo-vm.md",
+          "start_line": 1,
+          "end_line": 32,
+          "source_sha256": "fa77c3baeb466fd0793cdce9326c2e6ef113241aa52db12489fc31542336fe50"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/superpowers/plans/2026-07-26-nanokvm-management-mcp-skill.md",
+          "start_line": 43,
+          "end_line": 43,
+          "source_sha256": "5555ead28a0450d53ff4b9c7941c18e430e29c752b2e97371b5164a84f0aaa0c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/noticeplace-review-campaign-20261021.md",
+          "start_line": 262,
+          "end_line": 282,
+          "source_sha256": "89ad4aacf20ab1eb6829371edb2efdfdfc93d2ac74b440fb67ed287cfb0f7ef3"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/100.md",
+          "start_line": 233,
+          "end_line": 258,
+          "source_sha256": "e706f4d5cd3eba995b16bfbd017c1c0799777719f377aeb172c2d675b24fbbb1"
+        }
+      ]
+    },
+    {
+      "call": 3,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/superpowers/plans/2026-07-26-nanokvm-public-gptadmin-rollout.md",
+          "start_line": 60,
+          "end_line": 60,
+          "source_sha256": "4a2836350ad4282ecacf5911ac6fd7eb0c572bdbbe07a36a47cb9386474db650"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/fleet-codex-watch-20261007.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "ce9a32483438c80b9146098748967312c89c31868f6a020a9d2da96dc9301002"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/projects/MATRIX.md",
+          "start_line": 290,
+          "end_line": 289,
+          "source_sha256": "b829c7e51c6cbd3ec16ce59ffbe40cbf754f6b114b8fdcfa8cc866e113a2186c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/projects/MATRIX.md",
+          "start_line": 56,
+          "end_line": 55,
+          "source_sha256": "b829c7e51c6cbd3ec16ce59ffbe40cbf754f6b114b8fdcfa8cc866e113a2186c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/fleet-resource-policy-20261008.md",
+          "start_line": 20,
+          "end_line": 19,
+          "source_sha256": "a0a069577db9f06377ca70f69d490a3db6bfb18f50f6418d0ed25ebe99b4b1fd"
+        }
+      ]
+    },
+    {
+      "call": 4,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/airlockplan.md",
+          "start_line": 18,
+          "end_line": 17,
+          "source_sha256": "970e3430cfcbed0d0532d8357df005006ce64e08c85a077af22ff8caf35f8d43"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/airlock-app-bridge.md",
+          "start_line": 162,
+          "end_line": 161,
+          "source_sha256": "bbb1c98f333569a9b21ffba8d136ab081bc64fcf7393465656d012eb70918c83"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/airlock-demo.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "ec47341d8076f34c30da05aaa441163ab3a3ed1cede427c6ab1badfb7f23caf4"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/airlock-session-broker.md",
+          "start_line": 201,
+          "end_line": 200,
+          "source_sha256": "10cab815fbdb1281c81ad1e88b4dfa899a077077fad24212e6e7d539fbe68726"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/airlock-session-broker.md",
+          "start_line": 47,
+          "end_line": 46,
+          "source_sha256": "10cab815fbdb1281c81ad1e88b4dfa899a077077fad24212e6e7d539fbe68726"
+        }
+      ]
+    },
+    {
+      "call": 5,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/airlock-app-bridge.md",
+          "start_line": 150,
+          "end_line": 149,
+          "source_sha256": "bbb1c98f333569a9b21ffba8d136ab081bc64fcf7393465656d012eb70918c83"
+        }
+      ]
+    },
+    {
+      "call": 6,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/airlock-app-bridge.md",
+          "start_line": 1,
+          "end_line": 0,
+          "source_sha256": "bbb1c98f333569a9b21ffba8d136ab081bc64fcf7393465656d012eb70918c83"
+        }
+      ]
+    }
+  ]
+}

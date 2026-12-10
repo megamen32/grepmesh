@@ -33,4 +33,5 @@ grep -Fq 'aarch64-apple-darwin' "$repo_root/.github/workflows/release.yml"
 grep -Fq 'x86_64-pc-windows-msvc' "$repo_root/.github/workflows/release.yml"
 grep -Fq 'Smoke packaged MCP and search' "$repo_root/.github/workflows/release.yml"
 
+python3 "$repo_root/scripts/test-package-release.py"
 echo 'installer contracts passed'

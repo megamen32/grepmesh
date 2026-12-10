@@ -24,6 +24,15 @@
           <label class="setting-field"><span>Remote base URL</span><input id="stt-remote-url" type="url" placeholder="https://whisper.example.com" /></label>
           <label class="setting-field"><span>API key env</span><input id="stt-api-key-env" type="text" value="GREPMESH_STT_API_KEY" /></label>
           <label class="setting-row"><span><strong>Automatic model download</strong><small>Download the model only when STT is enabled and a media file needs transcription.</small></span><input id="stt-download" type="checkbox" /></label>
+          <section class="settings-subsection">
+            <div class="panel-heading"><div><p class="eyebrow">SECRETS</p><h2>Redaction</h2></div></div>
+            <p class="settings-copy">AI and MCP responses stay masked by default. Console changes apply immediately. Indexing secret files takes effect on the next index pass.</p>
+            <label class="setting-field"><span>MCP responses</span><select id="redaction-mcp"><option value="mask">Mask secrets</option><option value="off">Reveal to trusted agents</option></select></label>
+            <label class="setting-field"><span>Console previews</span><select id="redaction-console"><option value="mask">Always mask</option><option value="reveal_on_request">Reveal on request</option><option value="off">Never mask</option></select></label>
+            <label class="setting-field"><span>Extra patterns</span><textarea id="redaction-patterns" rows="4" placeholder="One regular expression per line"></textarea></label>
+            <label class="setting-row"><span><strong>Index secret files</strong><small>Include files covered by the built-in credential globs on the next index pass.</small></span><input id="redaction-index-secrets" type="checkbox" /></label>
+            <div class="redaction-test"><label for="redaction-test-input">Live test</label><textarea id="redaction-test-input" rows="4" placeholder="Paste sample text to preview the current form values"></textarea><button id="redaction-test-run" class="quiet-button" type="button">Test masking</button><pre id="redaction-test-output" aria-live="polite">Enter text to test the current form.</pre></div>
+          </section>
           <div class="settings-actions"><button class="primary-button" type="submit"><span>Save settings</span></button><span id="save-note" class="settings-note"></span></div>
         </form>
       </section>

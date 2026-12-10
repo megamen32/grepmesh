@@ -187,3 +187,12 @@ reader. The federated tools expose search and discovery.
 | `files` | Uses the existing owner search, including live ripgrep and shared indexes. Accepts `file_hosts` and `file_roots`. Open returned locators with `read_text`. |
 | `hindsight` | Filters memory text and context in an existing Hindsight bank through its read-only list API, without model inference. Set `GREPMESH_HINDSIGHT_BANK_URL` to the full bank URL ending in `/v1/default/banks/<bank>` and provide `GREPMESH_HINDSIGHT_TOKEN` when required. |
 | `github` | Searches repositories, issues and pull requests through GitHub REST. Set `GREPMESH_GITHUB_TOKEN` for the owner's private results and authenticated quota. Without a token, GitHub returns public results. Successful searches are cached in memory for one minute per query and endpoint. Rate-limit responses suspend cache misses until the reset or retry time. |
+# Terminal search
+
+Run `grepmesh QUERY` to search the existing authorized local GrepMesh MCP
+endpoint. Set `GREPMESH_URL` to another authorized MCP endpoint and, when
+required, `GREPMESH_PEER_TOKEN` to its existing peer bearer token. Output is
+`host:path:line:text` (the line is omitted when unavailable). Exit status is
+0 for matches, 1 for no matches, and 2 for errors or incomplete coverage.
+Results are subject to the backend's configured scope and limits; incomplete
+or truncated searches are reported on stderr.

@@ -1,0 +1,116 @@
+{
+  "trial_id": "final-v1-grepmesh-p1-e02",
+  "task_id": "e02",
+  "engine": "grepmesh",
+  "pass": 1,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 23.284,
+  "mcp_calls": 6,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 6,
+  "mcp_calls_completed": 5,
+  "mcp_calls_errors": 1,
+  "native_mcp_calls_attempted": 6,
+  "source_bytes": 16362,
+  "tool_response_bytes": 19584,
+  "usage": [
+    {
+      "input_tokens": 102691,
+      "cached_input_tokens": 94976,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 661,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "bbb0ace28c3b85eb850b56714e5ce1e339f076fc03650bf3aef6498c424ce61e",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/agent-mac-mini.md",
+          "start_line": 1,
+          "end_line": 19,
+          "source_sha256": "2298ee0528df4fdde23235eeae623b42a4ee4269cba0a850ef0abe1d613ddd73"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/superpowers/plans/2026-07-22-central-cookie-auth-haos-fallback.md",
+          "start_line": 5,
+          "end_line": 10,
+          "source_sha256": "eb5e0b88f0b41faeddcefbad1b97a2cd96010b03d8316385b13a48bab6195407"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/control-plane.md",
+          "start_line": 1,
+          "end_line": 18,
+          "source_sha256": "a773c2535ba349ec4f780c05f9bdf73a483203917843ff96e752c93e8022125b"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/auth.md",
+          "start_line": 1,
+          "end_line": 15,
+          "source_sha256": "9028d5cc79c0d4ca7cab80799c6bcadb0b3baba1c728da349822898fd68167e8"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/access-topology.md",
+          "start_line": 85,
+          "end_line": 103,
+          "source_sha256": "3240c4ec0d28cbd170756dabf7b34990b84bd5b08ac4dbf09eab96dacdd63f9f"
+        }
+      ]
+    },
+    {
+      "call": 2,
+      "locators": []
+    },
+    {
+      "call": 3,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/44.md",
+          "start_line": 1,
+          "end_line": 35,
+          "source_sha256": "ab6137d628d25bb27268d772c0fe828e4be870ef8af23d6f8a0c314d6803aded"
+        }
+      ]
+    },
+    {
+      "call": 4,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/haos.md",
+          "start_line": 1,
+          "end_line": 45,
+          "source_sha256": "413a4c6d25c7931ba24074c5f1d21acea832d3b654c75646f1b42193cccae0dd"
+        }
+      ]
+    },
+    {
+      "call": 5,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/infra/access-topology.md",
+          "start_line": 85,
+          "end_line": 94,
+          "source_sha256": "3240c4ec0d28cbd170756dabf7b34990b84bd5b08ac4dbf09eab96dacdd63f9f"
+        }
+      ]
+    },
+    {
+      "call": 6,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/88.md",
+          "start_line": 1,
+          "end_line": 4,
+          "source_sha256": "9d0846e438fa5f9b495fa7db1c18f5003c7a21c47a803b60178af3d06b907672"
+        }
+      ]
+    }
+  ]
+}

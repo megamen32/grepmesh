@@ -1,0 +1,68 @@
+{
+  "trial_id": "final-v1-grepmesh-p2-a05",
+  "task_id": "a05",
+  "engine": "grepmesh",
+  "pass": 2,
+  "model": "gpt-6-luna",
+  "status": "completed",
+  "process_exit": 0,
+  "elapsed_seconds": 21.734,
+  "mcp_calls": 1,
+  "execution_status": "completed",
+  "protocol_violations": [],
+  "mcp_calls_attempted": 1,
+  "mcp_calls_completed": 1,
+  "mcp_calls_errors": 0,
+  "native_mcp_calls_attempted": 1,
+  "source_bytes": 13324,
+  "tool_response_bytes": 19524,
+  "usage": [
+    {
+      "input_tokens": 73505,
+      "cached_input_tokens": 68224,
+      "cache_write_input_tokens": 0,
+      "output_tokens": 179,
+      "reasoning_output_tokens": 0
+    }
+  ],
+  "answer_sha256": "98c2b43ddc226339f74f2f2f7ec7947a208f43312264419bafb06b9d8e2b60c9",
+  "answer_nonempty": true,
+  "quality_grade": "pending independent blind judge",
+  "tool_locators": [
+    {
+      "call": 1,
+      "locators": [
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/android.md",
+          "start_line": 32,
+          "end_line": 111,
+          "source_sha256": "ec83ae1ef7064568456d42993246cb2a4afe05d155dcd996d81d7ba18894437c"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/services/xerj.md",
+          "start_line": 23,
+          "end_line": 60,
+          "source_sha256": "94b9a1d00c7f68c28f0dc1b08caa0d54ac07dcdd2b3c2646a2a28f61ecf7bb58"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/devices/mac-m1.md",
+          "start_line": 67,
+          "end_line": 93,
+          "source_sha256": "a800494d4076a07c9df402d3551064397de248141861865796ae54272ba81fc2"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/runbooks/phone-vpn-desync-20261024.md",
+          "start_line": 206,
+          "end_line": 212,
+          "source_sha256": "2f1ca3ac52bb2f8275ea12ca5eda1d85a9c1e1e45c1a91e536867c3e70e14bcb"
+        },
+        {
+          "path": "/home/roomhacker/ServersAdministartion/docs/inventory/sites/mcode.md",
+          "start_line": 1,
+          "end_line": 16,
+          "source_sha256": "4105c457fb2b315bd41c914b6498e096a4342dea41fdca8847133f36eca75ff3"
+        }
+      ]
+    }
+  ]
+}

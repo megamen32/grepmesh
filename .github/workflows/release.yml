@@ -100,7 +100,9 @@ jobs:
             cargo build --release --locked --target "${{ matrix.rust_target }}"
           fi
       - name: Full-feature Linux unit tests
-        if: matrix.target == 'linux-x86_64'
+        # Tagged releases use the targeted pre-merge tests; the full suite
+        # remains on scheduled and manually dispatched builds.
+        if: matrix.target == 'linux-x86_64' && !startsWith(github.ref, 'refs/tags/')
         shell: bash
         run: |
           sudo apt-get update -qq
@@ -127,13 +129,17 @@ jobs:
       - name: Package platform bundle
         shell: bash
         run: |
+          python3 scripts/test-package-release.py
           runtime_args=()
           if [[ "${{ matrix.target }}" == "macos-x86_64" ]]; then
             runtime_args=(--runtime-dir "$PWD/.tmp/macos-intel-runtime")
           fi
+          cli="target/${{ matrix.rust_target }}/release/grepmesh"
+          if [[ "${{ matrix.target }}" == windows-* ]]; then cli="$cli.exe"; fi
           python3 scripts/package-release.py \
             --target "${{ matrix.target }}" \
             --binary "target/${{ matrix.rust_target }}/release/$(basename '${{ matrix.binary }}')" \
+            --cli "$cli" \
             --rg "${RG_BIN:-$(command -v rg)}" \
             --output dist "${runtime_args[@]}"
       - name: Smoke packaged MCP and search
@@ -152,6 +158,9 @@ jobs:
   release:
     if: startsWith(github.ref, 'refs/tags/')
     needs: build
+    concurrency:
+      group: grepmesh-release-publication
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
