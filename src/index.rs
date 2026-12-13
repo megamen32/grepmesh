@@ -132,6 +132,22 @@ struct PendingIndexEvent {
     new_subtree: bool,
 }
 
+fn rebuild_wait_ms(now: u64, last: Option<u64>, interval: u64, hot_until: u64) -> u64 {
+    let remaining = last
+        .map(|last| {
+            last.saturating_add(interval)
+                .max(hot_until)
+                .saturating_sub(now)
+        })
+        .unwrap_or(0);
+    // An expired deadline was already attempted or deferred. Retry on the
+    // normal maintenance tick; a filesystem event can wake us earlier.
+    match remaining {
+        1..=30_000 => remaining,
+        _ => 30_000,
+    }
+}
+
 fn new_subtree_event(kind: EventKind) -> bool {
     matches!(
         kind,
@@ -341,12 +357,12 @@ impl PersistentIndex {
     }
 
     pub fn open(path: PathBuf) -> Result<Self, String> {
-        let store = Self::open_for_service(path)?;
+        let (store, _wal) = Self::open_for_service(path)?;
         store.backfill_cache_from_fts()?;
         Ok(store)
     }
 
-    fn open_for_service(path: PathBuf) -> Result<Self, String> {
+    fn open_for_service(path: PathBuf) -> Result<(Self, Connection), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
         }
@@ -355,10 +371,12 @@ impl PersistentIndex {
             schema_initialized: Arc::new(Mutex::new(false)),
             source_policy: None,
         };
-        store.connection()?;
+        // Keep one idle handle (no transaction) so SQLite doesn't rebuild
+        // the WAL index on each last-close/reopen between requests.
+        let wal = store.connection()?;
         store.migrate_cache_update_trigger()?;
         store.migrate_document_rows()?;
-        Ok(store)
+        Ok((store, wal))
     }
 
     /// Open the existing database for one bounded body-deduplication batch.
@@ -1946,10 +1964,14 @@ impl IndexManager {
             .as_ref()
             .and_then(|path| fs::metadata(path).ok())
             .is_some_and(|metadata| metadata.len() > 0);
+        let mut wal = None;
         let mut persistent =
             persistent_path.and_then(|path| {
                 match PersistentIndex::open_for_service(path.clone()) {
-                    Ok(index) => Some(index),
+                    Ok((index, connection)) => {
+                        wal = Some(connection);
+                        Some(index)
+                    }
                     Err(error) => {
                         if let Ok(mut current) = state.write() {
                             current.state = IndexState::Degraded;
@@ -2003,6 +2025,7 @@ impl IndexManager {
         let thread_pending_store_error = pending_store_error.clone();
         let manager_ocr = ocr.clone();
         thread::spawn(move || {
+            let _wal = wal;
             // Existing FTS rows are searchable while the worker repairs the extraction cache.
             if let Some(index) = &persistent_state {
                 if let Err(error) = index.backfill_cache_from_fts() {
@@ -2250,18 +2273,21 @@ impl IndexManager {
                         .unwrap_or(Duration::from_secs(30))
                         .max(Duration::from_secs(1))
                 } else if pending {
-                    last_full_rebuild_ms
-                        .map(|last| {
-                            let due = last
-                                .saturating_add(full_rebuild_min_interval_ms)
-                                .max(activity_delay_until);
-                            Duration::from_millis(due.saturating_sub(unix_time_ms()).min(30_000))
-                        })
-                        .unwrap_or(Duration::from_secs(30))
+                    Duration::from_millis(rebuild_wait_ms(
+                        unix_time_ms(),
+                        last_full_rebuild_ms,
+                        full_rebuild_min_interval_ms,
+                        activity_delay_until,
+                    ))
                 } else {
                     Duration::from_secs(30)
                 };
-                if rx.recv_timeout(remaining).is_ok() {
+                let wake = rx.recv_timeout(remaining);
+                if matches!(wake, Err(mpsc::RecvTimeoutError::Disconnected)) {
+                    // A failed watcher must not turn maintenance into a tight loop.
+                    thread::sleep(remaining);
+                }
+                if wake.is_ok() {
                     // Filesystems commonly emit a burst of events for one
                     // logical update. Wait for a quiet interval before the
                     // expensive reconciliation and never advertise Building
@@ -4064,6 +4090,21 @@ fn excluded(path: &Path, root: &Path, excludes: &GlobSet) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn rebuild_wait_respects_future_deadlines_and_backs_off_when_due() {
+        for (last, hot, expected) in [
+            (None, 0, 30_000),
+            (Some(1), 0, 30_000),
+            (Some(50), 0, 30_000),
+            (Some(51), 0, 1),
+            (Some(1), 150, 50),
+            (Some(50), 50_000, 30_000),
+            (Some(u64::MAX), 0, 30_000),
+        ] {
+            assert_eq!(super::rebuild_wait_ms(100, last, 50, hot), expected);
+        }
+    }
+
+    #[test]
     fn indexed_reader_waits_for_a_transient_exclusive_lock() {
         use std::time::{Duration, Instant};
         let temp = tempfile::tempdir().unwrap();
@@ -5816,7 +5857,7 @@ mod tests {
             .execute("DELETE FROM grepmesh_extraction_cache", [])
             .unwrap();
 
-        let index = PersistentIndex::open_for_service(db).unwrap();
+        let (index, _wal) = PersistentIndex::open_for_service(db).unwrap();
         assert_eq!(index.candidates("migration").unwrap(), vec![document]);
         let connection = index.connection().unwrap();
         let count = || {

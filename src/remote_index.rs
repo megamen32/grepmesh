@@ -22,7 +22,6 @@ pub const MAX_REMOTE_DOCUMENT_BYTES: usize = 1024 * 1024;
 const SOURCE_DOCUMENTS_QUERY: &str = "SELECT cache.path,cache.size,cache.mtime_ns \
      FROM grepmesh_extraction_cache AS cache \
      JOIN grepmesh_document_rows AS rows ON rows.path=cache.path \
-     JOIN grepmesh_documents AS documents ON documents.rowid=rows.fts_rowid \
      WHERE cache.path>=?1 AND cache.path<?2 ORDER BY cache.path";
 const SOURCE_DOCUMENT_BODY_QUERY: &str =
     "SELECT CASE WHEN cache.body='' THEN documents.body ELSE cache.body END \
@@ -442,22 +441,34 @@ pub fn spawn_source_sync(
             config.sync_interval_ms.clamp(5_000, 300_000),
         ));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut previous = None;
         loop {
             ticker.tick().await;
             let cfg = config.clone();
             let state_path = state_path.clone();
             let index_path = index_path.clone();
             let token = token.clone();
-            if let Err(error) = tokio::task::spawn_blocking(move || {
+            let prior = previous.take();
+            match tokio::task::spawn_blocking(move || {
                 let client = reqwest::blocking::Client::builder()
                     .timeout(Duration::from_secs(10))
                     .build()?;
-                sync_once(&cfg, &index_path, &state_path, &client, token.as_deref())
+                sync_once(
+                    &cfg,
+                    &index_path,
+                    &state_path,
+                    &client,
+                    token.as_deref(),
+                    prior,
+                )
             })
             .await
             .unwrap_or_else(|e| Err(anyhow!(e)))
             {
-                tracing::warn!(source_host=%config.source_host,index_host=%config.index_host,error=%error,"remote index sync deferred; source remains searchable locally");
+                Ok(next) => previous = Some(next),
+                Err(error) => {
+                    tracing::warn!(source_host=%config.source_host,index_host=%config.index_host,error=%error,"remote index sync deferred; source remains searchable locally")
+                }
             }
         }
     });
@@ -474,19 +485,53 @@ fn paths_missing_from_root(
         .collect()
 }
 
+// SQLite data_version is comparable only on the same connection. Never hold
+// a statement or read transaction between polls, or the WAL cannot drain.
+struct SourceSnapshot {
+    db: Connection,
+    version: i64,
+    identity: Option<(u64, u64)>,
+}
+
+fn can_reuse_source(previous: Option<(u64, u64)>, current: Option<(u64, u64)>) -> bool {
+    previous.is_some() && previous == current
+}
+
+#[cfg(unix)]
+fn source_identity(path: &Path) -> Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    let file = fs::metadata(path)?;
+    Ok(Some((file.dev(), file.ino())))
+}
+
+#[cfg(not(unix))]
+fn source_identity(_: &Path) -> Result<Option<(u64, u64)>> {
+    Ok(None)
+}
+
 fn sync_once(
     config: &RemoteIndexSourceConfig,
     index_path: &Path,
     state_path: &Path,
     client: &reqwest::blocking::Client,
     token: Option<&str>,
-) -> Result<()> {
-    let source = Connection::open_with_flags(
-        index_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .context("open source extraction cache read-only")?;
+    previous: Option<SourceSnapshot>,
+) -> Result<SourceSnapshot> {
+    let identity = source_identity(index_path)?;
+    let (source, previous_version) =
+        match previous.filter(|p| can_reuse_source(p.identity, identity)) {
+            Some(p) => (p.db, Some(p.version)),
+            None => (
+                Connection::open_with_flags(
+                    index_path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .context("open source extraction cache read-only")?,
+                None,
+            ),
+        };
     source.busy_timeout(Duration::from_secs(2))?;
+    let version = source.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))?;
     let state = Connection::open(state_path).context("open remote sync ledger")?;
     state.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS sync_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS sync_rows(root_name TEXT NOT NULL,path TEXT NOT NULL,size INTEGER NOT NULL,mtime_ns TEXT NOT NULL,body_sha256 TEXT NOT NULL,PRIMARY KEY(root_name,path));")?;
     let status_url = format!("{}/index/v1/status", config.endpoint.trim_end_matches('/'));
@@ -538,8 +583,22 @@ fn sync_once(
                     )?;
                     continue;
                 }
-                let body: String =
-                    source.query_row(SOURCE_DOCUMENT_BODY_QUERY, [&path_text], |row| row.get(0))?;
+                // Recheck access even on a quiet database: permissions and
+                // deletions may change independently of SQLite commits.
+                if previous_version == Some(version) && state.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sync_rows WHERE root_name=?1 AND path=?2 AND size=?3 AND mtime_ns=?4)",
+                    params![root_name,path_text,size as i64,mtime_ns], |r| r.get::<_,bool>(0))? {
+                    seen.insert(path_text);
+                    continue;
+                }
+                let Some(body) = source
+                    .query_row(SOURCE_DOCUMENT_BODY_QUERY, [&path_text], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional()?
+                else {
+                    continue;
+                };
                 if body.len() > MAX_REMOTE_DOCUMENT_BYTES {
                     continue;
                 }
@@ -590,7 +649,11 @@ fn sync_once(
             }
         }
     }
-    Ok(())
+    Ok(SourceSnapshot {
+        db: source,
+        version,
+        identity,
+    })
 }
 
 /// Verify source-side authorization without reading or logging document text.
@@ -643,6 +706,19 @@ fn source_file_read_authorized(root: &Path, path: &Path) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reuse_requires_matching_file_identity() {
+        let id = Some((1, 2));
+        for (previous, current, expected) in [
+            (id, id, true),
+            (None, None, false),
+            (id, None, false),
+            (id, Some((1, 3)), false),
+            (id, Some((2, 2)), false),
+        ] {
+            assert_eq!(super::can_reuse_source(previous, current), expected);
+        }
+    }
     use super::*;
     use axum::{
         extract::State,
@@ -978,6 +1054,15 @@ mod tests {
                 )
                 .unwrap();
         }
+        source
+            .execute(
+                "UPDATE grepmesh_documents SET body=?1 WHERE path=?2",
+                params![
+                    "authorized fixture marker".repeat(20000),
+                    allowed_path.to_string_lossy()
+                ],
+            )
+            .unwrap();
         drop(source);
 
         // Seed an already-synchronized document whose source has disappeared.
@@ -1028,13 +1113,64 @@ mod tests {
                 .timeout(Duration::from_secs(5))
                 .build()
                 .unwrap();
-            sync_once(
-                &sync_config,
-                &index_path,
-                &state_path,
-                &client,
-                Some(&token),
-            )
+            let sync = |prior| {
+                sync_once(
+                    &sync_config,
+                    &index_path,
+                    &state_path,
+                    &client,
+                    Some(&token),
+                    prior,
+                )
+            };
+            let snapshot = sync(None)?;
+            #[cfg(target_os = "linux")]
+            let reads = || {
+                fs::read_to_string("/proc/thread-self/io")
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .strip_prefix("rchar: ")
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+            };
+            #[cfg(target_os = "linux")]
+            let before = reads();
+            let snapshot = sync(Some(snapshot))?;
+            #[cfg(target_os = "linux")]
+            {
+                let delta = reads() - before;
+                eprintln!("unchanged replica logical reads: {delta}");
+                assert!(delta < 256 * 1024, "unchanged replica reread the document");
+            }
+            let writer = Connection::open(&index_path)?;
+            writer.execute(
+                "UPDATE grepmesh_documents SET body='new extraction' WHERE path=?1",
+                [allowed_path.to_string_lossy()],
+            )?;
+            let snapshot = sync(Some(snapshot))?;
+            let peer = Connection::open(&remote_db_path)?;
+            assert_eq!(
+                peer.query_row("SELECT body FROM grepmesh_remote_documents", [], |row| {
+                    row.get::<_, String>(0)
+                })?,
+                "new extraction"
+            );
+            fs::remove_file(&allowed_path)?;
+            let snapshot = sync(Some(snapshot))?;
+            assert_eq!(
+                peer.query_row(
+                    "SELECT count(*) FROM grepmesh_remote_documents",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )?,
+                0
+            );
+            fs::write(&allowed_path, "fixture source bytes")?;
+            sync(Some(snapshot))?;
+            Ok::<_, anyhow::Error>(())
         })
         .await
         .unwrap()
