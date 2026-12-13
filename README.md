@@ -43,6 +43,11 @@ for the checked-in installer and release checks.
 2. Add that URL to your MCP client using the exact [OpenCode, Codex, or Hermes configuration](docs/CLIENTS.md).
 3. Ask the client to search; GrepMesh indexes the configured roots locally and searches them immediately. To search more machines, install it on each node; `hosts: "*"` fans the same query across every reachable node without centralizing the documents.
 
+For example, call the MCP `search` tool with
+`{"query":"needle","hosts":"local"}` to search only this node's configured
+roots. Inspect the result's host status as well as its matches; a partial
+result is not a complete search.
+
 ## Browse in the local console
 
 Open `http://127.0.0.1:9419/ui/` in a browser on the machine running GrepMesh.
