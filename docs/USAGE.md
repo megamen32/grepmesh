@@ -1,0 +1,106 @@
+# GrepMesh: console, peers and indexing
+
+## Browse in the local console
+
+Open `http://127.0.0.1:9419/ui/` in a browser on the machine running GrepMesh.
+The console is available only on its loopback listener. Its Finder-style list
+shows configured hosts and roots, with bookmarks stored in your browser.
+The visible path segments navigate between folders; column headings sort by
+name, size, modification date, or creation date. Unsupported creation dates
+remain empty rather than being substituted with modification dates. Directory
+sizes are not recursively calculated.
+
+Host information includes indexing state, configured roots, the current scan
+directory when available, and the combined SQLite database/WAL/SHM size. Older
+peers may not provide all of these fields. Refreshing status does not rescan
+roots or write telemetry.
+
+Search history records the query, completion state, overall duration and each
+host's duration and result count. It is stored privately in
+`.grepmesh-jobs/telemetry.json` under the configured primary root, including
+failed searches, and survives restarts. History is bounded to 500 completed
+searches, 30 days, and 2 MiB; query text is capped at 512 characters. Only search
+completion writes history. The loopback APIs are `GET /api/host-status` and
+`GET /api/telemetry`; browsing continues to use `POST /api/browse`.
+
+## Discover peers through GPTAdmin
+
+Set `gptadmin_topology_url` to your Hub's `/mcp-relay/grepmesh` URL and
+`gptadmin_token_env` to the environment variable containing its bearer token
+(default `GPTADMIN_GREPMESH_TOKEN`). You may also configure `/mcp-relay/agents`
+directly. The topology projection is augmented with that existing agent registry,
+including when an older projection is empty; no second registration service is
+required. A valid projection remains usable if the registry is unavailable.
+
+Online GrepMesh child MCPs are probed through their existing `/server/.../mcp`
+paths using a local-only request (`hosts: "local"`, `hop_count: 1`). The returned
+host ID deduplicates aliases and excludes this node. Offline and failed children
+are not promoted to healthy. Each online child probe has a six-second deadline;
+the total discovery budget scales with the number of candidates, capped at eight
+probes and fifty seconds. Partial discovery retains configured peers.
+
+Known direct peer routes stay preferred. Discovered `gptadmin_relay_url` routes
+provide a fallback on connection failure, or the primary route when no direct
+address is known. Hub calls use `gptadmin_token_env`, independently of
+`peer_auth_token_env`; cached topology contains URLs, never tokens. Relay paths
+are resolved against the configured Hub origin, and Hub requests do not follow
+redirects. Registry discovery reuses `topology_ttl_ms` and `topology_cache_path`.
+
+Use a dedicated managed Hub credential for this path. The production fleet
+profile permits only GrepMesh's `search`, legacy `search_text`, `find_paths`,
+`read_text`, `list_locations`, `list_directory`, and `search_status` tools. Do
+not copy a Hub owner/control token into node configuration. On systemd hosts,
+keep the credential in root-owned `/etc/grepmesh-mcp/gptadmin.env`; the unit
+manager reads it through `EnvironmentFile`. The effective service user must
+own `/var/lib/grepmesh-mcp`, otherwise cache writes fail and the node falls
+back to its static peers.
+
+Roaming laptops should bind only to loopback, register that local endpoint as
+a GPTAdmin child MCP, and leave `peers` empty. Fixed Linux nodes may retain
+direct LAN peers for the other fixed nodes; roaming and remote nodes arrive
+from the registry and use their authenticated `/server/.../mcp` relay routes.
+
+Codex clients that run with `approval_policy = "never"` must explicitly trust
+this read-only MCP or every call is rejected before it reaches GrepMesh:
+
+```toml
+[mcp_servers.grepmesh]
+url = "http://127.0.0.1:9419/mcp"
+default_tools_approval_mode = "approve"
+enabled_tools = ["search", "search_text", "find_paths", "read_text", "list_locations", "list_directory", "search_status"]
+```
+
+Keep that allow-list read-only. A fresh Codex process is required after adding
+or changing an MCP registration because an already-open chat retains its tool
+snapshot.
+
+## Defaults and optional security controls
+
+See [project philosophy](PHILOSOPHY.md).
+
+GrepMesh is optimized for a comfortable local-first default. It does not silently hide files such as SSH configuration, key files, credential files, or other user data from search. If a path is inside a configured root and the GrepMesh process can read it, it is searchable.
+
+The built-in exclusions are operational rather than security policy: dependency/build/cache trees and dynamic pseudo-filesystems such as `/proc`, `/sys`, `/dev`, and `/run` are skipped because indexing them is noisy, expensive, or unstable. Add any organization-specific exclusions explicitly with `exclude_globs`. Peer bearer authentication is also opt-in through `peer_auth_token_env`.
+
+## Image OCR
+
+Image OCR is enabled by default because the bilingual model set is small. GrepMesh uses OAR-OCR with automatic model download and caches models under OAR-OCR's normal cache (`~/.oar` unless `OAR_HOME` is set). The default pipeline is `pp-ocrv6_tiny_det.onnx` + `eslav_pp-ocrv5_mobile_rec.onnx` + `ppocrv5_eslav_dict.txt`; the Eastern-Slavic dictionary contains both Latin and Cyrillic characters.
+
+For PDFs, AnyDoc remains the fast first path. If the extracted text layer contains fewer than 64 alphanumeric characters, GrepMesh renders pages with `pdftoppm` and runs OCR instead. The default cap is 200 pages at 180 DPI and can be changed under `ocr` settings.
+
+Extracted document, OCR, and STT bodies are cached persistently by file size and modification time. Watcher reconciliations reuse unchanged content instead of rerunning AnyDoc, OCR, or remote transcription. Incremental watcher updates remain immediate; full reconciliations are only a safety sweep and run at most once per `limits.full_rebuild_min_interval_ms` (seven days by default). The last successful pass is stored in the host's SQLite index, so restarts do not bypass the limit. Set a different value in each host's own config only when its storage or reconciliation requirements justify the extra work.
+
+Persistent indexing is enabled by default. A relay-only node that should search
+locally with ripgrep must set top-level `"index_enabled": false`; omitting
+`index_path` or setting it to `null` selects the default SQLite path and does
+not disable indexing.
+
+OCR is an optional compile-time feature. Normal Linux and Apple-silicon release builds keep it enabled. The Intel macOS release uses `--no-default-features --features ocr` and bundles a compatible CPU ONNX Runtime; local speech transcription is disabled in that build.
+
+Each host also controls hot-directory protection under `limits.index_activity`. GrepMesh counts watcher events and changed bytes per top-level directory during `window_ms`. Crossing either threshold marks that directory hot for `hot_cooldown_ms`, switches updates to filename/size/time metadata only, and suppresses repeated writes for `hot_debounce_ms`. `metadata_only_globs` and `exclude_globs` provide manual per-host policy. Cache, log, build, target, and temporary directories are excluded by default. Current counters and hot state are returned in `index_directory_activity` with host status.
+
+## Optional media transcription
+
+Audio/video indexing is opt-in and supports two backends. `backend: "remote"` sends the media file to an OpenAI-compatible `/v1/audio/transcriptions` endpoint using a bearer token read from `api_key_env`; `backend: "auto"` or `"parakeet"` keeps transcription fully local with Parakeet-TDT-0.6B-v3 int8 via sherpa-onnx.
+
+For local STT, GrepMesh downloads the model into `~/.cache/grepmesh/models/` on first media transcription when `auto_download` is enabled. For remote STT, the URL belongs in `remote_base_url` and the secret stays outside JSON/config in the environment variable named by `api_key_env` (default `GREPMESH_STT_API_KEY`). In either mode the resulting transcript is indexed into the local FTS.
