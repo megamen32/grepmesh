@@ -259,7 +259,15 @@ fn extract(
         let text = if !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok() {
             Some(String::from_utf8(bytes)?)
         } else if anydoc::Format::from_path(path).is_some() {
-            Some(anydoc::to_markdown(path).with_context(|| format!("extract {name}"))?)
+            match anydoc::to_markdown(path) {
+                Ok(text) => Some(text),
+                Err(anydoc::ConvertError::NeedsOcr { .. })
+                    if pdf.is_some_and(|e| e.should_ocr_pdf(None)) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error).with_context(|| format!("extract {name}")),
+            }
         } else {
             None
         };

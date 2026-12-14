@@ -451,6 +451,9 @@ impl PersistentIndex {
             connection
                 .execute_batch(
                     "CREATE TABLE IF NOT EXISTS grepmesh_pending_ocr (path TEXT PRIMARY KEY);\
+                 CREATE TABLE IF NOT EXISTS grepmesh_ocr_holds (path TEXT PRIMARY KEY, task_id TEXT NOT NULL);\
+                 CREATE TRIGGER IF NOT EXISTS grepmesh_release_ocr_hold AFTER DELETE ON grepmesh_pending_ocr BEGIN \
+                   DELETE FROM grepmesh_ocr_holds WHERE path=OLD.path; END;\
                  CREATE TABLE IF NOT EXISTS grepmesh_ocr_attempts (\
                    path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns TEXT NOT NULL,\
                    failures INTEGER NOT NULL CHECK(failures BETWEEN 0 AND 4)\
@@ -713,6 +716,39 @@ impl PersistentIndex {
         self.connection()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM grepmesh_metadata WHERE key='ocr_recovery_full_scan_required' AND value='1')", [], |row| row.get(0)
         ).map_err(|error| error.to_string())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn ensure_no_mesh_hold(&self, path: &Path) -> anyhow::Result<()> {
+        let held: bool = self.connection().map_err(anyhow::Error::msg)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM grepmesh_ocr_holds WHERE path=?1)",
+            [path.to_string_lossy()],
+            |row| row.get(0),
+        )?;
+        anyhow::ensure!(!held, "mesh-core OCR outcome unknown; input held");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn claim_mesh_ocr(&self, path: &Path, task: &str) -> anyhow::Result<()> {
+        // Commit before sending: even an abrupt process exit must not replay this input.
+        let changed = self.connection().map_err(anyhow::Error::msg)?.execute(
+            "INSERT INTO grepmesh_ocr_holds(path,task_id) VALUES (?1,?2)
+             ON CONFLICT(path) DO UPDATE SET task_id=excluded.task_id
+             WHERE task_id<>excluded.task_id",
+            rusqlite::params![path.to_string_lossy(), task],
+        )?;
+        anyhow::ensure!(changed == 1, "mesh-core OCR outcome unknown; input held");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn release_mesh_ocr(&self, path: &Path, task: &str) -> anyhow::Result<()> {
+        self.connection().map_err(anyhow::Error::msg)?.execute(
+            "DELETE FROM grepmesh_ocr_holds WHERE path=?1 AND task_id=?2",
+            rusqlite::params![path.to_string_lossy(), task],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn load_pending_ocr(&self) -> Result<(Vec<PathBuf>, bool), String> {

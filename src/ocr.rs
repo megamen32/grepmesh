@@ -490,22 +490,46 @@ impl OcrEngine {
         chars < self.config.min_pdf_text_chars
     }
 
+    #[cfg(unix)]
+    fn extract_mesh_task(&self, path: &Path) -> Result<Option<String>> {
+        let store = self
+            .pending_store
+            .lock()
+            .map_err(|_| anyhow!("OCR ledger unavailable"))?
+            .clone();
+        if let Ok(socket) = std::env::var("GREPMESH_MESH_CORE_SOCKET") {
+            if !socket.is_empty() {
+                let bytes = fs::read(path)?;
+                let task = crate::mesh_ocr_task::stable_task_id(&bytes);
+                if let Some(index) = &store {
+                    index.claim_mesh_ocr(path, &task)?;
+                }
+                match crate::mesh_ocr_task::submit(Path::new(&socket), &bytes) {
+                    Ok(text) => return Ok(Some(text)),
+                    Err(error) if error.is::<crate::mesh_ocr_task::NotDispatched>() => {
+                        if let Some(index) = &store {
+                            index.release_mesh_ocr(path, &task)?;
+                        }
+                        tracing::debug!(error = %error, "mesh-core OCR task unavailable, using existing OCR path")
+                    }
+                    Err(error) => return Err(error),
+                }
+                return Ok(None);
+            }
+        }
+        if let Some(index) = store {
+            index.ensure_no_mesh_hold(path)?;
+        }
+        Ok(None)
+    }
+
     pub fn extract_image(&self, path: &Path) -> Result<String> {
         if self.config.backend == "mesh" {
             let input_type = remote_image_type(path)
                 .ok_or_else(|| anyhow!("unsupported mesh OCR image format"))?;
             #[cfg(unix)]
-            if let Ok(socket) = std::env::var("GREPMESH_MESH_CORE_SOCKET") {
-                if !socket.is_empty() {
-                    let bytes = fs::read(path)?;
-                    match crate::mesh_ocr_task::submit(Path::new(&socket), &bytes) {
-                        Ok(text) => return Ok(text),
-                        Err(error) if error.is::<crate::mesh_ocr_task::NotDispatched>() => {
-                            tracing::debug!(error = %error, "mesh-core OCR task unavailable, using existing OCR path")
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
+            if let Some(text) = self.extract_mesh_task(path)? {
+                return Ok(text);
             }
             return self.extract_remote(path, input_type);
         }
@@ -621,6 +645,10 @@ impl OcrEngine {
             return Ok(text);
         }
         if self.config.backend == "mesh" {
+            #[cfg(unix)]
+            if let Some(text) = self.extract_mesh_task(path)? {
+                return Ok(text);
+            }
             return self.extract_remote(path, "pdf");
         }
         self.extract_pdf_in(path, Path::new(".tmp/ocr"))

@@ -35,12 +35,41 @@ standalone text export, and standalone HTTP STT against an isolated mock HTTP
 provider. The HTTP test verifies the consumer protocol, not transcription
 quality. No public service was changed.
 
-This acceptance covers image OCR, not PDF: mesh-mode PDF OCR still uses the
-existing peer route. The isolated provider used for the image had a lower
+The first acceptance covered image OCR only. The isolated provider had a lower
 input limit than the client's 32 MiB cap; deployments must observe their
 provider's limits. The legacy socket API has no outcome lookup. Production
 rollout, searchable-index acceptance, and OCR/STT quality across providers
 remain unverified by this candidate.
+
+## Persistent index and scanned PDFs
+
+For indexed work, GrepMesh commits a hold in the index database before
+submitting the input. The hold identifies the path and content-derived task
+ID. The same pending input cannot be sent again after a crash, restart or
+retry cooldown. A failed connection releases the hold before peer fallback;
+otherwise deleting the pending row releases it in the same transaction as
+the index acknowledgement. A changed input can replace the old hold. An
+unknown outcome remains pending, not an empty or successful document. The
+hold applies to the persistent index, not independent CLI export invocations.
+
+PDFs needing OCR use the same socket and task class as images. Native text
+is preferred when sufficient. The isolated provider accepts PDFs up to 16 MiB
+and 32 pages. It joins page markdown in original order without page markers;
+newlines do not identify page boundaries. Test with `tests/indexed_ocr_contract.py`
+under the repository resource limits. By default it uses a disposable socket;
+only set `QA_OCR_PROVIDER` for a reserved test provider.
+
+On 2026-12-14 a disposable server was killed after its socket request was
+received. Restart and a full 60-second cooldown produced no replay, including
+for a second input whose response was dropped. Both holds remained pending;
+an unrelated input was indexed and searchable as `QUARTZ`.
+
+An earlier concurrent run produced one unattributed provider HTTP 429. Neither
+original input was replayed. With fresh sequential fixtures, the normal isolated
+server committed `sample.png` at 15:50:23 UTC and `pages.pdf` at 15:50:29 UTC.
+`search_text` returned `SUNFLOWER` for the PNG. Both PDF queries returned
+`LANTERN` before `BRIDGE`, matching the two image-only pages. SQLite held the
+same bodies and both the pending queue and hold table were empty afterward.
 
 ## Historical live acceptance, 2026-12-01
 

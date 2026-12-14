@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the installed CLI boundary; GREPMESH_BINARY selects the candidate."""
 import json
+import base64
 import os
 import pathlib
 import socket
@@ -63,6 +64,59 @@ class MeshOcrContract(unittest.TestCase):
         self.assertFalse(worker.is_alive(), "candidate did not submit the OCR task")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("mesh-core OCR outcome unknown", result.stderr)
+
+    def test_pdf_uses_mesh_task_and_preserves_page_order(self):
+        # A two-page PDF with sparse embedded text forces the public OCR path.
+        objects = [b'<< /Type /Catalog /Pages 2 0 R >>',
+                   b'<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
+                   b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 5 0 R /Resources << /Font << /F1 6 0 R >> >> >>',
+                   b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 5 0 R /Resources << /Font << /F1 6 0 R >> >> >>',
+                   b'<< /Length 35 >>\nstream\nBT /F1 12 Tf 10 100 Td (x) Tj ET\nendstream',
+                   b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>']
+        pdf = b'%PDF-1.4\n%\x80\x81\x82\x83\n'
+        offsets = []
+        for i, obj in enumerate(objects, 1):
+            offsets.append(len(pdf))
+            pdf += f'{i} 0 obj\n'.encode() + obj + b'\nendobj\n'
+        xref = len(pdf)
+        pdf += b'xref\n0 7\n0000000000 65535 f \n'
+        pdf += b''.join(f'{offset:010d} 00000 n \n'.encode() for offset in offsets)
+        pdf += f'trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n'.encode()
+        socket_path = self.root / "pdf.sock"
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(str(socket_path))
+        listener.listen(1)
+        listener.settimeout(4)
+        received = []
+        def respond():
+            try:
+                connection, _ = listener.accept()
+                with connection:
+                    data = b""
+                    while b"\r\n\r\n" not in data:
+                        data += connection.recv(4096)
+                    head, body = data.split(b"\r\n\r\n", 1)
+                    length = int(next(line.split(b":", 1)[1] for line in head.split(b"\r\n")
+                                      if line.lower().startswith(b"content-length:")))
+                    while len(body) < length:
+                        body += connection.recv(4096)
+                    received.append(json.loads(body))
+                    payload = json.dumps({"status": "completed", "result_base64":
+                                          base64.b64encode(b'PAGE ONE\nPAGE TWO').decode()}).encode()
+                    connection.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: ' + str(len(payload)).encode()
+                                       + b'\r\nConnection: close\r\n\r\n' + payload)
+            except TimeoutError:
+                pass
+            finally:
+                listener.close()
+        worker = threading.Thread(target=respond, daemon=True)
+        worker.start()
+        result = self.export("fixture.pdf", pdf, {"enabled": True, "backend": "mesh"}, socket_path)
+        worker.join(timeout=5)
+        self.assertTrue(received, f"PDF OCR did not submit to mesh-core: {result.stderr} {result.stdout}")
+        self.assertEqual(base64.b64decode(received[0]["input_base64"]), pdf)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(result.stdout.index("PAGE ONE"), result.stdout.index("PAGE TWO"))
 
     def test_standalone_text_export_without_mesh(self):
         result = self.export("fixture.txt", b"standalone search content", {"enabled": False})
