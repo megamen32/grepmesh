@@ -12,6 +12,28 @@ use std::{
 pub(crate) const CLASS: &str = "ocr:image";
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 
+#[derive(Debug)]
+pub(crate) struct OutcomeUnknown;
+
+impl std::fmt::Display for OutcomeUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "mesh-core OCR outcome unknown")
+    }
+}
+
+impl std::error::Error for OutcomeUnknown {}
+
+#[derive(Debug)]
+pub(crate) struct NotDispatched;
+
+impl std::fmt::Display for NotDispatched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "connect mesh-core OCR socket")
+    }
+}
+
+impl std::error::Error for NotDispatched {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OcrStep {
     MeshTask,
@@ -21,8 +43,8 @@ pub(crate) enum OcrStep {
 
 pub(crate) fn plan(socket: Option<&str>, backend: &str) -> Vec<OcrStep> {
     match (socket.filter(|s| !s.is_empty()), backend) {
-        (Some(_), "mesh") => vec![OcrStep::MeshTask, OcrStep::GpuPeers, OcrStep::Local],
-        (_, "mesh") => vec![OcrStep::GpuPeers, OcrStep::Local],
+        (Some(_), "mesh") => vec![OcrStep::MeshTask, OcrStep::GpuPeers],
+        (_, "mesh") => vec![OcrStep::GpuPeers],
         _ => vec![OcrStep::Local],
     }
 }
@@ -53,7 +75,11 @@ fn submit_with_timeout(socket: &Path, bytes: &[u8], timeout: Duration) -> Result
         "task": {"task_id": stable_task_id(bytes), "class": CLASS, "deadline_s": 30, "max_attempts": 3},
         "input_base64": STANDARD.encode(bytes), "mode": "auto"
     }).to_string();
-    let mut stream = UnixStream::connect(socket).context("connect mesh-core OCR socket")?;
+    let mut stream = UnixStream::connect(socket).context(NotDispatched)?;
+    submit_connected(&mut stream, &body, timeout).context(OutcomeUnknown)
+}
+
+fn submit_connected(stream: &mut UnixStream, body: &str, timeout: Duration) -> Result<String> {
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     write!(stream, "POST /v1/task/run HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)?;
@@ -111,9 +137,9 @@ mod tests {
     fn planner_selects_task_then_existing_fallbacks() {
         assert_eq!(
             plan(Some("/run/mesh.sock"), "mesh"),
-            vec![OcrStep::MeshTask, OcrStep::GpuPeers, OcrStep::Local]
+            vec![OcrStep::MeshTask, OcrStep::GpuPeers]
         );
-        assert_eq!(plan(None, "mesh"), vec![OcrStep::GpuPeers, OcrStep::Local]);
+        assert_eq!(plan(None, "mesh"), vec![OcrStep::GpuPeers]);
         assert_eq!(plan(Some("/run/mesh.sock"), "local"), vec![OcrStep::Local]);
     }
     #[test]
@@ -167,7 +193,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_task_decodes_result_and_error_falls_back() {
+    fn completed_task_decodes_result_and_error_is_returned() {
         let encoded = STANDARD.encode(b"fixture text");
         let (dir, socket) = fake_response(&format!(
             r#"{{"status":"completed","result_base64":"{encoded}"}}"#
@@ -180,7 +206,7 @@ mod tests {
     }
 
     #[test]
-    fn hanging_server_is_bounded_and_planner_reaches_local() {
+    fn hanging_server_is_bounded_and_planner_reaches_peers() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("hang.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -193,7 +219,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(200));
         assert_eq!(
             plan(Some("hang.sock"), "mesh").last(),
-            Some(&OcrStep::Local)
+            Some(&OcrStep::GpuPeers)
         );
     }
 }
