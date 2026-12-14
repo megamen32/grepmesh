@@ -497,30 +497,44 @@ impl OcrEngine {
             .lock()
             .map_err(|_| anyhow!("OCR ledger unavailable"))?
             .clone();
-        if let Ok(socket) = std::env::var("GREPMESH_MESH_CORE_SOCKET") {
-            if !socket.is_empty() {
-                let bytes = fs::read(path)?;
-                let task = crate::mesh_ocr_task::stable_task_id(&bytes);
+        use crate::mesh_ocr_task::{plan, OcrStep};
+        let socket = std::env::var("GREPMESH_MESH_CORE_SOCKET").ok();
+        let hold = store
+            .as_ref()
+            .map(|index| index.mesh_hold(path))
+            .transpose()?
+            .flatten();
+        if hold.is_none() && socket.as_deref().unwrap_or_default().is_empty() {
+            return Ok(None);
+        }
+        let bytes = fs::read(path)?;
+        let task = crate::mesh_ocr_task::stable_task_id(&bytes);
+        match plan(socket.as_deref(), &task, hold) {
+            OcrStep::Held => Err(anyhow!("mesh-core OCR outcome unknown; input held")),
+            OcrStep::Reuse(text) => Ok(Some(text)),
+            OcrStep::Peers => Ok(None),
+            OcrStep::Submit(socket) => {
                 if let Some(index) = &store {
                     index.claim_mesh_ocr(path, &task)?;
                 }
-                match crate::mesh_ocr_task::submit(Path::new(&socket), &bytes) {
-                    Ok(text) => return Ok(Some(text)),
+                match crate::mesh_ocr_task::submit(Path::new(socket), &bytes) {
+                    Ok(text) => {
+                        if let Some(index) = &store {
+                            index.save_mesh_result(path, &task, &text)?;
+                        }
+                        Ok(Some(text))
+                    }
                     Err(error) if error.is::<crate::mesh_ocr_task::NotDispatched>() => {
                         if let Some(index) = &store {
                             index.release_mesh_ocr(path, &task)?;
                         }
-                        tracing::debug!(error = %error, "mesh-core OCR task unavailable, using existing OCR path")
+                        tracing::debug!(error = %error, "mesh-core OCR task unavailable, using existing OCR path");
+                        Ok(None)
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => Err(error),
                 }
-                return Ok(None);
             }
         }
-        if let Some(index) = store {
-            index.ensure_no_mesh_hold(path)?;
-        }
-        Ok(None)
     }
 
     pub fn extract_image(&self, path: &Path) -> Result<String> {

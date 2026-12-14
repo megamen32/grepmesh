@@ -34,18 +34,24 @@ impl std::fmt::Display for NotDispatched {
 
 impl std::error::Error for NotDispatched {}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OcrStep {
-    MeshTask,
-    GpuPeers,
-    Local,
+#[derive(Debug, PartialEq)]
+pub(crate) enum OcrStep<'a> {
+    Submit(&'a str),
+    Peers,
+    Held,
+    Reuse(String),
 }
 
-pub(crate) fn plan(socket: Option<&str>, backend: &str) -> Vec<OcrStep> {
-    match (socket.filter(|s| !s.is_empty()), backend) {
-        (Some(_), "mesh") => vec![OcrStep::MeshTask, OcrStep::GpuPeers],
-        (_, "mesh") => vec![OcrStep::GpuPeers],
-        _ => vec![OcrStep::Local],
+pub(crate) fn plan<'a>(
+    socket: Option<&'a str>,
+    task: &str,
+    hold: Option<(String, Option<String>)>,
+) -> OcrStep<'a> {
+    match hold {
+        Some((id, result)) if id == task => result.map_or(OcrStep::Held, OcrStep::Reuse),
+        _ => socket
+            .filter(|s| !s.is_empty())
+            .map_or(OcrStep::Peers, OcrStep::Submit),
     }
 }
 
@@ -88,6 +94,9 @@ fn submit_connected(stream: &mut UnixStream, body: &str, timeout: Duration) -> R
     let deadline = std::time::Instant::now() + timeout;
     let mut buffer = [0u8; 8192];
     loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        anyhow::ensure!(!remaining.is_zero(), "mesh-core OCR request timed out");
+        stream.set_read_timeout(Some(remaining))?;
         match stream.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => {
@@ -134,13 +143,14 @@ mod tests {
     use super::*;
     use std::{os::unix::net::UnixListener, thread};
     #[test]
-    fn planner_selects_task_then_existing_fallbacks() {
+    fn planner_respects_content_even_without_socket() {
+        assert_eq!(plan(Some("socket"), "a", None), OcrStep::Submit("socket"));
+        assert_eq!(plan(None, "a", Some(("a".into(), None))), OcrStep::Held);
+        assert_eq!(plan(None, "b", Some(("a".into(), None))), OcrStep::Peers);
         assert_eq!(
-            plan(Some("/run/mesh.sock"), "mesh"),
-            vec![OcrStep::MeshTask, OcrStep::GpuPeers]
+            plan(None, "a", Some(("a".into(), Some("ok".into())))),
+            OcrStep::Reuse("ok".into())
         );
-        assert_eq!(plan(None, "mesh"), vec![OcrStep::GpuPeers]);
-        assert_eq!(plan(Some("/run/mesh.sock"), "local"), vec![OcrStep::Local]);
     }
     #[test]
     fn task_id_depends_on_image_and_class() {
@@ -206,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    fn hanging_server_is_bounded_and_planner_reaches_peers() {
+    fn hanging_server_is_bounded() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("hang.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -217,9 +227,5 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(submit_with_timeout(&socket, b"image", Duration::from_millis(40)).is_err());
         assert!(started.elapsed() < Duration::from_millis(200));
-        assert_eq!(
-            plan(Some("hang.sock"), "mesh").last(),
-            Some(&OcrStep::GpuPeers)
-        );
     }
 }

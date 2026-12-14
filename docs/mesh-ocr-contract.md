@@ -48,7 +48,10 @@ submitting the input. The hold identifies the path and content-derived task
 ID. The same pending input cannot be sent again after a crash, restart or
 retry cooldown. A failed connection releases the hold before peer fallback;
 otherwise deleting the pending row releases it in the same transaction as
-the index acknowledgement. A changed input can replace the old hold. An
+the index acknowledgement. Completed text is staged by path and task ID so
+a failed index write can resume without repeating OCR. If the result itself
+cannot be saved, the hold remains conservative. A changed input can replace
+the old hold or use configured peers when the socket is disabled. An
 unknown outcome remains pending, not an empty or successful document. The
 hold applies to the persistent index, not independent CLI export invocations.
 

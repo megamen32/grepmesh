@@ -452,6 +452,9 @@ impl PersistentIndex {
                 .execute_batch(
                     "CREATE TABLE IF NOT EXISTS grepmesh_pending_ocr (path TEXT PRIMARY KEY);\
                  CREATE TABLE IF NOT EXISTS grepmesh_ocr_holds (path TEXT PRIMARY KEY, task_id TEXT NOT NULL);\
+                 CREATE TABLE IF NOT EXISTS grepmesh_ocr_results (path TEXT PRIMARY KEY, task_id TEXT NOT NULL, body TEXT NOT NULL);\
+                 CREATE TRIGGER IF NOT EXISTS grepmesh_release_ocr_result AFTER DELETE ON grepmesh_pending_ocr BEGIN \
+                   DELETE FROM grepmesh_ocr_results WHERE path=OLD.path; END;\
                  CREATE TRIGGER IF NOT EXISTS grepmesh_release_ocr_hold AFTER DELETE ON grepmesh_pending_ocr BEGIN \
                    DELETE FROM grepmesh_ocr_holds WHERE path=OLD.path; END;\
                  CREATE TABLE IF NOT EXISTS grepmesh_ocr_attempts (\
@@ -719,13 +722,30 @@ impl PersistentIndex {
     }
 
     #[cfg(unix)]
-    pub(crate) fn ensure_no_mesh_hold(&self, path: &Path) -> anyhow::Result<()> {
-        let held: bool = self.connection().map_err(anyhow::Error::msg)?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM grepmesh_ocr_holds WHERE path=?1)",
+    pub(crate) fn mesh_hold(
+        &self,
+        path: &Path,
+    ) -> anyhow::Result<Option<(String, Option<String>)>> {
+        use rusqlite::OptionalExtension;
+        Ok(self.connection().map_err(anyhow::Error::msg)?.query_row(
+            "SELECT h.task_id, r.body FROM grepmesh_ocr_holds h LEFT JOIN grepmesh_ocr_results r USING(path,task_id) WHERE h.path=?1",
             [path.to_string_lossy()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?,row.get(1)?)),
+        ).optional()?)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn save_mesh_result(
+        &self,
+        path: &Path,
+        task: &str,
+        body: &str,
+    ) -> anyhow::Result<()> {
+        let changed = self.connection().map_err(anyhow::Error::msg)?.execute(
+            "INSERT OR REPLACE INTO grepmesh_ocr_results(path,task_id,body) SELECT path,task_id,?3 FROM grepmesh_ocr_holds WHERE path=?1 AND task_id=?2",
+            rusqlite::params![path.to_string_lossy(),task,body],
         )?;
-        anyhow::ensure!(!held, "mesh-core OCR outcome unknown; input held");
+        anyhow::ensure!(changed == 1, "OCR hold changed before result commit");
         Ok(())
     }
 

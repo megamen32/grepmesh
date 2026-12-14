@@ -132,10 +132,18 @@ def run(folder, provider):
             third.write_bytes(b'new input')
             conn, data = receive()
             assert data == b'new input', f'unexpected replay: {data!r}'
+            with sqlite3.connect(db) as conn_db:
+                conn_db.execute("CREATE TRIGGER fail_write BEFORE INSERT ON grepmesh_extraction_cache BEGIN SELECT RAISE(ABORT,'controlled write failure'); END")
             reply = json.dumps(dict(status='completed', result_base64=base64.b64encode(b'QUARTZ').decode())).encode()
             with conn:
                 conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: ' + str(len(reply)).encode() + b'\r\n\r\n' + reply)
-            wait_for(lambda: indexed(third))
+            wait_for(lambda: 'controlled write failure' in log.read_text())
+            proc.kill()
+            proc.wait()
+            with sqlite3.connect(db) as conn_db:
+                conn_db.execute('DROP TRIGGER fail_write')
+            proc = start()
+            wait_for(lambda: indexed(third), 10)
             search('QUARTZ', third)
             listener.settimeout(65)
             try:
