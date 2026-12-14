@@ -1,17 +1,87 @@
 # Mesh-core OCR task addition
 
-1. Image OCR in mesh mode first plans `mesh-task`, `gpu-peers`, then `local`.
-2. The task step is enabled only by `GREPMESH_MESH_CORE_SOCKET`.
-3. It submits `POST /v1/task/run` over the private Unix socket.
-4. The task class is `ocr:image` and the deadline is 30 seconds.
-5. The task id hashes image bytes and the class for retry idempotency.
-6. Completed `result_base64` is decoded into the OCR text returned to indexing.
-7. Socket, HTTP, timeout, malformed, error, and unknown outcomes continue onward.
-8. Existing GPU peer dispatch and its durable pending OCR queue remain the fallback.
-9. Standalone and embedded configurations keep their existing local OCR path.
-10. The 32 MiB input cap and finite request deadlines apply at the task edge.
+Image OCR configured with `ocr.backend=mesh` uses the private Unix socket in
+`GREPMESH_MESH_CORE_SOCKET` when set. It submits `POST /v1/task/run`, class
+`ocr:image`, with base64 image bytes, a 30-second task deadline and a task ID
+derived from the image and class. A completed `result_base64` is decoded as
+UTF-8 text. The client caps input at 32 MiB and waits at most 31 seconds.
 
-## Live acceptance, 2026-12-01
+A failed socket connection is definitely pre-dispatch and may use the existing
+GPU-peer path. Once connected, any request or response failure is treated
+conservatively as an unknown outcome and returned to the caller: there is no
+automatic peer or local fallback. Invalid local input is also returned, not
+rerouted. Mesh mode does not start local inference; independently configured
+`ocr.backend=local` remains available. The stable task ID does **not** imply
+that the legacy task endpoint provides replay or result lookup. Bounded
+speculative retries for declared-pure work are a mesh-core runtime policy, not
+a GrepMesh fallback.
+
+Standalone speech transcription remains independent of mesh-core: configure
+`stt.backend=remote`, `remote_base_url` and the configured API-key environment
+variable for a compatible HTTP provider. GrepMesh sends Bearer-authenticated
+multipart `model`, `response_format=json` and `file` to
+`/v1/audio/transcriptions`; `model=auto` selects `whisper-1`. Local STT is
+available in builds that include it. Neither HTTP nor local STT requires the
+socket or meshd.
+
+## Isolated acceptance, 2026-12-14
+
+An OCR-enabled candidate exported a synthetic PNG through its actual
+`--cloud-export` consumer and a private mesh-core socket; the returned document
+body was `MOUNTAIN`. A separate black-box test reproduced the prior fallback
+after a received request lost its connection, then passed with unknown-outcome
+propagation. It also checked pre-dispatch fallback to an isolated mock peer,
+standalone text export, and standalone HTTP STT against an isolated mock HTTP
+provider. The HTTP test verifies the consumer protocol, not transcription
+quality. No public service was changed.
+
+The first acceptance covered image OCR only. The isolated provider had a lower
+input limit than the client's 32 MiB cap; deployments must observe their
+provider's limits. The legacy socket API has no outcome lookup. Production
+rollout, searchable-index acceptance, and OCR/STT quality across providers
+remain unverified by this candidate.
+
+## Persistent index and scanned PDFs
+
+For indexed work, GrepMesh commits a hold in the index database before
+submitting the input. The hold identifies the path and content-derived task
+ID. The same pending input cannot be sent again after a crash, restart or
+retry cooldown. A failed connection releases the hold before peer fallback;
+otherwise deleting the pending row releases it in the same transaction as
+the index acknowledgement. Completed text is staged by path and task ID so
+a failed index write can resume without repeating OCR. If the result itself
+cannot be saved, the hold remains conservative. A changed input can replace
+the old hold or use configured peers when the socket is disabled. An
+unknown outcome remains pending, not an empty or successful document. The
+hold applies to the persistent index, not independent CLI export invocations.
+It protects the current pending version, not all past content. If input A has
+an unknown outcome and a peer indexes replacement B with the socket disabled,
+the acknowledgement for B clears A's hold. Restoring A later can submit it
+again as a new version.
+
+PDFs needing OCR use the same socket and task class as images. Native text
+is preferred when sufficient. The isolated provider accepts PDFs up to 16 MiB
+and 32 pages. It joins page markdown in original order without page markers;
+newlines do not identify page boundaries. Test with `tests/indexed_ocr_contract.py`
+under the repository resource limits. By default it uses a disposable socket;
+only set `QA_OCR_PROVIDER` for a reserved test provider.
+
+On 2026-12-14 a disposable server was killed after its socket request was
+received. Restart and a full 60-second cooldown produced no replay, including
+for a second input whose response was dropped. Both holds remained pending;
+an unrelated input was indexed and searchable as `QUARTZ`.
+
+An earlier concurrent run produced one unattributed provider HTTP 429. Neither
+original input was replayed. With fresh sequential fixtures, the normal isolated
+server committed `sample.png` at 15:50:23 UTC and `pages.pdf` at 15:50:29 UTC.
+`search_text` returned `SUNFLOWER` for the PNG. Both PDF queries returned
+`LANTERN` before `BRIDGE`, matching the two image-only pages. SQLite held the
+same bodies and both the pending queue and hold table were empty afterward.
+
+## Historical live acceptance, 2026-12-01
+
+The fallback behavior described here predates the unknown-outcome contract
+above and is not the current behavior.
 
 On `roomhacker-server-100`, mesh-core `task-fast-dead-20261201` at
 `878faee4fec8e40f46088a7776d4ab1c02fe0434` was built once with the service

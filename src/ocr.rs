@@ -490,32 +490,62 @@ impl OcrEngine {
         chars < self.config.min_pdf_text_chars
     }
 
+    #[cfg(unix)]
+    fn extract_mesh_task(&self, path: &Path) -> Result<Option<String>> {
+        let store = self
+            .pending_store
+            .lock()
+            .map_err(|_| anyhow!("OCR ledger unavailable"))?
+            .clone();
+        use crate::mesh_ocr_task::{plan, OcrStep};
+        let socket = std::env::var("GREPMESH_MESH_CORE_SOCKET").ok();
+        let hold = store
+            .as_ref()
+            .map(|index| index.mesh_hold(path))
+            .transpose()?
+            .flatten();
+        if hold.is_none() && socket.as_deref().unwrap_or_default().is_empty() {
+            return Ok(None);
+        }
+        let bytes = fs::read(path)?;
+        let task = crate::mesh_ocr_task::stable_task_id(&bytes);
+        match plan(socket.as_deref(), &task, hold) {
+            OcrStep::Held => Err(anyhow!("mesh-core OCR outcome unknown; input held")),
+            OcrStep::Reuse(text) => Ok(Some(text)),
+            OcrStep::Peers => Ok(None),
+            OcrStep::Submit(socket) => {
+                if let Some(index) = &store {
+                    index.claim_mesh_ocr(path, &task)?;
+                }
+                match crate::mesh_ocr_task::submit(Path::new(socket), &bytes) {
+                    Ok(text) => {
+                        if let Some(index) = &store {
+                            index.save_mesh_result(path, &task, &text)?;
+                        }
+                        Ok(Some(text))
+                    }
+                    Err(error) if error.is::<crate::mesh_ocr_task::NotDispatched>() => {
+                        if let Some(index) = &store {
+                            index.release_mesh_ocr(path, &task)?;
+                        }
+                        tracing::debug!(error = %error, "mesh-core OCR task unavailable, using existing OCR path");
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        }
+    }
+
     pub fn extract_image(&self, path: &Path) -> Result<String> {
         if self.config.backend == "mesh" {
             let input_type = remote_image_type(path)
                 .ok_or_else(|| anyhow!("unsupported mesh OCR image format"))?;
             #[cfg(unix)]
-            if let Ok(socket) = std::env::var("GREPMESH_MESH_CORE_SOCKET") {
-                if !socket.is_empty() {
-                    match fs::read(path).and_then(|bytes| {
-                        crate::mesh_ocr_task::submit(Path::new(&socket), &bytes)
-                            .map_err(|error| std::io::Error::other(error.to_string()))
-                    }) {
-                        Ok(text) => return Ok(text),
-                        Err(error) => {
-                            tracing::debug!(error = %error, "mesh-core OCR task unavailable, using existing OCR path")
-                        }
-                    }
-                }
+            if let Some(text) = self.extract_mesh_task(path)? {
+                return Ok(text);
             }
-            return self.extract_remote(path, input_type).or_else(|remote_error| {
-                tracing::debug!(error = %remote_error, "existing mesh OCR path unavailable, using local OCR fallback");
-                let mut local_config = self.config.clone();
-                local_config.backend = "local".to_owned();
-                let local = OcrEngine::new(local_config)
-                    .ok_or_else(|| anyhow!("local OCR fallback is disabled"))?;
-                local.extract_image(path)
-            });
+            return self.extract_remote(path, input_type);
         }
         if self.config.backend != "local" {
             return Err(anyhow!("unsupported OCR backend"));
@@ -629,6 +659,10 @@ impl OcrEngine {
             return Ok(text);
         }
         if self.config.backend == "mesh" {
+            #[cfg(unix)]
+            if let Some(text) = self.extract_mesh_task(path)? {
+                return Ok(text);
+            }
             return self.extract_remote(path, "pdf");
         }
         self.extract_pdf_in(path, Path::new(".tmp/ocr"))
