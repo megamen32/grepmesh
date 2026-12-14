@@ -54,6 +54,10 @@ cannot be saved, the hold remains conservative. A changed input can replace
 the old hold or use configured peers when the socket is disabled. An
 unknown outcome remains pending, not an empty or successful document. The
 hold applies to the persistent index, not independent CLI export invocations.
+It protects the current pending version, not all past content. If input A has
+an unknown outcome and a peer indexes replacement B with the socket disabled,
+the acknowledgement for B clears A's hold. Restoring A later can submit it
+again as a new version.
 
 PDFs needing OCR use the same socket and task class as images. Native text
 is preferred when sufficient. The isolated provider accepts PDFs up to 16 MiB
