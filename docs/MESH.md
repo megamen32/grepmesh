@@ -1,5 +1,11 @@
 # Multi-machine setup
 
+For shared discovery and transport, see [ADR 0001: GrepMesh authority and
+shared meshd](adr/0001-shared-mesh-local-authority.md). The static peer
+configuration below describes direct connections.
+
+## Direct peers
+
 Install GrepMesh on each Linux machine. Each node gets a unique `host_id`, one
 or more narrow named roots, and the routable URLs of its peers.
 
