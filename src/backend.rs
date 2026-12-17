@@ -689,12 +689,7 @@ impl LocalBackend {
         if let Some(roots) = self.root_paths.get("owner") {
             for path in paths {
                 anyhow::ensure!(
-                    !excluded_path(path, roots, &self.exclude_globs)
-                        && !excluded_path(
-                            &path.join(".grepmesh-child"),
-                            roots,
-                            &self.exclude_globs
-                        ),
+                    !excluded_path(path, roots, &self.exclude_globs),
                     "path is excluded"
                 );
             }
@@ -2251,40 +2246,32 @@ fn normalize_absolute_path_any(roots: &[PathBuf], path: &Path) -> Result<PathBuf
 }
 
 // Directory browsing checks many siblings; compile each rule once per listing.
-struct CompiledExclusions(Vec<(Option<globset::GlobMatcher>, Option<String>)>);
+struct CompiledExclusions(Vec<globset::GlobMatcher>);
 impl CompiledExclusions {
     fn new(patterns: &[String]) -> Self {
         Self(
             patterns
                 .iter()
-                .map(|pattern| {
-                    (
-                        Glob::new(pattern).ok().map(|glob| glob.compile_matcher()),
-                        pattern.strip_suffix("/**").map(|prefix| {
-                            prefix
-                                .trim_start_matches("**/")
-                                .trim_start_matches("./")
-                                .to_owned()
-                        }),
-                    )
+                // A subtree glob matches its children but not the directory itself.
+                .flat_map(|pattern| {
+                    std::iter::once(pattern.as_str()).chain(pattern.strip_suffix("/**"))
                 })
+                .filter_map(|pattern| Glob::new(pattern.trim_start_matches("./")).ok())
+                .map(|glob| glob.compile_matcher())
                 .collect(),
         )
     }
     fn excludes(&self, path: &Path, roots: &[PathBuf]) -> bool {
         roots.iter().any(|root| {
-            path.strip_prefix(root).ok().is_some_and(|relative| {
-                let path = relative.to_string_lossy().replace('\\', "/");
-                self.0.iter().any(|(matcher, prefix)| {
-                    matcher
-                        .as_ref()
-                        .is_some_and(|matcher| matcher.is_match(&path))
-                        || prefix.as_ref().is_some_and(|prefix| {
-                            path == *prefix || path.starts_with(&format!("{prefix}/"))
-                        })
-                })
-            })
+            path.strip_prefix(root)
+                .ok()
+                .is_some_and(|relative| self.matches(relative))
         })
+    }
+
+    fn matches(&self, relative: &Path) -> bool {
+        let path = relative.to_string_lossy().replace('\\', "/");
+        self.0.iter().any(|matcher| matcher.is_match(&path))
     }
 }
 
@@ -2305,16 +2292,7 @@ fn excluded_path(path: &Path, roots: &[PathBuf], exclude_globs: &[String]) -> bo
 }
 
 fn excluded_relative_path(path: &Path, exclude_globs: &[String]) -> bool {
-    let path = path.to_string_lossy().replace('\\', "/");
-    exclude_globs.iter().any(|pattern| {
-        Glob::new(pattern)
-            .map(|glob| glob.compile_matcher().is_match(&path))
-            .unwrap_or(false)
-            || pattern
-                .strip_suffix("/**")
-                .map(|prefix| prefix.trim_start_matches("**/").trim_start_matches("./"))
-                .is_some_and(|prefix| path == prefix || path.starts_with(&format!("{prefix}/")))
-    })
+    CompiledExclusions::new(exclude_globs).matches(path)
 }
 
 pub fn dedup_hits<T, F, K>(items: Vec<T>, key: F) -> Vec<T>
@@ -2335,6 +2313,21 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nested_build_directory_itself_is_excluded() {
+        let globs = vec!["**/target/**".to_owned(), "**/.cache/**".to_owned()];
+        for path in ["src/pkg/target", "src/pkg/target/file", "src/pkg/.cache"] {
+            assert!(
+                super::excluded_relative_path(path.as_ref(), &globs),
+                "{path}"
+            );
+        }
+        assert!(!super::excluded_relative_path(
+            "src/pkg/targeted".as_ref(),
+            &globs
+        ));
+    }
+
     #[tokio::test]
     async fn live_excluded_paths_remain_searchable_in_the_index() {
         let temp = tempfile::tempdir().unwrap();
