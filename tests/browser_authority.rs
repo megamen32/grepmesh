@@ -142,6 +142,10 @@ fn free_port() -> u16 {
 
 impl Harness {
     async fn start(configured: bool) -> Self {
+        Self::start_mode(configured, false).await
+    }
+
+    async fn start_mode(configured: bool, native: bool) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("corpus");
         std::fs::create_dir(&root).unwrap();
@@ -157,6 +161,16 @@ impl Harness {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let app = Router::new()
+            .route(
+                "/check",
+                get(|headers: HeaderMap| async move {
+                    match headers.get("cookie").and_then(|v| v.to_str().ok()) {
+                        Some(A) => [("x-gptadmin-user", "a")].into_response(),
+                        Some(B) => [("x-gptadmin-user", "b")].into_response(),
+                        _ => StatusCode::UNAUTHORIZED.into_response(),
+                    }
+                }),
+            )
             .route("/api/browser/grepmesh/session", get(session))
             .route(
                 "/api/browser/grepmesh/server/mcp-shell-local-grepmesh/mcp",
@@ -176,7 +190,8 @@ impl Harness {
             .arg("--config")
             .arg(config_path)
             .env("GREPMESH_BROWSER_REQUIRE_SSO", "1")
-            .env("GREPMESH_BROWSER_HUB_URL", endpoint)
+            .env("GREPMESH_BROWSER_HUB_URL", &endpoint)
+            .env_remove("GREPMESH_BROWSER_OWNER")
             .env("GREPMESH_BROWSER_ORIGIN", ORIGIN)
             .env_remove("GREPMESH_BROWSER_HUB_TOKEN")
             .env_remove("GREPMESH_BROWSER_SSO_URL")
@@ -188,6 +203,14 @@ impl Harness {
             }}).to_string());
         } else {
             command.env_remove("GREPMESH_BROWSER_SHELL_TARGETS");
+        }
+        if native {
+            command
+                .env("GREPMESH_BROWSER_OWNER", "a")
+                .env("GREPMESH_BROWSER_SSO_URL", format!("{endpoint}/check"))
+                .env("GREPMESH_FULL_ACCESS_KEY", "x".repeat(32))
+                .env("GREPMESH_OWNER_KEY", "y".repeat(32))
+                .env("GREPMESH_OWNER_ROOTS", json!([temp.path()]).to_string());
         }
         let mut child = command.spawn().unwrap();
         let client = Client::builder()
@@ -358,6 +381,44 @@ async fn browser_authority_is_bound_to_user_and_current_rights() {
             .status(),
         StatusCode::UNAUTHORIZED
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_owner_uses_local_policy_without_hub_profile() {
+    let h = Harness::start_mode(false, true).await;
+    let rpc = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+    for (key, status) in [("x", StatusCode::UNAUTHORIZED), ("y", StatusCode::OK)] {
+        assert_eq!(
+            h.client
+                .post(format!("{}/mcp/owner", h.base))
+                .bearer_auth(key.repeat(32))
+                .json(&rpc)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            status
+        );
+    }
+    let browse = json!({"host":"local","path":h._temp.path()});
+    assert_eq!(
+        h.post("/api/browse", A, browse.clone()).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.post("/api/browse", B, browse.clone()).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let forged = h
+        .client
+        .post(format!("{}/api/browse", h.base))
+        .header("Origin", ORIGIN)
+        .header("X-GPTAdmin-User", "a")
+        .json(&browse)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

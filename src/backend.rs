@@ -681,7 +681,25 @@ impl LocalBackend {
         }
         roots.sort();
         roots.dedup();
+        self.check_selected_roots(&roots)?;
         Ok(roots)
+    }
+
+    fn check_selected_roots(&self, paths: &[PathBuf]) -> Result<()> {
+        if let Some(roots) = self.root_paths.get("owner") {
+            for path in paths {
+                anyhow::ensure!(
+                    !excluded_path(path, roots, &self.exclude_globs)
+                        && !excluded_path(
+                            &path.join(".grepmesh-child"),
+                            roots,
+                            &self.exclude_globs
+                        ),
+                    "path is excluded"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn selected_roots(&self, names: &[String]) -> Result<Vec<PathBuf>> {
@@ -714,6 +732,11 @@ impl LocalBackend {
         if roots.is_empty() {
             roots.push(self.root.clone());
         }
+        anyhow::ensure!(
+            !roots.iter().any(|p| p == Path::new("/")) || !self.root_paths.contains_key("owner"),
+            "select a directory below / for live search"
+        );
+        self.check_selected_roots(&roots)?;
         Ok(roots)
     }
 
@@ -721,7 +744,7 @@ impl LocalBackend {
         let mut roots = self
             .root_paths
             .iter()
-            .filter(|(name, _)| name.as_str() != "local")
+            .filter(|(name, _)| !matches!(name.as_str(), "local" | "owner"))
             .flat_map(|(_, paths)| paths.iter().cloned())
             .collect::<Vec<_>>();
         roots.sort();
@@ -863,7 +886,10 @@ impl LocalBackend {
         // Delegated roots may be symlinks when their canonical target remains
         // inside a configured root. Unresolvable roots are skipped and reported
         // by the normal partial-result path instead of rejecting the request.
-        let configured = self.default_search_roots();
+        let mut configured = self.default_search_roots();
+        if let Some(extra) = self.root_paths.get("owner") {
+            configured.extend(extra.iter().cloned());
+        }
         let permitted = read_roots
             .as_ref()
             .map(|roots| roots.iter().map(PathBuf::from).collect::<Vec<_>>());
@@ -1557,6 +1583,8 @@ impl LocalBackend {
             .chain(self.root_paths.values().flatten().cloned())
             .collect::<Vec<_>>();
         let abs = normalize_absolute_path_any(&roots, path)?;
+        self.check_selected_roots(std::slice::from_ref(&abs))?;
+        anyhow::ensure!(abs.is_file(), "not a regular file");
         // Intersect the resolved document with the delegated roots before
         // opening it. A lexical ACL prefix alone admits symlink escapes into
         // another configured root of this native backend.

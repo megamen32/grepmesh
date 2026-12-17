@@ -63,6 +63,17 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
             "network-bound remote index MCP requires a configured peer bearer token"
         ));
     }
+    // Reserve both sockets before starting index writers or filesystem watches.
+    let remote_bind = config.bind;
+    let local_bind = config.local_bind;
+    if local_bind.is_some_and(|bind| !bind.ip().is_loopback()) {
+        return Err(anyhow!("local_bind must be a loopback address"));
+    }
+    let listener = tokio::net::TcpListener::bind(remote_bind).await?;
+    let local_listener = match local_bind.filter(|bind| *bind != remote_bind) {
+        Some(bind) => Some(tokio::net::TcpListener::bind(bind).await?),
+        None => None,
+    };
     let cached_snapshot =
         config
             .topology_cache_path
@@ -197,11 +208,6 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
     if let Some(store) = remote_index_store.clone() {
         local = local.with_remote_index_store(store);
     }
-    let remote_bind = config.bind;
-    let local_bind = config.local_bind;
-    if local_bind.is_some_and(|bind| !bind.ip().is_loopback()) {
-        return Err(anyhow!("local_bind must be a loopback address"));
-    }
     let backup_catalog = config.backup_catalog.clone();
     // A network-bound remote-index source/store requires peer auth above so
     // MCP search cannot bypass the separately authenticated source-sync API.
@@ -244,11 +250,11 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
                     },
                     Err(err) => {
                         tracing::warn!(error = %err, "periodic GPTAdmin topology refresh failed");
-                        if let Ok(current) = refresh_service
+                        let current = refresh_service
                             .topology
                             .read()
-                            .map(|topology| topology.clone())
-                        {
+                            .map(|topology| topology.clone());
+                        if let Ok(current) = current {
                             refresh_service
                                 .replace_topology(current.with_cache_error(err.to_string()));
                         }
@@ -257,8 +263,9 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
             }
         });
     }
-    let console_service = Arc::clone(&service);
-    let console_jobs = jobs.clone();
+    let mut console_service = Arc::clone(&service);
+    let mut console_jobs = jobs.clone();
+    let browser_owner = crate::console::OwnerLogin::from_env()?;
     let console_config = config.clone();
     if config.userio.enabled {
         if !config
@@ -282,23 +289,63 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
                 key.trim() == key && key.len() >= 32,
                 "invalid full-access key"
             );
-            let owner_jobs = SearchJobs::persistent(
-                config.job_store_root().join(".grepmesh-jobs-owner"),
-                &service.local.limits,
-            )?;
-            Router::new()
-                .route("/mcp/full", post(handle_rpc))
-                .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
-                .with_state(AppState {
-                    service: Arc::new(service.for_native_owner()?),
-                    compute: Arc::clone(&compute),
-                    jobs: owner_jobs,
-                    peer_auth_token: Some(key),
-                    remote_index_auth_token: None,
-                    require_peer_auth: true,
-                })
+            let dedicated = env::var_os("GREPMESH_OWNER_KEY")
+                .map(|v| v.into_string().map_err(|_| anyhow!("invalid owner key")))
+                .transpose()?;
+            let mut router = Router::new();
+            let (path, key, store) = if let Some(personal) = dedicated {
+                anyhow::ensure!(
+                    personal.trim() == personal && personal.len() >= 32 && personal != key,
+                    "owner key must be independent"
+                );
+                // Legacy integrations share a key. Keep their jobs and peer routes separate.
+                let mut legacy = service.as_ref().clone();
+                legacy.native_full_access = true;
+                router = router.merge(
+                    Router::new()
+                        .route("/mcp/full", post(handle_rpc))
+                        .with_state(AppState {
+                            service: Arc::new(legacy),
+                            compute: Arc::clone(&compute),
+                            jobs: SearchJobs::persistent(
+                                config.job_store_root().join(".grepmesh-jobs-owner"),
+                                &service.local.limits,
+                            )?,
+                            peer_auth_token: Some(key),
+                            remote_index_auth_token: None,
+                            require_peer_auth: true,
+                        }),
+                );
+                ("/mcp/owner", personal, ".grepmesh-jobs-personal")
+            } else {
+                ("/mcp/full", key, ".grepmesh-jobs-owner")
+            };
+            let owner_jobs =
+                SearchJobs::persistent(config.job_store_root().join(store), &service.local.limits)?;
+            let roots = env::var_os("GREPMESH_OWNER_ROOTS")
+                .map(|raw| serde_json::from_str(&raw.to_string_lossy()))
+                .transpose()?
+                .unwrap_or_default();
+            let owner = Arc::new(service.for_native_owner(roots)?);
+            if browser_owner.is_some() {
+                console_service = Arc::clone(&owner);
+                console_jobs = owner_jobs.clone();
+            }
+            router.merge(
+                Router::new()
+                    .route(path, post(handle_rpc))
+                    .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
+                    .with_state(AppState {
+                        service: owner,
+                        compute: Arc::clone(&compute),
+                        jobs: owner_jobs,
+                        peer_auth_token: Some(key),
+                        remote_index_auth_token: None,
+                        require_peer_auth: true,
+                    }),
+            )
         }
-        Err(env::VarError::NotPresent) => Router::new(),
+        Err(env::VarError::NotPresent) if browser_owner.is_none() => Router::new(),
         Err(e) => return Err(e.into()),
     };
     let mut remote_app = build_app(AppState {
@@ -309,9 +356,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
         remote_index_auth_token: remote_index_auth_token.clone(),
         require_peer_auth,
     });
-    let listener = tokio::net::TcpListener::bind(remote_bind).await?;
-    if let Some(local_bind) = local_bind.filter(|bind| *bind != remote_bind) {
-        let local_listener = tokio::net::TcpListener::bind(local_bind).await?;
+    if let Some(local_listener) = local_listener {
         let local_app = build_app(AppState {
             service,
             compute,
@@ -323,6 +368,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
         .merge(owner_router)
         .merge(crate::console::router(
             console_service,
+            browser_owner,
             console_jobs,
             backup_catalog,
             console_config,
@@ -336,6 +382,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
         if remote_bind.ip().is_loopback() {
             remote_app = remote_app.merge(owner_router).merge(crate::console::router(
                 console_service,
+                browser_owner,
                 console_jobs,
                 backup_catalog,
                 console_config,

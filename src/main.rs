@@ -101,8 +101,11 @@ fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(run_server(config))
+        .build()?;
+    let result = runtime.block_on(run_server(config));
+    // A long-running index worker must not hide a failed listener from systemd.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    result
 }

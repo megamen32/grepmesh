@@ -498,9 +498,20 @@ impl MeshService {
     }
 
     /// This service instance is mounted only behind the full-access key.
-    pub(crate) fn for_native_owner(&self) -> Result<Self> {
+    pub(crate) fn for_native_owner(&self, extra_roots: Vec<PathBuf>) -> Result<Self> {
         let mut service = self.clone();
         service.native_full_access = true;
+        if !extra_roots.is_empty() {
+            anyhow::ensure!(
+                extra_roots.iter().all(|p| p.is_absolute() && p.is_dir()),
+                "invalid GrepMesh owner root"
+            );
+            // Only the authenticated clone sees these paths. Keep the shared index and watches narrow.
+            service.local.root_paths.insert("owner".into(), extra_roots);
+            service.local.exclude_globs.extend(
+                ["proc/**", "sys/**", "dev/**", "run/**", "var/cache/**"].map(str::to_owned),
+            );
+        }
         if let Ok(raw) = std::env::var("GREPMESH_OWNER_PEERS") {
             let routes: BTreeMap<String, OwnerPeerRoute> = serde_json::from_str(&raw)?;
             for route in routes.values() {
@@ -2050,6 +2061,47 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_owner_can_select_unindexed_directories_but_not_build_caches() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let other = temp.path().join("documents");
+        let cache = other.join("target/debug");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let service = MeshService::new(
+            LocalBackend::new("test", &root, Default::default()),
+            Topology::new("test", vec![]),
+        );
+        let owner = service
+            .for_native_owner(vec![temp.path().to_owned()])
+            .unwrap();
+        let select = |s: &MeshService, p: &std::path::Path| {
+            s.local.selected_ranked_roots(&[p.display().to_string()])
+        };
+        assert!(select(&service, &other).is_err());
+        assert!(select(&owner, &other).is_ok());
+        assert!(select(&owner, &cache).is_err());
+        assert!(select(&owner, cache.parent().unwrap()).is_err());
+        assert!(!owner
+            .local
+            .selected_ranked_roots(&[])
+            .unwrap()
+            .contains(&temp.path().to_owned()));
+        for dir in [&other, &cache] {
+            let file = dir.join("test.txt");
+            std::fs::write(&file, "test").unwrap();
+            assert_eq!(
+                owner
+                    .local
+                    .read_text_with_acl_roots(&file, None, None, None, None)
+                    .is_ok(),
+                dir == &other
+            );
+        }
+    }
+
     #[tokio::test]
     async fn authenticated_owner_can_search_configured_remote_index() {
         use super::*;

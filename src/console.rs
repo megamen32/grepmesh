@@ -47,6 +47,7 @@ static PREVIEW_COUNTER: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone)]
 struct ConsoleState {
     service: Arc<MeshService>,
+    owner_login: Option<OwnerLogin>,
     jobs: SearchJobs,
     backup_catalog: Option<BackupCatalogConfig>,
     config: Arc<Mutex<AppConfig>>,
@@ -55,6 +56,83 @@ struct ConsoleState {
     browser_sso_required: bool,
     browser_hub: Option<BrowserTaskClient>,
     job_owners: Arc<Mutex<BTreeMap<String, BrowserJobOwner>>>,
+}
+
+/// Verify only the login. Host selection and file permissions belong to GrepMesh.
+#[derive(Clone)]
+pub(crate) struct OwnerLogin {
+    subject: String,
+    origin: String,
+    verifier: reqwest::Url,
+    client: reqwest::Client,
+}
+
+impl OwnerLogin {
+    pub(crate) fn from_env() -> anyhow::Result<Option<Self>> {
+        use std::env;
+        if env::var_os("GREPMESH_BROWSER_OWNER").is_none() {
+            return Ok(None);
+        }
+        let subject = env::var("GREPMESH_BROWSER_OWNER")?;
+        let origin = env::var("GREPMESH_BROWSER_ORIGIN")?;
+        let verifier = reqwest::Url::parse(&env::var("GREPMESH_BROWSER_SSO_URL")?)?;
+        anyhow::ensure!(
+            !subject.trim().is_empty() && subject.trim() == subject,
+            "invalid browser owner"
+        );
+        anyhow::ensure!(
+            origin.starts_with("https://")
+                && reqwest::Url::parse(&origin)?.origin().ascii_serialization() == origin,
+            "invalid browser origin"
+        );
+        anyhow::ensure!(
+            verifier.scheme() == "http"
+                && verifier.host_str() == Some("127.0.0.1")
+                && verifier.path() == "/check"
+                && verifier.username().is_empty()
+                && verifier.password().is_none()
+                && verifier.query().is_none()
+                && verifier.fragment().is_none(),
+            "invalid local login verifier"
+        );
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        Ok(Some(Self {
+            subject,
+            origin,
+            verifier,
+            client,
+        }))
+    }
+
+    async fn verify(&self, cookie: &str) -> Result<(), StatusCode> {
+        let host = self.origin.trim_start_matches("https://");
+        let response = self
+            .client
+            .get(self.verifier.clone())
+            .header(header::COOKIE, cookie)
+            .header(header::HOST, host)
+            .header("X-Forwarded-Host", host)
+            .header("X-Original-URI", "/")
+            .send()
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        match response.status() {
+            StatusCode::OK | StatusCode::NO_CONTENT => (),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err(response.status()),
+            _ => return Err(StatusCode::SERVICE_UNAVAILABLE),
+        }
+        let mut users = response.headers().get_all("x-gptadmin-user").iter();
+        if users.next().and_then(|v| v.to_str().ok()) != Some(self.subject.as_str())
+            || users.next().is_some()
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(())
+    }
 }
 
 struct BrowserJobOwner {
@@ -78,6 +156,7 @@ struct PreviewTarget {
 /// on the loopback listener rather than adding it to the MCP app.
 pub(crate) fn router(
     service: Arc<MeshService>,
+    owner_login: Option<OwnerLogin>,
     jobs: SearchJobs,
     backup_catalog: Option<BackupCatalogConfig>,
     config: AppConfig,
@@ -90,15 +169,20 @@ pub(crate) fn router(
         config: Arc::new(Mutex::new(config)),
         redaction_policy,
         previews: Arc::new(Mutex::new(BTreeMap::new())),
-        browser_sso_required: std::env::var("GREPMESH_BROWSER_REQUIRE_SSO")
-            .is_ok_and(|value| value != "0"),
-        browser_hub: match BrowserTaskClient::from_env() {
-            Ok(client) => client,
-            Err(error) => {
-                tracing::warn!(reason = %error, "browser authority is unavailable");
-                None
+        browser_sso_required: owner_login.is_none()
+            && std::env::var("GREPMESH_BROWSER_REQUIRE_SSO").is_ok_and(|value| value != "0"),
+        browser_hub: if owner_login.is_some() {
+            None
+        } else {
+            match BrowserTaskClient::from_env() {
+                Ok(client) => client,
+                Err(error) => {
+                    tracing::warn!(reason = %error, "browser authority is unavailable");
+                    None
+                }
             }
         },
+        owner_login,
         job_owners: Arc::new(Mutex::new(BTreeMap::new())),
     };
     Router::new()
@@ -135,7 +219,7 @@ async fn require_browser_sso(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if !state.browser_sso_required {
+    if !state.browser_sso_required && state.owner_login.is_none() {
         return next.run(request).await;
     }
     let Some(cookie) = request
@@ -145,6 +229,21 @@ async fn require_browser_sso(
     else {
         return browser_error(StatusCode::UNAUTHORIZED, "browser session is required");
     };
+    if let Some(login) = &state.owner_login {
+        if !matches!(*request.method(), http::Method::GET | http::Method::HEAD)
+            && request
+                .headers()
+                .get(header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                != Some(login.origin.as_str())
+        {
+            return browser_error(StatusCode::FORBIDDEN, "browser origin is not authorized");
+        }
+        return match login.verify(cookie).await {
+            Ok(()) => next.run(request).await,
+            Err(status) => browser_error(status, "GrepMesh owner login required"),
+        };
+    }
     let Some(authority) = state.browser_hub.as_ref() else {
         return browser_error(
             StatusCode::SERVICE_UNAVAILABLE,
