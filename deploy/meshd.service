@@ -1,0 +1,18 @@
+[Unit]
+Description=Shared mesh-core transport for local applications
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=roomhacker
+StateDirectory=meshd
+StateDirectoryMode=0700
+ExecStart=/opt/meshd/bd385419/meshd --config /etc/meshd/meshd.toml
+Restart=on-failure
+RestartSec=5
+MemoryMax=512M
+CPUQuota=100%
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

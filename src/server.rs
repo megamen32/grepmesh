@@ -2,11 +2,9 @@ use crate::{
     backend::LocalBackend,
     compute::{ComputeWorker, OcrExtractRequest},
     config::AppConfig,
-    gptadmin::GptAdminTopologyClient,
     jobs::SearchJobs,
     mcp::{compact_search_response_data, MeshService},
     topology::{PeerConfig, Topology},
-    topology_cache::TopologySnapshot,
 };
 use anyhow::{anyhow, Result};
 use axum::{
@@ -74,67 +72,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
         Some(bind) => Some(tokio::net::TcpListener::bind(bind).await?),
         None => None,
     };
-    let cached_snapshot =
-        config
-            .topology_cache_path
-            .as_ref()
-            .and_then(|path| match TopologySnapshot::load(path) {
-                Ok(snapshot) => Some(snapshot),
-                Err(err) => {
-                    tracing::warn!(error = %err, "cannot load GrepMesh topology cache");
-                    None
-                }
-            });
-    let topology_client = config.gptadmin_topology_url.clone().map(|endpoint| {
-        let token_env = config
-            .gptadmin_token_env
-            .as_deref()
-            .or(Some("GPTADMIN_GREPMESH_TOKEN"));
-        GptAdminTopologyClient::from_env(
-            endpoint,
-            config.host_id.clone(),
-            token_env,
-            config.topology_ttl_ms,
-        )
-    });
-    let mut topology = if let Some(client) = topology_client.as_ref() {
-        let current = cached_snapshot
-            .clone()
-            .unwrap_or_else(|| TopologySnapshot::empty(config.host_id.clone()));
-        match client
-            .refresh_cache(&current, config.topology_cache_path.as_deref())
-            .await
-        {
-            Ok(snapshot) => Topology::from_snapshot(snapshot, now_ms()).unwrap_or_else(|err| {
-                Topology::new(config.host_id.clone(), config.peers.clone())
-                    .with_cache_error(err.to_string())
-            }),
-            Err(err) => {
-                tracing::warn!(error = %err, "GPTAdmin topology refresh failed; using cache/static peers");
-                cached_snapshot
-                    .map(|snapshot| {
-                        Topology::from_snapshot(snapshot, now_ms()).unwrap_or_else(|inner| {
-                            Topology::new(config.host_id.clone(), config.peers.clone())
-                                .with_cache_error(inner.to_string())
-                        })
-                    })
-                    .unwrap_or_else(|| {
-                        Topology::new(config.host_id.clone(), config.peers.clone())
-                            .with_cache_error(err.to_string())
-                    })
-            }
-        }
-    } else if let Some(snapshot) = cached_snapshot {
-        Topology::from_snapshot(snapshot, now_ms()).unwrap_or_else(|err| {
-            Topology::new(config.host_id.clone(), config.peers.clone())
-                .with_cache_error(err.to_string())
-        })
-    } else {
-        Topology::new(config.host_id.clone(), config.peers.clone())
-    };
-    topology.retain_known_peers(&config.peers);
-    // OCR discovery follows the same protected live/cache routes as search;
-    // never force indexing clients to construct a local CPU session for mesh.
+    let topology = Topology::new(config.host_id.clone(), config.peers.clone());
     config.ocr.mesh_peers =
         crate::compute_client::merge_compute_peers(topology.clone(), &config.ocr.mesh_peers);
     if config.compute.enabled {
@@ -154,10 +92,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
             gptadmin_relay_url: None,
         });
     }
-    config.ocr.mesh_topology_cache_path = config.topology_cache_path.clone();
     config.ocr.mesh_peer_token_env = config.peer_auth_token_env.clone();
-    config.ocr.mesh_relay_token_env = config.gptadmin_token_env.clone();
-    config.ocr.mesh_relay_origin = config.gptadmin_topology_url.clone();
     let compute = Arc::new(ComputeWorker::new(
         config.host_id.clone(),
         config.compute.clone(),
@@ -222,47 +157,10 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
     let service = Arc::new(
         MeshService::new(local, topology)
             .with_redaction_policy(Arc::clone(&redaction_policy))
-            .with_peer_auth_token(peer_auth_token.clone())
-            .with_gptadmin_client(topology_client.clone()),
+            .with_peer_auth_token(peer_auth_token.clone()),
     );
     let jobs = SearchJobs::persistent(config.job_store_root(), &service.local.limits)?;
-    if let Some(client) = topology_client {
-        let refresh_service = Arc::clone(&service);
-        let cache_path = config.topology_cache_path.clone();
-        let host_id = config.host_id.clone();
-        let refresh_ms = config.topology_ttl_ms.max(1_000);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_millis(refresh_ms));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                let current = cache_path
-                    .as_ref()
-                    .and_then(|path| TopologySnapshot::load(path).ok())
-                    .unwrap_or_else(|| TopologySnapshot::empty(host_id.clone()));
-                match client.refresh_cache(&current, cache_path.as_deref()).await {
-                    Ok(snapshot) => match Topology::from_snapshot(snapshot, now_ms()) {
-                        Ok(next) => refresh_service.replace_topology(next),
-                        Err(err) => {
-                            tracing::warn!(error = %err, "invalid refreshed GrepMesh topology")
-                        }
-                    },
-                    Err(err) => {
-                        tracing::warn!(error = %err, "periodic GPTAdmin topology refresh failed");
-                        let current = refresh_service
-                            .topology
-                            .read()
-                            .map(|topology| topology.clone());
-                        if let Ok(current) = current {
-                            refresh_service
-                                .replace_topology(current.with_cache_error(err.to_string()));
-                        }
-                    }
-                }
-            }
-        });
-    }
+
     let mut console_service = Arc::clone(&service);
     let mut console_jobs = jobs.clone();
     let browser_owner = crate::console::OwnerLogin::from_env()?;
@@ -281,91 +179,72 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
         }
         crate::userio::spawn_poller(config.userio.clone());
     }
-    // Personal client keys are accepted only at the dedicated loopback route.
-    // Peers still authenticate and authorize forwarded calls on their own route.
-    let owner_router = match env::var("GREPMESH_FULL_ACCESS_KEY") {
+    let owner = match env::var("GREPMESH_OWNER_KEY") {
         Ok(key) => {
             anyhow::ensure!(
-                key.trim() == key && key.len() >= 32,
-                "invalid full-access key"
+                key.len() >= 32 && key.trim() == key && peer_auth_token.as_ref() != Some(&key),
+                "invalid independent owner key"
             );
-            let dedicated = env::var_os("GREPMESH_OWNER_KEY")
-                .map(|v| v.into_string().map_err(|_| anyhow!("invalid owner key")))
-                .transpose()?;
-            let mut router = Router::new();
-            let (path, key, store) = if let Some(personal) = dedicated {
-                anyhow::ensure!(
-                    personal.trim() == personal && personal.len() >= 32 && personal != key,
-                    "owner key must be independent"
-                );
-                // Legacy integrations share a key. Keep their jobs and peer routes separate.
-                let mut legacy = service.as_ref().clone();
-                legacy.native_full_access = true;
-                router = router.merge(
-                    Router::new()
-                        .route("/mcp/full", post(handle_rpc))
-                        .with_state(AppState {
-                            service: Arc::new(legacy),
-                            compute: Arc::clone(&compute),
-                            jobs: SearchJobs::persistent(
-                                config.job_store_root().join(".grepmesh-jobs-owner"),
-                                &service.local.limits,
-                            )?,
-                            peer_auth_token: Some(key),
-                            remote_index_auth_token: None,
-                            require_peer_auth: true,
-                        }),
-                );
-                ("/mcp/owner", personal, ".grepmesh-jobs-personal")
-            } else {
-                ("/mcp/full", key, ".grepmesh-jobs-owner")
-            };
-            let owner_jobs =
-                SearchJobs::persistent(config.job_store_root().join(store), &service.local.limits)?;
             let roots = env::var_os("GREPMESH_OWNER_ROOTS")
-                .map(|raw| serde_json::from_str(&raw.to_string_lossy()))
+                .map(|v| serde_json::from_str(&v.to_string_lossy()))
                 .transpose()?
                 .unwrap_or_default();
-            let owner = Arc::new(service.for_native_owner(roots)?);
+            let mut personal = service.for_native_owner(roots)?;
+            let topology = personal
+                .topology
+                .read()
+                .map_err(|_| anyhow!("topology lock"))?
+                .clone();
+            personal.topology = Arc::new(std::sync::RwLock::new(topology));
+            let private_jobs = SearchJobs::persistent(
+                config.job_store_root().join(".grepmesh-jobs-personal"),
+                &service.local.limits,
+            )?;
+            crate::native_mesh::attach(&mut personal, private_jobs.clone()).await?;
+            let personal = Arc::new(personal);
             if browser_owner.is_some() {
-                console_service = Arc::clone(&owner);
-                console_jobs = owner_jobs.clone();
+                console_service = personal.clone();
+                console_jobs = private_jobs.clone();
             }
-            router.merge(
-                Router::new()
-                    .route(path, post(handle_rpc))
-                    .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
-                    .with_state(AppState {
-                        service: owner,
-                        compute: Arc::clone(&compute),
-                        jobs: owner_jobs,
-                        peer_auth_token: Some(key),
-                        remote_index_auth_token: None,
-                        require_peer_auth: true,
-                    }),
-            )
+            Some(AppState {
+                service: personal,
+                compute: compute.clone(),
+                jobs: private_jobs,
+                peer_auth_token: Some(key),
+                remote_index_auth_token: None,
+                require_peer_auth: true,
+            })
         }
-        Err(env::VarError::NotPresent) if browser_owner.is_none() => Router::new(),
+        Err(env::VarError::NotPresent) if browser_owner.is_none() => None,
         Err(e) => return Err(e.into()),
     };
-    let mut remote_app = build_app(AppState {
-        service: Arc::clone(&service),
-        compute: Arc::clone(&compute),
-        jobs: jobs.clone(),
-        peer_auth_token: peer_auth_token.clone(),
-        remote_index_auth_token: remote_index_auth_token.clone(),
-        require_peer_auth,
-    });
+    let mut remote_app = build_with_owner(
+        AppState {
+            service: Arc::clone(&service),
+            compute: Arc::clone(&compute),
+            jobs: jobs.clone(),
+            peer_auth_token: peer_auth_token.clone(),
+            remote_index_auth_token: remote_index_auth_token.clone(),
+            require_peer_auth,
+        },
+        if remote_bind.ip().is_loopback() {
+            owner.clone()
+        } else {
+            None
+        },
+    );
     if let Some(local_listener) = local_listener {
-        let local_app = build_app(AppState {
-            service,
-            compute,
-            jobs,
-            peer_auth_token,
-            remote_index_auth_token,
-            require_peer_auth: false,
-        })
-        .merge(owner_router)
+        let local_app = build_with_owner(
+            AppState {
+                service,
+                compute,
+                jobs,
+                peer_auth_token,
+                remote_index_auth_token,
+                require_peer_auth: false,
+            },
+            owner,
+        )
         .merge(crate::console::router(
             console_service,
             browser_owner,
@@ -380,7 +259,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
         )?;
     } else {
         if remote_bind.ip().is_loopback() {
-            remote_app = remote_app.merge(owner_router).merge(crate::console::router(
+            remote_app = remote_app.merge(crate::console::router(
                 console_service,
                 browser_owner,
                 console_jobs,
@@ -394,12 +273,65 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn build_app(state: AppState) -> Router {
+    build_with_owner(state, None)
+}
+fn build_with_owner(state: AppState, owner: Option<AppState>) -> Router {
     let max_request_bytes = state.compute.max_request_bytes().max(2 * 1024 * 1024);
+    let admin = owner.as_ref().and_then(|s| s.peer_auth_token.clone());
+    let choose = move |State(base): State<AppState>, headers: HeaderMap, body: Json<Value>| {
+        let owner = owner.clone();
+        async move {
+            if let Some(personal) = owner {
+                if headers.contains_key(header::AUTHORIZATION) {
+                    if headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    if validate_peer_auth(&headers, personal.peer_auth_token.as_deref()).is_ok() {
+                        return handle_rpc(State(personal), headers, body).await;
+                    }
+                    if let Some(profile) = crate::access::resolve(&headers) {
+                        let mut selected = match profile {
+                            crate::access::Profile::Reader => base,
+                            crate::access::Profile::Owner => personal,
+                        };
+                        selected.require_peer_auth = false;
+                        return handle_rpc(State(selected), headers, body).await;
+                    }
+                    if validate_peer_auth(&headers, base.peer_auth_token.as_deref()).is_err() {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                }
+            }
+            handle_rpc(State(base), headers, body).await
+        }
+    };
     Router::new()
-        .route("/", post(handle_rpc))
+        .route("/", post(choose.clone()))
         .route("/health", get(health))
-        .route("/mcp", post(handle_rpc))
+        .route("/mcp", post(choose))
+        .route(
+            "/api/access",
+            post(
+                move |headers: HeaderMap, Json(args): Json<Value>| async move {
+                    if headers.get_all(header::AUTHORIZATION).iter().count() != 1
+                        || validate_peer_auth(&headers, admin.as_deref()).is_err()
+                        || validate_origin(&headers).is_err()
+                    {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    match crate::access::manage(args) {
+                        Ok(data) => Json(data).into_response(),
+                        Err(e) => (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error":e.to_string()})),
+                        )
+                            .into_response(),
+                    }
+                },
+            ),
+        )
         .route("/compute/status", get(compute_status))
         .route("/compute/ocr", post(compute_extract))
         .route("/index/v1/status", get(remote_index_status))
@@ -606,14 +538,6 @@ async fn health() -> Response {
     (StatusCode::OK, Json(json!({"ok": true}))).into_response()
 }
 
-fn now_ms() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
 async fn handle_rpc(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -768,10 +692,19 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
                 tool_meta("federated_sources", "List federated source IDs and their search, read, write, history and supersede capabilities."),
                 tool_meta("federated_search", "Search selected sources in parallel and merge by reciprocal rank. Use federated_sources to discover capabilities. A failed source does not discard other hits."),
             ]);
+            if state.service.native_full_access && state.require_peer_auth {
+                tools.push(tool_meta("access","Manage GrepMesh client grants by SHA-256 digest. Never supply the raw credential."));
+            }
             json!({"tools":tools})
         }
 
         "tools/call" => match params.get("name").and_then(Value::as_str) {
+            Some("access") if state.service.native_full_access && state.require_peer_auth => {
+                tool_content(
+                    crate::access::manage(params["arguments"].clone())?,
+                    &state.service,
+                )?
+            }
             Some("compute_status") => {
                 tool_content(state.compute.status().await, state.service.as_ref())?
             }
@@ -814,6 +747,9 @@ fn tool_meta(name: &str, description: &str) -> Value {
         ]
     });
     let schema = match name {
+        "access" => {
+            json!({"type":"object","required":["action"],"additionalProperties":false,"properties":{"action":{"enum":["list","grant","revoke"]},"client":{"type":"string"},"profile":{"enum":["reader","owner"]},"sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}}})
+        }
         "federated_search" => crate::federation::search_schema(),
         "federated_sources" | "compute_status" => json!({"type": "object", "properties": {}}),
         "ocr_extract" => json!({
@@ -915,25 +851,19 @@ fn tool_meta(name: &str, description: &str) -> Value {
     metadata
 }
 
-async fn call_tool(service: &MeshService, jobs: &SearchJobs, params: Value) -> Result<Value> {
+pub(crate) async fn call_tool(
+    service: &MeshService,
+    jobs: &SearchJobs,
+    params: Value,
+) -> Result<Value> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("missing tool name"))?;
     let mut arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
-    let delegated_acl = params
-        .pointer("/_meta/io.gptadmin~1filesystem-acl")
-        .cloned();
-    if service.native_full_access {
-        // The owner endpoint is reached through the authenticated native
-        // connection. The shell relay may still attach its legacy ACL metadata
-        // while forwarding the call, but that metadata is not the authority
-        // for this route and must not make an otherwise valid owner call fail.
-        if let Some(object) = arguments.as_object_mut() {
-            object.remove("filesystem_acl");
-        }
-    } else {
-        apply_filesystem_acl_metadata(name, &mut arguments, delegated_acl)?;
+    // Transport metadata is never a GrepMesh grant.
+    if let Some(object) = arguments.as_object_mut() {
+        object.remove("filesystem_acl");
     }
     match name {
         "federated_sources" => return tool_content(crate::federation::list(service), service),
@@ -1036,46 +966,6 @@ async fn call_tool(service: &MeshService, jobs: &SearchJobs, params: Value) -> R
         other => return Err(anyhow::anyhow!("unknown tool {}", other)),
     };
     Ok(tool_content(tool_result.data, service)?)
-}
-
-fn apply_filesystem_acl_metadata(
-    name: &str,
-    arguments: &mut Value,
-    delegated_acl: Option<Value>,
-) -> Result<()> {
-    let supported = matches!(name, "search" | "search_text" | "read_text" | "find_paths");
-    if delegated_acl.is_some() && !supported {
-        anyhow::bail!("GPTAdmin filesystem ACL is valid only for GrepMesh search/read_text")
-    }
-    let Some(object) = arguments.as_object_mut() else {
-        if delegated_acl.is_some() {
-            anyhow::bail!("GPTAdmin filesystem ACL requires object arguments")
-        }
-        return Ok(());
-    };
-    let peer_hop = object
-        .get("hop_count")
-        .and_then(Value::as_u64)
-        .is_some_and(|hop| hop > 0)
-        && object
-            .get("origin_host")
-            .and_then(Value::as_str)
-            .is_some_and(|host| !host.trim().is_empty());
-    let peer_acl = if delegated_acl.is_none() && supported && peer_hop {
-        match object.get("filesystem_acl") {
-            Some(acl) if !acl.is_null() => Some(acl.clone()),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let acl = delegated_acl.or(peer_acl);
-    object.remove("filesystem_acl");
-    if let Some(acl) = acl {
-        crate::mcp::validate_filesystem_acl_value(&acl)?;
-        object.insert("filesystem_acl".into(), acl);
-    }
-    Ok(())
 }
 
 fn compact_job_search_data(data: Value) -> Result<Value> {
@@ -1246,58 +1136,6 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::BTreeMap;
-
-    fn filesystem_acl_fixture(root: &str) -> Value {
-        json!({
-            "version": 1,
-            "profile_id": "qa-profile",
-            "profile_version": 7,
-            "roots_digest": "a".repeat(64),
-            "job_id": "qa-job",
-            "target": "shell:server-100",
-            "tool": "mcp_call",
-            "args_sha256": "b".repeat(64),
-            "read_roots": [root],
-            "write_roots": null
-        })
-    }
-
-    #[test]
-    fn filesystem_acl_comes_from_verified_shell_metadata_and_untrusted_tool_args_are_stripped() {
-        let root = tempfile::tempdir().unwrap();
-        let acl = filesystem_acl_fixture(&root.path().display().to_string());
-        let mut arguments = json!({"query":"allowed marker", "filesystem_acl":acl});
-        apply_filesystem_acl_metadata("search", &mut arguments, None).unwrap();
-        assert!(arguments.get("filesystem_acl").is_none());
-
-        let mut arguments = json!({"query":"allowed marker"});
-        apply_filesystem_acl_metadata("search", &mut arguments, Some(acl.clone())).unwrap();
-        assert_eq!(arguments["filesystem_acl"]["profile_id"], "qa-profile");
-
-        let mut peer_args = json!({
-            "query":"allowed marker", "origin_host":"server-100", "hop_count":1,
-            "filesystem_acl":acl
-        });
-        apply_filesystem_acl_metadata("search", &mut peer_args, None).unwrap();
-        assert_eq!(peer_args["filesystem_acl"]["profile_id"], "qa-profile");
-
-        for missing_acl in [
-            json!({"query":"allowed marker", "origin_host":"server-100", "hop_count":1}),
-            json!({"query":"allowed marker", "origin_host":"server-100", "hop_count":1, "filesystem_acl":null}),
-        ] {
-            let mut missing_acl = missing_acl;
-            apply_filesystem_acl_metadata("search", &mut missing_acl, None).unwrap();
-            assert!(missing_acl.get("filesystem_acl").is_none());
-        }
-
-        let mut invalid = json!({"query":"allowed marker"});
-        let empty_roots = filesystem_acl_fixture("");
-        assert!(apply_filesystem_acl_metadata("search", &mut invalid, Some(empty_roots)).is_err());
-        let mut non_search = json!({});
-        assert!(
-            apply_filesystem_acl_metadata("find_duplicates", &mut non_search, Some(acl)).is_err()
-        );
-    }
 
     #[test]
     fn body_intake_covers_unknown_and_large_rpc_without_blocking_small_search() {

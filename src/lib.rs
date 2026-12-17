@@ -1,3 +1,4 @@
+mod access;
 pub mod backend;
 pub mod backup_catalog;
 pub mod cloud_export;
@@ -9,12 +10,12 @@ mod compute_ratings;
 pub mod config;
 pub mod console;
 mod federation;
-pub mod gptadmin;
 pub mod index;
 pub mod jobs;
 pub mod mcp;
 #[cfg(unix)]
 pub(crate) mod mesh_ocr_task;
+mod native_mesh;
 #[cfg(feature = "ocr")]
 pub mod ocr;
 #[cfg(not(feature = "ocr"))]

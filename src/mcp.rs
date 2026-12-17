@@ -22,7 +22,7 @@ use tokio::time::timeout;
 pub use mesh_core::request::{normalize_request, HostsInput, NormalizedRequest};
 #[cfg(test)]
 use mesh_core::transport::validated_loopback_proxy_url;
-use mesh_core::transport::{is_direct_connect_error, PeerTransport};
+use mesh_core::transport::PeerTransport;
 
 fn default_rank() -> bool {
     true
@@ -65,8 +65,7 @@ pub struct SearchArgs {
     pub(crate) filesystem_acl: Option<FilesystemAcl>,
 }
 
-/// The existing GPTAdmin filesystem ACL is carried only from the authenticated
-/// shell queue. It is not a user tool argument or a service identity.
+/// Internal scope for signed archive requests. Never accepted from an MCP client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct FilesystemAcl {
     version: u8,
@@ -98,7 +97,7 @@ impl FilesystemAcl {
                 .iter()
                 .any(|root| !std::path::Path::new(root).is_absolute())
         {
-            anyhow::bail!("invalid or empty GPTAdmin filesystem read ACL")
+            anyhow::bail!("invalid or empty filesystem read ACL")
         }
         Ok(roots)
     }
@@ -142,8 +141,6 @@ pub struct FindPathsArgs {
     #[serde(default)]
     pub roots: Vec<String>,
 }
-
-pub(crate) const ACL_NEXT_ACTION: &str = "Run mcp.call('hub','access_clients',{action:'whoami'}) in GPTAdmin. For owner-superuser, use the profile-bound GrepMesh full-access MCP connection. For a restricted profile, verify its read_roots cover the requested directory.";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct FindDuplicatesArgs {
@@ -443,12 +440,6 @@ fn with_search_paths_alias<T: Serialize>(
     Ok(value)
 }
 
-#[derive(Deserialize)]
-struct OwnerPeerRoute {
-    url: String,
-    token_env: String,
-}
-
 #[derive(Clone)]
 pub struct MeshService {
     pub local: LocalBackend,
@@ -456,9 +447,9 @@ pub struct MeshService {
     pub(crate) redaction_policy: crate::redact::SharedRedactionPolicy,
     pub client: Client,
     pub(crate) native_full_access: bool,
-    owner_routes: Arc<BTreeMap<String, OwnerPeerRoute>>,
+    pub(crate) mesh: Option<crate::native_mesh::Mesh>,
+    direct_keys: Arc<BTreeMap<String, String>>,
     peer_auth_token: Option<String>,
-    gptadmin_client: Option<crate::gptadmin::GptAdminTopologyClient>,
     seen_requests: Arc<std::sync::Mutex<BTreeMap<String, Instant>>>,
 }
 
@@ -471,13 +462,14 @@ impl MeshService {
             // Peer URLs are private mesh routes. They must not inherit a
             // desktop or launchd HTTP proxy that cannot reach the peer LAN.
             client: Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
                 .build()
                 .expect("build direct peer HTTP client"),
             native_full_access: false,
-            owner_routes: Arc::new(BTreeMap::new()),
+            mesh: None,
+            direct_keys: Arc::default(),
             peer_auth_token: None,
-            gptadmin_client: None,
             seen_requests: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         }
     }
@@ -512,29 +504,42 @@ impl MeshService {
                 ["proc/**", "sys/**", "dev/**", "run/**", "var/cache/**"].map(str::to_owned),
             );
         }
-        if let Ok(raw) = std::env::var("GREPMESH_OWNER_PEERS") {
-            let routes: BTreeMap<String, OwnerPeerRoute> = serde_json::from_str(&raw)?;
-            for route in routes.values() {
-                let url = reqwest::Url::parse(&route.url)?;
+        // Existing direct peers can use mesh-core HTTP until they advertise via meshd.
+        if let Some(raw) = std::env::var_os("GREPMESH_DIRECT_READERS") {
+            let routes: BTreeMap<String, [String; 2]> =
+                serde_json::from_str(&raw.to_string_lossy())?;
+            let mut topology = self
+                .topology
+                .read()
+                .map_err(|_| anyhow!("topology lock"))?
+                .clone();
+            for (host_id, [url, variable]) in routes {
+                let endpoint = reqwest::Url::parse(&url)?;
                 anyhow::ensure!(
-                    url.scheme() == "http"
-                        && url.host_str() == Some("127.0.0.1")
-                        && url.port().is_some()
-                        && url.username().is_empty()
-                        && url.password().is_none()
-                        && url.path() == "/mcp/full"
-                        && url.query().is_none()
-                        && url.fragment().is_none(),
-                    "owner peers must use a pinned loopback tunnel to /mcp/full"
+                    endpoint.scheme() == "http"
+                        && endpoint.host_str() == Some("127.0.0.1")
+                        && endpoint.port().is_some()
+                        && endpoint.username().is_empty()
+                        && endpoint.password().is_none()
+                        && endpoint.query().is_none()
+                        && endpoint.fragment().is_none()
+                        && endpoint.path().starts_with("/mcp")
+                        && variable.starts_with("GREPMESH_OWNER_"),
+                    "invalid pinned peer"
                 );
-                anyhow::ensure!(std::env::var(&route.token_env).is_ok_and(|key| key.len() >= 32),
-                    "owner peer key is unavailable; load the configured token_env before starting GrepMesh");
+                let key = std::env::var(variable)?;
+                anyhow::ensure!(key.len() >= 32, "invalid pinned peer key");
+                Arc::make_mut(&mut service.direct_keys).insert(url.clone(), key);
+                topology.peers.retain(|p| p.host_id != host_id);
+                topology.peers.push(crate::topology::PeerConfig {
+                    host_id,
+                    local_url: url.clone(),
+                    routable_url: url,
+                    gptadmin_proxy_url: None,
+                    gptadmin_relay_url: None,
+                });
             }
-            service.owner_routes = Arc::new(routes);
-            service.client = Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?;
+            service.topology = Arc::new(RwLock::new(topology));
         }
         Ok(service)
     }
@@ -544,27 +549,8 @@ impl MeshService {
         self
     }
 
-    pub fn with_gptadmin_client(
-        mut self,
-        client: Option<crate::gptadmin::GptAdminTopologyClient>,
-    ) -> Self {
-        self.gptadmin_client = client;
-        self
-    }
-
-    pub fn replace_topology(&self, mut topology: Topology) {
+    pub fn replace_topology(&self, topology: Topology) {
         if let Ok(mut current) = self.topology.write() {
-            topology.retain_known_peers(&current.peers);
-            // GPTAdmin topology is intentionally a credential-free projection.
-            // Retain only the local, optional loopback connector setting for a
-            // known host when a refreshed projection omits it.
-            for peer in &mut topology.peers {
-                if peer.gptadmin_proxy_url.is_none() {
-                    peer.gptadmin_proxy_url = current
-                        .peer(&peer.host_id)
-                        .and_then(|known| known.gptadmin_proxy_url.clone());
-                }
-            }
             *current = topology;
         }
     }
@@ -1081,9 +1067,7 @@ impl MeshService {
             .cloned()
             .unwrap_or_else(|| self.local.host_id.clone());
         if target != self.local.host_id && filesystem_acl.is_none() && !self.native_full_access {
-            anyhow::bail!(
-                "remote read requires a verified GPTAdmin filesystem ACL. {ACL_NEXT_ACTION}"
-            )
+            anyhow::bail!("remote read requires GrepMesh permission")
         }
         let response = if target == self.local.host_id {
             anyhow::ensure!(
@@ -1478,7 +1462,7 @@ impl MeshService {
                             Vec::new(),
                             vec![PerHostStatus::partial(
                                 target.clone(),
-                                "remote search requires a verified GPTAdmin filesystem ACL",
+                                "remote search requires GrepMesh permission",
                             )],
                             true,
                             false,
@@ -1878,13 +1862,21 @@ impl MeshService {
                 fields.remove("mode");
             }
         }
-        if let Some(route) = self.owner_routes.get(&peer.host_id) {
-            let key = std::env::var(&route.token_env)?;
+        if let Some(id) = peer.routable_url.strip_prefix("meshd://") {
+            anyhow::ensure!(self.native_full_access, "remote access denied by GrepMesh");
+            return self
+                .mesh
+                .as_ref()
+                .ok_or_else(|| anyhow!("mesh unavailable"))?
+                .send(id, json!({"name":tool,"arguments":arguments}))
+                .await;
+        }
+        if let Some(key) = self.direct_keys.get(&peer.routable_url) {
             return PeerTransport {
-                peer_auth_token: Some(&key),
+                peer_auth_token: Some(key),
                 ..self.peer_transport()
             }
-            .call_remote_direct(&route.url, tool, arguments)
+            .call_remote_direct(&peer.routable_url, tool, arguments)
             .await;
         }
         if let Some(value) = crate::cloud_transport::call(
@@ -1898,54 +1890,8 @@ impl MeshService {
         {
             return Ok(value);
         }
-        if peer.gptadmin_relay_url.as_deref() == Some(peer.routable_url.as_str()) {
-            return self
-                .gptadmin_client
-                .as_ref()
-                .ok_or_else(|| anyhow!("GPTAdmin relay credentials are not configured"))?
-                .call_relay_with_timeout(
-                    &peer.routable_url,
-                    tool,
-                    arguments,
-                    Duration::from_millis(self.local.limits.peer_timeout_ms),
-                )
-                .await;
-        }
-        match self
-            .call_remote_direct(&peer.routable_url, tool, arguments.clone())
+        self.call_remote_direct(&peer.routable_url, tool, arguments)
             .await
-        {
-            Ok(value) => Ok(value),
-            Err(direct_error) if is_direct_connect_error(&direct_error) => {
-                if let (Some(client), Some(url)) = (&self.gptadmin_client, &peer.gptadmin_relay_url)
-                {
-                    return client
-                        .call_relay_with_timeout(
-                            url,
-                            tool,
-                            arguments,
-                            Duration::from_millis(self.local.limits.peer_timeout_ms),
-                        )
-                        .await;
-                }
-                let proxy_url = peer
-                    .gptadmin_proxy_url
-                    .as_deref()
-                    .filter(|url| !url.trim().is_empty())
-                    .ok_or_else(|| {
-                        anyhow!("direct transport unavailable; no GPTAdmin fallback is configured")
-                    })?;
-                self.call_remote_via_gptadmin_proxy(proxy_url, &peer.routable_url, tool, arguments)
-                    .await
-                    .map_err(|fallback_error| {
-                        anyhow!(
-                            "direct transport unavailable; GPTAdmin fallback failed: {:#}",
-                            fallback_error
-                        )
-                    })
-            }
-            Err(error) => Err(error),
-        }
     }
 
     fn peer_transport(&self) -> PeerTransport<'_> {
@@ -1959,17 +1905,6 @@ impl MeshService {
     async fn call_remote_direct(&self, url: &str, tool: &str, arguments: Value) -> Result<Value> {
         self.peer_transport()
             .call_remote_direct(url, tool, arguments)
-            .await
-    }
-    async fn call_remote_via_gptadmin_proxy(
-        &self,
-        proxy: &str,
-        url: &str,
-        tool: &str,
-        arguments: Value,
-    ) -> Result<Value> {
-        self.peer_transport()
-            .call_remote_via_gptadmin_proxy(proxy, url, tool, arguments)
             .await
     }
     #[cfg(test)]
