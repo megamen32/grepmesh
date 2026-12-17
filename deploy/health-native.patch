@@ -1,0 +1,59 @@
+--- grepmesh-health-monitor.py
++++ grepmesh-health-monitor.py
+@@ -6,2 +6,2 @@
+-  2. mesh peer health: direct peers and signed cloud bridges
+-  3. hub browser adapter sanity (session endpoint answers)
++  2. mesh peer health: named services, direct peers and signed cloud bridges
++  3. anonymous console requests are denied
+@@ -32,2 +32,2 @@
+-PEER_CONFIG = Path("/etc/grepmesh-mcp/config.json")
+-HUB_SESSION_URL = "https://mcp.bezrabotnyi.com/api/browser/grepmesh/session"
++PEER_CONFIG = Path("/etc/grepmesh-mcp/native.json")
++CONSOLE_URL = "http://127.0.0.1:9419/api/catalog"
+@@ -112,2 +112,24 @@
++def check_named_services():
++    import secrets
++    import shlex
++    entries = shlex.split(PEER_CONFIG.with_name("mesh.env").read_text(), comments=True)
++    env = dict(item.split("=", 1) for item in entries)
++    grants = json.loads(env["GREPMESH_TRUSTED_READERS"])
++    problems = []
++    for peer, host in grants.items():
++        request = {"peer": peer, "service": "grepmesh", "task_id": str(secrets.randbits(128)),
++                   "body": {"name": "hello"}}
++        result = subprocess.run(["/usr/bin/curl", "-qfsS", "--max-time", "5", "--noproxy", "*",
++                                 "--unix-socket", "/var/lib/meshd/core.sock", "-H", "Content-Type: application/json",
++                                 "-d", "@-", "http://localhost/v1/send"],
++                                input=json.dumps(request).encode(), capture_output=True, timeout=7)
++        if result.returncode or json.loads(result.stdout).get("host") != host:
++            problems.append(f"{host}: GrepMesh service unavailable via meshd")
++    return problems
++
++
+ def check_peers():
+-    problems = []
++    try:
++        problems = check_named_services()
++    except Exception as error:
++        problems = ["meshd: " + type(error).__name__]
+@@ -133,12 +155,10 @@
+-def check_hub_adapter():
+-    # Probe the public ingress instead of a historical local listen port.
+-    # An anonymous request must be denied, not redirected or served.
++def check_console():
+     try:
+-        with open_health(HUB_SESSION_URL, timeout=8) as response:
+-            return f"hub session endpoint unexpectedly returned {response.status} without login"
++        with open_health(CONSOLE_URL, timeout=8) as response:
++            return f"console unexpectedly returned {response.status} without login"
+     except urllib.error.HTTPError as error:
+         if error.code in (401, 403):
+             return None
+-        return f"hub session endpoint returned {error.code}"
++        return f"console returned {error.code}"
+     except Exception as error:
+-        return f"hub session endpoint unreachable: {type(error).__name__}"
++        return f"console unreachable: {type(error).__name__}"
+@@ -243 +263 @@
+-    adapter = check_hub_adapter()
++    adapter = check_console()
