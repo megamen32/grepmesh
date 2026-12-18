@@ -309,10 +309,12 @@ fn default_search_budget_ms() -> u64 {
     1_500
 }
 fn default_search_index_lane_timeout_ms() -> u64 {
-    30_000
+    // Long searches run as MCP tasks, so a lane is bounded by the job deadline,
+    // not by a synchronous-call budget.
+    10 * 60 * 1_000
 }
 fn default_search_live_lane_timeout_ms() -> u64 {
-    60_000
+    10 * 60 * 1_000
 }
 fn default_overall_timeout_ms() -> u64 {
     5_000

@@ -600,6 +600,7 @@ impl SearchJobs {
             "state": if running { "running" } else if job.lost { "lost" } else if failed { "failed" } else { "complete" },
             "job_id": job_id,
             "request_id": job_id,
+            "created_ms": job.created_ms,
             "origin_host": job.host_id,
             "hop_count": 0,
             "host_id": job.host_id,

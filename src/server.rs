@@ -3,7 +3,7 @@ use crate::{
     compute::{ComputeWorker, OcrExtractRequest},
     config::AppConfig,
     jobs::SearchJobs,
-    mcp::{compact_search_response_data, MeshService},
+    mcp::{compact_search_response_data, MeshService, SearchArgs},
     topology::{PeerConfig, Topology},
 };
 use anyhow::{anyhow, Result};
@@ -660,7 +660,7 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
         "server/discover" => json!({
             "resultType": "complete",
             "supportedVersions": [CURRENT_PROTOCOL_VERSION],
-            "capabilities": {"tools": {"listChanged": false}},
+            "capabilities": {"tools": {"listChanged": false}, "extensions": {crate::tasks::EXTENSION: {}}},
             "ttlMs": 30000,
             "cacheScope": "public",
             "_meta": {"io.modelcontextprotocol/serverInfo": {
@@ -717,8 +717,22 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
                     state.service.as_ref(),
                 )?
             }
+            Some(name)
+                if crate::tasks::is_task_tool(name)
+                    && crate::tasks::client_supports_tasks(&params) =>
+            {
+                start_search_task(&state, params).await?
+            }
             _ => call_tool(state.service.as_ref(), &state.jobs, params).await?,
         },
+        "tasks/get" | "tasks/update" | "tasks/cancel" => {
+            if !crate::tasks::client_supports_tasks(&params) {
+                return Ok(
+                    json!({"jsonrpc":"2.0","error":crate::tasks::missing_capability_error(),"id":id}),
+                );
+            }
+            handle_task_method(&state, method, &params)?
+        }
         _ => {
             return Ok(
                 json!({"jsonrpc":"2.0","error":{"code":-32601,"message":"method not found"},"id":id}),
@@ -1002,6 +1016,73 @@ fn tool_content(data: Value, service: &MeshService) -> Result<Value> {
     }))
 }
 
+/// Start the search job and, if it is still running, hand back a task handle.
+/// A search that already finished answers inline: the server decides per request.
+async fn start_search_task(state: &AppState, params: Value) -> Result<Value> {
+    let mut arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+    if let Some(object) = arguments.as_object_mut() {
+        object.remove("filesystem_acl");
+        object.remove("wait_ms");
+    }
+    let args: SearchArgs = serde_json::from_value(arguments)?;
+    let job_id = state.jobs.start(state.service.as_ref().clone(), args)?;
+    state.jobs.wait(&job_id, Duration::from_millis(1)).await;
+    let snapshot = state.jobs.snapshot(&job_id)?;
+    if !state.jobs.is_running(&job_id) {
+        return finished_task_content(state, &job_id, snapshot);
+    }
+    Ok(crate::tasks::create_task_result(
+        &job_id,
+        &snapshot,
+        unix_now_ms(),
+    ))
+}
+
+fn finished_task_content(state: &AppState, job_id: &str, snapshot: Value) -> Result<Value> {
+    let data = if state.jobs.is_verbose(job_id)? {
+        snapshot
+    } else {
+        compact_job_search_data(snapshot)?
+    };
+    tool_content(data, state.service.as_ref())
+}
+
+fn handle_task_method(state: &AppState, method: &str, params: &Value) -> Result<Value> {
+    let task_id = params
+        .get("taskId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("taskId is required"))?;
+    match method {
+        "tasks/get" => {
+            let snapshot = state.jobs.snapshot(task_id)?;
+            let finished = !state.jobs.is_running(task_id)
+                && snapshot.get("state").and_then(Value::as_str) == Some("complete");
+            let content = if finished {
+                Some(finished_task_content(state, task_id, snapshot.clone())?)
+            } else {
+                None
+            };
+            Ok(crate::tasks::get_task_result(
+                task_id,
+                &snapshot,
+                unix_now_ms(),
+                content,
+            ))
+        }
+        // Cancellation is cooperative; the bounded job finishes on its own deadline.
+        "tasks/cancel" => Ok(json!({"resultType": "complete"})),
+        // Searches never request client input, so there is nothing to answer.
+        _ => Ok(json!({"resultType": "complete"})),
+    }
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 fn validate_transport_headers(headers: &HeaderMap, payload: &Value) -> anyhow::Result<()> {
     let Some(version) = headers.get("mcp-protocol-version") else {
         return Ok(());
@@ -1040,6 +1121,18 @@ fn validate_transport_headers(headers: &HeaderMap, payload: &Value) -> anyhow::R
             return Err(anyhow::anyhow!(
                 "Mcp-Method header does not match request method"
             ));
+        }
+        if matches!(method, "tasks/get" | "tasks/update" | "tasks/cancel") {
+            let task_id = payload
+                .pointer("/params/taskId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let mirrored = headers
+                .get("mcp-name")
+                .and_then(|value| value.to_str().ok());
+            if mirrored != Some(task_id) {
+                return Err(anyhow::anyhow!("Mcp-Name header must equal params.taskId"));
+            }
         }
         if method == "tools/call" {
             let name = payload
@@ -1336,6 +1429,95 @@ mod tests {
         assert_eq!(status["admission"], "ineligible");
         let extraction = handle_rpc_inner(state, json!({"id": 2, "method": "tools/call", "params": {"name": "ocr_extract", "arguments": {"content_base64": "YWJj", "input_type": "png"}}})).await;
         assert!(extraction.is_err());
+    }
+
+    fn task_test_state(dir: &std::path::Path) -> AppState {
+        let local = LocalBackend::new("task-host", dir, Default::default());
+        AppState {
+            service: Arc::new(MeshService::new(local, Topology::new("task-host", vec![]))),
+            compute: Arc::new(ComputeWorker::new(
+                "task-host".into(),
+                Default::default(),
+                Default::default(),
+                128 * 1024,
+            )),
+            jobs: SearchJobs::default(),
+            peer_auth_token: None,
+            remote_index_auth_token: None,
+            require_peer_auth: false,
+        }
+    }
+
+    fn task_caps() -> Value {
+        json!({"io.modelcontextprotocol/clientCapabilities": {"extensions": {"io.modelcontextprotocol/tasks": {}}}})
+    }
+
+    #[tokio::test]
+    async fn search_task_lifecycle_reaches_completed_with_inline_result() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.txt"), "needle in a haystack\n").unwrap();
+        let state = task_test_state(temp.path());
+        let call = json!({"id": 1, "method": "tools/call", "params": {
+            "name": "search", "arguments": {"query": "needle", "mode": "literal", "hosts": "*"},
+            "_meta": task_caps()}});
+        let first = handle_rpc_inner(state.clone(), call).await.unwrap();
+        let result = &first["result"];
+        // Either still working (a task) or already finished (inline): both are valid.
+        let Some(task_id) = result["taskId"].as_str().map(str::to_owned) else {
+            assert!(result["content"][0]["text"].is_string());
+            return;
+        };
+        assert_eq!(result["resultType"], "task");
+        let mut done = Value::Null;
+        for _ in 0..100 {
+            let get = handle_rpc_inner(state.clone(), json!({"id": 2, "method": "tasks/get", "params": {"taskId": task_id, "_meta": task_caps()}})).await.unwrap();
+            if get["result"]["status"] != "working" {
+                done = get["result"].clone();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(done["status"], "completed");
+        assert_eq!(done["resultType"], "complete");
+        assert!(done["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("needle"));
+    }
+
+    #[tokio::test]
+    async fn task_methods_require_the_client_extension() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = task_test_state(temp.path());
+        let response = handle_rpc_inner(
+            state,
+            json!({"id": 3, "method": "tasks/get", "params": {"taskId": "job-x"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["error"]["code"], -32021);
+    }
+
+    #[tokio::test]
+    async fn clients_without_the_extension_keep_the_legacy_search_envelope() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = task_test_state(temp.path());
+        let call = json!({"id": 4, "method": "tools/call", "params": {
+            "name": "search", "arguments": {"query": "zzz", "mode": "literal", "wait_ms": 1000}}});
+        let response = handle_rpc_inner(state, call).await.unwrap();
+        assert!(response["result"].get("taskId").is_none());
+        assert!(response["result"]["content"][0]["text"].is_string());
+    }
+
+    #[test]
+    fn task_methods_mirror_task_id_in_mcp_name() {
+        let mut headers = HeaderMap::new();
+        headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        headers.insert("mcp-method", "tasks/get".parse().unwrap());
+        let payload = json!({"method": "tasks/get", "params": {"taskId": "job-1"}});
+        assert!(validate_transport_headers(&headers, &payload).is_err());
+        headers.insert("mcp-name", "job-1".parse().unwrap());
+        assert!(validate_transport_headers(&headers, &payload).is_ok());
     }
 
     #[test]
