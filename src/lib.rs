@@ -30,6 +30,7 @@ mod redact;
 pub mod remote_index;
 pub mod server;
 pub mod stt;
+pub mod tasks;
 pub mod topology;
 pub mod topology_cache;
 pub mod userio;

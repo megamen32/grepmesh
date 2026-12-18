@@ -1690,7 +1690,7 @@ async fn search_text_impl(
         "-n",
         "--with-filename",
         "--line-buffered",
-        "--threads=1",
+        "--threads=2",
         "--hidden",
         "--no-ignore",
         "--one-file-system",
