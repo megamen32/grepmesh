@@ -15,6 +15,9 @@ impl OcrEngine {
     ) -> Result<bool> {
         Ok(false)
     }
+    pub(crate) fn queued_count(&self) -> usize {
+        0
+    }
     pub(crate) fn is_in_flight(&self, _path: &Path) -> bool {
         false
     }

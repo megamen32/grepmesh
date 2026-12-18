@@ -221,6 +221,13 @@ pub struct HostStatus {
     pub index_last_error: Option<String>,
     #[serde(default)]
     pub index_directory_activity: Vec<crate::index::IndexDirectoryActivity>,
+    /// Rows answer search now; background work never withdraws this.
+    #[serde(default)]
+    pub index_search_ready: bool,
+    #[serde(default)]
+    pub index_reconciling: bool,
+    #[serde(default)]
+    pub pending_ocr: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -571,6 +578,9 @@ impl LocalBackend {
             indexed_files: index.indexed_files,
             index_last_error: index.last_error,
             index_directory_activity: index.directory_activity,
+            index_search_ready: index.search_ready,
+            index_reconciling: index.reconciling,
+            pending_ocr: index.pending_ocr,
         })
     }
 
