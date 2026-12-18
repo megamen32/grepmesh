@@ -216,6 +216,11 @@ impl OcrEngine {
             .saturating_add(usize::from(self.deferred_overflow.load(Ordering::Relaxed)))
     }
 
+    /// Inputs in the queue, without the overflow latch.
+    pub(crate) fn queued_count(&self) -> usize {
+        self.deferred.lock().map_or(0, |paths| paths.len())
+    }
+
     pub(crate) fn is_in_flight(&self, path: &Path) -> bool {
         self.active_paths
             .lock()

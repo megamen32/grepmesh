@@ -26,6 +26,7 @@ type IndexMap = BTreeMap<String, BTreeSet<PathBuf>>;
 type DirectoryScan = (usize, IndexMap, Vec<IndexedDocument>, Vec<PathBuf>);
 const MAX_PENDING_OCR: usize = 65_536;
 const MAX_WATCH_RECOVERY_UNITS: usize = 65_536;
+const CACHE_BACKFILL_ROWS: usize = 2_000;
 const SQLITE_WRITE_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_millis(250), Duration::from_secs(1)];
 
@@ -132,22 +133,6 @@ struct PendingIndexEvent {
     new_subtree: bool,
 }
 
-fn rebuild_wait_ms(now: u64, last: Option<u64>, interval: u64, hot_until: u64) -> u64 {
-    let remaining = last
-        .map(|last| {
-            last.saturating_add(interval)
-                .max(hot_until)
-                .saturating_sub(now)
-        })
-        .unwrap_or(0);
-    // An expired deadline was already attempted or deferred. Retry on the
-    // normal maintenance tick; a filesystem event can wake us earlier.
-    match remaining {
-        1..=30_000 => remaining,
-        _ => 30_000,
-    }
-}
-
 fn new_subtree_event(kind: EventKind) -> bool {
     matches!(
         kind,
@@ -198,6 +183,8 @@ struct RebuildState<'a> {
     candidates: &'a Arc<RwLock<BTreeMap<String, BTreeSet<PathBuf>>>>,
     ready_roots: &'a Arc<RwLock<BTreeSet<PathBuf>>>,
     persistent: Option<&'a PersistentIndex>,
+    /// Rows already serve search, so the pass only checks and never rebuilds.
+    serving_existing: bool,
 }
 
 struct ScanContext<'a> {
@@ -1216,7 +1203,13 @@ impl PersistentIndex {
         }
     }
 
-    fn prune_except(&self, seen: &BTreeSet<PathBuf>) -> Result<(), String> {
+    /// Delete every row outside `seen` whose loss the filesystem confirms,
+    /// or which `is_excluded` no longer admits.
+    fn prune_unseen(
+        &self,
+        seen: &BTreeSet<PathBuf>,
+        is_excluded: impl Fn(&Path) -> bool,
+    ) -> Result<(), String> {
         let mut connection = self.connection()?;
         let rows = {
             let mut statement = connection
@@ -1235,7 +1228,9 @@ impl PersistentIndex {
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
-        for (path, rowid) in rows.into_iter().filter(|(path, _)| !seen.contains(path)) {
+        for (path, rowid) in rows.into_iter().filter(|(path, _)| {
+            !seen.contains(path) && row_is_removable(row_evidence(path), is_excluded(path))
+        }) {
             let path = path.display().to_string();
             transaction
                 .execute(
@@ -1263,8 +1258,11 @@ impl PersistentIndex {
                 [],
             )
             .map_err(|error| error.to_string())?;
-        transaction.commit().map_err(|error| error.to_string())?;
-        Ok(())
+        transaction.commit().map_err(|error| error.to_string())
+    }
+
+    fn prune_except(&self, seen: &BTreeSet<PathBuf>) -> Result<(), String> {
+        self.prune_unseen(seen, |_| true)
     }
 
     fn remove_document(&self, path: &Path) -> Result<(), String> {
@@ -1432,34 +1430,37 @@ impl PersistentIndex {
                 .map_err(|error| error.to_string())?;
             rows.filter_map(Result::ok).collect::<Vec<_>>()
         };
-        let transaction = connection
-            .transaction()
-            .map_err(|error| error.to_string())?;
-        for (path, rowid) in missing {
-            let metadata = match fs::metadata(&path) {
-                Ok(metadata) if metadata.is_file() => metadata,
-                _ => continue,
-            };
-            transaction.execute(
-                "INSERT OR IGNORE INTO grepmesh_extraction_cache(path, size, mtime_ns, body) VALUES (?1, ?2, ?3, '')",
-                params![path, metadata.len() as i64, metadata_mtime_ns(&metadata).to_string()],
-            ).map_err(|error| error.to_string())?;
-            transaction
-                .execute(
-                    "INSERT INTO grepmesh_document_rows(path, fts_rowid) VALUES (?1, ?2) \
-                     ON CONFLICT(path) DO UPDATE SET fts_rowid=excluded.fts_rowid",
-                    params![path, rowid],
-                )
+        // Short transactions yield the single writer to live indexing.
+        for chunk in missing.chunks(CACHE_BACKFILL_ROWS) {
+            let transaction = connection
+                .transaction()
                 .map_err(|error| error.to_string())?;
+            for (path, rowid) in chunk {
+                let metadata = match fs::metadata(path) {
+                    Ok(metadata) if metadata.is_file() => metadata,
+                    _ => continue,
+                };
+                transaction.execute(
+                    "INSERT OR IGNORE INTO grepmesh_extraction_cache(path, size, mtime_ns, body) VALUES (?1, ?2, ?3, '')",
+                    params![path, metadata.len() as i64, metadata_mtime_ns(&metadata).to_string()],
+                ).map_err(|error| error.to_string())?;
+                transaction
+                    .execute(
+                        "INSERT INTO grepmesh_document_rows(path, fts_rowid) VALUES (?1, ?2) \
+                         ON CONFLICT(path) DO UPDATE SET fts_rowid=excluded.fts_rowid",
+                        params![path, rowid],
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+            transaction.commit().map_err(|error| error.to_string())?;
         }
-        transaction
+        connection
             .execute(
                 "INSERT INTO grepmesh_metadata(key, value) VALUES ('document_rows_v1', '1') \
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 [],
             )
             .map_err(|error| error.to_string())?;
-        transaction.commit().map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -1635,6 +1636,12 @@ pub struct IndexSnapshot {
     pub indexed_files: usize,
     pub last_error: Option<String>,
     pub directory_activity: Vec<IndexDirectoryActivity>,
+    /// Rows of this index answer search now, whatever background work runs.
+    pub search_ready: bool,
+    /// A background walk over the roots is in progress; search stays served.
+    pub reconciling: bool,
+    /// Inputs waiting in the durable OCR queue. Never part of readiness.
+    pub pending_ocr: usize,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1884,11 +1891,18 @@ fn save_activity_guard(
     Ok(())
 }
 
-fn activity_has_hot_bucket(
+/// How long the hottest activity bucket still shields its root from a walk.
+fn activity_quiet_delay(
     activity: &BTreeMap<PathBuf, DirectoryActivityState>,
     now_ms: u64,
-) -> bool {
-    activity.values().any(|stats| now_ms < stats.hot_until_ms)
+) -> Duration {
+    activity
+        .values()
+        .filter(|stats| now_ms < stats.hot_until_ms)
+        .map(|stats| stats.hot_until_ms.saturating_sub(now_ms))
+        .max()
+        .map(Duration::from_millis)
+        .unwrap_or_default()
 }
 
 impl Default for IndexSnapshot {
@@ -1900,6 +1914,9 @@ impl Default for IndexSnapshot {
             last_error: None,
             current_path: None,
             directory_activity: Vec::new(),
+            search_ready: false,
+            reconciling: false,
+            pending_ocr: 0,
         }
     }
 }
@@ -2071,23 +2088,36 @@ impl IndexManager {
             }
         }
         let persistent_state = persistent.clone();
-        let stt = SttEngine::new(stt_config);
+        let stt = SttEngine::new(stt_config.clone());
+        let walk_stt = SttEngine::new(stt_config);
         let ocr = OcrEngine::new(ocr_config).map(Arc::new);
         let pending_store_error = match (ocr.as_ref(), persistent.as_ref()) {
             (Some(ocr), Some(index)) => ocr.attach_pending_store(index.clone()).err(),
             (Some(ocr), None) if ocr.is_mesh() => Some("durable OCR queue is unavailable".into()),
             _ => None,
         };
-        let thread_pending_store_error = pending_store_error.clone();
         let manager_ocr = ocr.clone();
+        // Rows that already exist are the service. Readiness never waits for a
+        // walk, a cache repair or the OCR queue; only a new database builds.
+        let configured_roots = ordered_roots(&roots).into_iter().collect::<BTreeSet<_>>();
+        let indexed_at_start = persistent_state.as_ref().and_then(|index| {
+            configured_roots
+                .iter()
+                .any(|root| {
+                    index
+                        .connection()
+                        .and_then(|connection| indexed_root_has_documents(&connection, root))
+                        .unwrap_or(false)
+                })
+                .then(|| index.document_count().ok().unwrap_or(0))
+        });
+        if let Some(indexed) = indexed_at_start {
+            serve_existing_roots(&ready_root_state, &state, &configured_roots, || {
+                Some(indexed)
+            });
+        }
         thread::spawn(move || {
             let _wal = wal;
-            // Existing FTS rows are searchable while the worker repairs the extraction cache.
-            if let Some(index) = &persistent_state {
-                if let Err(error) = index.backfill_cache_from_fts() {
-                    tracing::warn!(error = %error, "backfill index extraction cache failed");
-                }
-            }
             let index_storage_path = persistent_state.as_ref().map(|index| index.path.clone());
             let mut directory_activity = persistent_state
                 .as_ref()
@@ -2206,142 +2236,176 @@ impl IndexManager {
                     }
                 }
             });
-            let configured_roots = ordered_roots(&roots).into_iter().collect::<BTreeSet<_>>();
-            let mut last_full_rebuild_ms = persistent_state
-                .as_ref()
-                .and_then(|index| index.last_full_rebuild_ms().ok().flatten());
-            let rebuild_due = |last: Option<u64>| {
-                let now = unix_time_ms();
-                let recovery_required = ocr.as_ref().is_none_or(|ocr| ocr.deferred_count() == 0)
-                    && persistent_state.as_ref().is_some_and(|index| {
-                        index.ocr_recovery_full_scan_required().unwrap_or(false)
-                    });
-                recovery_required
-                    || last.is_none_or(|last| {
-                        now < last || now.saturating_sub(last) >= full_rebuild_min_interval_ms
-                    })
-            };
-            let run_rebuild = |last: &mut Option<u64>, generation: &mut u64| {
-                let succeeded = rebuild_index(
-                    &roots,
-                    &excludes,
-                    max_file_bytes,
-                    stt.as_ref(),
-                    ocr.as_deref(),
-                    &activity_config,
-                    RebuildState {
-                        snapshot: &state,
-                        candidates: &candidate_state,
-                        ready_roots: &ready_root_state,
-                        persistent: persistent_state.as_ref(),
-                    },
-                    generation,
-                );
-                if succeeded
-                    && thread_pending_store_error.is_none()
-                    && ocr.as_ref().is_none_or(|ocr| ocr.deferred_count() == 0)
-                {
-                    let completed_ms = unix_time_ms();
-                    if let Some(index) = persistent_state.as_ref() {
-                        if let Err(error) = index.mark_full_rebuild_ms(completed_ms) {
-                            if let Ok(mut current) = state.write() {
-                                current.state = IndexState::Degraded;
-                                current.last_error =
-                                    Some(format!("persist full reconciliation marker: {error}"));
-                            }
-                            return false;
-                        }
+            // Cache repair is background work: it delays neither events nor search.
+            if let Some(index) = persistent_state.clone() {
+                thread::spawn(move || {
+                    if let Err(error) = index.backfill_cache_from_fts() {
+                        tracing::warn!(error = %error, "backfill index extraction cache failed");
                     }
-                    *last = Some(completed_ms);
-                }
-                succeeded
-            };
-            let mut generation = 0;
-            let rebuild_requested = (ocr.as_ref().is_none_or(|ocr| ocr.deferred_count() == 0)
-                && rebuild_due(last_full_rebuild_ms))
-                || persistent_state.is_none();
-            let guard_hot = activity_has_hot_bucket(&directory_activity, unix_time_ms());
-            let resource_guard_reason = persistent_state
-                .as_ref()
-                .and_then(|index| block_reason_for_path(&index.path, rebuild_guard));
-            if rebuild_requested
-                && (guard_hot || resource_guard_reason.is_some())
-                && persistent_state.is_some()
-            {
-                // An upgrade/restart with an existing database but no prior
-                // activity snapshot bootstraps a conservative cooldown. Keep
-                // serving the durable index and defer the full walk until the
-                // guard expires; a restart must not erase a hot-root shield.
-                if let Ok(mut ready) = ready_root_state.write() {
-                    *ready = configured_roots;
-                }
-                if let Ok(mut current) = state.write() {
-                    current.state = IndexState::Ready;
-                    if let Some(reason) = resource_guard_reason.clone() {
-                        current.last_error = Some(reason);
-                    }
-                    current.indexed_files = persistent_state
-                        .as_ref()
-                        .and_then(|index| index.document_count().ok())
-                        .unwrap_or(0);
-                }
-            } else if rebuild_requested {
-                run_rebuild(&mut last_full_rebuild_ms, &mut generation);
-            } else {
-                if let Ok(mut ready) = ready_root_state.write() {
-                    *ready = configured_roots;
-                }
-                if let Ok(mut current) = state.write() {
-                    current.state = IndexState::Ready;
-                    current.indexed_files = persistent_state
-                        .as_ref()
-                        .and_then(|index| index.document_count().ok())
-                        .unwrap_or(0);
-                }
+                });
             }
-            let mut pending = ocr.as_ref().is_some_and(|ocr| ocr.deferred_count() > 0)
-                || (rebuild_requested && (guard_hot || resource_guard_reason.is_some()));
-            let mut running = BTreeMap::<PathBuf, thread::JoinHandle<()>>::new();
-            loop {
-                let finished: Vec<_> = running
-                    .iter()
-                    .filter(|(_, task)| task.is_finished())
-                    .map(|(path, _)| path.clone())
-                    .collect();
-                for path in finished {
-                    if running.remove(&path).expect("running task").join().is_err() {
-                        tracing::warn!(input = %path.display(), "OCR retry panicked; durable input remains pending");
+            // OCR owns its queue and its threads; it never holds up reconciliation.
+            if let (Some(ocr), Some(index)) = (ocr.clone(), persistent_state.clone()) {
+                let (roots, excludes, activity_config) =
+                    (roots.clone(), excludes.clone(), activity_config.clone());
+                thread::spawn(move || {
+                    let mut running = BTreeMap::<PathBuf, thread::JoinHandle<()>>::new();
+                    loop {
+                        let finished: Vec<_> = running
+                            .iter()
+                            .filter(|(_, task)| task.is_finished())
+                            .map(|(path, _)| path.clone())
+                            .collect();
+                        for path in finished {
+                            if running.remove(&path).expect("running task").join().is_err() {
+                                tracing::warn!(input = %path.display(), "OCR retry panicked; durable input remains pending");
+                            }
+                        }
+                        if let (Some(ocr), Some(index)) = (Some(&ocr), Some(&index)) {
+                            let metadata_matcher =
+                                compile_excludes(&activity_config.metadata_only_globs).ok();
+                            let ignored_matcher = compile_excludes(&excludes).ok();
+                            let configured = ordered_roots(&roots);
+                            let cleanup = ocr.metadata_retry_paths(64, |path| {
+                                !running.contains_key(path)
+                                    && configured
+                                        .iter()
+                                        .filter(|root| path.starts_with(root))
+                                        .max_by_key(|root| root.components().count())
+                                        .is_some_and(|root| {
+                                            ignored_matcher.as_ref().is_some_and(|matcher| {
+                                                excluded(path, root, matcher)
+                                            }) || metadata_matcher.as_ref().is_some_and(|matcher| {
+                                                excluded(path, root, matcher)
+                                            })
+                                        })
+                            });
+                            for path in cleanup {
+                                retry_ocr_path(
+                                    &path,
+                                    &roots,
+                                    &excludes,
+                                    &activity_config,
+                                    max_file_bytes,
+                                    None,
+                                    ocr,
+                                    index,
+                                );
+                            }
+                            let active = running.keys().cloned().collect();
+                            let retry = ocr.take_retry_paths_excluding(
+                                crate::compute_client::MAX_PARALLEL_OCR
+                                    .saturating_sub(running.len()),
+                                &active,
+                            );
+                            for path in retry {
+                                let Some(path_lease) = Arc::clone(&ocr).claim_retry(&path) else {
+                                    continue;
+                                };
+                                let (
+                                    job_roots,
+                                    job_excludes,
+                                    job_activity,
+                                    job_ocr,
+                                    job_index,
+                                    job_path,
+                                ) = (
+                                    roots.clone(),
+                                    excludes.clone(),
+                                    activity_config.clone(),
+                                    Arc::clone(ocr),
+                                    index.clone(),
+                                    path.clone(),
+                                );
+                                match thread::Builder::new()
+                                    .name("grepmesh-ocr-retry".into())
+                                    .spawn(move || {
+                                        let _path_lease = path_lease;
+                                        retry_ocr_path(
+                                            &job_path,
+                                            &job_roots,
+                                            &job_excludes,
+                                            &job_activity,
+                                            max_file_bytes,
+                                            None,
+                                            &job_ocr,
+                                            &job_index,
+                                        );
+                                    }) {
+                                    Ok(task) => {
+                                        running.insert(path, task);
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(error = %error, "OCR retry thread unavailable; input retained")
+                                    }
+                                }
+                            }
+                            ocr.clear_overflow_if_drained();
+                        }
+                        thread::sleep(ocr.retry_poll_interval().max(Duration::from_secs(1)));
                     }
-                }
-                let activity_delay_until = directory_activity
-                    .values()
-                    .map(|stats| stats.hot_until_ms)
-                    .max()
-                    .unwrap_or(0);
-                let remaining = if !running.is_empty() {
-                    Duration::from_secs(1)
-                } else if ocr.as_ref().is_some_and(|ocr| ocr.deferred_count() > 0) {
-                    // An overdue full pass is intentionally blocked while GPU
-                    // work is deferred. Never turn its expired deadline into
-                    // recv_timeout(0) and spin throughout the GPU outage.
-                    ocr.as_ref()
-                        .map(|ocr| ocr.retry_poll_interval())
-                        .unwrap_or(Duration::from_secs(30))
-                        .max(Duration::from_secs(1))
-                } else if pending {
-                    Duration::from_millis(rebuild_wait_ms(
-                        unix_time_ms(),
-                        last_full_rebuild_ms,
-                        full_rebuild_min_interval_ms,
-                        activity_delay_until,
-                    ))
-                } else {
-                    Duration::from_secs(30)
+                });
+            }
+            // Reconciliation checks the roots slowly on its own worker and never
+            // withdraws readiness while it runs.
+            if let Some(index) = persistent_state.clone() {
+                let job = ReconcileJob {
+                    roots: roots.clone(),
+                    excludes: excludes.clone(),
+                    activity_config: activity_config.clone(),
+                    max_file_bytes,
+                    rebuild_interval_ms: full_rebuild_min_interval_ms,
+                    rebuild_guard,
+                    initial_delay: indexed_at_start
+                        .map(|_| activity_quiet_delay(&directory_activity, unix_time_ms()))
+                        .unwrap_or_default(),
+                    serving_existing: indexed_at_start.is_some(),
                 };
-                let wake = rx.recv_timeout(remaining);
+                let (state, candidates, ready_roots) = (
+                    Arc::clone(&state),
+                    Arc::clone(&candidate_state),
+                    Arc::clone(&ready_root_state),
+                );
+                let ocr = ocr.clone();
+                thread::spawn(move || {
+                    reconcile_loop(
+                        job,
+                        index,
+                        walk_stt.as_ref(),
+                        ocr.as_deref(),
+                        &state,
+                        &candidates,
+                        &ready_roots,
+                    );
+                });
+            }
+            let mut pending = persistent_state.is_none();
+            let mut generation = 0;
+            loop {
+                // Without a durable index the in-memory candidates are the index.
+                if pending && persistent_state.is_none() {
+                    pending = !rebuild_index(
+                        &roots,
+                        &excludes,
+                        max_file_bytes,
+                        stt.as_ref(),
+                        ocr.as_deref(),
+                        &activity_config,
+                        RebuildState {
+                            snapshot: &state,
+                            candidates: &candidate_state,
+                            ready_roots: &ready_root_state,
+                            persistent: None,
+                            serving_existing: false,
+                        },
+                        None,
+                        &mut generation,
+                    );
+                }
+                let wake = rx.recv_timeout(Duration::from_secs(30));
                 if matches!(wake, Err(mpsc::RecvTimeoutError::Disconnected)) {
                     // A failed watcher must not turn maintenance into a tight loop.
-                    thread::sleep(remaining);
+                    thread::sleep(Duration::from_secs(30));
                 }
                 if wake.is_ok() {
                     // Filesystems commonly emit a burst of events for one
@@ -2412,99 +2476,6 @@ impl IndexManager {
                     }
                     pending = true;
                 }
-                // Keep up to three independent queue jobs live; workers admit one
-                // request each using their fresh measured CPU/RAM/GPU capacity.
-                if let (Some(ocr), Some(index)) = (ocr.as_ref(), persistent_state.as_ref()) {
-                    let metadata_matcher =
-                        compile_excludes(&activity_config.metadata_only_globs).ok();
-                    let ignored_matcher = compile_excludes(&excludes).ok();
-                    let configured = ordered_roots(&roots);
-                    let cleanup = ocr.metadata_retry_paths(64, |path| {
-                        !running.contains_key(path)
-                            && configured
-                                .iter()
-                                .filter(|root| path.starts_with(root))
-                                .max_by_key(|root| root.components().count())
-                                .is_some_and(|root| {
-                                    ignored_matcher
-                                        .as_ref()
-                                        .is_some_and(|matcher| excluded(path, root, matcher))
-                                        || metadata_matcher
-                                            .as_ref()
-                                            .is_some_and(|matcher| excluded(path, root, matcher))
-                                })
-                    });
-                    for path in cleanup {
-                        retry_ocr_path(
-                            &path,
-                            &roots,
-                            &excludes,
-                            &activity_config,
-                            max_file_bytes,
-                            None,
-                            ocr,
-                            index,
-                        );
-                        pending = true;
-                    }
-                    let active = running.keys().cloned().collect();
-                    let retry = ocr.take_retry_paths_excluding(
-                        crate::compute_client::MAX_PARALLEL_OCR.saturating_sub(running.len()),
-                        &active,
-                    );
-                    for path in retry {
-                        let Some(path_lease) = ocr.claim_retry(&path) else {
-                            continue;
-                        };
-                        let (job_roots, job_excludes, job_activity, job_ocr, job_index, job_path) = (
-                            roots.clone(),
-                            excludes.clone(),
-                            activity_config.clone(),
-                            Arc::clone(ocr),
-                            index.clone(),
-                            path.clone(),
-                        );
-                        match thread::Builder::new()
-                            .name("grepmesh-ocr-retry".into())
-                            .spawn(move || {
-                                let _path_lease = path_lease;
-                                retry_ocr_path(
-                                    &job_path,
-                                    &job_roots,
-                                    &job_excludes,
-                                    &job_activity,
-                                    max_file_bytes,
-                                    None,
-                                    &job_ocr,
-                                    &job_index,
-                                );
-                            }) {
-                            Ok(task) => {
-                                running.insert(path, task);
-                                pending = true;
-                            }
-                            Err(error) => {
-                                tracing::warn!(error = %error, "OCR retry thread unavailable; input retained")
-                            }
-                        }
-                    }
-                    if ocr.clear_overflow_if_drained() {
-                        pending = true;
-                    }
-                }
-                let resource_guard_reason = persistent_state
-                    .as_ref()
-                    .and_then(|index| block_reason_for_path(&index.path, rebuild_guard));
-                if pending
-                    && running.is_empty()
-                    && ocr.as_ref().is_none_or(|ocr| ocr.deferred_count() == 0)
-                    && (persistent_state.is_none()
-                        || (rebuild_due(last_full_rebuild_ms)
-                            && unix_time_ms() >= activity_delay_until
-                            && resource_guard_reason.is_none()))
-                {
-                    pending = !run_rebuild(&mut last_full_rebuild_ms, &mut generation);
-                }
             }
         });
         Self {
@@ -2539,15 +2510,9 @@ impl IndexManager {
         if snapshot.state != IndexState::Building {
             snapshot.current_path = None;
         }
-        let deferred = self.ocr.as_ref().map_or(0, |ocr| ocr.deferred_count());
-        if deferred > 0 && snapshot.state != IndexState::Building {
-            snapshot.state = IndexState::Degraded;
-            let pending = format!("{deferred} OCR inputs await an available OCR worker");
-            snapshot.last_error = Some(match snapshot.last_error {
-                Some(error) => format!("{error}; {pending}"),
-                None => pending,
-            });
-        }
+        snapshot.pending_ocr = self.ocr.as_ref().map_or(0, |ocr| ocr.queued_count());
+        snapshot.search_ready = self.persistent.is_some()
+            && self.ready_roots.read().is_ok_and(|ready| !ready.is_empty());
         if let Some(error) = &self.pending_store_error {
             snapshot.state = IndexState::Degraded;
             let pending = format!("attach durable OCR queue: {error}");
@@ -3491,6 +3456,184 @@ fn directory_activity_snapshot(
         .collect()
 }
 
+const RECONCILE_TICK: Duration = Duration::from_secs(30);
+
+fn set_reconciling(snapshot: &Arc<RwLock<IndexSnapshot>>, reconciling: bool) {
+    if let Ok(mut current) = snapshot.write() {
+        current.reconciling = reconciling;
+    }
+}
+
+#[derive(Clone)]
+struct ReconcileJob {
+    roots: BTreeMap<String, Vec<PathBuf>>,
+    excludes: Vec<String>,
+    activity_config: IndexActivityConfig,
+    max_file_bytes: u64,
+    rebuild_interval_ms: u64,
+    rebuild_guard: RebuildGuardConfig,
+    initial_delay: Duration,
+    serving_existing: bool,
+}
+
+/// A pass is due when the previous one is older than one interval, or when a
+/// lost-event latch asks for a recovery pass. OCR never holds it back.
+fn reconcile_due(
+    last: Option<u64>,
+    recovery_required: bool,
+    now_ms: u64,
+    interval_ms: u64,
+) -> bool {
+    recovery_required
+        || last.is_none_or(|last| now_ms < last || now_ms.saturating_sub(last) >= interval_ms)
+}
+
+/// Files per second that spread one pass over the whole interval.
+/// `None` means no pacing (first build, or nothing indexed yet).
+fn reconcile_pace(indexed_files: Option<usize>, interval_ms: u64) -> Option<f64> {
+    let files = indexed_files.filter(|files| *files > 0)? as f64;
+    (interval_ms > 0).then(|| files * 1000.0 / interval_ms as f64)
+}
+
+/// Sleep that keeps a pass on its pace after `scanned` files took `elapsed`.
+fn reconcile_delay(scanned: u64, elapsed: Duration, pace: Option<f64>) -> Duration {
+    let Some(pace) = pace else {
+        return Duration::ZERO;
+    };
+    let budget = Duration::from_secs_f64(scanned as f64 / pace);
+    budget.saturating_sub(elapsed)
+}
+
+/// What the filesystem says about a row the pass did not see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowEvidence {
+    Present,
+    Missing,
+    NotRegular,
+    Unreadable,
+}
+
+/// Only proven loss removes an unseen row. An unvisited, detached or
+/// unreadable location keeps its rows until a pass confirms them.
+fn row_is_removable(evidence: RowEvidence, excluded: bool) -> bool {
+    excluded || matches!(evidence, RowEvidence::Missing | RowEvidence::NotRegular)
+}
+
+fn row_evidence(path: &Path) -> RowEvidence {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            RowEvidence::Present
+        }
+        Ok(_) => RowEvidence::NotRegular,
+        Err(error) if error.kind() == ErrorKind::NotFound => RowEvidence::Missing,
+        Err(_) => RowEvidence::Unreadable,
+    }
+}
+
+/// Advertise existing rows as the serving index.
+fn serve_existing_roots(
+    ready_roots: &Arc<RwLock<BTreeSet<PathBuf>>>,
+    state: &Arc<RwLock<IndexSnapshot>>,
+    configured: &BTreeSet<PathBuf>,
+    indexed_files: impl FnOnce() -> Option<usize>,
+) {
+    if let Ok(mut ready) = ready_roots.write() {
+        *ready = configured.clone();
+    }
+    if let Ok(mut current) = state.write() {
+        current.state = IndexState::Ready;
+        current.search_ready = true;
+        if let Some(count) = indexed_files() {
+            current.indexed_files = count;
+        }
+    }
+}
+
+/// Background worker: one paced pass per interval, resumed after a restart
+/// from the durable completion marker. It never changes search readiness.
+fn reconcile_loop(
+    job: ReconcileJob,
+    index: PersistentIndex,
+    stt: Option<&SttEngine>,
+    ocr: Option<&OcrEngine>,
+    state: &Arc<RwLock<IndexSnapshot>>,
+    candidates: &Arc<RwLock<BTreeMap<String, BTreeSet<PathBuf>>>>,
+    ready_roots: &Arc<RwLock<BTreeSet<PathBuf>>>,
+) {
+    let mut last = index.last_full_rebuild_ms().ok().flatten();
+    let configured = ordered_roots(&job.roots)
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    thread::sleep(job.initial_delay);
+    loop {
+        let recovery_required = index.ocr_recovery_full_scan_required().unwrap_or(false);
+        if !reconcile_due(
+            last,
+            recovery_required,
+            unix_time_ms(),
+            job.rebuild_interval_ms,
+        ) {
+            if last.is_some() {
+                serve_existing_roots(ready_roots, state, &configured, || {
+                    index.document_count().ok()
+                });
+            }
+            thread::sleep(RECONCILE_TICK);
+            continue;
+        }
+        // The first build of an empty database is not background load.
+        let guarded = job.serving_existing || last.is_some();
+        if let Some(reason) = guarded
+            .then(|| block_reason_for_path(&index.path, job.rebuild_guard))
+            .flatten()
+        {
+            if let Ok(mut current) = state.write() {
+                current.last_error = Some(reason);
+            }
+            thread::sleep(RECONCILE_TICK);
+            continue;
+        }
+        let serving_existing = job.serving_existing || last.is_some();
+        let pace = serving_existing
+            .then(|| reconcile_pace(index.document_count().ok(), job.rebuild_interval_ms))
+            .flatten();
+        let mut generation = 0;
+        let succeeded = rebuild_index(
+            &job.roots,
+            &job.excludes,
+            job.max_file_bytes,
+            stt,
+            ocr,
+            &job.activity_config,
+            RebuildState {
+                snapshot: state,
+                candidates,
+                ready_roots,
+                persistent: Some(&index),
+                serving_existing,
+            },
+            pace,
+            &mut generation,
+        );
+        if succeeded {
+            let completed_ms = unix_time_ms();
+            if let Err(error) = index.mark_full_rebuild_ms(completed_ms) {
+                if let Ok(mut current) = state.write() {
+                    current.state = IndexState::Degraded;
+                    current.last_error =
+                        Some(format!("persist full reconciliation marker: {error}"));
+                }
+                return;
+            }
+            last = Some(completed_ms);
+        }
+        thread::sleep(RECONCILE_TICK);
+    }
+}
+
+/// One pass over every root. True only when each accessible directory was
+/// checked. With `serving_existing` the pass reports itself as a background
+/// reconciliation and leaves readiness untouched whatever the outcome.
 fn rebuild_index(
     roots: &BTreeMap<String, Vec<PathBuf>>,
     excludes: &[String],
@@ -3499,6 +3642,38 @@ fn rebuild_index(
     ocr: Option<&OcrEngine>,
     activity_config: &IndexActivityConfig,
     rebuild: RebuildState<'_>,
+    pace: Option<f64>,
+    generation: &mut u64,
+) -> bool {
+    let started = Instant::now();
+    let succeeded = rebuild_pass(
+        roots,
+        excludes,
+        max_file_bytes,
+        stt,
+        ocr,
+        activity_config,
+        &rebuild,
+        pace,
+        started,
+        generation,
+    );
+    if rebuild.serving_existing {
+        set_reconciling(rebuild.snapshot, false);
+    }
+    succeeded
+}
+
+fn rebuild_pass(
+    roots: &BTreeMap<String, Vec<PathBuf>>,
+    excludes: &[String],
+    max_file_bytes: u64,
+    stt: Option<&SttEngine>,
+    ocr: Option<&OcrEngine>,
+    activity_config: &IndexActivityConfig,
+    rebuild: &RebuildState<'_>,
+    pace: Option<f64>,
+    started: Instant,
     generation: &mut u64,
 ) -> bool {
     let matcher = match compile_excludes(excludes) {
@@ -3515,16 +3690,24 @@ fn rebuild_index(
     let metadata_only = compile_excludes(&activity_config.metadata_only_globs).ok();
     let mut count = 0;
     let mut seen_paths = BTreeSet::new();
-    if let Ok(mut current) = rebuild.snapshot.write() {
-        current.state = IndexState::Building;
-        current.indexed_files = 0;
-        current.last_error = None;
-    }
-    if let Ok(mut map) = rebuild.candidates.write() {
-        map.clear();
-    }
-    if let Ok(mut ready) = rebuild.ready_roots.write() {
-        ready.clear();
+    if rebuild.serving_existing {
+        set_reconciling(rebuild.snapshot, true);
+        if let Ok(mut current) = rebuild.snapshot.write() {
+            current.last_error = None;
+        }
+    } else {
+        if let Ok(mut current) = rebuild.snapshot.write() {
+            current.state = IndexState::Building;
+            current.search_ready = false;
+            current.indexed_files = 0;
+            current.last_error = None;
+        }
+        if let Ok(mut map) = rebuild.candidates.write() {
+            map.clear();
+        }
+        if let Ok(mut ready) = rebuild.ready_roots.write() {
+            ready.clear();
+        }
     }
     for root in ordered_roots(roots) {
         let mut units: VecDeque<_> = match root_units(&root) {
@@ -3606,17 +3789,33 @@ fn rebuild_index(
             units.extend(children);
             count += unit_count;
             *generation += 1;
+            if rebuild.serving_existing {
+                set_reconciling(rebuild.snapshot, true);
+            }
             if let Ok(mut current) = rebuild.snapshot.write() {
                 current.indexed_files = count;
                 current.generation = *generation;
             }
+            let delay = reconcile_delay(count as u64, started.elapsed(), pace);
+            if !delay.is_zero() {
+                thread::sleep(delay);
+            }
         }
-        if let Ok(mut ready) = rebuild.ready_roots.write() {
-            ready.insert(root);
+        if !rebuild.serving_existing {
+            if let Ok(mut ready) = rebuild.ready_roots.write() {
+                ready.insert(root);
+            }
         }
     }
     if let Some(persistent) = rebuild.persistent {
-        if let Err(error) = persistent.prune_except(&seen_paths) {
+        let ordered = ordered_roots(roots);
+        if let Err(error) = persistent.prune_unseen(&seen_paths, |path| {
+            ordered
+                .iter()
+                .filter(|root| path.starts_with(root))
+                .max_by_key(|root| root.components().count())
+                .is_some_and(|root| excluded(path, root, &matcher))
+        }) {
             if let Ok(mut current) = rebuild.snapshot.write() {
                 current.state = IndexState::Degraded;
                 current.last_error = Some(error);
@@ -3625,11 +3824,23 @@ fn rebuild_index(
             return false;
         }
     }
-    if let Ok(mut current) = rebuild.snapshot.write() {
-        current.state = IndexState::Ready;
-        current.last_error = None;
+    if !rebuild.serving_existing {
+        serve_existing_roots(
+            rebuild.ready_roots,
+            rebuild.snapshot,
+            &configured_roots(rebuild.ready_roots),
+            || None,
+        );
+        if let Ok(mut current) = rebuild.snapshot.write() {
+            current.last_error = None;
+        }
     }
     true
+}
+
+/// Roots a finished first build hands over to search.
+fn configured_roots(ready: &Arc<RwLock<BTreeSet<PathBuf>>>) -> BTreeSet<PathBuf> {
+    ready.read().map(|roots| roots.clone()).unwrap_or_default()
 }
 
 fn unix_time_ms() -> u64 {
@@ -3854,6 +4065,10 @@ fn walk(
         return Ok(0);
     }
     if metadata.is_file() {
+        // A durably queued OCR input is owned by the OCR worker alone.
+        if context.persistent.is_some() && context.ocr.is_some_and(|ocr| ocr.is_deferred(path)) {
+            return Ok(0);
+        }
         if !context.dispatch_mesh && context.ocr.is_some_and(|ocr| ocr.is_in_flight(path)) {
             return Ok(0);
         }
@@ -4145,18 +4360,11 @@ fn excluded(path: &Path, root: &Path, excludes: &GlobSet) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn rebuild_wait_respects_future_deadlines_and_backs_off_when_due() {
-        for (last, hot, expected) in [
-            (None, 0, 30_000),
-            (Some(1), 0, 30_000),
-            (Some(50), 0, 30_000),
-            (Some(51), 0, 1),
-            (Some(1), 150, 50),
-            (Some(50), 50_000, 30_000),
-            (Some(u64::MAX), 0, 30_000),
-        ] {
-            assert_eq!(super::rebuild_wait_ms(100, last, 50, hot), expected);
+    fn wait_for(mut ready: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -5257,8 +5465,6 @@ mod tests {
             .is_empty());
     }
 
-    #[cfg(feature = "ocr")]
-    #[test]
     fn pending_ocr_status_preserves_underlying_walk_failure() {
         let mut manager = IndexManager::disabled();
         let config = OcrConfig {
@@ -6086,7 +6292,9 @@ mod tests {
                     candidates: &candidates,
                     ready_roots: &ready_roots,
                     persistent: Some(&index),
+                    serving_existing: false,
                 },
+                None,
                 &mut generation,
             );
             assert!(snapshot.read().unwrap().last_error.is_none());
@@ -6518,6 +6726,156 @@ mod tests {
                 .unwrap(),
             "1"
         );
+    }
+
+    fn seeded_root(dir: &Path, name: &str, body: &str) -> (PathBuf, PathBuf) {
+        let root = dir.join("roots");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(name);
+        fs::write(&path, body).unwrap();
+        (root, path)
+    }
+
+    #[test]
+    fn restart_with_existing_index_serves_search_before_any_walk() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, path) = seeded_root(temp.path(), "served.rs", "immediatesearchtoken");
+        let db = temp.path().join("index.sqlite");
+        PersistentIndex::open(db.clone())
+            .unwrap()
+            .replace_document(&path, "immediatesearchtoken")
+            .unwrap();
+
+        let index = IndexManager::start_with_guard(
+            BTreeMap::from([("docs".into(), vec![root.clone()])]),
+            vec![],
+            1 << 20,
+            604_800_000,
+            RebuildGuardConfig::default(),
+            Default::default(),
+            Some(db),
+            Default::default(),
+            Default::default(),
+        );
+
+        // No wait loop: readiness is decided from the existing rows alone.
+        let status = index.status();
+        assert!(
+            status.search_ready,
+            "existing rows must be searchable at once"
+        );
+        assert_eq!(status.state, IndexState::Ready);
+        assert!(index
+            .search_text_hits("immediatesearchtoken", &root, 10, 0, true)
+            .is_some_and(|hits| hits.iter().any(|hit| hit.path == path)));
+    }
+
+    #[test]
+    fn fresh_index_is_building_until_its_first_walk() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _) = seeded_root(temp.path(), "fresh.rs", "freshindextoken");
+        let index = IndexManager::start_with_guard(
+            BTreeMap::from([("docs".into(), vec![root.clone()])]),
+            vec![],
+            1 << 20,
+            604_800_000,
+            RebuildGuardConfig::default(),
+            Default::default(),
+            Some(temp.path().join("index.sqlite")),
+            Default::default(),
+            Default::default(),
+        );
+        assert!(!index.status().search_ready);
+        wait_for(|| index.status().state == IndexState::Ready && index.status().search_ready);
+    }
+
+    #[test]
+    #[cfg(feature = "ocr")]
+    fn pending_ocr_is_reported_without_degrading_search() {
+        let mut manager = IndexManager::disabled();
+        let ocr = OcrEngine::new(OcrConfig {
+            backend: "mesh".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        ocr.defer_path(Path::new(".tmp/pending-status-input.png"))
+            .unwrap();
+        manager.ocr = Some(Arc::new(ocr));
+        manager.snapshot.write().unwrap().last_error = Some("underlying walk failure".into());
+        let status = manager.status();
+        assert_eq!(status.state, IndexState::Ready);
+        assert_eq!(status.pending_ocr, 1);
+        assert_eq!(
+            status.last_error.as_deref(),
+            Some("underlying walk failure")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "ocr")]
+    fn reconcile_leaves_deferred_ocr_inputs_to_the_ocr_queue() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, path) = seeded_root(temp.path(), "deferred.txt", "queued for OCR");
+        let persistent = PersistentIndex::open(temp.path().join("index.sqlite")).unwrap();
+        let ocr = OcrEngine::new(OcrConfig {
+            backend: "mesh".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        ocr.attach_pending_store(persistent.clone()).unwrap();
+        ocr.defer_path(&path).unwrap();
+
+        let scan = scan_directory_unit(
+            &path,
+            &root,
+            &compile_excludes(&[]).unwrap(),
+            1 << 20,
+            false,
+            None,
+            Some(&ocr),
+            Some(&persistent),
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            scan.0, 0,
+            "a deferred input is never re-extracted by a walk"
+        );
+        assert!(scan.2.is_empty());
+        assert_eq!(persistent.document_count().unwrap(), 0);
+        assert!(ocr.is_deferred(&path), "the durable OCR entry is untouched");
+    }
+
+    #[test]
+    fn reconcile_waits_so_one_cycle_spans_the_rebuild_interval() {
+        // 86400 files over a day is one file per second.
+        assert_eq!(reconcile_pace(Some(86_400), 86_400_000), Some(1.0));
+        assert_eq!(reconcile_pace(Some(0), 86_400_000), None);
+        assert_eq!(reconcile_pace(None, 86_400_000), None);
+        assert_eq!(
+            reconcile_delay(10, Duration::from_secs(1), Some(2.5)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            reconcile_delay(1, Duration::from_secs(10), Some(2.5)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            reconcile_delay(1_000_000, Duration::from_secs(1), None),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn only_confirmed_loss_removes_an_unseen_row() {
+        assert!(row_is_removable(RowEvidence::Missing, false));
+        assert!(row_is_removable(RowEvidence::Present, true));
+        assert!(!row_is_removable(RowEvidence::Present, false));
+        // Unreadable is not deletion: a detached disk must keep its rows.
+        assert!(!row_is_removable(RowEvidence::Unreadable, false));
+        assert!(row_is_removable(RowEvidence::NotRegular, false));
     }
 
     #[test]

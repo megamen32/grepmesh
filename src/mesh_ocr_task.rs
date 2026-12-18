@@ -48,7 +48,11 @@ pub(crate) fn plan<'a>(
     hold: Option<(String, Option<String>)>,
 ) -> OcrStep<'a> {
     match hold {
-        Some((id, result)) if id == task => result.map_or(OcrStep::Held, OcrStep::Reuse),
+        // A held task without a result is asked again under the same
+        // content-hash id: mesh-core deduplicates it, so a lost response
+        // never becomes a permanent hold.
+        Some((id, None)) if id == task => socket.map_or(OcrStep::Held, OcrStep::Submit),
+        Some((id, Some(result))) if id == task => OcrStep::Reuse(result),
         _ => socket
             .filter(|s| !s.is_empty())
             .map_or(OcrStep::Peers, OcrStep::Submit),
@@ -147,6 +151,14 @@ mod tests {
         assert_eq!(plan(Some("socket"), "a", None), OcrStep::Submit("socket"));
         assert_eq!(plan(None, "a", Some(("a".into(), None))), OcrStep::Held);
         assert_eq!(plan(None, "b", Some(("a".into(), None))), OcrStep::Peers);
+        assert_eq!(
+            plan(Some("socket"), "a", Some(("a".into(), None))),
+            OcrStep::Submit("socket")
+        );
+        assert_eq!(
+            plan(Some("socket"), "a", Some(("a".into(), Some("text".into())))),
+            OcrStep::Reuse("text".into())
+        );
         assert_eq!(
             plan(None, "a", Some(("a".into(), Some("ok".into())))),
             OcrStep::Reuse("ok".into())
