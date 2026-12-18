@@ -58,6 +58,9 @@ pub fn default_exclude_globs_for(index_secret_files: bool) -> Vec<String> {
 fn base_exclude_globs() -> Vec<String> {
     [
         "**/containerd/**",
+        "**/worktrees/**",
+        "**/.worktrees/**",
+        "**/herder-artifacts/**",
         "**/overlay2/**",
         "**/avd-download/**",
         "**/captcha_dataset/**",
