@@ -10,6 +10,8 @@ use std::{collections::BTreeMap, fs, io::Write, path::PathBuf, sync::Mutex};
 pub enum Profile {
     Reader,
     Owner,
+    /// Searches across peers; no file reads, directory browsing, OCR or administration.
+    Searcher,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,6 +51,26 @@ pub fn resolve(headers: &axum::http::HeaderMap) -> Option<Profile> {
         .values()
         .find(|c| c.sha256 == hash)
         .map(|c| c.profile)
+}
+
+/// Whether a searcher may issue this JSON-RPC request. Pure: decides from the payload only.
+pub fn searcher_allows(payload: &Value) -> bool {
+    const TOOLS: [&str; 5] = [
+        "search",
+        "search_text",
+        "search_status",
+        "find_paths",
+        "list_locations",
+    ];
+    match payload["method"].as_str().unwrap_or_default() {
+        "initialize" | "ping" | "server/discover" | "tools/list" | "tasks/get" | "tasks/update"
+        | "tasks/cancel" => true,
+        m if m.starts_with("notifications/") => true,
+        "tools/call" => payload["params"]["name"]
+            .as_str()
+            .is_some_and(|name| TOOLS.contains(&name)),
+        _ => false,
+    }
 }
 
 pub fn manage(args: Value) -> Result<Value> {
@@ -96,4 +118,41 @@ pub fn manage(args: Value) -> Result<Value> {
     Ok(
         json!({"clients":clients.iter().map(|(name,c)|json!({"client":name,"profile":c.profile})).collect::<Vec<_>>()}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(name: &str) -> Value {
+        json!({"method": "tools/call", "params": {"name": name}})
+    }
+
+    #[test]
+    fn searcher_can_search_but_not_read_browse_or_administer() {
+        for tool in ["search", "search_text", "search_status", "find_paths"] {
+            assert!(searcher_allows(&call(tool)), "{tool}");
+        }
+        for tool in [
+            "read_text",
+            "list_directory",
+            "ocr_extract",
+            "access",
+            "federated_search",
+            "find_duplicates",
+        ] {
+            assert!(!searcher_allows(&call(tool)), "{tool}");
+        }
+        assert!(!searcher_allows(&json!({"method": "tools/call"})));
+        assert!(searcher_allows(&json!({"method": "tasks/get"})));
+        assert!(!searcher_allows(&json!({"method": "resources/read"})));
+    }
+
+    #[test]
+    fn searcher_profile_roundtrips_as_lowercase() {
+        let client: Client =
+            serde_json::from_value(json!({"profile": "searcher", "sha256": "0".repeat(64)}))
+                .unwrap();
+        assert!(matches!(client.profile, Profile::Searcher));
+    }
 }

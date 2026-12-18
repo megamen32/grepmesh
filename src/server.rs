@@ -292,9 +292,16 @@ fn build_with_owner(state: AppState, owner: Option<AppState>) -> Router {
                         return handle_rpc(State(personal), headers, body).await;
                     }
                     if let Some(profile) = crate::access::resolve(&headers) {
+                        if matches!(profile, crate::access::Profile::Searcher)
+                            && !crate::access::searcher_allows(&body.0)
+                        {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
                         let mut selected = match profile {
                             crate::access::Profile::Reader => base,
-                            crate::access::Profile::Owner => personal,
+                            crate::access::Profile::Owner | crate::access::Profile::Searcher => {
+                                personal
+                            }
                         };
                         selected.require_peer_auth = false;
                         return handle_rpc(State(selected), headers, body).await;
