@@ -3021,11 +3021,9 @@ fn reconcile_new_subtrees(
                             root,
                             metadata_only.as_ref(),
                         ) {
-                            Ok(metadata_only) => {
-                                if !metadata_only {
-                                    if let Some(ocr) = ocr {
-                                        ocr.forget_deferred(&document.path);
-                                    }
+                            Ok(_) => {
+                                if let Some(ocr) = ocr {
+                                    ocr.forget_deferred(&document.path);
                                 }
                             }
                             Err(error) => {
@@ -3270,11 +3268,9 @@ fn reconcile_event_paths(
                         root,
                         metadata_only.as_ref(),
                     ) {
-                        Ok(metadata_only) => {
-                            if !metadata_only {
-                                if let Some(ocr) = ocr {
-                                    ocr.forget_deferred(&document.path);
-                                }
+                        Ok(_) => {
+                            if let Some(ocr) = ocr {
+                                ocr.forget_deferred(&document.path);
                             }
                         }
                         Err(error) => {
@@ -3420,11 +3416,9 @@ fn retry_ocr_path(
                     continue;
                 }
                 match persistent.replace_scanned_document(&document, root, metadata_only.as_ref()) {
-                    Ok(metadata_only) => {
-                        if !metadata_only {
-                            ocr.forget_deferred(&document.path);
-                            tracing::info!(input = %document.path.display(), "mesh OCR index committed");
-                        }
+                    Ok(_) => {
+                        ocr.forget_deferred(&document.path);
+                        tracing::info!(input = %document.path.display(), "mesh OCR index committed");
                     }
                     Err(error) => {
                         let _ = ocr.defer_path(&document.path);
@@ -3764,11 +3758,9 @@ fn rebuild_pass(
                         &root,
                         metadata_only.as_ref(),
                     ) {
-                        Ok(metadata_only) => {
-                            if !metadata_only {
-                                if let Some(ocr) = ocr {
-                                    ocr.forget_deferred(&document.path);
-                                }
+                        Ok(_) => {
+                            if let Some(ocr) = ocr {
+                                ocr.forget_deferred(&document.path);
                             }
                         }
                         Err(error) => {
@@ -4031,6 +4023,25 @@ fn complete_empty_ocr(
     Ok(0)
 }
 
+/// What a scan does with a file whose OCR input is already durably deferred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeferredInputAction {
+    /// The OCR worker owns the input; the scan leaves it alone.
+    LeaveToWorker,
+    /// The recognition budget is exhausted; complete the input as empty.
+    CompleteExhausted,
+    /// Commit a metadata document; the caller acknowledges the deferral after commit.
+    MetadataDocument,
+}
+
+fn deferred_input_action(metadata_only: bool, budget_exhausted: bool) -> DeferredInputAction {
+    match (metadata_only, budget_exhausted) {
+        (true, _) => DeferredInputAction::MetadataDocument,
+        (false, true) => DeferredInputAction::CompleteExhausted,
+        (false, false) => DeferredInputAction::LeaveToWorker,
+    }
+}
+
 fn walk(
     path: &PathBuf,
     context: &ScanContext<'_>,
@@ -4065,19 +4076,33 @@ fn walk(
         return Ok(0);
     }
     if metadata.is_file() {
-        // A durably queued OCR input is owned by the OCR worker alone.
-        if context.persistent.is_some() && context.ocr.is_some_and(|ocr| ocr.is_deferred(path)) {
-            return Ok(0);
-        }
         if !context.dispatch_mesh && context.ocr.is_some_and(|ocr| ocr.is_in_flight(path)) {
             return Ok(0);
         }
         let size = metadata.len();
         let mtime_ns = metadata_mtime_ns(&metadata);
-        if context
+        let metadata_only_match = context
             .metadata_only
-            .is_some_and(|matcher| excluded(path, context.root, matcher))
+            .is_some_and(|matcher| excluded(path, context.root, matcher));
+        if let Some(ocr) = context
+            .ocr
+            .filter(|ocr| context.persistent.is_some() && ocr.is_deferred(path))
         {
+            // A durably queued OCR input is owned by the OCR worker, except when
+            // the scan itself completes it: a metadata-only commit or an exhausted
+            // recognition budget.
+            let exhausted = ocr
+                .skip_recognition_for_version(path, size, mtime_ns)
+                .map_err(|error| error.to_string())?;
+            match deferred_input_action(metadata_only_match, exhausted) {
+                DeferredInputAction::LeaveToWorker => return Ok(0),
+                DeferredInputAction::CompleteExhausted => {
+                    return complete_empty_ocr(path, context, ocr, Some(&metadata))
+                }
+                DeferredInputAction::MetadataDocument => {}
+            }
+        }
+        if metadata_only_match {
             // Scanning is not a durable ACK. The caller commits the metadata
             // document/FTS/cache and only then removes the deferred entry.
             documents.push(IndexedDocument {
@@ -5034,6 +5059,19 @@ mod tests {
         .unwrap();
         assert!(documents.is_empty());
         assert_eq!(store.load_pending_ocr().unwrap().0, vec![path]);
+    }
+
+    #[test]
+    fn deferred_input_action_table() {
+        use super::*;
+        for (metadata_only, exhausted, expected) in [
+            (false, false, DeferredInputAction::LeaveToWorker),
+            (false, true, DeferredInputAction::CompleteExhausted),
+            (true, false, DeferredInputAction::MetadataDocument),
+            (true, true, DeferredInputAction::MetadataDocument),
+        ] {
+            assert_eq!(deferred_input_action(metadata_only, exhausted), expected);
+        }
     }
 
     #[test]

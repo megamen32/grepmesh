@@ -62,3 +62,25 @@ jobs:
             --skip index::tests::empty_result_cannot_acknowledge_a_newer_file_version \
             --skip index::tests::energy_recovery_metadata_scan_waits_for_document_commit \
             --skip index::tests::mesh_discovery_queues_durably_and_excludes_never_enter_ocr
+
+  ocr-unit:
+    name: unit (ocr)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        continue-on-error: true
+        with:
+          key: ocr-unit
+      - name: Install unit test prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ripgrep ffmpeg
+          mkdir -p .tmp
+      - name: Run OCR-gated index regression tests
+        run: |
+          # Compiled only with the ocr feature; the no-default-features run above cannot see them.
+          cargo test --locked --features ocr --lib -- \
+            index::tests::energy_recovery_metadata_scan_waits_for_document_commit \
+            index::tests::ocr_failure_budget_stops_dispatch_and_rescan_without_deleting_input
