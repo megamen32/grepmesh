@@ -23,7 +23,7 @@ export ORT_PREFER_DYNAMIC_LINK=1 ORT_SKIP_DOWNLOAD=1
 export TMPDIR="$project_root/.tmp/test-temp"
 # Include CUDA dispatch for admitted GPU workers; mesh clients never initialize local inference.
 export CARGO_TARGET_DIR="$project_root/.tmp/release-target"
-cargo rustc --locked --release --no-default-features --features ocr-cuda --bin grepmesh-mcp -- -C 'link-arg=-Wl,-rpath,$ORIGIN/lib'
+cargo rustc --locked --release --no-default-features --features ocr-cuda,local-stt --bin grepmesh-mcp -- -C 'link-arg=-Wl,-rpath,$ORIGIN/lib'
 package="$project_root/.tmp/linux-compatible-package"
 mkdir -p "$package/lib" "$package/licenses/onnxruntime"
 cp "$CARGO_TARGET_DIR/release/grepmesh-mcp" "$package/grepmesh-mcp"
@@ -33,6 +33,12 @@ cp "$ort_cache/$ort_name/ThirdPartyNotices.txt" "$package/licenses/onnxruntime/"
 printf 'Version: %s\nSource: https://github.com/microsoft/onnxruntime/releases/tag/v%s\nArchive-SHA256: %s\n' "$ort_version" "$ort_version" "$ort_sha" > "$package/onnxruntime-manifest.txt"
 sha256sum "$package/lib/libonnxruntime.so.$ort_version" | sed "s|$package/||" >> "$package/onnxruntime-manifest.txt"
 "$package/grepmesh-mcp" --help >/dev/null
+# Fail the package if a feature the fleet relies on was silently left out.
+for marker in sherpa oar_ocr; do
+  grep -aqi -- "$marker" "$package/grepmesh-mcp" || {
+    echo "package is missing feature marker: $marker (local-stt/ocr-cuda)" >&2; exit 1;
+  }
+done
 python3 - "$package/lib/libonnxruntime.so" <<'PY'
 import ctypes
 import sys
