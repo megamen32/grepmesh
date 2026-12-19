@@ -670,7 +670,7 @@ impl LocalBackend {
 
     pub(crate) fn selected_ranked_roots(&self, names: &[String]) -> Result<Vec<PathBuf>> {
         if names.is_empty() {
-            return Ok(self.default_search_roots());
+            return self.admit_roots(&self.default_search_roots(), false);
         }
         let mut roots = Vec::new();
         for name in names {
@@ -691,20 +691,22 @@ impl LocalBackend {
         }
         roots.sort();
         roots.dedup();
-        self.check_selected_roots(&roots)?;
-        Ok(roots)
+        self.admit_roots(&roots, true)
     }
 
-    fn check_selected_roots(&self, paths: &[PathBuf]) -> Result<()> {
-        if let Some(roots) = self.root_paths.get("owner") {
-            for path in paths {
-                anyhow::ensure!(
-                    !excluded_path(path, roots, &self.exclude_globs),
-                    "path is excluded"
-                );
-            }
-        }
-        Ok(())
+    // Default searches fail open: excluded roots are skipped. An explicit
+    // request fails closed only when every requested root is excluded.
+    fn admit_roots(&self, requested: &[PathBuf], explicit: bool) -> Result<Vec<PathBuf>> {
+        let admitted = admissible_roots(
+            requested,
+            self.root_paths.get("owner").map(Vec::as_slice),
+            &self.exclude_globs,
+        );
+        anyhow::ensure!(
+            !rejects_explicit_roots(explicit, requested, &admitted),
+            "path is excluded"
+        );
+        Ok(admitted)
     }
 
     fn selected_roots(&self, names: &[String]) -> Result<Vec<PathBuf>> {
@@ -741,8 +743,7 @@ impl LocalBackend {
             !roots.iter().any(|p| p == Path::new("/")) || !self.root_paths.contains_key("owner"),
             "select a directory below / for live search"
         );
-        self.check_selected_roots(&roots)?;
-        Ok(roots)
+        self.admit_roots(&roots, !names.is_empty())
     }
 
     fn default_search_roots(&self) -> Vec<PathBuf> {
@@ -1588,7 +1589,7 @@ impl LocalBackend {
             .chain(self.root_paths.values().flatten().cloned())
             .collect::<Vec<_>>();
         let abs = normalize_absolute_path_any(&roots, path)?;
-        self.check_selected_roots(std::slice::from_ref(&abs))?;
+        self.admit_roots(std::slice::from_ref(&abs), true)?;
         anyhow::ensure!(abs.is_file(), "not a regular file");
         // Intersect the resolved document with the delegated roots before
         // opening it. A lexical ACL prefix alone admits symlink escapes into
@@ -2292,6 +2293,25 @@ pub(crate) fn resolves_within(path: &Path, roots: &[PathBuf]) -> bool {
         .any(|root| path.starts_with(root))
 }
 
+// Pure admission rules: no I/O, so the owner boundary decision is unit-tested
+// on its own. Owner-excluded roots are dropped; owner_roots = None admits all.
+fn admissible_roots(
+    requested: &[PathBuf],
+    owner_roots: Option<&[PathBuf]>,
+    exclude_globs: &[String],
+) -> Vec<PathBuf> {
+    requested
+        .iter()
+        .filter(|path| owner_roots.is_none_or(|roots| !excluded_path(path, roots, exclude_globs)))
+        .cloned()
+        .collect()
+}
+
+// An explicit request is rejected only when it named roots and none survived.
+fn rejects_explicit_roots(explicit: bool, requested: &[PathBuf], admitted: &[PathBuf]) -> bool {
+    explicit && !requested.is_empty() && admitted.is_empty()
+}
+
 fn excluded_path(path: &Path, roots: &[PathBuf], exclude_globs: &[String]) -> bool {
     roots
         .iter()
@@ -2565,6 +2585,91 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[tokio::test]
+    async fn owner_default_search_skips_excluded_roots_instead_of_failing() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().to_path_buf();
+        let docs = owner.join("docs");
+        let sdk = owner.join("Android").join("Sdk");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(sdk.join("platform-tools")).unwrap();
+        let doc = docs.join("owner-fail-open-needle.txt");
+        std::fs::write(&doc, "owner-fail-open-needle\n").unwrap();
+        let backend = super::LocalBackend {
+            host_id: "test".into(),
+            root: owner.clone(),
+            root_paths: std::collections::BTreeMap::from([
+                ("owner".into(), vec![owner.clone()]),
+                ("projects".into(), vec![docs.clone(), sdk.clone()]),
+                ("sdk".into(), vec![sdk.clone()]),
+            ]),
+            limits: Default::default(),
+            exclude_globs: crate::config::default_exclude_globs(),
+            index: crate::index::IndexManager::disabled(),
+            remote_index: None,
+        };
+        assert_eq!(
+            backend.selected_roots(&[]).unwrap(),
+            vec![docs.clone()],
+            "default search roots must drop the excluded SDK root"
+        );
+        let found = backend
+            .find_paths_bounded("owner-fail-open-needle", 5, Vec::new())
+            .await
+            .expect("default search must not fail on an excluded default root");
+        assert!(
+            found
+                .hits
+                .iter()
+                .any(|hit| hit.path == doc.display().to_string()),
+            "default search must find the doc under the admitted root"
+        );
+        assert!(
+            backend.selected_roots(&["sdk".into()]).is_err(),
+            "an explicitly requested excluded root must still fail"
+        );
+    }
+
+    #[test]
+    fn admissible_roots_drops_only_owner_excluded_roots() {
+        let globs = vec!["**/Android/Sdk/**".to_owned()];
+        let owner = vec![std::path::PathBuf::from("/Users")];
+        let docs = std::path::PathBuf::from("/Users/me/docs");
+        let sdk = std::path::PathBuf::from("/Users/me/Android/Sdk");
+        let requested = vec![docs.clone(), sdk.clone()];
+        assert_eq!(
+            super::admissible_roots(&requested, Some(&owner), &globs),
+            vec![docs.clone()]
+        );
+        assert_eq!(super::admissible_roots(&requested, None, &globs), requested);
+        assert!(super::admissible_roots(&[], Some(&owner), &globs).is_empty());
+    }
+
+    #[test]
+    fn explicit_roots_are_rejected_only_when_all_requested_are_excluded() {
+        let docs = std::path::PathBuf::from("/Users/me/docs");
+        let sdk = std::path::PathBuf::from("/Users/me/Android/Sdk");
+        let cases = [
+            (false, vec![sdk.clone()], vec![], false),
+            (true, vec![], vec![], false),
+            (true, vec![sdk.clone()], vec![], true),
+            (
+                true,
+                vec![docs.clone(), sdk.clone()],
+                vec![docs.clone()],
+                false,
+            ),
+            (true, vec![docs.clone()], vec![docs.clone()], false),
+        ];
+        for (explicit, requested, admitted, expected) in cases {
+            assert_eq!(
+                super::rejects_explicit_roots(explicit, &requested, &admitted),
+                expected,
+                "requested={requested:?} admitted={admitted:?}"
+            );
+        }
     }
 
     #[test]
