@@ -12,6 +12,7 @@ use notify::{
 };
 use rusqlite::{ffi, params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
@@ -29,6 +30,49 @@ const MAX_WATCH_RECOVERY_UNITS: usize = 65_536;
 const CACHE_BACKFILL_ROWS: usize = 2_000;
 const SQLITE_WRITE_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_millis(250), Duration::from_secs(1)];
+
+/// Content identity of an indexed body. Equal bodies get equal digests whatever
+/// their paths are, so a later body-deduplication step can group on it.
+fn body_content_hash(body: &str) -> String {
+    format!("{:x}", Sha256::digest(body.as_bytes()))
+}
+
+/// Pure decision: the cache table predates the content_hash column.
+fn content_hash_column_missing(columns: &[String]) -> bool {
+    !columns.iter().any(|column| column == "content_hash")
+}
+
+/// Adds the nullable content_hash column to an existing cache table. Rows
+/// that predate it stay NULL until their document is indexed again.
+fn ensure_content_hash_column(connection: &Connection) -> Result<(), String> {
+    let columns = table_columns(connection, "grepmesh_extraction_cache")?;
+    if !content_hash_column_missing(&columns) {
+        return Ok(());
+    }
+    if let Err(error) = connection
+        .execute_batch("ALTER TABLE grepmesh_extraction_cache ADD COLUMN content_hash TEXT")
+    {
+        // Another connection may have added the column between the check and
+        // the ALTER; that outcome is success, anything else is not.
+        let after = table_columns(connection, "grepmesh_extraction_cache")?;
+        if content_hash_column_missing(&after) {
+            return Err(error.to_string());
+        }
+    }
+    Ok(())
+}
+
+fn table_columns(connection: &Connection, table: &str) -> Result<Vec<String>, String> {
+    let mut statement = connection
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|error| error.to_string())?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    Ok(columns)
+}
 
 fn retry_sqlite_write<T, F>(mut operation: F) -> Result<T, String>
 where
@@ -473,6 +517,7 @@ impl PersistentIndex {
                  END;",
                 )
                 .map_err(|error| error.to_string())?;
+            ensure_content_hash_column(&connection)?;
             *schema_initialized = true;
         }
         Self::enable_persistent_wal(&connection)?;
@@ -1111,8 +1156,8 @@ impl PersistentIndex {
         let fts_rowid = transaction.last_insert_rowid();
         transaction
             .execute(
-                "INSERT INTO grepmesh_extraction_cache(path, size, mtime_ns, body) VALUES (?1, ?2, ?3, '')                  ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime_ns=excluded.mtime_ns, body=excluded.body",
-                params![path, document.size as i64, document.mtime_ns.to_string()],
+                "INSERT INTO grepmesh_extraction_cache(path, size, mtime_ns, body, content_hash) VALUES (?1, ?2, ?3, '', ?4)                  ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime_ns=excluded.mtime_ns, body=excluded.body, content_hash=excluded.content_hash",
+                params![path, document.size as i64, document.mtime_ns.to_string(), body_content_hash(&document.body)],
             )
             .map_err(|error| error.to_string())?;
         transaction
@@ -6940,5 +6985,112 @@ mod tests {
                 .unwrap(),
             vec![document]
         );
+    }
+}
+
+#[cfg(test)]
+mod content_hash_tests {
+    use super::*;
+
+    fn stored_content_hashes(index: &PersistentIndex) -> Vec<Option<String>> {
+        let connection = index.connection().unwrap();
+        let mut statement = connection
+            .prepare("SELECT content_hash FROM grepmesh_extraction_cache ORDER BY path")
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| row.get::<_, Option<String>>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    }
+
+    #[test]
+    fn equal_bodies_share_a_digest_and_different_bodies_do_not() {
+        assert_eq!(
+            body_content_hash("same body"),
+            body_content_hash("same body")
+        );
+        assert_ne!(
+            body_content_hash("same body"),
+            body_content_hash("other body")
+        );
+        assert_eq!(
+            body_content_hash(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn missing_content_hash_column_is_detected_from_table_columns() {
+        let legacy = ["path", "size", "mtime_ns", "body"].map(String::from);
+        let migrated = ["path", "size", "mtime_ns", "body", "content_hash"].map(String::from);
+        assert!(content_hash_column_missing(&legacy));
+        assert!(!content_hash_column_missing(&migrated));
+        assert!(content_hash_column_missing(&[]));
+    }
+
+    #[test]
+    fn identical_bodies_keep_every_path_and_digests_follow_removal_and_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let first = dir.path().join("a.txt");
+        let copy = dir.path().join("nested/copy.txt");
+        let shared = body_content_hash("shared needle body");
+
+        index
+            .replace_document(&first, "shared needle body")
+            .unwrap();
+        index.replace_document(&copy, "shared needle body").unwrap();
+        let mut found = index.candidates("needle").unwrap();
+        found.sort();
+        let mut expected = vec![first.clone(), copy.clone()];
+        expected.sort();
+        assert_eq!(found, expected);
+        assert_eq!(
+            stored_content_hashes(&index),
+            vec![Some(shared.clone()), Some(shared.clone())]
+        );
+
+        index.remove_document(&first).unwrap();
+        assert_eq!(index.candidates("needle").unwrap(), vec![copy.clone()]);
+        index.replace_document(&copy, "changed other body").unwrap();
+        assert!(index.candidates("needle").unwrap().is_empty());
+        assert_eq!(index.candidates("changed").unwrap(), vec![copy.clone()]);
+
+        index
+            .replace_document(&first, "shared needle body")
+            .unwrap();
+        assert_eq!(index.candidates("needle").unwrap(), vec![first]);
+        assert_eq!(
+            stored_content_hashes(&index),
+            vec![Some(shared), Some(body_content_hash("changed other body")),]
+        );
+    }
+
+    #[test]
+    fn legacy_cache_table_gains_nullable_content_hash_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.sqlite");
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE grepmesh_extraction_cache (path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns TEXT NOT NULL, body TEXT NOT NULL);
+                 INSERT INTO grepmesh_extraction_cache(path, size, mtime_ns, body) VALUES ('/legacy/a.txt', 3, '1', '');",
+            )
+            .unwrap();
+
+        let index = PersistentIndex::open(db.clone()).unwrap();
+        assert_eq!(stored_content_hashes(&index), vec![None]);
+        index
+            .replace_document(&dir.path().join("new.txt"), "fresh legacy body")
+            .unwrap();
+        assert_eq!(
+            index.candidates("fresh").unwrap(),
+            vec![dir.path().join("new.txt")]
+        );
+        assert_eq!(stored_content_hashes(&index).len(), 2);
+
+        PersistentIndex::open(db).unwrap();
     }
 }
