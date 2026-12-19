@@ -1,5 +1,5 @@
 use crate::config::{default_exclude_globs, default_exclude_globs_for, LimitsConfig};
-use crate::index::IndexManager;
+use crate::index::{digest_source, DigestSource, IndexManager};
 use crate::rebuild_guard::RebuildGuardConfig;
 use anyhow::{anyhow, Context, Result};
 use futures::{stream, FutureExt, StreamExt};
@@ -132,6 +132,45 @@ pub struct SearchOutcome {
     pub partial: bool,
     pub partial_error: Option<String>,
     pub failed: bool,
+}
+
+/// Streams a candidate file through SHA-256. Fails if the file changes while it
+/// is opened or hashed, so a digest always describes one stable version.
+fn hash_candidate_from_disk(
+    canonical_path: &Path,
+    metadata: &fs::Metadata,
+    size: u64,
+) -> Result<(String, fs::Metadata)> {
+    let mut file = fs::File::open(canonical_path)
+        .with_context(|| format!("open candidate {}", canonical_path.display()))?;
+    let before = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(
+            before.dev() == metadata.dev() && before.ino() == metadata.ino(),
+            "candidate changed while opening: {}",
+            canonical_path.display()
+        );
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let after = file.metadata()?;
+    anyhow::ensure!(
+        before.len() == after.len()
+            && before.modified().ok() == after.modified().ok()
+            && before.len() == size,
+        "candidate changed while hashing: {}",
+        canonical_path.display()
+    );
+    Ok((format!("{:x}", hasher.finalize()), after))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1452,6 +1491,11 @@ impl LocalBackend {
         let mut skipped_oversized = 0usize;
         let mut skipped_unsafe_paths = 0usize;
         let mut seen_paths = BTreeSet::new();
+        let hit_paths = hits
+            .iter()
+            .map(|hit| PathBuf::from(&hit.path))
+            .collect::<Vec<_>>();
+        let digests = self.index.cached_digests(&hit_paths);
         for hit in &hits {
             let path = PathBuf::from(&hit.path);
             let canonical_path = match fs::canonicalize(&path) {
@@ -1469,40 +1513,26 @@ impl LocalBackend {
                 _ => continue,
             };
             let size = metadata.len();
-            if size > 64 * 1024 * 1024 || bytes_hashed.saturating_add(size) > 512 * 1024 * 1024 {
+            if size > 64 * 1024 * 1024 {
                 skipped_oversized += 1;
                 continue;
             }
-            let mut file = fs::File::open(&canonical_path)
-                .with_context(|| format!("open candidate {}", path.display()))?;
-            let before = file.metadata()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                anyhow::ensure!(
-                    before.dev() == metadata.dev() && before.ino() == metadata.ino(),
-                    "candidate changed while opening: {}",
-                    path.display()
-                );
-            }
-            let mut hasher = Sha256::new();
-            let mut buffer = [0u8; 64 * 1024];
-            loop {
-                let count = file.read(&mut buffer)?;
-                if count == 0 {
-                    break;
+            let (sha256, after) = match digest_source(
+                digests.get(&path),
+                size,
+                crate::index::metadata_mtime_ns(&metadata),
+            ) {
+                DigestSource::Index(sha256) => (sha256, metadata),
+                DigestSource::Disk => {
+                    if bytes_hashed.saturating_add(size) > 512 * 1024 * 1024 {
+                        skipped_oversized += 1;
+                        continue;
+                    }
+                    let hashed = hash_candidate_from_disk(&canonical_path, &metadata, size)?;
+                    bytes_hashed += size;
+                    hashed
                 }
-                hasher.update(&buffer[..count]);
-            }
-            let after = file.metadata()?;
-            anyhow::ensure!(
-                before.len() == after.len()
-                    && before.modified().ok() == after.modified().ok()
-                    && before.len() == size,
-                "candidate changed while hashing: {}",
-                path.display()
-            );
-            bytes_hashed += size;
+            };
             #[cfg(unix)]
             let (allocated_bytes, physical_file_id, hard_link_count) = {
                 use std::os::unix::fs::MetadataExt;
@@ -1518,7 +1548,7 @@ impl LocalBackend {
                 host_id: self.host_id.clone(),
                 path: path.to_string_lossy().to_string(),
                 size,
-                sha256: format!("{:x}", hasher.finalize()),
+                sha256,
                 allocated_bytes,
                 physical_file_id,
                 hard_link_count,
@@ -2721,6 +2751,55 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(duplicate_hashes.len(), 1);
         assert!(first.exists() && second.exists() && unique.exists());
+    }
+
+    #[tokio::test]
+    async fn find_duplicates_takes_digests_from_the_index_without_reading_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let first = root.join("first.md");
+        let second = root.join("second.md");
+        std::fs::write(&first, b"same content").unwrap();
+        std::fs::write(&second, b"same content").unwrap();
+        let index = crate::index::IndexManager::cached_test_index(
+            &root,
+            temp.path().join("index.sqlite"),
+            &[
+                (first.as_path(), "same content"),
+                (second.as_path(), "same content"),
+            ],
+        );
+        // Replace each file with same-length different bytes and restore its
+        // recorded mtime. Size and mtime still match the index, so only a disk
+        // read could observe the change.
+        for path in [&first, &second] {
+            let mtime = std::fs::metadata(path).unwrap().modified().unwrap();
+            std::fs::write(path, b"changed text").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        }
+        let backend = super::LocalBackend {
+            host_id: "test".into(),
+            root: root.clone(),
+            root_paths: std::collections::BTreeMap::from([("docs".into(), vec![root.clone()])]),
+            limits: Default::default(),
+            exclude_globs: Vec::new(),
+            index,
+            remote_index: None,
+        };
+        let scan = backend
+            .find_duplicates_bounded(10, vec!["docs".into()], vec![root])
+            .await
+            .unwrap();
+        let expected = crate::index::body_content_hash("same content");
+        assert_eq!(scan.files.len(), 2);
+        assert!(scan.files.iter().all(|file| file.sha256 == expected));
+        assert_eq!(scan.bytes_hashed, 0);
     }
 
     #[cfg(unix)]
