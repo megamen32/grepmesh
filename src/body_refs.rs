@@ -63,6 +63,26 @@ pub fn plan_body_release(refs_after: i64) -> BodyRelease {
     }
 }
 
+/// The path that keeps a shared body once \`released\` leaves it. Only a body
+/// whose search path is \`released\` needs a new one; \`remaining\` is any other
+/// path still referencing that body.
+pub fn next_representative(
+    current: &str,
+    released: &str,
+    remaining: Option<&str>,
+) -> Option<String> {
+    if current != released {
+        return None;
+    }
+    remaining.map(str::to_owned)
+}
+
+/// A re-index may keep the stored body untouched when the path already holds
+/// this hash and the body row still exists.
+pub fn can_reuse_stored_body(stored: Option<&str>, new_hash: &str, body_present: bool) -> bool {
+    stored == Some(new_hash) && body_present
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,5 +173,34 @@ mod tests {
                 "refs_after={refs_after}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod wiring_tests {
+    use super::*;
+
+    #[test]
+    fn next_representative_moves_only_when_the_released_path_held_the_body() {
+        let cases: [(&str, &str, Option<&str>, Option<&str>); 4] = [
+            ("a", "a", Some("b"), Some("b")),
+            ("b", "a", Some("b"), None),
+            ("a", "a", None, None),
+            ("a", "a", Some("c"), Some("c")),
+        ];
+        for (current, released, remaining, expected) in cases {
+            assert_eq!(
+                next_representative(current, released, remaining),
+                expected.map(str::to_owned)
+            );
+        }
+    }
+
+    #[test]
+    fn stored_body_is_reused_only_for_the_same_hash_with_a_live_body() {
+        assert!(can_reuse_stored_body(Some("h1"), "h1", true));
+        assert!(!can_reuse_stored_body(Some("h1"), "h2", true));
+        assert!(!can_reuse_stored_body(None, "h1", true));
+        assert!(!can_reuse_stored_body(Some("h1"), "h1", false));
     }
 }

@@ -1,3 +1,7 @@
+use crate::body_refs::{
+    can_reuse_stored_body, next_representative, plan_body_release, plan_body_write, BodyAction,
+    BodyRef, BodyRelease,
+};
 use crate::{
     backend::IndexState,
     config::{IndexActivityConfig, OcrConfig, SttConfig},
@@ -240,6 +244,245 @@ pub struct IndexedSearch {
     pub truncated: bool,
 }
 
+/// Shared bodies: one FTS row per content hash, referenced by path through
+/// grepmesh_path_bodies. Legacy rows (grepmesh_document_rows) stay as they are.
+fn path_body_hash(connection: &Connection, path: &str) -> Result<Option<String>, String> {
+    connection
+        .query_row(
+            "SELECT content_hash FROM grepmesh_path_bodies WHERE path=?1",
+            params![path],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+}
+
+fn body_ref_row(connection: &Connection, hash: &str) -> Result<Option<BodyRef>, String> {
+    connection
+        .query_row(
+            "SELECT fts_rowid, refs FROM grepmesh_body_refs WHERE content_hash=?1",
+            params![hash],
+            |row| {
+                Ok(BodyRef {
+                    fts_rowid: row.get(0)?,
+                    refs: row.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+}
+
+fn fts_row_holds(connection: &Connection, rowid: i64, body: &str) -> Result<bool, String> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM grepmesh_documents WHERE rowid=?1 AND body=?2)",
+            params![rowid, body],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())
+}
+
+fn fts_path_of(connection: &Connection, rowid: i64) -> Result<Option<String>, String> {
+    connection
+        .query_row(
+            "SELECT path FROM grepmesh_documents WHERE rowid=?1",
+            params![rowid],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+}
+
+fn first_path_for_hash(connection: &Connection, hash: &str) -> Result<Option<String>, String> {
+    connection
+        .query_row(
+            "SELECT path FROM grepmesh_path_bodies WHERE content_hash=?1 ORDER BY path LIMIT 1",
+            params![hash],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+}
+
+/// The shared body row exists and its FTS row still holds exactly \`body\`.
+fn shared_body_intact(connection: &Connection, hash: &str, body: &str) -> Result<bool, String> {
+    match body_ref_row(connection, hash)? {
+        Some(known) => fts_row_holds(connection, known.fts_rowid, body),
+        None => Ok(false),
+    }
+}
+
+/// The shared body row exists and its FTS row is still present, whatever its text.
+fn shared_body_present(connection: &Connection, hash: &str) -> Result<bool, String> {
+    match body_ref_row(connection, hash)? {
+        Some(known) => connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM grepmesh_documents WHERE rowid=?1)",
+                params![known.fts_rowid],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string()),
+        None => Ok(false),
+    }
+}
+
+/// Attaches this path to the shared body for \`body\`, inserting the body once.
+/// Returns false when the stored reference is stale; the caller then writes
+/// the legacy way (a duplicate is preferable to a lost body).
+fn write_shared_body(connection: &Connection, path: &str, body: &str) -> Result<bool, String> {
+    let hash = body_content_hash(body);
+    let existing = body_ref_row(connection, &hash)?;
+    if let Some(known) = existing {
+        if !fts_row_holds(connection, known.fts_rowid, body)? {
+            return Ok(false);
+        }
+    }
+    match plan_body_write(existing, None, &hash).action {
+        BodyAction::InsertBody => {
+            connection
+                .execute(
+                    "INSERT INTO grepmesh_documents(path, body) VALUES (?1, ?2)",
+                    params![path, body],
+                )
+                .map_err(|error| error.to_string())?;
+            let fts_rowid = connection.last_insert_rowid();
+            connection
+                .execute(
+                    "INSERT INTO grepmesh_body_refs(content_hash, fts_rowid, refs) VALUES (?1, ?2, 1)",
+                    params![hash, fts_rowid],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        BodyAction::ReuseBody { .. } => {
+            connection
+                .execute(
+                    "UPDATE grepmesh_body_refs SET refs=refs+1 WHERE content_hash=?1",
+                    params![hash],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        BodyAction::Keep => return Ok(false),
+    }
+    connection
+        .execute(
+            "INSERT INTO grepmesh_path_bodies(path, content_hash) VALUES (?1, ?2) \
+             ON CONFLICT(path) DO UPDATE SET content_hash=excluded.content_hash",
+            params![path, hash],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+/// Drops this path's reference to its shared body. The body goes with its last
+/// reference; otherwise a remaining path takes over the body's search path.
+fn release_shared_path(connection: &Connection, path: &str) -> Result<(), String> {
+    let Some(hash) = path_body_hash(connection, path)? else {
+        return Ok(());
+    };
+    connection
+        .execute(
+            "DELETE FROM grepmesh_path_bodies WHERE path=?1",
+            params![path],
+        )
+        .map_err(|error| error.to_string())?;
+    connection
+        .execute(
+            "UPDATE grepmesh_body_refs SET refs=refs-1 WHERE content_hash=?1",
+            params![hash],
+        )
+        .map_err(|error| error.to_string())?;
+    let Some(body) = body_ref_row(connection, &hash)? else {
+        return Ok(());
+    };
+    match plan_body_release(body.refs) {
+        BodyRelease::DeleteBody => {
+            connection
+                .execute(
+                    "DELETE FROM grepmesh_documents WHERE rowid=?1",
+                    params![body.fts_rowid],
+                )
+                .map_err(|error| error.to_string())?;
+            connection
+                .execute(
+                    "DELETE FROM grepmesh_body_refs WHERE content_hash=?1",
+                    params![hash],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        BodyRelease::Keep => {
+            if let Some(current) = fts_path_of(connection, body.fts_rowid)? {
+                let remaining = first_path_for_hash(connection, &hash)?;
+                if let Some(next) = next_representative(&current, path, remaining.as_deref()) {
+                    connection
+                        .execute(
+                            "UPDATE grepmesh_documents SET path=?1 WHERE rowid=?2",
+                            params![next, body.fts_rowid],
+                        )
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn upsert_shared_fingerprint(
+    connection: &Connection,
+    path: &str,
+    size: u64,
+    mtime_ns: impl std::fmt::Display,
+    content_hash: &str,
+) -> Result<(), String> {
+    connection
+        .execute(
+            "INSERT INTO grepmesh_extraction_cache(path,size,mtime_ns,body,content_hash) VALUES (?1,?2,?3,'',?4) \
+             ON CONFLICT(path) DO UPDATE SET size=excluded.size,mtime_ns=excluded.mtime_ns,body='',content_hash=excluded.content_hash",
+            params![path, size as i64, mtime_ns.to_string(), content_hash],
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+fn clear_ocr_state(
+    connection: &Connection,
+    path: &str,
+    size: u64,
+    mtime_ns: impl std::fmt::Display,
+) -> Result<(), String> {
+    let mtime = mtime_ns.to_string();
+    connection
+        .execute(
+            "DELETE FROM grepmesh_pending_ocr WHERE path=?1",
+            params![path],
+        )
+        .map_err(|error| error.to_string())?;
+    connection
+        .execute(
+            "DELETE FROM grepmesh_ocr_attempts WHERE path=?1 AND size=?2 AND mtime_ns=?3",
+            params![path, size as i64, mtime],
+        )
+        .map_err(|error| error.to_string())?;
+    connection
+        .execute(
+            "DELETE FROM grepmesh_ocr_empty_results WHERE path=?1 AND size=?2 AND mtime_ns=?3",
+            params![path, size as i64, mtime],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn mark_document_rows_ready(connection: &Connection) -> Result<(), String> {
+    connection
+        .execute(
+            "INSERT INTO grepmesh_metadata(key, value) VALUES ('document_rows_v1', '1') \
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [],
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 fn indexed_root_has_documents(connection: &Connection, root: &Path) -> Result<bool, String> {
     let root_text = root.to_string_lossy();
     let separator = std::path::MAIN_SEPARATOR;
@@ -247,7 +490,7 @@ fn indexed_root_has_documents(connection: &Connection, root: &Path) -> Result<bo
     let prefix = format!("{stem}{separator}");
     let upper = format!("{stem}{}", char::from_u32(separator as u32 + 1).unwrap());
     connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM grepmesh_document_rows WHERE path=?1 OR (path>=?2 AND path<?3))",
+        "SELECT EXISTS(SELECT 1 FROM grepmesh_document_paths WHERE path=?1 OR (path>=?2 AND path<?3))",
         params![root_text.as_ref(), prefix, upper],
         |row| row.get(0),
     ).map_err(|error| error.to_string())
@@ -477,7 +720,7 @@ impl PersistentIndex {
         }
         let trigger_ready: Option<String> = connection
             .query_row(
-                "SELECT value FROM grepmesh_metadata WHERE key='cache_update_trigger_v3'",
+                "SELECT value FROM grepmesh_metadata WHERE key='cache_update_trigger_v4'",
                 [],
                 |row| row.get(0),
             )
@@ -542,6 +785,8 @@ impl PersistentIndex {
                  );\
                  CREATE INDEX IF NOT EXISTS grepmesh_path_bodies_content_hash \
                  ON grepmesh_path_bodies(content_hash);\
+                 CREATE INDEX IF NOT EXISTS grepmesh_body_refs_fts_rowid ON grepmesh_body_refs(fts_rowid);\
+                 CREATE VIEW IF NOT EXISTS grepmesh_document_paths AS SELECT path, fts_rowid FROM grepmesh_document_rows UNION ALL SELECT pb.path, br.fts_rowid FROM grepmesh_path_bodies AS pb JOIN grepmesh_body_refs AS br ON br.content_hash=pb.content_hash;\
                  CREATE TRIGGER IF NOT EXISTS grepmesh_cache_rows_after_insert \
                  AFTER INSERT ON grepmesh_extraction_cache BEGIN \
                    DELETE FROM grepmesh_document_rows WHERE path=NEW.path; \
@@ -579,7 +824,7 @@ impl PersistentIndex {
         let mut connection = self.connection()?;
         let migrated: Option<String> = connection
             .query_row(
-                "SELECT value FROM grepmesh_metadata WHERE key='cache_update_trigger_v3'",
+                "SELECT value FROM grepmesh_metadata WHERE key='cache_update_trigger_v4'",
                 [],
                 |row| row.get(0),
             )
@@ -600,7 +845,8 @@ impl PersistentIndex {
                    SELECT 1 FROM grepmesh_document_rows AS mapped \
                    WHERE mapped.path=OLD.path AND NOT EXISTS (\
                      SELECT 1 FROM grepmesh_documents \
-                     WHERE rowid=mapped.fts_rowid AND path=NEW.path)) BEGIN \
+                     WHERE rowid=mapped.fts_rowid AND path=NEW.path)) \
+                   OR EXISTS (SELECT 1 FROM grepmesh_path_bodies AS pb WHERE pb.path=OLD.path AND NOT EXISTS (SELECT 1 FROM grepmesh_body_refs AS br JOIN grepmesh_documents AS d ON d.rowid=br.fts_rowid WHERE br.content_hash=pb.content_hash)) BEGIN \
                    DELETE FROM grepmesh_document_rows \
                    WHERE path=OLD.path OR path=NEW.path; \
                    DELETE FROM grepmesh_metadata WHERE key='document_rows_v1'; \
@@ -609,7 +855,7 @@ impl PersistentIndex {
             .map_err(|error| error.to_string())?;
         transaction
             .execute(
-                "INSERT INTO grepmesh_metadata(key,value) VALUES('cache_update_trigger_v3','1') \
+                "INSERT INTO grepmesh_metadata(key,value) VALUES('cache_update_trigger_v4','1') \
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 [],
             )
@@ -665,7 +911,7 @@ impl PersistentIndex {
                 .prepare(
                     "SELECT cache.path,length(CAST(cache.body AS BLOB)) \
                      FROM grepmesh_extraction_cache AS cache \
-                     JOIN grepmesh_document_rows AS rows ON rows.path=cache.path \
+                     JOIN grepmesh_document_paths AS rows ON rows.path=cache.path \
                      WHERE cache.path>?1 AND cache.body<>'' \
                      ORDER BY cache.path LIMIT ?2",
                 )
@@ -700,7 +946,7 @@ impl PersistentIndex {
                 .query_row(
                     "SELECT cache.body,documents.body \
                      FROM grepmesh_extraction_cache AS cache \
-                     JOIN grepmesh_document_rows AS rows ON rows.path=cache.path \
+                     JOIN grepmesh_document_paths AS rows ON rows.path=cache.path \
                      JOIN grepmesh_documents AS documents ON documents.rowid=rows.fts_rowid \
                      WHERE cache.path=?1",
                     params![path],
@@ -747,7 +993,7 @@ impl PersistentIndex {
 
     fn document_count(&self) -> Result<usize, String> {
         self.connection()?
-            .query_row("SELECT count(*) FROM grepmesh_document_rows", [], |row| {
+            .query_row("SELECT count(*) FROM grepmesh_document_paths", [], |row| {
                 row.get(0)
             })
             .map_err(|error| error.to_string())
@@ -1093,6 +1339,30 @@ impl PersistentIndex {
                 .map_err(|error| error.to_string())?,
             None => false,
         };
+        if let Some(hash) = path_body_hash(&transaction, &path)? {
+            let intact = shared_body_intact(&transaction, &hash, &document.body)?;
+            let present = shared_body_present(&transaction, &hash)?;
+            let same_body = can_reuse_stored_body(
+                Some(hash.as_str()),
+                &body_content_hash(&document.body),
+                intact,
+            );
+            if same_body || (preserve_existing_body && present) {
+                upsert_shared_fingerprint(
+                    &transaction,
+                    &path,
+                    document.size,
+                    document.mtime_ns,
+                    &hash,
+                )?;
+                if !preserve_existing_body {
+                    clear_ocr_state(&transaction, &path, document.size, document.mtime_ns)?;
+                }
+                mark_document_rows_ready(&transaction)?;
+                transaction.commit().map_err(|error| error.to_string())?;
+                return Ok(());
+            }
+        }
         if preserve_existing_body {
             if let Some(rowid) = fts_rowid {
                 let fts_exists = transaction
@@ -1196,10 +1466,24 @@ impl PersistentIndex {
             // normal new-document path never scans FTS by path.
             transaction
                 .execute(
-                    "DELETE FROM grepmesh_documents WHERE path=?1",
+                    "DELETE FROM grepmesh_documents WHERE path=?1 AND rowid NOT IN (SELECT fts_rowid FROM grepmesh_body_refs)",
                     params![path],
                 )
                 .map_err(|error| error.to_string())?;
+        }
+        release_shared_path(&transaction, &path)?;
+        if write_shared_body(&transaction, &path, &document.body)? {
+            upsert_shared_fingerprint(
+                &transaction,
+                &path,
+                document.size,
+                document.mtime_ns,
+                &body_content_hash(&document.body),
+            )?;
+            clear_ocr_state(&transaction, &path, document.size, document.mtime_ns)?;
+            mark_document_rows_ready(&transaction)?;
+            transaction.commit().map_err(|error| error.to_string())?;
+            return Ok(());
         }
         transaction
             .execute(
@@ -1282,7 +1566,7 @@ impl PersistentIndex {
             .prepare(
                 "SELECT CASE WHEN cache.body='' THEN documents.body ELSE cache.body END \
                       FROM grepmesh_extraction_cache AS cache \
-                      LEFT JOIN grepmesh_document_rows AS rows ON rows.path=cache.path \
+                      LEFT JOIN grepmesh_document_paths AS rows ON rows.path=cache.path \
                       LEFT JOIN grepmesh_documents AS documents ON documents.rowid=rows.fts_rowid \
                       WHERE cache.path=?1 AND cache.size=?2 AND cache.mtime_ns=?3",
             )
@@ -1310,7 +1594,7 @@ impl PersistentIndex {
         is_excluded: impl Fn(&Path) -> bool,
     ) -> Result<(), String> {
         let mut connection = self.connection()?;
-        let rows = {
+        let (legacy, shared) = {
             let mut statement = connection
                 .prepare("SELECT path, fts_rowid FROM grepmesh_document_rows")
                 .map_err(|error| error.to_string())?;
@@ -1322,12 +1606,19 @@ impl PersistentIndex {
                     ))
                 })
                 .map_err(|error| error.to_string())?;
-            rows.filter_map(Result::ok).collect::<Vec<_>>()
+            let legacy = rows.filter_map(Result::ok).collect::<Vec<_>>();
+            let mut statement = connection
+                .prepare("SELECT path FROM grepmesh_path_bodies")
+                .map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map([], |row| Ok(PathBuf::from(row.get::<_, String>(0)?)))
+                .map_err(|error| error.to_string())?;
+            (legacy, rows.filter_map(Result::ok).collect::<Vec<_>>())
         };
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
-        for (path, rowid) in rows.into_iter().filter(|(path, _)| {
+        for (path, rowid) in legacy.into_iter().filter(|(path, _)| {
             !seen.contains(path) && row_is_removable(row_evidence(path), is_excluded(path))
         }) {
             let path = path.display().to_string();
@@ -1346,6 +1637,18 @@ impl PersistentIndex {
             transaction
                 .execute(
                     "DELETE FROM grepmesh_document_rows WHERE path=?1",
+                    params![path],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        for path in shared.into_iter().filter(|path| {
+            !seen.contains(path) && row_is_removable(row_evidence(path), is_excluded(path))
+        }) {
+            let path = path.display().to_string();
+            release_shared_path(&transaction, &path)?;
+            transaction
+                .execute(
+                    "DELETE FROM grepmesh_extraction_cache WHERE path=?1",
                     params![path],
                 )
                 .map_err(|error| error.to_string())?;
@@ -1395,6 +1698,7 @@ impl PersistentIndex {
             .transaction()
             .map_err(|error| error.to_string())?;
         let path = path.display().to_string();
+        release_shared_path(&transaction, &path)?;
         let rowid = transaction
             .query_row(
                 "SELECT fts_rowid FROM grepmesh_document_rows WHERE path=?1",
@@ -1420,7 +1724,7 @@ impl PersistentIndex {
         } else if cache_exists {
             transaction
                 .execute(
-                    "DELETE FROM grepmesh_documents WHERE path=?1",
+                    "DELETE FROM grepmesh_documents WHERE path=?1 AND rowid NOT IN (SELECT fts_rowid FROM grepmesh_body_refs)",
                     params![path],
                 )
                 .map_err(|error| error.to_string())?;
@@ -1478,19 +1782,25 @@ impl PersistentIndex {
             .transaction()
             .map_err(|error| error.to_string())?;
         transaction
+            .execute("DELETE FROM grepmesh_body_refs WHERE fts_rowid NOT IN (SELECT rowid FROM grepmesh_documents)", [])
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute("DELETE FROM grepmesh_path_bodies WHERE content_hash NOT IN (SELECT content_hash FROM grepmesh_body_refs)", [])
+            .map_err(|error| error.to_string())?;
+        transaction
             .execute("DELETE FROM grepmesh_document_rows", [])
             .map_err(|error| error.to_string())?;
         transaction
             .execute(
                 "INSERT INTO grepmesh_document_rows(path, fts_rowid) \
-                 SELECT path, max(rowid) FROM grepmesh_documents GROUP BY path",
+                 SELECT path, max(rowid) FROM grepmesh_documents WHERE rowid NOT IN (SELECT fts_rowid FROM grepmesh_body_refs) AND path NOT IN (SELECT path FROM grepmesh_path_bodies) GROUP BY path",
                 [],
             )
             .map_err(|error| error.to_string())?;
         transaction
             .execute(
                 "DELETE FROM grepmesh_documents \
-                 WHERE rowid NOT IN (SELECT fts_rowid FROM grepmesh_document_rows)",
+                 WHERE rowid NOT IN (SELECT fts_rowid FROM grepmesh_document_rows) AND rowid NOT IN (SELECT fts_rowid FROM grepmesh_body_refs)",
                 [],
             )
             .map_err(|error| error.to_string())?;
@@ -1517,7 +1827,7 @@ impl PersistentIndex {
             let mut statement = connection
                 .prepare(
                     "SELECT rows.path, rows.fts_rowid \
-                     FROM grepmesh_document_rows AS rows \
+                     FROM grepmesh_document_paths AS rows \
                      LEFT JOIN grepmesh_extraction_cache AS cache ON cache.path=rows.path \
                      WHERE cache.path IS NULL",
                 )
@@ -1545,7 +1855,7 @@ impl PersistentIndex {
                 ).map_err(|error| error.to_string())?;
                 transaction
                     .execute(
-                        "INSERT INTO grepmesh_document_rows(path, fts_rowid) VALUES (?1, ?2) \
+                        "INSERT INTO grepmesh_document_rows(path, fts_rowid) SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM grepmesh_path_bodies WHERE path=?1) \
                          ON CONFLICT(path) DO UPDATE SET fts_rowid=excluded.fts_rowid",
                         params![path, rowid],
                     )
@@ -1566,7 +1876,7 @@ impl PersistentIndex {
     pub fn clear(&self) -> Result<(), String> {
         let connection = self.connection()?;
         connection
-            .execute_batch("DELETE FROM grepmesh_documents; DELETE FROM grepmesh_extraction_cache; DELETE FROM grepmesh_document_rows; DELETE FROM grepmesh_metadata;")
+            .execute_batch("DELETE FROM grepmesh_documents; DELETE FROM grepmesh_extraction_cache; DELETE FROM grepmesh_document_rows; DELETE FROM grepmesh_path_bodies; DELETE FROM grepmesh_body_refs; DELETE FROM grepmesh_metadata;")
             .map_err(|error| error.to_string())?;
         Ok(())
     }
@@ -1604,8 +1914,18 @@ impl PersistentIndex {
     pub fn candidates(&self, query: &str) -> Result<Vec<PathBuf>, String> {
         let connection = self.read_connection(Instant::now() + Duration::from_secs(2))?;
         let fts_query = fts_literal_query(query);
+        // One MATCH scan: the body row's own path, plus every path that shares it.
         let mut statement = connection
-            .prepare("SELECT path FROM grepmesh_documents WHERE body MATCH ?1")
+            .prepare(
+                "WITH matched(rowid, path) AS MATERIALIZED ( \
+                     SELECT rowid, path FROM grepmesh_documents WHERE body MATCH ?1 \
+                 ) \
+                 SELECT path FROM matched \
+                 UNION \
+                 SELECT pb.path FROM matched \
+                 JOIN grepmesh_path_bodies AS owner ON owner.path=matched.path \
+                 JOIN grepmesh_path_bodies AS pb ON pb.content_hash=owner.content_hash",
+            )
             .map_err(|error| error.to_string())?;
         let rows = statement
             .query_map(params![fts_query], |row| row.get::<_, String>(0))
@@ -1692,9 +2012,9 @@ impl PersistentIndex {
                 .into_iter()
                 .map(|name| {
                     (
-                        "SELECT fts_rowid,path FROM grepmesh_document_rows \
+                        "SELECT fts_rowid,path FROM grepmesh_document_paths \
                  WHERE path>=?3 AND path<?4 AND substr(path,-length(?1))=?1 \
-                 UNION ALL SELECT fts_rowid,path FROM grepmesh_document_rows \
+                 UNION ALL SELECT fts_rowid,path FROM grepmesh_document_paths \
                  WHERE path=?2 AND substr(path,-length(?1))=?1",
                         format!("{separator}{name}"),
                     )
@@ -1704,14 +2024,14 @@ impl PersistentIndex {
             vec![
                 (
                     "SELECT d.fts_rowid,d.path FROM grepmesh_documents f \
-             JOIN grepmesh_document_rows d ON d.fts_rowid=f.rowid \
+             JOIN grepmesh_document_paths d ON d.fts_rowid=f.rowid \
              WHERE f.body MATCH ?1 AND (d.path=?2 OR (d.path>=?3 AND d.path<?4))",
                     fts_query,
                 ),
                 (
-                    "SELECT fts_rowid,path FROM grepmesh_document_rows \
+                    "SELECT fts_rowid,path FROM grepmesh_document_paths \
               WHERE path>=?3 AND path<?4 AND path LIKE ?1 ESCAPE '\\' \
-              UNION ALL SELECT fts_rowid,path FROM grepmesh_document_rows \
+              UNION ALL SELECT fts_rowid,path FROM grepmesh_document_paths \
               WHERE path=?2 AND path LIKE ?1 ESCAPE '\\'",
                     pattern,
                 ),
@@ -2769,7 +3089,11 @@ impl IndexManager {
                 .map(|(i, _)| format!("lower(path) LIKE ?{} ESCAPE '\\'", i + 5))
                 .collect::<Vec<_>>()
                 .join(" OR ");
-            let sql = format!("SELECT d.fts_rowid,d.path FROM grepmesh_documents f JOIN grepmesh_document_rows d ON d.fts_rowid=f.rowid WHERE f.body MATCH ?1 AND (d.path=?2 OR (d.path>=?3 AND d.path<?4)) UNION SELECT fts_rowid,path FROM grepmesh_document_rows WHERE (path=?2 OR (path>=?3 AND path<?4)) AND ({path_clauses}) ORDER BY 2");
+            let sql = format!(
+                "SELECT d.fts_rowid,d.path FROM grepmesh_documents f JOIN grepmesh_document_paths d ON d.fts_rowid=f.rowid WHERE f.body MATCH ?1 AND (d.path=?2 OR (d.path>=?3 AND d.path<?4)) \
+                 UNION SELECT fts_rowid,path FROM grepmesh_document_paths WHERE (path=?2 OR (path>=?3 AND path<?4)) AND ({path_clauses}) \
+                 ORDER BY 2"
+            );
             let mut arguments: Vec<rusqlite::types::Value> = vec![
                 query.clone().into(),
                 stem.to_string().into(),
@@ -5970,7 +6294,7 @@ mod tests {
                 .connection()
                 .unwrap()
                 .query_row(
-                    "SELECT fts_rowid FROM grepmesh_document_rows WHERE path=?1",
+                    "SELECT fts_rowid FROM grepmesh_document_paths WHERE path=?1",
                     params![path.display().to_string()],
                     |row| row.get::<_, i64>(0),
                 )
@@ -6060,7 +6384,7 @@ mod tests {
         let (fts_body, cache_body): (String, String) = connection
             .query_row(
                 "SELECT documents.body, cache.body \
-                 FROM grepmesh_document_rows AS rows \
+                 FROM grepmesh_document_paths AS rows \
                  JOIN grepmesh_documents AS documents ON documents.rowid=rows.fts_rowid \
                  JOIN grepmesh_extraction_cache AS cache ON cache.path=rows.path \
                  WHERE rows.path=?1",
@@ -6624,7 +6948,7 @@ mod tests {
         let connection = index.connection().unwrap();
         connection
             .execute_batch(
-                "DELETE FROM grepmesh_metadata WHERE key='cache_update_trigger_v3';
+                "DELETE FROM grepmesh_metadata WHERE key='cache_update_trigger_v4';
              INSERT OR REPLACE INTO grepmesh_metadata VALUES('cache_update_trigger_v2','1');
              DROP TRIGGER grepmesh_cache_rows_after_update;
              CREATE TRIGGER grepmesh_cache_rows_after_update
@@ -7320,5 +7644,197 @@ mod body_ref_schema_tests {
             0
         );
         assert_eq!(row_counts(&db), before);
+    }
+}
+
+#[cfg(test)]
+mod body_dedup_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn scalar(index: &PersistentIndex, sql: &str) -> i64 {
+        index
+            .connection()
+            .unwrap()
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn sorted(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        paths.sort();
+        paths
+    }
+
+    fn write_file(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn two_paths_with_one_body_store_one_fts_row_and_search_finds_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let a = write_file(dir.path(), "a.txt", "dedupe marker body");
+        let b = write_file(dir.path(), "b.txt", "dedupe marker body");
+        index.replace_document(&a, "dedupe marker body").unwrap();
+        index.replace_document(&b, "dedupe marker body").unwrap();
+        assert_eq!(scalar(&index, "SELECT count(*) FROM grepmesh_documents"), 1);
+        assert_eq!(
+            scalar(&index, "SELECT count(*) FROM grepmesh_path_bodies"),
+            2
+        );
+        assert_eq!(scalar(&index, "SELECT refs FROM grepmesh_body_refs"), 2);
+        assert_eq!(
+            sorted(index.candidates("marker").unwrap()),
+            sorted(vec![a, b])
+        );
+    }
+
+    #[test]
+    fn removing_one_path_keeps_the_shared_body_for_the_other_and_last_removal_drops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let a = write_file(dir.path(), "a.txt", "removal marker body");
+        let b = write_file(dir.path(), "b.txt", "removal marker body");
+        index.replace_document(&a, "removal marker body").unwrap();
+        index.replace_document(&b, "removal marker body").unwrap();
+
+        index.remove_document(&a).unwrap();
+        assert_eq!(index.candidates("marker").unwrap(), vec![b.clone()]);
+        assert_eq!(scalar(&index, "SELECT count(*) FROM grepmesh_documents"), 1);
+        assert_eq!(scalar(&index, "SELECT refs FROM grepmesh_body_refs"), 1);
+
+        index.remove_document(&b).unwrap();
+        assert!(index.candidates("marker").unwrap().is_empty());
+        assert_eq!(scalar(&index, "SELECT count(*) FROM grepmesh_documents"), 0);
+        assert_eq!(scalar(&index, "SELECT count(*) FROM grepmesh_body_refs"), 0);
+        assert_eq!(
+            scalar(&index, "SELECT count(*) FROM grepmesh_path_bodies"),
+            0
+        );
+    }
+
+    #[test]
+    fn changing_one_path_leaves_the_other_on_the_old_body_and_both_stay_correct() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let a = write_file(dir.path(), "a.txt", "shared original text");
+        let b = write_file(dir.path(), "b.txt", "shared original text");
+        index.replace_document(&a, "shared original text").unwrap();
+        index.replace_document(&b, "shared original text").unwrap();
+
+        index
+            .replace_document(&a, "changed replacement text")
+            .unwrap();
+        assert_eq!(index.candidates("original").unwrap(), vec![b.clone()]);
+        assert_eq!(index.candidates("replacement").unwrap(), vec![a.clone()]);
+        assert_eq!(scalar(&index, "SELECT count(*) FROM grepmesh_documents"), 2);
+        assert_eq!(
+            scalar(
+                &index,
+                "SELECT count(*) FROM grepmesh_body_refs WHERE refs=1"
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn reindexing_an_unchanged_shared_path_does_not_touch_the_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let a = write_file(dir.path(), "a.txt", "stable marker body");
+        let b = write_file(dir.path(), "b.txt", "stable marker body");
+        index.replace_document(&a, "stable marker body").unwrap();
+        index.replace_document(&b, "stable marker body").unwrap();
+        let rowid_before = scalar(&index, "SELECT rowid FROM grepmesh_documents");
+        index.replace_document(&a, "stable marker body").unwrap();
+        index.replace_document(&b, "stable marker body").unwrap();
+        assert_eq!(
+            scalar(&index, "SELECT rowid FROM grepmesh_documents"),
+            rowid_before
+        );
+        assert_eq!(scalar(&index, "SELECT refs FROM grepmesh_body_refs"), 2);
+        assert_eq!(scalar(&index, "SELECT count(*) FROM grepmesh_documents"), 1);
+    }
+
+    #[test]
+    fn prune_releases_a_removed_shared_path_and_keeps_the_survivor() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let a = write_file(dir.path(), "a.txt", "prune marker body");
+        let b = write_file(dir.path(), "b.txt", "prune marker body");
+        index.replace_document(&a, "prune marker body").unwrap();
+        index.replace_document(&b, "prune marker body").unwrap();
+        fs::remove_file(&a).unwrap();
+
+        index.prune_except(&BTreeSet::from([b.clone()])).unwrap();
+        assert_eq!(index.candidates("marker").unwrap(), vec![b]);
+        assert_eq!(scalar(&index, "SELECT count(*) FROM grepmesh_documents"), 1);
+        assert_eq!(
+            scalar(&index, "SELECT count(*) FROM grepmesh_path_bodies"),
+            1
+        );
+    }
+
+    #[test]
+    fn opening_a_legacy_database_keeps_its_rows_and_new_duplicates_share_one_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.sqlite");
+        let legacy = write_file(dir.path(), "legacy.txt", "legacy row body");
+        {
+            let index = PersistentIndex::open(db.clone()).unwrap();
+            let connection = index.connection().unwrap();
+            let path = legacy.display().to_string();
+            connection
+                .execute(
+                    "INSERT INTO grepmesh_extraction_cache(path,size,mtime_ns,body,content_hash) VALUES (?1,0,'0','',NULL)",
+                    params![path],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO grepmesh_documents(path, body) VALUES (?1, 'legacy row body')",
+                    params![path],
+                )
+                .unwrap();
+            let rowid = connection.last_insert_rowid();
+            connection
+                .execute(
+                    "INSERT INTO grepmesh_document_rows(path, fts_rowid) VALUES (?1, ?2)",
+                    params![path, rowid],
+                )
+                .unwrap();
+        }
+
+        let index = PersistentIndex::open(db.clone()).unwrap();
+        assert_eq!(index.candidates("legacy").unwrap(), vec![legacy.clone()]);
+        let b = write_file(dir.path(), "b.txt", "fresh duplicate body");
+        let c = write_file(dir.path(), "c.txt", "fresh duplicate body");
+        index.replace_document(&b, "fresh duplicate body").unwrap();
+        index.replace_document(&c, "fresh duplicate body").unwrap();
+        assert_eq!(scalar(&index, "SELECT count(*) FROM grepmesh_documents"), 2);
+        assert_eq!(scalar(&index, "SELECT count(*) FROM grepmesh_body_refs"), 1);
+        assert_eq!(
+            sorted(index.candidates("duplicate").unwrap()),
+            sorted(vec![b, c])
+        );
+        assert_eq!(index.candidates("legacy").unwrap(), vec![legacy]);
+    }
+
+    #[test]
+    fn a_body_ref_without_its_fts_row_fails_open_to_a_plain_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let a = write_file(dir.path(), "a.txt", "orphan marker body");
+        index.replace_document(&a, "orphan marker body").unwrap();
+        index
+            .connection()
+            .unwrap()
+            .execute_batch("DELETE FROM grepmesh_documents")
+            .unwrap();
+        let b = write_file(dir.path(), "b.txt", "orphan marker body");
+        index.replace_document(&b, "orphan marker body").unwrap();
+        assert!(index.candidates("marker").unwrap().contains(&b));
     }
 }
