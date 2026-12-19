@@ -33,8 +33,39 @@ const SQLITE_WRITE_RETRY_DELAYS: [Duration; 2] =
 
 /// Content identity of an indexed body. Equal bodies get equal digests whatever
 /// their paths are, so a later body-deduplication step can group on it.
-fn body_content_hash(body: &str) -> String {
+pub(crate) fn body_content_hash(body: &str) -> String {
     format!("{:x}", Sha256::digest(body.as_bytes()))
+}
+
+/// Digest recorded in the cache for one indexed file, together with the file
+/// fingerprint (size and mtime) it was recorded under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachedDigest {
+    pub size: u64,
+    pub mtime_ns: String,
+    pub sha256: String,
+}
+
+/// Where a duplicate scan gets a file's digest from.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DigestSource {
+    Index(String),
+    Disk,
+}
+
+/// Pure decision: a cached digest replaces hashing the file only while the
+/// file still has the size and mtime the digest was recorded under.
+pub(crate) fn digest_source(
+    cached: Option<&CachedDigest>,
+    size: u64,
+    mtime_ns: u128,
+) -> DigestSource {
+    match cached {
+        Some(digest) if digest.size == size && digest.mtime_ns == mtime_ns.to_string() => {
+            DigestSource::Index(digest.sha256.clone())
+        }
+        _ => DigestSource::Disk,
+    }
 }
 
 /// Pure decision: the cache table predates the content_hash column.
@@ -1091,7 +1122,14 @@ impl PersistentIndex {
                     params![path, document.size as i64, document.mtime_ns.to_string()],
                 )
                 .map_err(|error| error.to_string())?;
-            if acknowledged != 0 || cleared != 0 || empty_cleared != 0 {
+            // Backfill the digest of a row that predates the content_hash column.
+            let digest_backfilled = transaction
+                .execute(
+                    "UPDATE grepmesh_extraction_cache SET content_hash=?2 WHERE path=?1 AND content_hash IS NULL",
+                    params![path, body_content_hash(&document.body)],
+                )
+                .map_err(|error| error.to_string())?;
+            if acknowledged != 0 || cleared != 0 || empty_cleared != 0 || digest_backfilled != 0 {
                 transaction.commit().map_err(|error| error.to_string())?;
             }
             return Ok(());
@@ -1104,8 +1142,13 @@ impl PersistentIndex {
             transaction
                 .execute(
                     "UPDATE grepmesh_extraction_cache \
-                     SET size=?2, mtime_ns=?3, body='' WHERE path=?1",
-                    params![path, document.size as i64, document.mtime_ns.to_string()],
+                     SET size=?2, mtime_ns=?3, body='', content_hash=?4 WHERE path=?1",
+                    params![
+                        path,
+                        document.size as i64,
+                        document.mtime_ns.to_string(),
+                        body_content_hash(&document.body)
+                    ],
                 )
                 .map_err(|error| error.to_string())?;
             transaction
@@ -1515,6 +1558,36 @@ impl PersistentIndex {
             .execute_batch("DELETE FROM grepmesh_documents; DELETE FROM grepmesh_extraction_cache; DELETE FROM grepmesh_document_rows; DELETE FROM grepmesh_metadata;")
             .map_err(|error| error.to_string())?;
         Ok(())
+    }
+
+    pub(crate) fn cached_digests(
+        &self,
+        paths: &[PathBuf],
+    ) -> Result<BTreeMap<PathBuf, CachedDigest>, String> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT size, mtime_ns, content_hash FROM grepmesh_extraction_cache \
+                 WHERE path=?1 AND content_hash IS NOT NULL",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut digests = BTreeMap::new();
+        for path in paths {
+            let digest = statement
+                .query_row(params![path.display().to_string()], |row| {
+                    Ok(CachedDigest {
+                        size: row.get::<_, i64>(0)? as u64,
+                        mtime_ns: row.get(1)?,
+                        sha256: row.get(2)?,
+                    })
+                })
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if let Some(digest) = digest {
+                digests.insert(path.clone(), digest);
+            }
+        }
+        Ok(digests)
     }
 
     pub fn candidates(&self, query: &str) -> Result<Vec<PathBuf>, String> {
@@ -1993,6 +2066,14 @@ impl IndexManager {
             .insert(root.to_path_buf());
         index.persistent = Some(persistent);
         index
+    }
+
+    /// Digests recorded for these paths. Empty when the index is off or unreadable.
+    pub(crate) fn cached_digests(&self, paths: &[PathBuf]) -> BTreeMap<PathBuf, CachedDigest> {
+        self.persistent
+            .as_ref()
+            .and_then(|persistent| persistent.cached_digests(paths).ok())
+            .unwrap_or_default()
     }
 
     pub fn disabled() -> Self {
@@ -7092,5 +7173,67 @@ mod content_hash_tests {
         assert_eq!(stored_content_hashes(&index).len(), 2);
 
         PersistentIndex::open(db).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod digest_source_tests {
+    use super::*;
+
+    fn digest(size: u64, mtime_ns: &str) -> CachedDigest {
+        CachedDigest {
+            size,
+            mtime_ns: mtime_ns.to_string(),
+            sha256: "abc".to_string(),
+        }
+    }
+
+    #[test]
+    fn digest_comes_from_the_index_only_for_the_recorded_fingerprint() {
+        let cached = digest(12, "42");
+        let cases: [(Option<&CachedDigest>, u64, u128, DigestSource); 4] = [
+            (None, 12, 42, DigestSource::Disk),
+            (
+                Some(&cached),
+                12,
+                42,
+                DigestSource::Index("abc".to_string()),
+            ),
+            (Some(&cached), 13, 42, DigestSource::Disk),
+            (Some(&cached), 12, 43, DigestSource::Disk),
+        ];
+        for (cached, size, mtime_ns, expected) in cases {
+            assert_eq!(digest_source(cached, size, mtime_ns), expected);
+        }
+    }
+}
+
+#[cfg(test)]
+mod content_hash_backfill_tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_document_backfills_a_missing_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "backfill body").unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        index.replace_document(&file, "backfill body").unwrap();
+        index
+            .connection()
+            .unwrap()
+            .execute("UPDATE grepmesh_extraction_cache SET content_hash=NULL", [])
+            .unwrap();
+        index.replace_document(&file, "backfill body").unwrap();
+        let digest: Option<String> = index
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT content_hash FROM grepmesh_extraction_cache",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(digest, Some(body_content_hash("backfill body")));
     }
 }
