@@ -440,6 +440,27 @@ fn with_search_paths_alias<T: Serialize>(
     Ok(value)
 }
 
+/// Read roots for a search that carries no filesystem ACL. Only the
+/// authenticated owner connection gets a default; its search stays inside the
+/// owner's configured roots, falling back to "/" only when none are configured.
+fn default_read_roots(
+    native_full_access: bool,
+    owner_roots: Option<&[PathBuf]>,
+) -> Option<Vec<String>> {
+    if !native_full_access {
+        return None;
+    }
+    match owner_roots.filter(|roots| !roots.is_empty()) {
+        Some(roots) => Some(
+            roots
+                .iter()
+                .map(|root| root.display().to_string())
+                .collect(),
+        ),
+        None => Some(vec!["/".to_owned()]),
+    }
+}
+
 #[derive(Clone)]
 pub struct MeshService {
     pub local: LocalBackend,
@@ -665,7 +686,13 @@ impl MeshService {
             .transpose()?
             // The owner connection is already authenticated by its bearer
             // key; the remote index still needs explicit read roots.
-            .or_else(|| self.native_full_access.then(|| vec!["/".to_owned()]));
+            // Owner roots bound the default search; "/" is only the fail-open fallback.
+            .or_else(|| {
+                default_read_roots(
+                    self.native_full_access,
+                    self.local.root_paths.get("owner").map(Vec::as_slice),
+                )
+            });
         let normalized = normalize_request(
             &self.local.host_id,
             self.known_host_ids(),
@@ -1997,6 +2024,37 @@ fn truncate_utf8(value: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn default_read_roots_table() {
+        use super::*;
+        let owner = [PathBuf::from("/Users"), PathBuf::from("/Volumes/data")];
+        assert_eq!(default_read_roots(false, Some(&owner)), None);
+        assert_eq!(default_read_roots(false, None), None);
+        assert_eq!(default_read_roots(true, None), Some(vec!["/".to_owned()]));
+        assert_eq!(
+            default_read_roots(true, Some(&[])),
+            Some(vec!["/".to_owned()])
+        );
+        assert_eq!(
+            default_read_roots(true, Some(&owner)),
+            Some(vec!["/Users".to_owned(), "/Volumes/data".to_owned()])
+        );
+    }
+
+    #[test]
+    fn default_read_roots_keeps_single_owner_root_and_never_widens_to_filesystem_root() {
+        use super::*;
+        let owner = [PathBuf::from("/Users/owner")];
+        assert_eq!(
+            default_read_roots(true, Some(&owner)),
+            Some(vec!["/Users/owner".to_owned()])
+        );
+        assert_ne!(
+            default_read_roots(true, Some(&owner)),
+            Some(vec!["/".to_owned()])
+        );
+    }
+
+    #[test]
     fn native_owner_can_select_unindexed_directories_but_not_build_caches() {
         use super::*;
         let temp = tempfile::tempdir().unwrap();
@@ -2035,6 +2093,36 @@ mod tests {
                 dir == &other
             );
         }
+    }
+
+    #[tokio::test]
+    async fn native_owner_search_without_roots_finds_file_under_owner_roots() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let owner_root = temp.path().join("owner");
+        let project = owner_root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("marker.txt"), "owner-roots-needle-7f3a91").unwrap();
+        let local = LocalBackend::new("test", &project, Default::default());
+        let service = MeshService::new(local, Topology::new("test", vec![]));
+        let mut owner = service.for_native_owner(vec![owner_root.clone()]).unwrap();
+        owner.local.limits.search_budget_ms = 10_000;
+        let args = serde_json::from_value(
+            json!({"query":"owner-roots-needle-7f3a91", "hosts":"test", "verbose":true}),
+        )
+        .unwrap();
+        let result = owner.call_search(args).await.unwrap();
+        assert!(
+            result.data["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("owner-roots-needle-7f3a91"))),
+            "{:?}",
+            result.host_status
+        );
     }
 
     #[tokio::test]
