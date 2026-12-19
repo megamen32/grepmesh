@@ -219,6 +219,10 @@ pub struct LimitsConfig {
     /// the foreground wait budget; it is not the synchronous fan-out timeout.
     #[serde(default = "default_search_job_timeout_ms")]
     pub search_job_timeout_ms: u64,
+    /// After the first host finishes, hosts still running get this long before
+    /// the job reports them partial. Late hits are still appended. 0 disables.
+    #[serde(default = "default_search_straggler_grace_ms")]
+    pub search_straggler_grace_ms: u64,
     #[serde(default = "default_search_job_ttl_ms")]
     pub search_job_ttl_ms: u64,
     #[serde(default = "default_search_job_max_bytes")]
@@ -331,6 +335,9 @@ fn default_cloud_timeout_ms() -> u64 {
 fn default_max_file_bytes() -> u64 {
     16 * 1024 * 1024
 }
+fn default_search_straggler_grace_ms() -> u64 {
+    20_000
+}
 fn default_search_job_timeout_ms() -> u64 {
     10 * 60 * 1_000
 }
@@ -371,6 +378,7 @@ impl Default for LimitsConfig {
             cloud_timeout_ms: default_cloud_timeout_ms(),
             max_file_bytes: default_max_file_bytes(),
             search_job_timeout_ms: default_search_job_timeout_ms(),
+            search_straggler_grace_ms: default_search_straggler_grace_ms(),
             search_job_ttl_ms: default_search_job_ttl_ms(),
             search_job_max_bytes: default_search_job_max_bytes(),
             search_job_store_max_bytes: default_search_job_store_max_bytes(),

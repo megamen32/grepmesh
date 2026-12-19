@@ -232,6 +232,7 @@ impl SearchJobs {
         if targets.is_empty() {
             self.complete_telemetry(&job_id, None, true, 0, "complete")?;
         }
+        let total_hosts = targets.len();
         for target in targets {
             // A stalled optional source cannot hold fresh results indefinitely.
             // Late pages remain append-only once a live result has been read.
@@ -382,7 +383,62 @@ impl SearchJobs {
                 };
             });
         }
+        self.watch_stragglers(
+            job_id.clone(),
+            total_hosts,
+            service.local.limits.search_straggler_grace_ms,
+        );
         Ok(job_id)
+    }
+
+    /// Fail open on a slow host: once a faster host has finished, report the
+    /// remaining ones partial after the grace period. Their late hits still merge.
+    fn watch_stragglers(&self, job_id: String, total_hosts: usize, grace_ms: u64) {
+        if grace_ms == 0 || total_hosts < 2 {
+            return;
+        }
+        let jobs = self.clone();
+        tokio::spawn(async move {
+            let mut first_done_ms: Option<u64> = None;
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let Ok(mut entries) = jobs.inner.lock() else {
+                    return;
+                };
+                let Some(job) = entries.get_mut(&job_id) else {
+                    return;
+                };
+                if job.pending_hosts.is_empty() {
+                    return;
+                }
+                if first_done_ms.is_none() && job.pending_hosts.len() < total_hosts {
+                    first_done_ms = Some(now_ms());
+                }
+                let late =
+                    expired_stragglers(&job.pending_hosts, first_done_ms, now_ms(), grace_ms);
+                if late.is_empty() {
+                    continue;
+                }
+                for host in late {
+                    job.pending_hosts.remove(&host);
+                    job.pending_index_hosts.remove(&host);
+                    job.host_status.insert(
+                        host.clone(),
+                        PerHostStatus::partial(
+                            host,
+                            format!(
+                                "still searching {}s after faster hosts finished; results may be incomplete",
+                                grace_ms / 1_000
+                            ),
+                        ),
+                    );
+                }
+                let _ = jobs.persist(&job_id, job);
+                jobs.changes
+                    .send_modify(|revision| *revision = revision.wrapping_add(1));
+                return;
+            }
+        });
     }
 
     pub async fn wait(&self, job_id: &str, budget: Duration) {
@@ -912,6 +968,21 @@ fn is_job_artifact(path: &std::path::Path) -> bool {
         .is_some_and(|name| name.starts_with("job-") && name.ends_with(".json"))
 }
 
+/// Hosts still pending once the grace period after the first finished host is over.
+pub(crate) fn expired_stragglers(
+    pending: &BTreeSet<String>,
+    first_done_ms: Option<u64>,
+    now_ms: u64,
+    grace_ms: u64,
+) -> Vec<String> {
+    match first_done_ms {
+        Some(first) if grace_ms > 0 && now_ms >= first.saturating_add(grace_ms) => {
+            pending.iter().cloned().collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1429,4 +1500,34 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod straggler_tests {
+    use super::*;
+
+    fn pending(hosts: &[&str]) -> BTreeSet<String> {
+        hosts.iter().map(|h| h.to_string()).collect()
+    }
+
+    #[test]
+    fn no_straggler_before_any_host_finishes_or_within_grace() {
+        let p = pending(&["mac"]);
+        assert!(expired_stragglers(&p, None, 99_000, 20_000).is_empty());
+        assert!(expired_stragglers(&p, Some(1_000), 20_999, 20_000).is_empty());
+    }
+
+    #[test]
+    fn pending_hosts_become_stragglers_after_grace() {
+        let p = pending(&["mac", "x"]);
+        assert_eq!(
+            expired_stragglers(&p, Some(1_000), 21_000, 20_000),
+            vec!["mac", "x"]
+        );
+    }
+
+    #[test]
+    fn zero_grace_disables_the_policy() {
+        assert!(expired_stragglers(&pending(&["mac"]), Some(0), u64::MAX, 0).is_empty());
+    }
 }
