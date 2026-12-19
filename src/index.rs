@@ -531,6 +531,17 @@ impl PersistentIndex {
                    path TEXT PRIMARY KEY,\
                    fts_rowid INTEGER NOT NULL UNIQUE\
                  );\
+                 CREATE TABLE IF NOT EXISTS grepmesh_body_refs (\
+                   content_hash TEXT PRIMARY KEY,\
+                   fts_rowid INTEGER NOT NULL,\
+                   refs INTEGER NOT NULL\
+                 );\
+                 CREATE TABLE IF NOT EXISTS grepmesh_path_bodies (\
+                   path TEXT PRIMARY KEY,\
+                   content_hash TEXT NOT NULL\
+                 );\
+                 CREATE INDEX IF NOT EXISTS grepmesh_path_bodies_content_hash \
+                 ON grepmesh_path_bodies(content_hash);\
                  CREATE TRIGGER IF NOT EXISTS grepmesh_cache_rows_after_insert \
                  AFTER INSERT ON grepmesh_extraction_cache BEGIN \
                    DELETE FROM grepmesh_document_rows WHERE path=NEW.path; \
@@ -7235,5 +7246,79 @@ mod content_hash_backfill_tests {
             )
             .unwrap();
         assert_eq!(digest, Some(body_content_hash("backfill body")));
+    }
+}
+
+#[cfg(test)]
+mod body_ref_schema_tests {
+    use super::*;
+
+    fn count(connection: &Connection, sql: &str) -> i64 {
+        connection.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    fn schema_names(connection: &Connection, kind: &str) -> Vec<String> {
+        let mut statement = connection
+            .prepare("SELECT name FROM sqlite_master WHERE type=?1 ORDER BY name")
+            .unwrap();
+        statement
+            .query_map([kind], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    fn row_counts(db: &std::path::Path) -> (i64, i64, i64) {
+        let connection = Connection::open(db).unwrap();
+        (
+            count(&connection, "SELECT count(*) FROM grepmesh_documents"),
+            count(&connection, "SELECT count(*) FROM grepmesh_document_rows"),
+            count(
+                &connection,
+                "SELECT count(*) FROM grepmesh_extraction_cache",
+            ),
+        )
+    }
+
+    #[test]
+    fn opening_a_legacy_index_adds_body_tables_and_keeps_rows_and_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.sqlite");
+        let file = dir.path().join("legacy.txt");
+        {
+            let legacy = PersistentIndex::open(db.clone()).unwrap();
+            legacy
+                .replace_document(&file, "legacy searchable body")
+                .unwrap();
+            legacy
+                .connection()
+                .unwrap()
+                .execute_batch("DROP TABLE IF EXISTS grepmesh_body_refs; DROP TABLE IF EXISTS grepmesh_path_bodies;")
+                .unwrap();
+        }
+        let before = row_counts(&db);
+
+        let index = PersistentIndex::open(db.clone()).unwrap();
+        let connection = index.connection().unwrap();
+        let tables = schema_names(&connection, "table");
+        assert!(tables.contains(&"grepmesh_body_refs".to_string()));
+        assert!(tables.contains(&"grepmesh_path_bodies".to_string()));
+        assert!(schema_names(&connection, "index")
+            .contains(&"grepmesh_path_bodies_content_hash".to_string()));
+        assert_eq!(index.candidates("legacy").unwrap(), vec![file.clone()]);
+        drop(connection);
+        drop(index);
+        assert_eq!(row_counts(&db), before);
+
+        let reopened = PersistentIndex::open(db.clone()).unwrap();
+        assert_eq!(reopened.candidates("legacy").unwrap(), vec![file]);
+        assert_eq!(
+            count(
+                &reopened.connection().unwrap(),
+                "SELECT count(*) FROM grepmesh_body_refs"
+            ),
+            0
+        );
+        assert_eq!(row_counts(&db), before);
     }
 }
