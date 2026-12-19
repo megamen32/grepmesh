@@ -186,7 +186,13 @@ pub fn run(config: &AppConfig, inventory: Option<&Path>) -> Result<()> {
                 if readable(File::open(path), &mut skipped, false)?.is_none() {
                     continue;
                 }
-                return Err(error).with_context(|| format!("extract {name}"));
+                // Fail open: one file that cannot be extracted right now (for
+                // example OCR deferred with no worker) must not discard the
+                // whole source refresh. The skip is counted in the footer.
+                let reason = extraction_skip_reason(&error);
+                tracing::warn!(path = %path.display(), reason, "skipping unextractable source file: {error:#}");
+                *skipped.entry(reason.into()).or_default() += 1;
+                continue;
             }
         };
         let Some(after) = readable(fs::metadata(path), &mut skipped, false)? else {
@@ -414,4 +420,29 @@ fn export_retry_allows_failed_worker_to_leave_cooldown() {
     let recovery = crate::compute_client::FAILED_PEER_COOLDOWN + std::time::Duration::from_secs(2);
     assert!(MESH_RETRY_WINDOW > recovery);
     assert!(std::time::Duration::from_secs(2 * MESH_RETRY_LIMIT as u64) > recovery);
+}
+
+/// Why an extraction error becomes a counted skip instead of aborting the export.
+fn extraction_skip_reason(error: &anyhow::Error) -> &'static str {
+    if format!("{error:#}").contains("mesh OCR deferred") {
+        "ocr_deferred"
+    } else {
+        "extraction_failed"
+    }
+}
+
+#[cfg(test)]
+mod skip_reason_tests {
+    use super::*;
+
+    #[test]
+    fn deferred_ocr_is_named_and_other_errors_are_generic() {
+        let deferred =
+            anyhow::anyhow!("mesh OCR deferred: no available OCR worker").context("extract a.png");
+        assert_eq!(extraction_skip_reason(&deferred), "ocr_deferred");
+        assert_eq!(
+            extraction_skip_reason(&anyhow::anyhow!("corrupt pdf")),
+            "extraction_failed"
+        );
+    }
 }
