@@ -472,6 +472,13 @@ fn clear_ocr_state(
     Ok(())
 }
 
+/// Pure decision for the v4 trigger upgrade. A database that already ran the v3
+/// upgrade has a reconciled row map; v4 must not rebuild it, or every legacy
+/// index is rewritten on open.
+fn trigger_upgrade_reconciles_rows(v3_upgraded: bool) -> bool {
+    !v3_upgraded
+}
+
 fn mark_document_rows_ready(connection: &Connection) -> Result<(), String> {
     connection
         .execute(
@@ -833,6 +840,13 @@ impl PersistentIndex {
         if migrated.as_deref() == Some("1") {
             return Ok(());
         }
+        let v3_upgraded: bool = connection
+            .query_row(
+                "SELECT count(*)=1 FROM grepmesh_metadata WHERE key='cache_update_trigger_v3' AND value='1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
@@ -860,14 +874,17 @@ impl PersistentIndex {
                 [],
             )
             .map_err(|error| error.to_string())?;
-        // The v2 trigger may already have left stale mappings behind. Reuse
-        // startup reconciliation once when upgrading, before compaction or writes.
-        transaction
-            .execute(
-                "DELETE FROM grepmesh_metadata WHERE key='document_rows_v1'",
-                [],
-            )
-            .map_err(|error| error.to_string())?;
+        // Databases that never ran the v3 upgrade may hold stale mappings from
+        // the v2 trigger: reconcile them once. Databases already past v3 keep
+        // their row map, so this upgrade does not rewrite a large legacy index.
+        if trigger_upgrade_reconciles_rows(v3_upgraded) {
+            transaction
+                .execute(
+                    "DELETE FROM grepmesh_metadata WHERE key='document_rows_v1'",
+                    [],
+                )
+                .map_err(|error| error.to_string())?;
+        }
         transaction.commit().map_err(|error| error.to_string())
     }
 
@@ -7644,6 +7661,59 @@ mod body_ref_schema_tests {
             0
         );
         assert_eq!(row_counts(&db), before);
+    }
+    fn legacy_row_map(db: &std::path::Path) -> Vec<(i64, String, i64)> {
+        let connection = Connection::open(db).unwrap();
+        let mut statement = connection
+            .prepare("SELECT rowid, path, fts_rowid FROM grepmesh_document_rows ORDER BY rowid")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn opening_a_large_legacy_index_rewrites_no_row_and_finds_legacy_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.sqlite");
+        // Inserted in reverse path order: a row-map rebuild would renumber rowids.
+        let names: Vec<String> = (0..200).rev().map(|n| format!("doc-{n:03}.txt")).collect();
+        {
+            let legacy = PersistentIndex::open(db.clone()).unwrap();
+            for name in &names {
+                legacy
+                    .replace_document(&dir.path().join(name), &format!("legacy marker {name}"))
+                    .unwrap();
+            }
+            // Main-era layout: one row per path, v3 trigger marker, no shared-body tables, no v4 marker.
+            legacy
+                .connection()
+                .unwrap()
+                .execute_batch(
+                    "DELETE FROM grepmesh_document_rows; INSERT INTO grepmesh_document_rows(path, fts_rowid) SELECT path, rowid FROM grepmesh_documents ORDER BY rowid; DROP TABLE IF EXISTS grepmesh_body_refs; DROP TABLE IF EXISTS grepmesh_path_bodies; DELETE FROM grepmesh_metadata WHERE key='cache_update_trigger_v4'; INSERT OR REPLACE INTO grepmesh_metadata(key, value) VALUES ('cache_update_trigger_v3', '1');",
+                )
+                .unwrap();
+        }
+        let before = legacy_row_map(&db);
+        assert_eq!(before.len(), 200);
+
+        drop(PersistentIndex::open(db.clone()).unwrap());
+        assert_eq!(legacy_row_map(&db), before);
+
+        let reopened = PersistentIndex::open(db.clone()).unwrap();
+        let mut hits = reopened.candidates("marker").unwrap();
+        hits.sort();
+        let mut expected: Vec<PathBuf> = names.iter().map(|name| dir.path().join(name)).collect();
+        expected.sort();
+        assert_eq!(hits, expected);
+    }
+
+    #[test]
+    fn trigger_upgrade_reconciles_rows_only_when_v3_never_ran() {
+        assert!(trigger_upgrade_reconciles_rows(false));
+        assert!(!trigger_upgrade_reconciles_rows(true));
     }
 }
 
