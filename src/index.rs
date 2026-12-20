@@ -1009,6 +1009,10 @@ impl PersistentIndex {
     }
 
     fn document_count(&self) -> Result<usize, String> {
+        #[cfg(test)]
+        let _gate = DOCUMENT_COUNT_GATE
+            .read()
+            .map_err(|error| error.to_string())?;
         self.connection()?
             .query_row("SELECT count(*) FROM grepmesh_document_paths", [], |row| {
                 row.get(0)
@@ -2583,15 +2587,18 @@ impl IndexManager {
                         .and_then(|connection| indexed_root_has_documents(&connection, root))
                         .unwrap_or(false)
                 })
-                .then(|| index.document_count().ok().unwrap_or(0))
+                .then_some(())
         });
-        if let Some(indexed) = indexed_at_start {
-            serve_existing_roots(&ready_root_state, &state, &configured_roots, || {
-                Some(indexed)
-            });
+        // Counting rows is a full scan: on a cold 70 GB index it takes many
+        // minutes, so readiness is published first and the count follows.
+        if indexed_at_start.is_some() {
+            serve_existing_roots(&ready_root_state, &state, &configured_roots, || None);
         }
         thread::spawn(move || {
             let _wal = wal;
+            if indexed_at_start.is_some() {
+                publish_indexed_files(&state, persistent_state.as_ref());
+            }
             let index_storage_path = persistent_state.as_ref().map(|index| index.path.clone());
             let mut directory_activity = persistent_state
                 .as_ref()
@@ -3999,6 +4006,19 @@ fn row_evidence(path: &Path) -> RowEvidence {
         Ok(_) => RowEvidence::NotRegular,
         Err(error) if error.kind() == ErrorKind::NotFound => RowEvidence::Missing,
         Err(_) => RowEvidence::Unreadable,
+    }
+}
+
+/// Test hook: a held write guard makes every row count wait, like a cold disk.
+#[cfg(test)]
+static DOCUMENT_COUNT_GATE: RwLock<()> = RwLock::new(());
+
+/// Record the number of indexed files once a (possibly slow) count finishes.
+fn publish_indexed_files(state: &Arc<RwLock<IndexSnapshot>>, index: Option<&PersistentIndex>) {
+    if let Some(count) = index.and_then(|index| index.document_count().ok()) {
+        if let Ok(mut current) = state.write() {
+            current.indexed_files = count;
+        }
     }
 }
 
@@ -7284,6 +7304,45 @@ mod tests {
         assert!(index
             .search_text_hits("immediatesearchtoken", &root, 10, 0, true)
             .is_some_and(|hits| hits.iter().any(|hit| hit.path == path)));
+    }
+
+    #[test]
+    fn restart_serves_search_before_counting_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, path) = seeded_root(temp.path(), "counted.rs", "countlatertoken");
+        let db = temp.path().join("index.sqlite");
+        PersistentIndex::open(db.clone())
+            .unwrap()
+            .replace_document(&path, "countlatertoken")
+            .unwrap();
+        // A cold disk makes the row count take minutes; startup must not wait.
+        let gate = DOCUMENT_COUNT_GATE.write().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let roots = BTreeMap::from([("docs".into(), vec![root.clone()])]);
+        let starter = thread::spawn(move || {
+            let index = IndexManager::start_with_guard(
+                roots,
+                vec![],
+                1 << 20,
+                604_800_000,
+                RebuildGuardConfig::default(),
+                Default::default(),
+                Some(db),
+                Default::default(),
+                Default::default(),
+            );
+            let _ = sender.send(index.status().search_ready);
+            index
+        });
+        let ready = receiver.recv_timeout(std::time::Duration::from_secs(5));
+        drop(gate);
+        assert_eq!(
+            ready,
+            Ok(true),
+            "a slow row count must not hold back startup"
+        );
+        let index = starter.join().unwrap();
+        wait_for(|| index.status().indexed_files == 1);
     }
 
     #[test]
