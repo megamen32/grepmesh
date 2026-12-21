@@ -19,6 +19,13 @@ from test_native100_bounded_resume import engine, make_fixture, verify_catalog
 
 EVIDENCE=[]
 
+def worker_peak_kib():
+    # ru_maxrss includes the parent test runner's pre-exec high-water mark.
+    for line in Path('/proc/self/status').read_text().splitlines():
+        if line.startswith('VmHWM:'):
+            return int(line.split()[1])
+    raise RuntimeError('Worker memory high-water mark unavailable')
+
 def worker(base,mode,stop_stage,stop_cursor,finalize):
     # Tests cannot accidentally use a real transport.
     def forbidden(*args,**kwargs):raise AssertionError('network forbidden in synthetic worker')
@@ -27,7 +34,7 @@ def worker(base,mode,stop_stage,stop_cursor,finalize):
     def event(stage,info):
         if stage=='after_checkpoint':
             e=holder['engine']
-            samples.append({'cursor':info['cursor'],'rss_peak_kib':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+            samples.append({'cursor':info['cursor'],'rss_peak_kib':worker_peak_kib(),
                 'scratch_current_bytes':sum(p.stat().st_size for p in e.scratch.root.iterdir()),
                 'scratch_peak_bytes':e.scratch.peak_bytes,'pending_body_bytes':sum(e.pending_sizes),
                 'pending_documents':e.pending_count,'metadata_records':len(e.records),
@@ -43,7 +50,7 @@ def worker(base,mode,stop_stage,stop_cursor,finalize):
         'peak_tmpfs_scratch_bytes':e.scratch.peak_bytes,'peak_pending_body_bytes':e.peak_pending_bytes,
         'peak_pending_documents':e.peak_pending_count,'peak_metadata_payload_bytes':e.peak_metadata_bytes}
     print(json.dumps({'pid':os.getpid(),'source_reads':store.source_reads,'result':result,
-        'rss_peak_kib':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,'samples':samples}),flush=True)
+        'rss_peak_kib':worker_peak_kib(),'samples':samples}),flush=True)
 
 
 class ActualSigkillResumeTests(unittest.TestCase):
