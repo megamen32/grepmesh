@@ -282,6 +282,7 @@ async fn settings(State(state): State<ConsoleState>) -> Response {
         "index_path": config.index_path,
         "stt": config.stt,
         "ocr": config.ocr,
+        "compute": {"max_payload_bytes": config.compute.max_payload_bytes},
         "redaction": config.redaction,
         "config_path": config.config_path,
         "restart_required_for_changes": false
@@ -295,6 +296,9 @@ async fn save_settings(State(state): State<ConsoleState>, Json(request): Json<Va
         Err(_) => return bad_request("settings lock is unavailable"),
     };
     let mut next = current;
+    let restart_required = request.get("stt").is_some()
+        || request.get("ocr").is_some()
+        || request.pointer("/compute/max_payload_bytes").is_some();
     if let Some(value) = request.get("stt") {
         next.stt = match serde_json::from_value(value.clone()) {
             Ok(stt) => stt,
@@ -305,6 +309,14 @@ async fn save_settings(State(state): State<ConsoleState>, Json(request): Json<Va
         next.ocr = match serde_json::from_value(value.clone()) {
             Ok(ocr) => ocr,
             Err(error) => return bad_request(format!("invalid OCR settings: {error}")),
+        };
+    }
+    if let Some(value) = request.pointer("/compute/max_payload_bytes") {
+        next.compute.max_payload_bytes = match serde_json::from_value(value.clone()) {
+            Ok(limit) => limit,
+            Err(error) => {
+                return bad_request(format!("invalid compute.max_payload_bytes: {error}"))
+            }
         };
     }
     if let Some(value) = request.get("redaction") {
@@ -337,7 +349,7 @@ async fn save_settings(State(state): State<ConsoleState>, Json(request): Json<Va
         "ok": true,
         "persisted": persist_error.is_none(),
         "warning": persist_error.map(|error| format!("applied at runtime only; save to {} failed: {error}", path.display())),
-        "restart_required": false,
+        "restart_required": restart_required,
         "index_pass_required": true,
         "config_path": path
     }))

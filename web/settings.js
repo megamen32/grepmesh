@@ -67,7 +67,13 @@
     }
   }
 
+  const byteFields = document.querySelectorAll('input[type="number"][name]');
   function render(data) {
+    for (const field of byteFields) {
+      const [section, key] = field.name.split(".");
+      field.max = Number.MAX_SAFE_INTEGER;
+      field.value = data[section][key];
+    }
     current = data;
     const stt = data.stt || {};
     const ocr = data.ocr || {};
@@ -114,9 +120,14 @@
     const stt = { ...(current?.stt || {}), enabled: enabled.checked, backend: backend.value, model: model.value, remote_base_url: remoteUrl.value || null, api_key_env: apiKeyEnv.value || "GREPMESH_STT_API_KEY", auto_download: download.checked };
     const ocr = { ...(current?.ocr || {}), enabled: ocrEnabled.checked, pdf_fallback: ocrPdfFallback.checked, det_model: ocrDetModel.value, rec_model: ocrRecModel.value, dict: ocrDict.value };
     try {
-      const result = await request("/api/settings", { method: "POST", body: JSON.stringify({ stt, ocr, redaction: redactionValues() }) });
+      const settings = { stt, ocr, compute: {}, redaction: redactionValues() };
+      for (const field of byteFields) {
+        const [section, key] = field.name.split(".");
+        settings[section][key] = field.valueAsNumber;
+      }
+      const result = await request("/api/settings", { method: "POST", body: JSON.stringify(settings) });
       const saved = result.warning ? `Applied, but not saved: ${result.warning}` : "Saved.";
-      note.textContent = result.index_pass_required ? `${saved} Secret-file indexing applies on the next index pass.` : saved;
+      note.textContent = result.restart_required ? `${saved} Restart GrepMesh for media changes. Secret-file indexing applies on the next index pass.` : saved;
       await load();
     } catch (error) {
       note.textContent = `Save failed: ${error.message}`;

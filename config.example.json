@@ -175,6 +175,10 @@
     "remote_base_url": null,
     "api_key_env": "GREPMESH_STT_API_KEY"
   },
+  "compute": {
+    "enabled": false,
+    "max_payload_bytes": 33554432
+  },
   "ocr": {
     "enabled": true,
     "det_model": "pp-ocrv6_tiny_det.onnx",
@@ -184,7 +188,9 @@
     "min_pdf_text_chars": 64,
     "pdf_dpi": 180,
     "max_pdf_pages": 200,
-    "max_image_bytes": 268435456
+    "max_image_bytes": 268435456,
+    "max_input_bytes": 33554432,
+    "max_response_bytes": 67108864
   },
   "userio": {
     "enabled": false,

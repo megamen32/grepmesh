@@ -1,4 +1,7 @@
 use crate::config::SttConfig;
+#[cfg(unix)]
+use crate::media_limits::LimitExceeded;
+use crate::media_limits::Limits;
 use anyhow::{anyhow, Context, Result};
 #[cfg(feature = "local-stt")]
 use bzip2::read::BzDecoder;
@@ -21,14 +24,21 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 
 pub struct SttEngine {
     config: SttConfig,
+    limits: Limits,
     #[cfg(feature = "local-stt")]
     recognizer: Mutex<Option<OfflineRecognizer>>,
 }
 
 impl SttEngine {
     pub fn new(config: SttConfig) -> Option<Self> {
+        let limits = Limits::new(&Default::default(), &Default::default(), &config);
+        Self::with_limits(config, limits)
+    }
+
+    pub(crate) fn with_limits(config: SttConfig, limits: Limits) -> Option<Self> {
         config.enabled.then_some(Self {
             config,
+            limits,
             #[cfg(feature = "local-stt")]
             recognizer: Mutex::new(None),
         })
@@ -42,7 +52,7 @@ impl SttEngine {
     }
 
     pub fn max_media_bytes(&self) -> u64 {
-        self.config.max_media_bytes
+        self.limits.media.bytes
     }
 
     pub fn transcribe(&self, path: &Path) -> Result<String> {
@@ -72,6 +82,9 @@ impl SttEngine {
             match step {
                 SttStep::MeshTask(socket) => match self.transcribe_mesh(socket, path, timeout) {
                     Ok(text) => return Ok(text),
+                    Err(error) if error.is::<LimitExceeded>() => {
+                        tracing::warn!(%error, "mesh STT task skipped; using existing backend");
+                    }
                     Err(error) => {
                         tracing::debug!(%error, "mesh STT task failed; using existing backend")
                     }
@@ -104,12 +117,15 @@ impl SttEngine {
             socket,
             audio.as_deref().unwrap_or(path),
             filename,
-            self.max_media_bytes(),
+            self.limits,
             timeout,
         )
     }
 
     fn transcribe_existing(&self, path: &Path) -> Result<String> {
+        if self.limits.media.bytes != 0 {
+            self.limits.media.check(path.metadata()?.len())?;
+        }
         if self.config.backend == "remote" {
             return self.transcribe_remote(path);
         }
@@ -204,19 +220,17 @@ impl SttEngine {
         if !Self::is_video(path) {
             return Ok(None);
         }
-        if path.metadata()?.len() > self.config.max_media_bytes {
-            return Err(anyhow!(
-                "video exceeds STT max_media_bytes: {}",
-                path.display()
-            ));
+        let limit = self.limits.media;
+        if limit.bytes != 0 {
+            limit.check(path.metadata()?.len())?;
         }
-        // Keep compressed mono audio within the remote upload budget. Reaching
-        // the limit is an error, never a successful truncated transcript.
-        self.prepare_audio(
-            path,
-            Some(self.config.max_media_bytes.min(24 * 1024 * 1024)),
-            true,
-        )
+        self.prepare_audio(path, (limit.bytes != 0).then_some(limit.bytes), true)
+            .with_context(|| {
+                format!(
+                    "prepare audio with {} limit ({} bytes)",
+                    limit.key, limit.bytes
+                )
+            })
     }
 
     fn transcribe_remote(&self, path: &Path) -> Result<String> {
@@ -260,8 +274,8 @@ impl SttEngine {
             .send()
             .context("remote STT request")?;
         let status = response.status();
-        let value: serde_json::Value = response
-            .json()
+        let body = self.limits.response.read(response)?;
+        let value: serde_json::Value = serde_json::from_slice(&body)
             .with_context(|| format!("decode remote STT response ({status})"))?;
         if !status.is_success() {
             return Err(anyhow!("remote STT returned {status}: {value}"));
@@ -521,7 +535,7 @@ mod tests {
         })
         .unwrap();
         let fallback = thread::spawn(move || {
-            for _ in 0..5 {
+            for _ in 0..6 {
                 let (mut stream, _) = remote.accept().unwrap();
                 read_request(&mut stream, "POST /v1/audio/transcriptions ");
                 reply(&mut stream, r#"{"text":"existing backend"}"#);
@@ -583,6 +597,25 @@ mod tests {
                     Some(&dir.path().join("missing.sock")),
                     Duration::ZERO
                 )
+                .unwrap(),
+            expected
+        );
+        let tiny_mesh = crate::config::OcrConfig {
+            max_input_bytes: 1,
+            ..Default::default()
+        };
+        let limits = Limits::new(&tiny_mesh, &Default::default(), &engine.config);
+        let limited = SttEngine::with_limits(engine.config.clone(), limits).unwrap();
+        let over_limit = limited
+            .transcribe_mesh(&dir.path().join("unused.sock"), &path, Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(
+            over_limit.to_string(),
+            "ocr.max_input_bytes byte limit exceeded (74 bytes > 1 bytes)"
+        );
+        assert_eq!(
+            limited
+                .transcribe_planned(&path, Some(&dir.path().join("unused.sock")), Duration::ZERO)
                 .unwrap(),
             expected
         );

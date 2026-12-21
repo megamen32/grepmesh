@@ -1,6 +1,7 @@
-use crate::compute_client::{mesh_input_limit, ComputeClient, MAX_PARALLEL_OCR};
+use crate::compute_client::{ComputeClient, MAX_PARALLEL_OCR};
 use crate::config::OcrConfig;
 use crate::index::PersistentIndex;
+use crate::media_limits::Limits;
 use anyhow::{anyhow, Context, Result};
 use image::ImageFormat;
 use oar_ocr::{
@@ -41,6 +42,7 @@ fn gpu_detection_config(config: &OcrConfig) -> Option<TextDetectionConfig> {
 
 pub struct OcrEngine {
     config: OcrConfig,
+    limits: Limits,
     pipeline: Mutex<Option<OcrRuntime>>,
     mesh: Mutex<Vec<ComputeClient>>,
     deferred: Mutex<BTreeSet<PathBuf>>,
@@ -126,12 +128,20 @@ impl OcrEngine {
             .unwrap_or(false)
     }
     pub fn new(config: OcrConfig) -> Option<Self> {
+        let limits = Limits::new(&config, &Default::default(), &Default::default());
+        Self::with_limits(config, limits)
+    }
+
+    pub(crate) fn with_limits(config: OcrConfig, limits: Limits) -> Option<Self> {
         let claimed = Arc::new(Mutex::new(BTreeSet::new()));
         let clients = (0..MAX_PARALLEL_OCR)
-            .map(|_| ComputeClient::with_shared_workers(config.clone(), Arc::clone(&claimed)))
+            .map(|_| {
+                ComputeClient::with_shared_workers(config.clone(), limits, Arc::clone(&claimed))
+            })
             .collect();
         config.enabled.then_some(Self {
             config,
+            limits,
             pipeline: Mutex::new(None),
             mesh: Mutex::new(clients),
             deferred: Mutex::new(BTreeSet::new()),
@@ -476,11 +486,7 @@ impl OcrEngine {
     }
 
     pub fn max_image_bytes(&self) -> u64 {
-        if self.is_mesh() {
-            mesh_input_limit(self.config.max_image_bytes)
-        } else {
-            self.config.max_image_bytes
-        }
+        self.config.max_image_bytes
     }
 
     pub fn should_ocr_pdf(&self, extracted: Option<&str>) -> bool {
@@ -512,7 +518,8 @@ impl OcrEngine {
         if hold.is_none() && socket.as_deref().unwrap_or_default().is_empty() {
             return Ok(None);
         }
-        let bytes = fs::read(path)?;
+        let limit = self.limits.ocr_input(self.config.max_image_bytes);
+        let bytes = limit.read(fs::File::open(path)?)?;
         let task = crate::mesh_ocr_task::stable_task_id(&bytes);
         match plan(socket.as_deref(), &task, hold) {
             OcrStep::Held => Err(anyhow!("mesh-core OCR outcome unknown; input held")),
@@ -522,7 +529,8 @@ impl OcrEngine {
                 if let Some(index) = &store {
                     index.claim_mesh_ocr(path, &task)?;
                 }
-                match crate::mesh_ocr_task::submit(Path::new(socket), &bytes) {
+                match crate::mesh_ocr_task::submit(Path::new(socket), &bytes, self.limits.response)
+                {
                     Ok(text) => {
                         if let Some(index) = &store {
                             index.save_mesh_result(path, &task, &text)?;
@@ -723,6 +731,9 @@ impl OcrEngine {
             return Ok(String::new());
         }
         let result = (|| {
+            self.limits
+                .ocr_input(self.config.max_image_bytes)
+                .check(size)?;
             let mut lease = MeshClientLease {
                 pool: &self.mesh,
                 client: Some(
