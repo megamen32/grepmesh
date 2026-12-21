@@ -141,6 +141,12 @@ fn write_delay(before: u64, after: u64, elapsed: Duration) -> Duration {
     Duration::from_micros(after.saturating_sub(before)).saturating_sub(elapsed)
 }
 
+fn rebuild_delay(previous: &mut (u64, Instant), bytes: u64, now: Instant) -> Duration {
+    let delay = write_delay(previous.0, bytes, now.saturating_duration_since(previous.1));
+    *previous = (bytes, now + delay);
+    delay
+}
+
 fn paced_write<T>(write: impl FnOnce() -> T) -> T {
     let before = written_bytes();
     let started = Instant::now();
@@ -4367,6 +4373,22 @@ fn rebuild_pass(
     let metadata_only = compile_excludes(&activity_config.metadata_only_globs).ok();
     let mut count = 0;
     let mut seen_paths = BTreeSet::new();
+    // Keep WAL open across documents instead of checkpointing on each last close.
+    let mut writer = match rebuild
+        .persistent
+        .map(PersistentIndex::connection)
+        .transpose()
+    {
+        Ok(connection) => connection,
+        Err(error) => {
+            if let Ok(mut current) = rebuild.snapshot.write() {
+                current.state = IndexState::Degraded;
+                current.last_error = Some(error);
+            }
+            return false;
+        }
+    };
+    let mut budget = written_bytes().map(|bytes| (bytes, Instant::now()));
     if rebuild.serving_existing {
         set_reconciling(rebuild.snapshot, true);
         if let Ok(mut current) = rebuild.snapshot.write() {
@@ -4413,7 +4435,7 @@ fn rebuild_pass(
                 rebuild.persistent,
                 metadata_only.as_ref(),
                 false,
-                None,
+                writer.as_ref(),
             );
             let (unit_count, next, documents, children) = match result {
                 Ok(result) => result,
@@ -4433,14 +4455,16 @@ fn rebuild_pass(
                     }
                 }
             }
-            if let Some(persistent) = rebuild.persistent {
+            if let (Some(persistent), Some(connection)) = (rebuild.persistent, writer.as_mut()) {
                 for document in documents {
                     seen_paths.insert(document.path.clone());
-                    match persistent.replace_scanned_document(
-                        &document,
-                        &root,
-                        metadata_only.as_ref(),
-                    ) {
+                    let preserve = metadata_only
+                        .as_ref()
+                        .is_some_and(|m| excluded(&document.path, &root, m));
+                    match retry_sqlite_write(|| {
+                        persistent
+                            .replace_indexed_document_with_mode_on(connection, &document, preserve)
+                    }) {
                         Ok(_) => {
                             if let Some(ocr) = ocr {
                                 ocr.forget_deferred(&document.path);
@@ -4457,6 +4481,13 @@ fn rebuild_pass(
                                 current.generation = generation.saturating_add(1);
                             }
                             return false;
+                        }
+                    }
+                    // macOS also reports writes between commits, after the syscall returns.
+                    if let (Some(previous), Some(bytes)) = (&mut budget, written_bytes()) {
+                        let delay = rebuild_delay(previous, bytes, Instant::now());
+                        if !delay.is_zero() {
+                            thread::sleep(delay);
                         }
                     }
                 }
@@ -6981,6 +7012,21 @@ mod tests {
         assert!(PersistentIndex::open_for_body_compaction(db).is_ok());
 
         writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn rebuild_charges_delayed_writes_without_banking_idle_time() {
+        let mut previous = (100, Instant::now());
+        let now = previous.1 + Duration::from_secs(5);
+        assert_eq!(rebuild_delay(&mut previous, 100, now), Duration::ZERO);
+        assert_eq!(
+            rebuild_delay(&mut previous, 300_100, now + Duration::from_millis(100)),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            rebuild_delay(&mut previous, 400_100, now + Duration::from_millis(400)),
+            Duration::ZERO
+        );
     }
 
     #[test]
