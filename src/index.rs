@@ -141,6 +141,11 @@ fn write_delay(before: u64, after: u64, elapsed: Duration) -> Duration {
     Duration::from_micros(after.saturating_sub(before)).saturating_sub(elapsed)
 }
 
+fn rebuild_delay(previous: (u64, Instant), bytes: u64, now: Instant) -> ((u64, Instant), Duration) {
+    let delay = write_delay(previous.0, bytes, now.saturating_duration_since(previous.1));
+    ((bytes, now + delay), delay)
+}
+
 fn paced_write<T>(write: impl FnOnce() -> T) -> T {
     let before = written_bytes();
     let started = Instant::now();
@@ -4367,6 +4372,22 @@ fn rebuild_pass(
     let metadata_only = compile_excludes(&activity_config.metadata_only_globs).ok();
     let mut count = 0;
     let mut seen_paths = BTreeSet::new();
+    // Keep WAL open across documents instead of checkpointing on each last close.
+    let mut writer = match rebuild
+        .persistent
+        .map(PersistentIndex::connection)
+        .transpose()
+    {
+        Ok(connection) => connection,
+        Err(error) => {
+            if let Ok(mut current) = rebuild.snapshot.write() {
+                current.state = IndexState::Degraded;
+                current.last_error = Some(error);
+            }
+            return false;
+        }
+    };
+    let mut budget = written_bytes().map(|bytes| (bytes, Instant::now()));
     if rebuild.serving_existing {
         set_reconciling(rebuild.snapshot, true);
         if let Ok(mut current) = rebuild.snapshot.write() {
@@ -4413,7 +4434,7 @@ fn rebuild_pass(
                 rebuild.persistent,
                 metadata_only.as_ref(),
                 false,
-                None,
+                writer.as_ref(),
             );
             let (unit_count, next, documents, children) = match result {
                 Ok(result) => result,
@@ -4433,14 +4454,16 @@ fn rebuild_pass(
                     }
                 }
             }
-            if let Some(persistent) = rebuild.persistent {
+            if let (Some(persistent), Some(connection)) = (rebuild.persistent, writer.as_mut()) {
                 for document in documents {
                     seen_paths.insert(document.path.clone());
-                    match persistent.replace_scanned_document(
-                        &document,
-                        &root,
-                        metadata_only.as_ref(),
-                    ) {
+                    let preserve = metadata_only
+                        .as_ref()
+                        .is_some_and(|m| excluded(&document.path, &root, m));
+                    match retry_sqlite_write(|| {
+                        persistent
+                            .replace_indexed_document_with_mode_on(connection, &document, preserve)
+                    }) {
                         Ok(_) => {
                             if let Some(ocr) = ocr {
                                 ocr.forget_deferred(&document.path);
@@ -4457,6 +4480,14 @@ fn rebuild_pass(
                                 current.generation = generation.saturating_add(1);
                             }
                             return false;
+                        }
+                    }
+                    // macOS also reports writes between commits, after the syscall returns.
+                    if let (Some(previous), Some(bytes)) = (budget, written_bytes()) {
+                        let (next, delay) = rebuild_delay(previous, bytes, Instant::now());
+                        budget = Some(next);
+                        if !delay.is_zero() {
+                            thread::sleep(delay);
                         }
                     }
                 }
@@ -6984,6 +7015,20 @@ mod tests {
     }
 
     #[test]
+    fn rebuild_charges_delayed_writes_without_banking_idle_time() {
+        let previous = (100, Instant::now());
+        let now = previous.1 + Duration::from_secs(5);
+        let (previous, idle) = rebuild_delay(previous, 100, now);
+        assert_eq!(idle, Duration::ZERO);
+        let (previous, delay) = rebuild_delay(previous, 300_100, now + Duration::from_millis(100));
+        assert_eq!(delay, Duration::from_millis(200));
+        assert_eq!(
+            rebuild_delay(previous, 400_100, now + Duration::from_millis(400)).1,
+            Duration::ZERO
+        );
+    }
+
+    #[test]
     fn write_budget_counts_only_new_bytes_and_subtracts_commit_time() {
         assert_eq!(
             write_delay(10, 500_010, Duration::from_millis(80)),
@@ -7081,6 +7126,20 @@ mod tests {
 
     #[test]
     fn hot_directory_batches_without_blocking_quiet_edits() {
+        // The kernel write counter includes every other test in the process.
+        if std::env::var_os("GREPMESH_ISOLATED_HOT_TEST").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("GREPMESH_ISOLATED_HOT_TEST", "1")
+                .args([
+                    "--exact",
+                    "index::tests::hot_directory_batches_without_blocking_quiet_edits",
+                    "--nocapture",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap().join("files");
         let hot = root.join("hot");

@@ -313,7 +313,7 @@ fn compact_search_results(mut hits: Vec<SearchHit>) -> Vec<CompactSearchResult> 
     let mut ranges = Vec::<CompactSearchRange>::new();
     for hit in hits {
         let mut lines = hit.context;
-        if lines.is_empty() && hit.line_number != 0 {
+        if lines.is_empty() {
             lines.push(crate::backend::MatchLine {
                 line_number: hit.line_number,
                 text: hit.text,
@@ -333,6 +333,7 @@ fn compact_search_results(mut hits: Vec<SearchHit>) -> Vec<CompactSearchResult> 
                 && range.host_id == hit.host_id
                 && range.source_host == hit.source_host
                 && range.path == hit.path
+                && (range.start_line == 0) == (start_line == 0)
                 && start_line <= range.end_line.saturating_add(1)
         }) {
             previous.score = match (previous.score, hit.score) {
@@ -2541,6 +2542,19 @@ mod rank_optout_tests {
             line_number: 1,
             text: "needle".into(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn compact_path_only_match_is_distinct_from_line_one() {
+        for score in [None, Some(1.0)] {
+            let mut path = fixture("/deleted.txt", score);
+            path.line_number = 0;
+            path.text = "[path match]".into();
+            let rows = compact_search_results(vec![fixture("/deleted.txt", score), path]);
+            assert_eq!(rows.len(), 2);
+            assert_eq!((&*rows[0].loc, &*rows[0].data), ("0", "[path match]"));
+            assert_eq!(rows[1].loc, "1");
         }
     }
 
