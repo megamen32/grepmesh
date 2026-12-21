@@ -210,6 +210,41 @@ class DurableCheckpointTests(unittest.TestCase):
         self.assertLess(len(body),2*1024*1024)
         batch.cleanup()
 
+    def test_large_cumulative_bloom_descriptors_remain_bounded_in_manifest(self):
+        # The real index has thousands of ~22KiB Bloom descriptors. A full
+        # descriptor list in the cumulative checkpoint would exceed 8 MiB.
+        # Immutable per-batch deltas keep the head and manifest small.
+        import random
+        randomizer = random.Random(101)
+        alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/'
+        p = [PartitionFixture() for _ in range(16)]
+        for batch_number in range(20):
+            spool = BatchSpool(self.root, 16)
+            for offset in range(40):
+                n = batch_number * 40 + offset
+                pid = n % 16
+                path = '/home/checkpoint/blob-%08d' % n
+                sha = p[pid].add(path)
+                spool.append(pid, path, 0, 0, sha)
+                desc = shard(pid, p[pid].count)
+                desc['documents'] = 1  # one new document per immutable shard
+                desc['bloom'] = ''.join(randomizer.choice(alphabet)
+                                        for _ in range(21848))
+                p[pid].parts.append(desc)
+            self.ledger.commit(spool, state(p, (batch_number+1)*10))
+        head = json.loads(self.store.objects[self.ledger.head])
+        self.assertEqual(head['parts_done'], 200)
+        manifest = self.store.objects[head['manifest']]
+        self.assertLess(len(manifest), 100000)
+        resumed = [PartitionFixture() for _ in range(16)]
+        self.fresh().restore(resumed)
+        self.assertEqual(sum(r.count for r in resumed), 800)
+        self.assertEqual(sum(len(r.parts) for r in resumed), 800)
+        page = json.loads(manifest)['state']['partitions'][0]['part_pages'][0]
+        self.store.objects[self.ledger.prefix + '/shards/' + page + '.json'] = b'[]'
+        with self.assertRaisesRegex(ValueError, 'page integrity'):
+            self.fresh().restore([PartitionFixture() for _ in range(16)])
+
     def test_path_index_identity_after_checkpoint_restore(self):
         p,s=self.prepare_first()
         q=[PartitionFixture() for _ in range(16)]
