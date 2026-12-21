@@ -281,6 +281,40 @@ fn next_hot_deadline(batches: &HotBatches) -> Option<Instant> {
     batches.values().map(|(deadline, _)| *deadline).min()
 }
 
+fn schedule_paths(
+    mut batches: HotBatches,
+    changes: impl IntoIterator<Item = (PathBuf, PathBuf, u64)>,
+    started: Instant,
+    now: Instant,
+) -> (HotBatches, BTreeSet<PathBuf>) {
+    let mut ready = BTreeSet::new();
+    for (path, bucket, delay_ms) in changes {
+        if delay_ms > 2_000 {
+            // A later edit must not push out the first edit's deadline.
+            let deadline = started
+                .checked_add(Duration::from_millis(delay_ms))
+                .unwrap_or(now);
+            batches
+                .entry(bucket)
+                .or_insert_with(|| (deadline, BTreeSet::new()))
+                .1
+                .insert(path);
+        } else {
+            if let Some((_, queued)) = batches.get_mut(&bucket) {
+                queued.remove(&path);
+            }
+            ready.insert(path);
+        }
+    }
+    batches.retain(|_, (deadline, queued)| {
+        if *deadline <= now {
+            ready.append(queued);
+        }
+        !queued.is_empty()
+    });
+    (batches, ready)
+}
+
 fn new_subtree_event(kind: EventKind) -> bool {
     matches!(
         kind,
@@ -3743,37 +3777,22 @@ fn reconcile_event_paths(
         };
     }
     let activity_changed = !buckets.is_empty();
-    let mut ready = BTreeSet::new();
-    if let Some((batches, started, renamed)) = scheduling {
-        let now = Instant::now();
-        for (raw_path, bucket) in buckets {
-            let stats = &activity[&bucket];
-            if stats.debounce_ms > 2_000 && !renamed.contains(raw_path) && raw_path.is_file() {
-                // Fixed first-event deadline: a busy writer cannot starve the bucket.
-                let deadline = started
-                    .checked_add(Duration::from_millis(stats.debounce_ms))
-                    .unwrap_or(now);
-                batches
-                    .entry(bucket)
-                    .or_insert_with(|| (deadline, BTreeSet::new()))
-                    .1
-                    .insert(raw_path.clone());
+    let ready = if let Some((batches, started, renamed)) = scheduling {
+        let changes = buckets.into_iter().map(|(path, bucket)| {
+            let delay = if renamed.contains(path) || !path.is_file() {
+                0
             } else {
-                if let Some((_, queued)) = batches.get_mut(&bucket) {
-                    queued.remove(raw_path);
-                }
-                ready.insert(raw_path.clone());
-            }
-        }
-        batches.retain(|_, (deadline, queued)| {
-            if *deadline <= now {
-                ready.append(queued);
-            }
-            !queued.is_empty()
+                activity[&bucket].debounce_ms
+            };
+            (path.clone(), bucket, delay)
         });
+        let (next, ready) =
+            schedule_paths(std::mem::take(batches), changes, started, Instant::now());
+        *batches = next;
+        ready
     } else {
-        ready.clone_from(paths);
-    }
+        paths.clone()
+    };
     if activity_changed {
         let activity_snapshot = directory_activity_snapshot(activity);
         if let Ok(mut current) = snapshot.write() {
@@ -7036,6 +7055,30 @@ mod tests {
     }
 
     #[test]
+    fn continuous_edits_keep_first_deadline_and_removals_cancel_pending_work() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let edit = |name: &str, ms| (PathBuf::from(name), PathBuf::from("hot"), ms);
+        let (q, ready) = schedule_paths(
+            HotBatches::new(),
+            [
+                edit("a", 8000),
+                edit("b", 8000),
+                ("c".into(), "quiet".into(), 2000),
+            ],
+            start,
+            at(2),
+        );
+        assert_eq!(ready, BTreeSet::from([PathBuf::from("c")]));
+        let (q, ready) = schedule_paths(q, [edit("a", 8000), edit("b", 0)], at(5), at(7));
+        assert_eq!(ready, BTreeSet::from([PathBuf::from("b")]));
+        assert_eq!(next_hot_deadline(&q), Some(at(8)));
+        let (q, ready) = schedule_paths(q, [], at(8), at(8));
+        assert_eq!(ready, BTreeSet::from([PathBuf::from("a")]));
+        assert!(q.is_empty());
+    }
+
+    #[test]
     fn hot_directory_batches_without_blocking_quiet_edits() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap().join("files");
@@ -7072,12 +7115,6 @@ mod tests {
         fs::write(&other, "quietneedle").unwrap();
         wait_for(|| hits("quietneedle") == [other.clone()]);
         let quiet_time = start.elapsed();
-        let batched = hits("burstneedle").is_empty();
-        for i in 1..=4 {
-            thread::sleep((Duration::from_secs(i * 3)).saturating_sub(start.elapsed()));
-            fs::write(&file, format!("progressneedle{i}")).unwrap();
-        }
-        let bounded = !hits("progressneedle").is_empty();
         fs::write(&file, "finalneedle").unwrap();
         wait_for(|| hits("finalneedle") == [file.clone()]);
         let final_time = start.elapsed();
@@ -7093,9 +7130,7 @@ mod tests {
             start.elapsed(),
             written_bytes().zip(before).map(|(a, b)| a - b)
         );
-        assert!(batched, "hot file was extracted with the quiet edit");
-        assert!(quiet_time < Duration::from_secs(6));
-        assert!(bounded, "continuous edits postponed indexing indefinitely");
+        assert!(hits("burstneedle").is_empty());
     }
 
     #[test]

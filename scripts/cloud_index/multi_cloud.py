@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse, fnmatch, hashlib, json, os, re, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from cloud_index import CloudStore, Reader, ensure_tmpfs, safe_scope, serve, MIB, HOST, \
+from cloud_index import CloudStore, Reader, SharedShardCache, ensure_tmpfs, safe_scope, serve, MIB, HOST, \
     compile_bounded_regex, regex_match_positions
 from oversize_support import OversizeIndex, oversize_pointer_key
 
@@ -69,6 +69,10 @@ class MultiReader:
         self.readers=[]
         self.limit=cache_mib*MIB
         quota=self.limit//len(scopes)
+        self.shared_cache=None
+        if quota < 64*MIB and self.limit >= 64*MIB:
+            self.shared_cache=SharedShardCache(self.limit)
+            quota=self.limit
         if quota < 4*MIB:
             raise ValueError('Give each scope at least 4 MiB of bounded cache')
         seen=set()
@@ -82,7 +86,7 @@ class MultiReader:
                 raise ValueError('Invalid cloud source admission')
             seen.add(scope)
             self.readers.append(Reader(store,root,scope,quota,source_host,source_root,
-                                       quadgram_overlay=entry.get('quadgram_overlay')))
+                                       quadgram_overlay=entry.get('quadgram_overlay'), shared_cache=self.shared_cache))
             self.readers[-1].partition_count=entry.get('partition_count')
             spec=entry.get('oversize')
             if spec is not None:
@@ -110,7 +114,8 @@ class MultiReader:
         return entry['index']
 
     @property
-    def used(self):return sum(x.used for x in self.readers)
+    def used(self):
+        return self.shared_cache.used if self.shared_cache is not None else sum(x.used for x in self.readers)
 
     @property
     def locations(self):
@@ -259,11 +264,22 @@ class MultiReader:
                             found=index.first_match(record,deadline,
                                 needle=needle,case_sensitive=case_sensitive)
                         if found is None:
-                            probe=needle
-                            python_path=path if case_sensitive else path.casefold()
-                            if probe and probe in python_path:
-                                line,column,text=0,0,'[path match] '+path
-                            else:continue
+                            if regex:
+                                # The oversized path obeys the same regex
+                                # and deadline as ordinary FTS path matches.
+                                remaining=deadline-time.monotonic()
+                                if remaining<=0:
+                                    raise TimeoutError('Oversize regex path deadline')
+                                std_pattern,hard_pattern=compiled
+                                path_match=(hard_pattern.search(path,timeout=remaining)
+                                            if hard_pattern is not None
+                                            else std_pattern.search(path))
+                                if path_match is None:continue
+                            else:
+                                probe=needle
+                                python_path=path if case_sensitive else path.casefold()
+                                if not (probe and probe in python_path):continue
+                            line,column,text=0,0,'[path match] '+path
                         else:
                             line,column,text=found
                     hits.append({'host_id':HOST,'source_host':entry['source_host'],

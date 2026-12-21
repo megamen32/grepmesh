@@ -467,7 +467,7 @@ class Publisher:
         return manifest
 
 
-def prefetched_shards(store, parts, cached, started, deadline_seconds, workers=6):
+def prefetched_shards(store, parts, cached, started, deadline_seconds, workers=6, limiter=None):
     """Fetch a bounded lookahead of cloud blobs concurrently, preserving order.
 
     Only compressed bytes are fetched by workers. A single owning query thread
@@ -478,8 +478,25 @@ def prefetched_shards(store, parts, cached, started, deadline_seconds, workers=6
         return
     queue = collections.deque()
     remaining = iter(parts)
-    pool = ThreadPoolExecutor(max_workers=min(workers, len(parts)),
+    # The popped current future counts against this queue's RAM headroom.
+    max_queued = max(1,min(workers, len(parts)))
+    pool = ThreadPoolExecutor(max_workers=max_queued,
                               thread_name_prefix='grepmesh-cloud-get')
+    def bounded_get(key, size):
+        if limiter is None:
+            return store.get(key, size)
+        remaining = deadline_seconds - (time.monotonic() - started)
+        if remaining <= 0 or not limiter.acquire(timeout=remaining):
+            raise TimeoutError('Shared cloud fetch admission deadline')
+        try:
+            # A query may expire while waiting for an earlier timed-out
+            # query's rclone subprocess. Never start a stale cloud fetch.
+            if time.monotonic() - started >= deadline_seconds:
+                raise TimeoutError('Shared cloud fetch deadline')
+            return store.get(key, size)
+        finally:
+            limiter.release()
+
     def submit_one():
         try:
             part = next(remaining)
@@ -488,27 +505,30 @@ def prefetched_shards(store, parts, cached, started, deadline_seconds, workers=6
         if part['sha256'] in cached:
             queue.append((part, None))
         else:
-            future = pool.submit(store.get, part['key'], part['packed_bytes'])
+            future = pool.submit(bounded_get, part['key'], part['packed_bytes'])
             queue.append((part, future))
     try:
-        for _ in range(min(workers, len(parts))):
+        for _ in range(max_queued):
             submit_one()
         while queue:
             part, future = queue.popleft()
+            if future is None:
+                payload = None
+            else:
+                budget = deadline_seconds - (time.monotonic()-started)
+                if budget <= 0:
+                    payload = TimeoutError('cloud shard deadline')
+                else:
+                    try:
+                        payload = future.result(timeout=budget)
+                    except Exception as error:
+                        payload = error
+            yield part, payload
+            # Refill only AFTER the caller consumes this result. This keeps
+            # the queued plus current futures within max_queued and still
+            # advances through every part when workers=1.
             if time.monotonic()-started < deadline_seconds:
                 submit_one()
-            if future is None:
-                yield part, None
-                continue
-            budget = deadline_seconds - (time.monotonic()-started)
-            if budget <= 0:
-                yield part, TimeoutError('cloud shard deadline')
-                continue
-            try:
-                payload = future.result(timeout=budget)
-            except Exception as error:
-                payload = error
-            yield part, payload
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
@@ -560,12 +580,66 @@ def sql_path_rows(connection, table, pattern, roots, authorized_roots, path_glob
                               ' WHERE '+' AND '.join(clauses)+' LIMIT ?',params)
 
 
+class SharedShardCache:
+    """One aggregate tmpfs shard LRU across multiple independently admitted scopes.
+
+    Every participating Reader uses this one RLock for cache access and any
+    eviction. No change to the original standalone Reader cache path.
+    The cache includes decoded SQLite shard files, not the transient compressed
+    request bodies; those remain subject to caller memory/cgroup bounds.
+    """
+    def __init__(self,limit):
+        if not isinstance(limit,int) or limit < 64*MIB:
+            raise ValueError('Shared cache requires at least 64 MiB')
+        self.limit=limit
+        self.lock=threading.RLock()
+        # Shared across all Reader queries, including old timed-out workers.
+        # The rclone subprocess can outlive the query deadline (up to 90s).
+        self.fetch_slots=threading.BoundedSemaphore(2)
+        self.entries=collections.OrderedDict()
+        self.used=0
+
+    def touch(self,reader,ident):
+        key=(reader.scope,ident)
+        if key not in self.entries:
+            raise RuntimeError('Shared shard cache record missing')
+        self.entries.move_to_end(key)
+
+    def admit(self,size):
+        if size>self.limit:raise ValueError('Shard exceeds shared RAM cache limit')
+        while self.used+size>self.limit and self.entries:
+            (scope,ident),(reader,path,length)=self.entries.popitem(last=False)
+            known=reader.cache.pop(ident,None)
+            if known!=path:
+                raise RuntimeError('Shared cache accounting mismatch')
+            reader.used-=length
+            self.used-=length
+            path.unlink(missing_ok=True)
+        if self.used+size>self.limit:
+            raise RuntimeError('Cannot admit shard inside shared RAM cache limit')
+
+    def commit(self,reader,ident,path,size):
+        key=(reader.scope,ident)
+        if key in self.entries or self.used+size>self.limit:
+            raise RuntimeError('Shared RAM cache commit would exceed limit')
+        self.entries[key]=(reader,path,size)
+        self.used+=size
+
+    def forget(self,reader):
+        for key,(owner,_,length) in list(self.entries.items()):
+            if owner is reader:
+                del self.entries[key]
+                self.used-=length
+
+
 class Reader:
-    def __init__(self,store,root,scope,cache_bytes=512*MIB,allowed_host=None,allowed_root=None,quadgram_overlay=None):
+    def __init__(self,store,root,scope,cache_bytes=512*MIB,allowed_host=None,allowed_root=None,quadgram_overlay=None,shared_cache=None):
         self.store=store;self.root=P(root);self.scope=safe_scope(scope);self.limit=cache_bytes
         self.allowed_host=allowed_host;self.allowed_root=allowed_root;self.manifest=None
+        self.shared_cache=shared_cache
+        self.cache=collections.OrderedDict();self.used=0
+        self.lock=shared_cache.lock if shared_cache is not None else threading.RLock()
         self.quadgram_overlay=quadgram_overlay;self.quadgram_filters={}
-        self.cache=collections.OrderedDict();self.used=0;self.lock=threading.RLock()
         self.directory=self.root/('cache-'+scope);self.directory.mkdir(mode=0o700,parents=True,exist_ok=True)
         # Reuse immutable RAM shards only after checking their content identity.
         # Restarting a reader must not discard a previously downloaded archive.
@@ -577,6 +651,9 @@ class Reader:
             with old.open('rb') as source:
                 for block in iter(lambda:source.read(MIB),b''):h.update(block)
             if h.hexdigest()==old.stem:
+                if shared_cache is not None:
+                    shared_cache.admit(size)
+                    shared_cache.commit(self,old.stem,old,size)
                 self.cache[old.stem]=old;self.used+=size
     def refresh(self):
         pointer=json.loads(self.store.get('scopes/'+self.scope+'/latest.json',65536))
@@ -621,15 +698,24 @@ class Reader:
         self.quadgram_filters=filters;self.manifest=m;return m
     def clear(self):
         with self.lock:
+            if self.shared_cache is not None:self.shared_cache.forget(self)
             for path in self.cache.values():path.unlink(missing_ok=True)
             self.cache.clear();self.used=0
     def load(self,part,packed=None):
+        with self.lock:
+            return self._load_locked(part,packed)
+    def _load_locked(self,part,packed):
         ident=part['sha256']
         if ident in self.cache:
-            path=self.cache.pop(ident);self.cache[ident]=path;return path
+            path=self.cache.pop(ident);self.cache[ident]=path
+            if self.shared_cache is not None:self.shared_cache.touch(self,ident)
+            return path
         if part['raw_bytes']>self.limit:raise ValueError('Shard exceeds RAM cache admission limit')
-        while self.used+part['raw_bytes']>self.limit and self.cache:
-            _,old=self.cache.popitem(last=False);self.used-=old.stat().st_size;old.unlink()
+        if self.shared_cache is not None:
+            self.shared_cache.admit(part['raw_bytes'])
+        else:
+            while self.used+part['raw_bytes']>self.limit and self.cache:
+                _,old=self.cache.popitem(last=False);self.used-=old.stat().st_size;old.unlink()
         if packed is None:packed=self.store.get(part['key'],part['packed_bytes'])
         if len(packed)!=part['packed_bytes'] or digest(packed)!=part['packed_sha256']:raise ValueError('Cloud shard checksum mismatch')
         path=self.directory/(ident+'.sqlite');temp=path.with_suffix('.partial');h=hashlib.sha256();n=0
@@ -642,7 +728,11 @@ class Reader:
                     if n>part['raw_bytes']:raise ValueError('Decompressed shard exceeds bound')
                     h.update(b);dst.write(b)
             if n!=part['raw_bytes'] or h.hexdigest()!=ident:raise ValueError('Shard raw checksum mismatch')
-            os.replace(temp,path);self.cache[ident]=path;self.used+=n;return path
+            os.replace(temp,path)
+            self.cache[ident]=path;self.used+=n
+            if self.shared_cache is not None:
+                self.shared_cache.commit(self,ident,path,n)
+            return path
         finally:temp.unlink(missing_ok=True)
     def read_text(self,path,start_line=1,end_line=None,authorized_roots=None,deadline_seconds=25,source_host=None):
         """Read immutable cloud body for an exact historical path, without host filesystem IO.
@@ -771,7 +861,8 @@ class Reader:
                 might_match(part['bloom'],gram_source.casefold()) and
                 (part['sha256'] not in self.quadgram_filters or
                  quadgram_might_match(self.quadgram_filters[part['sha256']],gram_source)))]
-            prefetched=prefetched_shards(self.store,candidates,self.cache,started,deadline_seconds)
+            prefetched=prefetched_shards(self.store,candidates,self.cache,started,deadline_seconds,
+                workers=2 if self.shared_cache else 6, limiter=self.shared_cache.fetch_slots if self.shared_cache else None)
             for part,downloaded in prefetched:
                 if time.monotonic()-started>deadline_seconds:incomplete.append('query deadline reached; remaining shards not searched');break
                 try:
@@ -807,7 +898,7 @@ class Reader:
                                 if not dec.eof or len(raw)>MAX_DOCUMENT or digest(raw)!=r['sha']:raise ValueError('Document checksum mismatch')
                                 body=raw.decode('utf-8');line=0;column=0;text=''
                                 if regex:
-                                    found=regex_match_positions(std_compiled,hard,body,time.monotonic()+deadline_seconds)
+                                    found=regex_match_positions(std_compiled,hard,body,started+deadline_seconds)
                                     if found is None:
                                         remaining_path=started+deadline_seconds-time.monotonic()
                                         path_match=(hard.search(r['path'],timeout=remaining_path) if hard is not None and remaining_path>0
