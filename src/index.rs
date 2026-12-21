@@ -109,6 +109,51 @@ fn table_columns(connection: &Connection, table: &str) -> Result<Vec<String>, St
     Ok(columns)
 }
 
+#[cfg(target_os = "linux")]
+fn written_bytes() -> Option<u64> {
+    fs::read_to_string("/proc/self/io")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("write_bytes: ")?.parse().ok())
+}
+
+#[cfg(target_os = "macos")]
+fn written_bytes() -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::uninit();
+    // SAFETY: the buffer matches RUSAGE_INFO_V2; only read it on success.
+    unsafe {
+        (libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            info.as_mut_ptr().cast(),
+        ) == 0)
+            .then(|| info.assume_init().ri_diskio_byteswritten)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn written_bytes() -> Option<u64> {
+    None
+}
+
+fn write_delay(before: u64, after: u64, elapsed: Duration) -> Duration {
+    // One microsecond per byte = 1 MB/s, amortized after each commit.
+    Duration::from_micros(after.saturating_sub(before)).saturating_sub(elapsed)
+}
+
+fn paced_write<T>(write: impl FnOnce() -> T) -> T {
+    let before = written_bytes();
+    let started = Instant::now();
+    let result = write();
+    if let (Some(before), Some(after)) = (before, written_bytes()) {
+        let delay = write_delay(before, after, started.elapsed());
+        if !delay.is_zero() {
+            thread::sleep(delay);
+        }
+    }
+    result
+}
+
 fn retry_sqlite_write<T, F>(mut operation: F) -> Result<T, String>
 where
     F: FnMut() -> Result<T, String>,
@@ -131,6 +176,23 @@ where
         }
     }
     unreachable!("SQLite write retry sequence always returns")
+}
+
+fn register_root_backend(
+    root: &Path,
+    excludes: &GlobSet,
+    native_recursive: bool,
+    mut watch: impl FnMut(&Path, RecursiveMode) -> notify::Result<()>,
+) -> Vec<(PathBuf, notify::Error)> {
+    // notify 6 restarts FSEvents and clones every subscription on each watch().
+    if native_recursive && !excluded(root, root, excludes) {
+        if watch(root, RecursiveMode::Recursive).is_ok() {
+            return Vec::new();
+        }
+    }
+    register_watch_root(root, excludes, &mut |path| {
+        watch(path, RecursiveMode::NonRecursive)
+    })
 }
 
 fn register_watch_root(
@@ -210,6 +272,47 @@ fn register_watch_subtree(
 struct PendingIndexEvent {
     count: u64,
     new_subtree: bool,
+    renamed: bool,
+}
+
+type HotBatches = BTreeMap<PathBuf, (Instant, BTreeSet<PathBuf>)>;
+
+fn next_hot_deadline(batches: &HotBatches) -> Option<Instant> {
+    batches.values().map(|(deadline, _)| *deadline).min()
+}
+
+fn schedule_paths(
+    mut batches: HotBatches,
+    changes: impl IntoIterator<Item = (PathBuf, PathBuf, u64)>,
+    started: Instant,
+    now: Instant,
+) -> (HotBatches, BTreeSet<PathBuf>) {
+    let mut ready = BTreeSet::new();
+    for (path, bucket, delay_ms) in changes {
+        if delay_ms > 2_000 {
+            // A later edit must not push out the first edit's deadline.
+            let deadline = started
+                .checked_add(Duration::from_millis(delay_ms))
+                .unwrap_or(now);
+            batches
+                .entry(bucket)
+                .or_insert_with(|| (deadline, BTreeSet::new()))
+                .1
+                .insert(path);
+        } else {
+            if let Some((_, queued)) = batches.get_mut(&bucket) {
+                queued.remove(&path);
+            }
+            ready.insert(path);
+        }
+    }
+    batches.retain(|_, (deadline, queued)| {
+        if *deadline <= now {
+            ready.append(queued);
+        }
+        !queued.is_empty()
+    });
+    (batches, ready)
 }
 
 fn new_subtree_event(kind: EventKind) -> bool {
@@ -1257,7 +1360,7 @@ impl PersistentIndex {
         document: &IndexedDocument,
     ) -> Result<(), String> {
         retry_sqlite_write(|| {
-            self.replace_indexed_document_with_mode_on(connection, document, false)
+            paced_write(|| self.replace_indexed_document_with_mode_on(connection, document, false))
         })
     }
 
@@ -1267,7 +1370,7 @@ impl PersistentIndex {
         document: &IndexedDocument,
     ) -> Result<(), String> {
         retry_sqlite_write(|| {
-            self.replace_indexed_document_with_mode_on(connection, document, true)
+            paced_write(|| self.replace_indexed_document_with_mode_on(connection, document, true))
         })
     }
 
@@ -1697,7 +1800,7 @@ impl PersistentIndex {
         connection: &mut Connection,
         path: &Path,
     ) -> Result<(), String> {
-        self.remove_document_with_empty_on(connection, path, None)
+        paced_write(|| self.remove_document_with_empty_on(connection, path, None))
     }
 
     fn remove_document_with_empty(
@@ -1882,7 +1985,7 @@ impl PersistentIndex {
                     )
                     .map_err(|error| error.to_string())?;
             }
-            transaction.commit().map_err(|error| error.to_string())?;
+            paced_write(|| transaction.commit()).map_err(|error| error.to_string())?;
         }
         connection
             .execute(
@@ -2642,6 +2745,8 @@ impl IndexManager {
                     move |event: notify::Result<notify::Event>| {
                         if let Ok(event) = event {
                             let new_subtree = new_subtree_event(event.kind);
+                            let renamed =
+                                matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)));
                             let rename_target = matches!(
                                 event.kind,
                                 EventKind::Modify(ModifyKind::Name(RenameMode::Both))
@@ -2663,6 +2768,14 @@ impl IndexManager {
                                         .max_by_key(|root| root.components().count())
                                         .is_some_and(|root| {
                                             !excluded(path, root, &callback_excludes)
+                                                && (!cfg!(target_os = "macos")
+                                                    || !path
+                                                        .ancestors()
+                                                        .skip(1)
+                                                        .take_while(|p| p.starts_with(root))
+                                                        .any(|p| {
+                                                            excluded(p, root, &callback_excludes)
+                                                        }))
                                         })
                                 })
                                 .collect::<Vec<_>>();
@@ -2681,6 +2794,7 @@ impl IndexManager {
                                         let event = pending.entry(path).or_default();
                                         event.count = event.count.saturating_add(1);
                                         event.new_subtree |= new_subtree && is_target;
+                                        event.renamed |= renamed;
                                     }
                                 }
                                 let _ = events.try_send(());
@@ -2694,14 +2808,27 @@ impl IndexManager {
                         return;
                     }
                 };
+                let mut recursive_roots = BTreeSet::new();
                 for root in &watch_roots {
-                    for (path, error) in register_watch_root(root, &watch_excludes, &mut |path| {
-                        watcher.watch(path, RecursiveMode::NonRecursive)
-                    }) {
+                    for (path, error) in register_root_backend(
+                        root,
+                        &watch_excludes,
+                        cfg!(target_os = "macos"),
+                        |path, mode| {
+                            watcher.watch(path, mode)?;
+                            if mode == RecursiveMode::Recursive {
+                                recursive_roots.insert(root.clone());
+                            }
+                            Ok(())
+                        },
+                    ) {
                         tracing::error!(root = %root.display(), path = %path.display(), error = ?error, "watch GrepMesh root failed");
                     }
                 }
                 while let Ok(path) = watch_rx.recv() {
+                    if recursive_roots.iter().any(|root| path.starts_with(root)) {
+                        continue;
+                    }
                     if let Some(root) = watch_roots
                         .iter()
                         .filter(|root| path.starts_with(root))
@@ -2861,6 +2988,7 @@ impl IndexManager {
                 });
             }
             let mut pending = persistent_state.is_none();
+            let mut hot_batches = HotBatches::new();
             let mut generation = 0;
             loop {
                 // Without a durable index the in-memory candidates are the index.
@@ -2883,17 +3011,28 @@ impl IndexManager {
                         &mut generation,
                     );
                 }
-                let wake = rx.recv_timeout(Duration::from_secs(30));
+                let hot_deadline = next_hot_deadline(&hot_batches);
+                let wake = if let Some(deadline) = hot_deadline {
+                    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                } else if pending {
+                    rx.recv_timeout(Duration::from_secs(30))
+                } else {
+                    rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                };
                 if matches!(wake, Err(mpsc::RecvTimeoutError::Disconnected)) {
-                    // A failed watcher must not turn maintenance into a tight loop.
-                    thread::sleep(Duration::from_secs(30));
+                    if let Some(deadline) = hot_deadline {
+                        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    } else if persistent_state.is_some() {
+                        break;
+                    } else {
+                        pending = true;
+                        thread::sleep(Duration::from_secs(30));
+                    }
                 }
-                if wake.is_ok() {
-                    // Filesystems commonly emit a burst of events for one
-                    // logical update. Wait for a quiet interval before the
-                    // expensive reconciliation and never advertise Building
-                    // until a rebuild actually starts.
-                    let debounce_deadline = Instant::now() + Duration::from_secs(2);
+                if wake.is_ok() || hot_deadline.is_some() {
+                    let batch_start = Instant::now();
+                    let normal = batch_start + Duration::from_secs(2);
+                    let debounce_deadline = hot_deadline.map_or(normal, |due| due.min(normal));
                     while let Some(remaining) =
                         debounce_deadline.checked_duration_since(Instant::now())
                     {
@@ -2914,13 +3053,18 @@ impl IndexManager {
                                 .is_some_and(|index_path| is_index_storage_path(path, index_path))
                         })
                         .collect::<BTreeMap<_, _>>();
-                    if event_batch.is_empty() {
+                    if event_batch.is_empty() && hot_batches.is_empty() {
                         continue;
                     }
                     let new_subtrees = event_batch
                         .iter()
                         .filter(|(_, event)| event.new_subtree)
                         .map(|(path, _)| path.clone())
+                        .collect::<BTreeSet<_>>();
+                    let renamed = event_batch
+                        .iter()
+                        .filter(|(_, e)| e.renamed)
+                        .map(|(p, _)| p.clone())
                         .collect::<BTreeSet<_>>();
                     let event_counts = event_batch
                         .into_iter()
@@ -2942,20 +3086,23 @@ impl IndexManager {
                             ocr.as_deref(),
                             index,
                             Some(&guard_path),
+                            Some((&mut hot_batches, batch_start, &renamed)),
                         );
-                        reconcile_new_subtrees(
-                            &new_subtrees,
-                            &roots,
-                            &excludes,
-                            &activity_config,
-                            &directory_activity,
-                            max_file_bytes,
-                            stt.as_ref(),
-                            ocr.as_deref(),
-                            index,
-                        );
+                        if !new_subtrees.is_empty() {
+                            reconcile_new_subtrees(
+                                &new_subtrees,
+                                &roots,
+                                &excludes,
+                                &activity_config,
+                                &directory_activity,
+                                max_file_bytes,
+                                stt.as_ref(),
+                                ocr.as_deref(),
+                                index,
+                            );
+                        }
                     }
-                    pending = true;
+                    pending = persistent_state.is_none();
                 }
             }
         });
@@ -3541,7 +3688,17 @@ fn reconcile_event_paths(
     ocr: Option<&OcrEngine>,
     persistent: &PersistentIndex,
     activity_guard_path: Option<&Path>,
+    scheduling: Option<(&mut HotBatches, Instant, &BTreeSet<PathBuf>)>,
 ) {
+    // New directories are scanned by reconcile_new_subtrees. Missing paths
+    // must still reach deletion handling, including rename sources.
+    if scheduling
+        .as_ref()
+        .is_none_or(|(batches, ..)| batches.is_empty())
+        && paths.iter().all(|path| path.is_dir())
+    {
+        return;
+    }
     let matcher = match compile_excludes(excludes) {
         Ok(matcher) => matcher,
         Err(error) => {
@@ -3565,6 +3722,7 @@ fn reconcile_event_paths(
         .collect::<Vec<_>>();
     // Count and classify the whole batch before doing any extraction. Status
     // remains current even if one document converter is slow.
+    let mut buckets = BTreeMap::new();
     for raw_path in paths {
         let occurrences = event_counts.get(raw_path).copied().unwrap_or(1);
         let Some((root, canonical_root)) = configured_roots
@@ -3582,6 +3740,7 @@ fn reconcile_event_paths(
             continue;
         }
         let bucket = activity_bucket(&path, root, &activity_bucket_roots);
+        buckets.insert(raw_path, bucket.clone());
         let now = unix_time_ms();
         let changed_bytes = fs::metadata(&path)
             .map(|metadata| metadata.len())
@@ -3617,23 +3776,47 @@ fn reconcile_event_paths(
             2_000
         };
     }
-    let activity_snapshot = directory_activity_snapshot(activity);
-    if let Ok(mut current) = snapshot.write() {
-        current.directory_activity = activity_snapshot.clone();
+    let activity_changed = !buckets.is_empty();
+    let ready = if let Some((batches, started, renamed)) = scheduling {
+        let changes = buckets.into_iter().map(|(path, bucket)| {
+            let delay = if renamed.contains(path) || !path.is_file() {
+                0
+            } else {
+                activity[&bucket].debounce_ms
+            };
+            (path.clone(), bucket, delay)
+        });
+        let (next, ready) =
+            schedule_paths(std::mem::take(batches), changes, started, Instant::now());
+        *batches = next;
+        ready
+    } else {
+        paths.clone()
+    };
+    if activity_changed {
+        let activity_snapshot = directory_activity_snapshot(activity);
+        if let Ok(mut current) = snapshot.write() {
+            current.directory_activity = activity_snapshot;
+        }
     }
-    if let Some(path) = activity_guard_path {
-        if let Err(error) = save_activity_guard(
-            path,
-            activity,
-            activity_config.window_ms,
-            &activity_config.activity_bucket_roots,
-        ) {
+    if let Some(path) = activity_guard_path.filter(|_| activity_changed || !ready.is_empty()) {
+        if let Err(error) = paced_write(|| {
+            save_activity_guard(
+                path,
+                activity,
+                activity_config.window_ms,
+                &activity_config.activity_bucket_roots,
+            )
+        }) {
             tracing::error!(error = %error, "persist index activity guard; deferring extraction for this event batch");
             if let Ok(mut current) = snapshot.write() {
                 current.last_error = Some(format!("persist index activity guard: {error}"));
             }
             return;
         }
+    }
+    if ready.is_empty() {
+        return;
     }
     let mut batch_connection = match persistent.connection() {
         Ok(connection) => connection,
@@ -3645,7 +3828,7 @@ fn reconcile_event_paths(
             return;
         }
     };
-    for path in paths {
+    for path in &ready {
         let Some((root, canonical_root)) = configured_roots
             .iter()
             .filter(|(_, canonical)| path.starts_with(canonical))
@@ -5123,6 +5306,7 @@ mod tests {
             None,
             &index,
             None,
+            None,
         );
         assert_eq!(index.document_count().unwrap(), 1);
         // A refreshed manifest revokes old persisted rows before they can be
@@ -5362,6 +5546,7 @@ mod tests {
                 None,
                 None,
                 &index,
+                None,
                 None,
             );
         };
@@ -5930,6 +6115,7 @@ mod tests {
             None,
             None,
             &index,
+            None,
             None,
         );
         assert!(index.candidates("METADATA_GUARD_TOKEN").unwrap().is_empty());
@@ -6794,6 +6980,197 @@ mod tests {
         assert!(PersistentIndex::open_for_body_compaction(db).is_ok());
 
         writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn write_budget_counts_only_new_bytes_and_subtracts_commit_time() {
+        assert_eq!(
+            write_delay(10, 500_010, Duration::from_millis(80)),
+            Duration::from_millis(420)
+        );
+        assert_eq!(write_delay(10, 0, Duration::ZERO), Duration::ZERO);
+        assert_eq!(write_delay(0, 1, Duration::from_secs(1)), Duration::ZERO);
+    }
+
+    #[test]
+    fn native_watch_registers_only_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("nested")).unwrap();
+        let mut calls = Vec::new();
+        assert!(
+            register_root_backend(dir.path(), &GlobSet::default(), true, |path, mode| {
+                calls.push((path.to_owned(), mode));
+                Ok(())
+            })
+            .is_empty()
+        );
+        assert_eq!(calls, [(dir.path().to_owned(), RecursiveMode::Recursive)]);
+    }
+
+    #[test]
+    fn earliest_hot_bucket_wakes_first() {
+        let mut batches = HotBatches::new();
+        assert_eq!(next_hot_deadline(&batches), None);
+        let first = Instant::now();
+        batches.insert(
+            "a".into(),
+            (first + Duration::from_secs(1), BTreeSet::new()),
+        );
+        batches.insert("b".into(), (first, BTreeSet::new()));
+        assert_eq!(next_hot_deadline(&batches), Some(first));
+    }
+
+    #[test]
+    fn watcher_recovers_children_created_before_subtree_arrives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("watched");
+        fs::create_dir(&root).unwrap();
+        let probe = root.join("probe.txt");
+        fs::write(&probe, "beforewatch").unwrap();
+        let manager = IndexManager::start(
+            BTreeMap::from([("test".into(), vec![root.clone()])]),
+            vec![],
+            1 << 20,
+            604_800_000,
+            Default::default(),
+            Some(base.join("index.sqlite")),
+            Default::default(),
+            Default::default(),
+        );
+        let index = manager.persistent.as_ref().unwrap();
+        wait_for(|| manager.status().search_ready);
+        fs::write(&probe, "watcherready").unwrap();
+        wait_for(|| index.candidates("watcherready").unwrap() == [probe.clone()]);
+        // No child create event under the watched root: only the parent moves in.
+        let incoming = base.join("incoming");
+        fs::create_dir_all(incoming.join("nested")).unwrap();
+        fs::write(incoming.join("nested/note.txt"), "missedchild").unwrap();
+        fs::rename(incoming, root.join("tree")).unwrap();
+        let child = root.join("tree/nested/note.txt");
+        wait_for(|| index.candidates("missedchild").unwrap() == [child.clone()]);
+        fs::write(&child, "afterrecovery").unwrap();
+        wait_for(|| index.candidates("afterrecovery").unwrap() == [child.clone()]);
+        assert!(index.candidates("missedchild").unwrap().is_empty());
+    }
+
+    #[test]
+    fn continuous_edits_keep_first_deadline_and_removals_cancel_pending_work() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let edit = |name: &str, ms| (PathBuf::from(name), PathBuf::from("hot"), ms);
+        let (q, ready) = schedule_paths(
+            HotBatches::new(),
+            [
+                edit("a", 8000),
+                edit("b", 8000),
+                ("c".into(), "quiet".into(), 2000),
+            ],
+            start,
+            at(2),
+        );
+        assert_eq!(ready, BTreeSet::from([PathBuf::from("c")]));
+        let (q, ready) = schedule_paths(q, [edit("a", 8000), edit("b", 0)], at(5), at(7));
+        assert_eq!(ready, BTreeSet::from([PathBuf::from("b")]));
+        assert_eq!(next_hot_deadline(&q), Some(at(8)));
+        let (q, ready) = schedule_paths(q, [], at(8), at(8));
+        assert_eq!(ready, BTreeSet::from([PathBuf::from("a")]));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn hot_directory_batches_without_blocking_quiet_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("files");
+        let hot = root.join("hot");
+        let quiet = root.join("quiet");
+        fs::create_dir_all(&hot).unwrap();
+        fs::create_dir(&quiet).unwrap();
+        let file = hot.join("note.txt");
+        let other = quiet.join("other.txt");
+        fs::write(&file, "initialneedle").unwrap();
+        fs::write(&other, "originalquiet").unwrap();
+        let manager = IndexManager::start(
+            BTreeMap::from([("test".into(), vec![root])]),
+            vec![],
+            1 << 20,
+            604_800_000,
+            IndexActivityConfig {
+                hot_event_threshold: 6,
+                hot_debounce_ms: 8_000,
+                ..Default::default()
+            },
+            Some(tmp.path().join("index.sqlite")),
+            Default::default(),
+            Default::default(),
+        );
+        let index = manager.persistent.as_ref().unwrap();
+        let hits = |text| index.candidates(text).unwrap();
+        wait_for(|| manager.status().search_ready && hits("initialneedle") == [file.clone()]);
+        let before = written_bytes();
+        let start = Instant::now();
+        for i in 0..10 {
+            fs::write(&file, format!("burstneedle{i}")).unwrap();
+        }
+        fs::write(&other, "quietneedle").unwrap();
+        wait_for(|| hits("quietneedle") == [other.clone()]);
+        let quiet_time = start.elapsed();
+        fs::write(&file, "finalneedle").unwrap();
+        wait_for(|| hits("finalneedle") == [file.clone()]);
+        let final_time = start.elapsed();
+        let renamed = hot.join("renamed.txt");
+        fs::rename(&file, &renamed).unwrap();
+        wait_for(|| hits("finalneedle") == [renamed.clone()]);
+        fs::remove_file(&renamed).unwrap();
+        wait_for(|| hits("finalneedle").is_empty());
+        assert_eq!(hits("quietneedle"), [other]);
+        assert_eq!(index.document_count().unwrap(), 1);
+        eprintln!(
+            "quiet={quiet_time:?} final={final_time:?} total={:?} bytes={:?}",
+            start.elapsed(),
+            written_bytes().zip(before).map(|(a, b)| a - b)
+        );
+        assert!(hits("burstneedle").is_empty());
+    }
+
+    #[test]
+    fn directory_metadata_does_not_rewrite_activity_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let index = PersistentIndex::open(root.join("index.sqlite")).unwrap();
+        let guard = index.activity_guard_path();
+        let roots = BTreeMap::from([("test".to_string(), vec![root.clone()])]);
+        let mut activity = BTreeMap::new();
+        let mut apply = |path: &Path| {
+            reconcile_event_paths(
+                &BTreeSet::from([path.to_owned()]),
+                &BTreeMap::new(),
+                &roots,
+                &[],
+                &IndexActivityConfig::default(),
+                &mut activity,
+                &Arc::default(),
+                0,
+                None,
+                None,
+                &index,
+                Some(&guard),
+                None,
+            )
+        };
+        apply(&root);
+        assert!(!guard.exists());
+        let path = root.join("change.txt");
+        fs::write(&path, "searchneedle").unwrap();
+        apply(&path);
+        assert!(guard.exists());
+        assert_eq!(
+            index.candidates("searchneedle").unwrap(),
+            vec![path.clone()]
+        );
+        fs::remove_file(&path).unwrap();
+        apply(&path);
+        assert!(index.candidates("searchneedle").unwrap().is_empty());
     }
 
     #[test]
