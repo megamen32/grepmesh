@@ -1,4 +1,5 @@
 //! Optional, private GPU OCR worker. Capability probes never initialize OCR.
+use crate::media_limits::{ByteLimit, Limits};
 use crate::{
     config::{ComputeConfig, OcrConfig},
     ocr::OcrEngine,
@@ -20,7 +21,6 @@ use std::{
 };
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 
-const HARD_PAYLOAD_LIMIT: usize = 32 * 1024 * 1024;
 const MIN_GPU_RESERVE_MB: u64 = 2560;
 const GPU_ARENA_LIMIT: usize = 512 * 1024 * 1024;
 
@@ -162,7 +162,7 @@ pub struct ComputeWorker {
     intake_slots: Arc<Semaphore>,
     probe_lock: Mutex<()>,
     timeout: Duration,
-    max_output_bytes: usize,
+    limits: Limits,
     retained: StdMutex<RetainedResults>,
     retained_hits: AtomicU64,
     retained_late: AtomicU64,
@@ -198,12 +198,8 @@ struct Gpu {
 }
 
 impl ComputeWorker {
-    pub fn new(
-        host_id: String,
-        config: ComputeConfig,
-        mut ocr: OcrConfig,
-        max_output_bytes: usize,
-    ) -> Self {
+    pub fn new(host_id: String, config: ComputeConfig, mut ocr: OcrConfig) -> Self {
+        let limits = Limits::new(&ocr, &config, &Default::default());
         ocr.enabled = config.enabled;
         ocr.backend = "local".into();
         ocr.execution_provider = config.execution_provider.clone();
@@ -212,11 +208,11 @@ impl ComputeWorker {
         let timeout = Duration::from_millis(ocr.remote_timeout_ms.clamp(1_000, 300_000));
         let mut cpu_ocr = ocr.clone();
         cpu_ocr.execution_provider = "cpu".into();
-        let engine = OcrEngine::new(ocr).map(Arc::new);
+        let engine = OcrEngine::with_limits(ocr, limits).map(Arc::new);
         let cpu_engine = if config.execution_provider == "cpu" {
             engine.as_ref().map(Arc::clone)
         } else {
-            OcrEngine::new(cpu_ocr).map(Arc::new)
+            OcrEngine::with_limits(cpu_ocr, limits).map(Arc::new)
         };
         let accelerator_environment_ready = config.execution_provider == "cpu";
         let mut worker = Self {
@@ -229,7 +225,7 @@ impl ComputeWorker {
             intake_slots: Arc::new(Semaphore::new(1)),
             probe_lock: Mutex::new(()),
             timeout,
-            max_output_bytes: max_output_bytes.clamp(1024, 1024 * 1024),
+            limits,
             retained: StdMutex::new(RetainedResults::default()),
             retained_hits: AtomicU64::new(0),
             retained_late: AtomicU64::new(0),
@@ -258,10 +254,21 @@ impl ComputeWorker {
     }
 
     pub fn max_request_bytes(&self) -> usize {
-        self.payload_limit()
-            .div_ceil(3)
-            .saturating_mul(4)
-            .saturating_add(4096)
+        usize::try_from(self.limits.payload.base64_bytes().saturating_add(4096))
+            .unwrap_or(usize::MAX)
+    }
+
+    pub(crate) fn request_limit_message(&self) -> String {
+        format!(
+            "{} byte limit exceeded ({} bytes; HTTP envelope limit {} bytes)",
+            self.limits.payload.key,
+            self.limits.payload.bytes,
+            self.max_request_bytes()
+        )
+    }
+
+    pub(crate) fn check_response(&self, bytes: usize) -> Result<()> {
+        Ok(self.limits.response.check(bytes as u64)?)
     }
 
     /// Shared across both listeners; acquire before buffering or JSON parsing.
@@ -269,10 +276,6 @@ impl ComputeWorker {
         Arc::clone(&self.intake_slots)
             .try_acquire_owned()
             .map_err(|_| anyhow!("GPU worker request intake is busy"))
-    }
-
-    fn payload_limit(&self) -> usize {
-        self.config.max_payload_bytes.min(HARD_PAYLOAD_LIMIT)
     }
 
     fn eligibility_error(&self) -> Option<&'static str> {
@@ -577,7 +580,7 @@ impl ComputeWorker {
             let reason = "unsupported OCR execution provider";
             return Err(anyhow!(reason));
         }
-        let extension = validate_request(&request, self.payload_limit())?;
+        let extension = validate_request(&request, self.limits.payload)?;
         let task_id = request.task_id.clone().filter(|id| !id.is_empty());
         let mut task_claim = None;
         if let Some(id) = task_id.as_deref() {
@@ -618,8 +621,12 @@ impl ComputeWorker {
             let bytes = STANDARD
                 .decode(request.content_base64)
                 .context("invalid base64 OCR payload")?;
-            if bytes.is_empty() || bytes.len() > preparation_worker.payload_limit() {
-                return Err(anyhow!("OCR payload exceeds allowed size"));
+            preparation_worker
+                .limits
+                .payload
+                .check(bytes.len() as u64)?;
+            if bytes.is_empty() {
+                return Err(anyhow!("OCR payload is empty"));
             }
             let key = device_content_key(&bytes, &preparation_type, &preparation_provider);
             let cached = preparation_worker
@@ -755,9 +762,7 @@ impl ComputeWorker {
             };
             let result = json!({"text": text, "host_id": worker.host_id, "gpu_uuid": gpu.as_ref().map(|gpu| &gpu.uuid),
                 "gpu_name": gpu.as_ref().map(|gpu| &gpu.name), "backend": provider, "task_class": task_class});
-            if serde_json::to_vec(&result)?.len() > worker.max_output_bytes {
-                return Err(anyhow!("OCR output exceeds worker response limit"));
-            }
+            worker.check_response(serde_json::to_vec(&result)?.len())?;
             #[cfg(feature = "ocr")]
             if let Some(class) = task_class.as_deref() {
                 if let Ok(mut ratings) = worker.ratings.lock() {
@@ -936,7 +941,7 @@ fn classify_image_failure(error: anyhow::Error) -> anyhow::Error {
     error
 }
 
-fn validate_request(request: &OcrExtractRequest, limit: usize) -> Result<String> {
+fn validate_request(request: &OcrExtractRequest, limit: ByteLimit) -> Result<String> {
     let extension = request.input_type.to_ascii_lowercase();
     if !matches!(
         extension.as_str(),
@@ -944,11 +949,10 @@ fn validate_request(request: &OcrExtractRequest, limit: usize) -> Result<String>
     ) {
         return Err(anyhow!("unsupported OCR input type"));
     }
-    if request.content_base64.is_empty()
-        || request.content_base64.len() > limit.div_ceil(3).saturating_mul(4)
-    {
-        return Err(anyhow!("encoded OCR payload exceeds allowed size"));
+    if request.content_base64.is_empty() {
+        return Err(anyhow!("OCR payload is empty"));
     }
+    ByteLimit::new(limit.key, limit.base64_bytes()).check(request.content_base64.len() as u64)?;
     if let Some(filename) = &request.filename {
         if filename.len() > 255
             || filename.contains(['/', '\\'])
@@ -1082,7 +1086,6 @@ mod tests {
                 ..crate::config::ComputeConfig::default()
             },
             crate::config::OcrConfig::default(),
-            4096,
         );
         assert!(worker.cpu_engine.is_some());
         worker.accelerator_environment_ready = false; // Local state regression only.
@@ -1182,7 +1185,6 @@ mod tests {
                 ..Default::default()
             },
             OcrConfig::default(),
-            128 * 1024,
         ));
         let error = worker
             .extract(OcrExtractRequest {
@@ -1262,7 +1264,6 @@ mod tests {
                 ..Default::default()
             },
             OcrConfig::default(),
-            128 * 1024,
         ));
         let _permit = worker.slots.try_acquire().unwrap();
         let error = worker
@@ -1388,12 +1389,23 @@ mod tests {
             task_class: None,
             task_id: None,
         };
-        assert!(validate_request(&request, 32).is_err());
+        assert!(
+            validate_request(&request, ByteLimit::new("compute.max_payload_bytes", 32)).is_err()
+        );
         request.filename = Some("a.png".into());
-        assert!(validate_request(&request, 32).is_ok());
-        assert!(validate_request(&request, 0).is_err());
+        assert!(
+            validate_request(&request, ByteLimit::new("compute.max_payload_bytes", 32)).is_ok()
+        );
+        assert_eq!(
+            validate_request(&request, ByteLimit::new("compute.max_payload_bytes", 0))
+                .unwrap_err()
+                .to_string(),
+            "compute.max_payload_bytes byte limit exceeded (4 bytes > 0 bytes)"
+        );
         request.input_type = "txt".into();
-        assert!(validate_request(&request, 32).is_err());
+        assert!(
+            validate_request(&request, ByteLimit::new("compute.max_payload_bytes", 32)).is_err()
+        );
     }
     #[tokio::test]
     async fn disabled_worker_is_ineligible_without_probing() {
@@ -1401,7 +1413,6 @@ mod tests {
             "cpu-host".into(),
             ComputeConfig::default(),
             OcrConfig::default(),
-            128 * 1024,
         );
         assert_eq!(worker.status().await["admission"], "ineligible");
     }
@@ -1412,7 +1423,6 @@ mod tests {
             "host".into(),
             ComputeConfig::default(),
             OcrConfig::default(),
-            128 * 1024,
         );
         let intake = worker.try_acquire_intake().unwrap();
         assert!(worker.try_acquire_intake().is_err());

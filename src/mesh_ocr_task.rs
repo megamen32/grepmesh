@@ -10,7 +10,7 @@ use std::{
 };
 
 pub(crate) const CLASS: &str = "ocr:image";
-const MAX_BYTES: usize = 32 * 1024 * 1024;
+use crate::media_limits::ByteLimit;
 
 #[derive(Debug)]
 pub(crate) struct OutcomeUnknown;
@@ -73,23 +73,33 @@ pub(crate) fn stable_task_id(bytes: &[u8]) -> String {
     format!("ocr-{:x}", hash.finalize())
 }
 
-pub(crate) fn submit(socket: &Path, bytes: &[u8]) -> Result<String> {
-    submit_with_timeout(socket, bytes, Duration::from_secs(31))
+pub(crate) fn submit(socket: &Path, bytes: &[u8], limit: ByteLimit) -> Result<String> {
+    submit_with_timeout(socket, bytes, limit, Duration::from_secs(31))
 }
 
-fn submit_with_timeout(socket: &Path, bytes: &[u8], timeout: Duration) -> Result<String> {
-    if bytes.is_empty() || bytes.len() > MAX_BYTES {
-        return Err(anyhow!("OCR task input exceeds 32 MiB limit"));
+fn submit_with_timeout(
+    socket: &Path,
+    bytes: &[u8],
+    limit: ByteLimit,
+    timeout: Duration,
+) -> Result<String> {
+    if bytes.is_empty() {
+        return Err(anyhow!("OCR task input is empty"));
     }
     let body = serde_json::json!({
         "task": {"task_id": stable_task_id(bytes), "class": CLASS, "deadline_s": 30, "max_attempts": 3},
         "input_base64": STANDARD.encode(bytes), "mode": "auto"
     }).to_string();
     let mut stream = UnixStream::connect(socket).context(NotDispatched)?;
-    submit_connected(&mut stream, &body, timeout).context(OutcomeUnknown)
+    submit_connected(&mut stream, &body, limit, timeout).context(OutcomeUnknown)
 }
 
-fn submit_connected(stream: &mut UnixStream, body: &str, timeout: Duration) -> Result<String> {
+fn submit_connected(
+    stream: &mut UnixStream,
+    body: &str,
+    limit: ByteLimit,
+    timeout: Duration,
+) -> Result<String> {
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     write!(stream, "POST /v1/task/run HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)?;
@@ -105,9 +115,8 @@ fn submit_connected(stream: &mut UnixStream, body: &str, timeout: Duration) -> R
             Ok(0) => break,
             Ok(count) => {
                 response.extend_from_slice(&buffer[..count]);
-                if response.len() > MAX_BYTES * 2 {
-                    return Err(anyhow!("mesh-core OCR response too large"));
-                }
+                ByteLimit::new(limit.key, limit.base64_bytes().saturating_add(4096))
+                    .check(response.len() as u64)?;
             }
             Err(error)
                 if error.kind() == std::io::ErrorKind::WouldBlock
@@ -138,13 +147,15 @@ fn submit_connected(stream: &mut UnixStream, body: &str, timeout: Duration) -> R
     let encoded = parsed
         .result_base64
         .ok_or_else(|| anyhow!("mesh-core OCR result missing"))?;
-    String::from_utf8(STANDARD.decode(encoded).context("decode OCR result")?)
-        .context("mesh-core OCR result is not UTF-8")
+    let decoded = STANDARD.decode(encoded).context("decode OCR result")?;
+    limit.check(decoded.len() as u64)?;
+    String::from_utf8(decoded).context("mesh-core OCR result is not UTF-8")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    const LIMIT: ByteLimit = ByteLimit::new("ocr.max_response_bytes", 1024);
     use std::{os::unix::net::UnixListener, thread};
     #[test]
     fn planner_respects_content_even_without_socket() {
@@ -220,11 +231,19 @@ mod tests {
         let (dir, socket) = fake_response(&format!(
             r#"{{"status":"completed","result_base64":"{encoded}"}}"#
         ));
-        assert_eq!(submit(&socket, b"image").unwrap(), "fixture text");
+        assert_eq!(submit(&socket, b"image", LIMIT).unwrap(), "fixture text");
         drop(dir);
         let (dir, socket) = fake_response(r#"{"status":"error"}"#);
-        assert!(submit(&socket, b"image").is_err());
+        assert!(submit(&socket, b"image", LIMIT).is_err());
         drop(dir);
+    }
+
+    #[test]
+    fn response_limit_preserves_unknown_outcome() {
+        let (_dir, socket) = fake_response(r#"{"status":"completed","result_base64":"YWJj"}"#);
+        let err = submit(&socket, b"image", ByteLimit::new(LIMIT.key, 2)).unwrap_err();
+        assert!(err.is::<OutcomeUnknown>());
+        assert!(err.is::<crate::media_limits::LimitExceeded>());
     }
 
     #[test]
@@ -237,7 +256,7 @@ mod tests {
             thread::sleep(Duration::from_millis(250));
         });
         let started = std::time::Instant::now();
-        assert!(submit_with_timeout(&socket, b"image", Duration::from_millis(40)).is_err());
+        assert!(submit_with_timeout(&socket, b"image", LIMIT, Duration::from_millis(40)).is_err());
         assert!(started.elapsed() < Duration::from_millis(200));
     }
 }

@@ -331,10 +331,11 @@ async fn base_url_opens_webui_and_settings_are_linked_and_persisted() {
         .unwrap();
     assert_eq!(settings["stt"]["enabled"], false);
     assert_eq!(settings["stt"]["backend"], "auto");
+    assert_eq!(settings["compute"]["max_payload_bytes"], 33554432);
 
     let saved: Value = client
         .post(format!("{}/api/settings", harness.local_base))
-        .json(&json!({"stt": {
+        .json(&json!({"compute": {"max_payload_bytes": 12345}, "ocr": {"max_response_bytes": 6789}, "stt": {
             "enabled": true,
             "backend": "auto",
             "model": "auto",
@@ -349,6 +350,16 @@ async fn base_url_opens_webui_and_settings_are_linked_and_persisted() {
         .unwrap();
     assert_eq!(saved["ok"], true);
     assert_eq!(saved["restart_required"], true);
+    let readback: Value = client
+        .get(format!("{}/api/settings", harness.local_base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(readback["compute"]["max_payload_bytes"], 12345);
+    assert_eq!(readback["ocr"]["max_response_bytes"], 6789);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

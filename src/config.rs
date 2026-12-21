@@ -466,6 +466,10 @@ pub struct OcrConfig {
     pub max_pdf_pages: usize,
     #[serde(default = "default_ocr_max_image_bytes")]
     pub max_image_bytes: u64,
+    #[serde(default = "default_ocr_max_input_bytes")]
+    pub max_input_bytes: u64,
+    #[serde(default = "default_ocr_max_response_bytes")]
+    pub max_response_bytes: u64,
 }
 
 impl Default for OcrConfig {
@@ -491,6 +495,8 @@ impl Default for OcrConfig {
             pdf_dpi: default_ocr_pdf_dpi(),
             max_pdf_pages: default_ocr_max_pdf_pages(),
             max_image_bytes: default_ocr_max_image_bytes(),
+            max_input_bytes: default_ocr_max_input_bytes(),
+            max_response_bytes: default_ocr_max_response_bytes(),
         }
     }
 }
@@ -555,6 +561,12 @@ fn default_ocr_max_pdf_pages() -> usize {
 }
 fn default_ocr_max_image_bytes() -> u64 {
     256 * 1024 * 1024
+}
+fn default_ocr_max_input_bytes() -> u64 {
+    32 * 1024 * 1024
+}
+fn default_ocr_max_response_bytes() -> u64 {
+    64 * 1024 * 1024
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]

@@ -1,15 +1,15 @@
-use crate::mesh_task;
+use crate::{
+    media_limits::{ByteLimit, Limits},
+    mesh_task,
+};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{fs::File, io::Read, path::Path, time::Duration};
+use std::{fs::File, path::Path, time::Duration};
 
 const CLASS: &str = "stt:whisper-1";
 const DEADLINE: Duration = Duration::from_secs(120);
-// Leave room for JSON fields in the mesh service's decoded input limit.
-const MAX_AUDIO_BYTES: u64 = ((mesh_task::MAX_TASK_INPUT - 4096) / 4 * 3) as u64;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SttStep<'a> {
     MeshTask(&'a Path),
@@ -24,12 +24,15 @@ pub(crate) fn plan(socket: Option<&Path>) -> impl Iterator<Item = SttStep<'_>> {
         .chain(std::iter::once(SttStep::ExistingBackend))
 }
 
-fn envelope(filename: &str, audio: &[u8]) -> Vec<u8> {
-    let input = serde_json::json!({
+fn task_input(filename: &str, audio: &[u8]) -> String {
+    serde_json::json!({
         "language": "ru", "vad_filter": true, "filename": filename,
         "audio_base64": STANDARD.encode(audio)
     })
-    .to_string();
+    .to_string()
+}
+
+fn envelope(input: &str) -> Vec<u8> {
     let mut hash = Sha256::new();
     hash.update(CLASS.as_bytes());
     hash.update(input.as_bytes());
@@ -46,27 +49,25 @@ pub(crate) fn transcribe(
     socket: &Path,
     path: &Path,
     filename: &str,
-    max_media_bytes: u64,
+    limits: Limits,
     timeout: Duration,
 ) -> Result<String> {
-    let limit = if max_media_bytes == 0 {
-        MAX_AUDIO_BYTES
+    let overhead = task_input(filename, &[]).len() as u64;
+    limits.input.check(overhead)?;
+    let audio_budget = ByteLimit::new(limits.input.key, (limits.input.bytes - overhead) / 4 * 3);
+    let limit = if limits.media.bytes != 0 && limits.media.bytes < audio_budget.bytes {
+        limits.media
     } else {
-        max_media_bytes.min(MAX_AUDIO_BYTES)
+        audio_budget
     };
     let file = File::open(path)?;
-    ensure!(
-        file.metadata()?.len() <= limit,
-        "STT media exceeds mesh task limit"
-    );
-    let mut audio = Vec::new();
-    file.take(limit + 1).read_to_end(&mut audio)?;
-    ensure!(
-        !audio.is_empty() && audio.len() as u64 <= limit,
-        "invalid STT mesh audio size"
-    );
-    let body = envelope(filename, &audio);
-    let completed = mesh_task::submit(socket, &body, timeout)?;
+    limit.check(file.metadata()?.len())?;
+    let audio = limit.read(file)?;
+    ensure!(!audio.is_empty(), "STT mesh audio is empty");
+    let input = task_input(filename, &audio);
+    limits.input.check(input.len() as u64)?;
+    let body = envelope(&input);
+    let completed = mesh_task::submit(socket, &body, timeout, limits.response)?;
     let transcript: Transcript =
         serde_json::from_slice(&completed.bytes).context("decode mesh STT transcript")?;
     tracing::debug!(served_by = ?completed.served_by, "mesh STT task completed");
@@ -91,7 +92,7 @@ mod tests {
 
     #[test]
     fn envelope_matches_whisper_task_contract() {
-        let body = envelope("rec.wav", b"wav fixture");
+        let body = envelope(&task_input("rec.wav", b"wav fixture"));
         let request: Value = serde_json::from_slice(&body).unwrap();
         let input = STANDARD
             .decode(request["input_base64"].as_str().unwrap())
@@ -114,7 +115,7 @@ mod tests {
             })
         );
         assert_eq!(request["mode"], "auto");
-        assert_eq!(body, envelope("rec.wav", b"wav fixture"));
-        assert_ne!(body, envelope("rec.wav", b"different fixture"));
+        assert_eq!(body, envelope(&task_input("rec.wav", b"wav fixture")));
+        assert_ne!(body, envelope(&task_input("rec.wav", b"different fixture")));
     }
 }
