@@ -109,6 +109,51 @@ fn table_columns(connection: &Connection, table: &str) -> Result<Vec<String>, St
     Ok(columns)
 }
 
+#[cfg(target_os = "linux")]
+fn written_bytes() -> Option<u64> {
+    fs::read_to_string("/proc/self/io")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("write_bytes: ")?.parse().ok())
+}
+
+#[cfg(target_os = "macos")]
+fn written_bytes() -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::uninit();
+    // SAFETY: the buffer matches RUSAGE_INFO_V2; only read it on success.
+    unsafe {
+        (libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            info.as_mut_ptr().cast(),
+        ) == 0)
+            .then(|| info.assume_init().ri_diskio_byteswritten)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn written_bytes() -> Option<u64> {
+    None
+}
+
+fn write_delay(before: u64, after: u64, elapsed: Duration) -> Duration {
+    // One microsecond per byte = 1 MB/s, amortized after each commit.
+    Duration::from_micros(after.saturating_sub(before)).saturating_sub(elapsed)
+}
+
+fn paced_write<T>(write: impl FnOnce() -> T) -> T {
+    let before = written_bytes();
+    let started = Instant::now();
+    let result = write();
+    if let (Some(before), Some(after)) = (before, written_bytes()) {
+        let delay = write_delay(before, after, started.elapsed());
+        if !delay.is_zero() {
+            thread::sleep(delay);
+        }
+    }
+    result
+}
+
 fn retry_sqlite_write<T, F>(mut operation: F) -> Result<T, String>
 where
     F: FnMut() -> Result<T, String>,
@@ -131,6 +176,23 @@ where
         }
     }
     unreachable!("SQLite write retry sequence always returns")
+}
+
+fn register_root_backend(
+    root: &Path,
+    excludes: &GlobSet,
+    native_recursive: bool,
+    mut watch: impl FnMut(&Path, RecursiveMode) -> notify::Result<()>,
+) -> Vec<(PathBuf, notify::Error)> {
+    // notify 6 restarts FSEvents and clones every subscription on each watch().
+    if native_recursive && !excluded(root, root, excludes) {
+        if watch(root, RecursiveMode::Recursive).is_ok() {
+            return Vec::new();
+        }
+    }
+    register_watch_root(root, excludes, &mut |path| {
+        watch(path, RecursiveMode::NonRecursive)
+    })
 }
 
 fn register_watch_root(
@@ -1257,7 +1319,7 @@ impl PersistentIndex {
         document: &IndexedDocument,
     ) -> Result<(), String> {
         retry_sqlite_write(|| {
-            self.replace_indexed_document_with_mode_on(connection, document, false)
+            paced_write(|| self.replace_indexed_document_with_mode_on(connection, document, false))
         })
     }
 
@@ -1267,7 +1329,7 @@ impl PersistentIndex {
         document: &IndexedDocument,
     ) -> Result<(), String> {
         retry_sqlite_write(|| {
-            self.replace_indexed_document_with_mode_on(connection, document, true)
+            paced_write(|| self.replace_indexed_document_with_mode_on(connection, document, true))
         })
     }
 
@@ -1697,7 +1759,7 @@ impl PersistentIndex {
         connection: &mut Connection,
         path: &Path,
     ) -> Result<(), String> {
-        self.remove_document_with_empty_on(connection, path, None)
+        paced_write(|| self.remove_document_with_empty_on(connection, path, None))
     }
 
     fn remove_document_with_empty(
@@ -1882,7 +1944,7 @@ impl PersistentIndex {
                     )
                     .map_err(|error| error.to_string())?;
             }
-            transaction.commit().map_err(|error| error.to_string())?;
+            paced_write(|| transaction.commit()).map_err(|error| error.to_string())?;
         }
         connection
             .execute(
@@ -2663,6 +2725,14 @@ impl IndexManager {
                                         .max_by_key(|root| root.components().count())
                                         .is_some_and(|root| {
                                             !excluded(path, root, &callback_excludes)
+                                                && (!cfg!(target_os = "macos")
+                                                    || !path
+                                                        .ancestors()
+                                                        .skip(1)
+                                                        .take_while(|p| p.starts_with(root))
+                                                        .any(|p| {
+                                                            excluded(p, root, &callback_excludes)
+                                                        }))
                                         })
                                 })
                                 .collect::<Vec<_>>();
@@ -2694,14 +2764,27 @@ impl IndexManager {
                         return;
                     }
                 };
+                let mut recursive_roots = BTreeSet::new();
                 for root in &watch_roots {
-                    for (path, error) in register_watch_root(root, &watch_excludes, &mut |path| {
-                        watcher.watch(path, RecursiveMode::NonRecursive)
-                    }) {
+                    for (path, error) in register_root_backend(
+                        root,
+                        &watch_excludes,
+                        cfg!(target_os = "macos"),
+                        |path, mode| {
+                            watcher.watch(path, mode)?;
+                            if mode == RecursiveMode::Recursive {
+                                recursive_roots.insert(root.clone());
+                            }
+                            Ok(())
+                        },
+                    ) {
                         tracing::error!(root = %root.display(), path = %path.display(), error = ?error, "watch GrepMesh root failed");
                     }
                 }
                 while let Ok(path) = watch_rx.recv() {
+                    if recursive_roots.iter().any(|root| path.starts_with(root)) {
+                        continue;
+                    }
                     if let Some(root) = watch_roots
                         .iter()
                         .filter(|root| path.starts_with(root))
@@ -2883,9 +2966,17 @@ impl IndexManager {
                         &mut generation,
                     );
                 }
-                let wake = rx.recv_timeout(Duration::from_secs(30));
+                let wake = if pending {
+                    rx.recv_timeout(Duration::from_secs(30))
+                } else {
+                    rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                };
                 if matches!(wake, Err(mpsc::RecvTimeoutError::Disconnected)) {
-                    // A failed watcher must not turn maintenance into a tight loop.
+                    if persistent_state.is_some() {
+                        // Independent periodic reconciliation remains active.
+                        break;
+                    }
+                    pending = true;
                     thread::sleep(Duration::from_secs(30));
                 }
                 if wake.is_ok() {
@@ -2955,7 +3046,7 @@ impl IndexManager {
                             index,
                         );
                     }
-                    pending = true;
+                    pending = persistent_state.is_none();
                 }
             }
         });
@@ -3542,6 +3633,11 @@ fn reconcile_event_paths(
     persistent: &PersistentIndex,
     activity_guard_path: Option<&Path>,
 ) {
+    // New directories are scanned by reconcile_new_subtrees. Missing paths
+    // must still reach deletion handling, including rename sources.
+    if paths.iter().all(|path| path.is_dir()) {
+        return;
+    }
     let matcher = match compile_excludes(excludes) {
         Ok(matcher) => matcher,
         Err(error) => {
@@ -3622,12 +3718,14 @@ fn reconcile_event_paths(
         current.directory_activity = activity_snapshot.clone();
     }
     if let Some(path) = activity_guard_path {
-        if let Err(error) = save_activity_guard(
-            path,
-            activity,
-            activity_config.window_ms,
-            &activity_config.activity_bucket_roots,
-        ) {
+        if let Err(error) = paced_write(|| {
+            save_activity_guard(
+                path,
+                activity,
+                activity_config.window_ms,
+                &activity_config.activity_bucket_roots,
+            )
+        }) {
             tracing::error!(error = %error, "persist index activity guard; deferring extraction for this event batch");
             if let Ok(mut current) = snapshot.write() {
                 current.last_error = Some(format!("persist index activity guard: {error}"));
@@ -6794,6 +6892,70 @@ mod tests {
         assert!(PersistentIndex::open_for_body_compaction(db).is_ok());
 
         writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn write_budget_counts_only_new_bytes_and_subtracts_commit_time() {
+        assert_eq!(
+            write_delay(10, 500_010, Duration::from_millis(80)),
+            Duration::from_millis(420)
+        );
+        assert_eq!(write_delay(10, 0, Duration::ZERO), Duration::ZERO);
+        assert_eq!(write_delay(0, 1, Duration::from_secs(1)), Duration::ZERO);
+    }
+
+    #[test]
+    fn native_watch_registers_only_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("nested")).unwrap();
+        let mut calls = Vec::new();
+        assert!(
+            register_root_backend(dir.path(), &GlobSet::default(), true, |path, mode| {
+                calls.push((path.to_owned(), mode));
+                Ok(())
+            })
+            .is_empty()
+        );
+        assert_eq!(calls, [(dir.path().to_owned(), RecursiveMode::Recursive)]);
+    }
+
+    #[test]
+    fn directory_metadata_does_not_rewrite_activity_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let index = PersistentIndex::open(root.join("index.sqlite")).unwrap();
+        let guard = index.activity_guard_path();
+        let roots = BTreeMap::from([("test".to_string(), vec![root.clone()])]);
+        let mut activity = BTreeMap::new();
+        let mut apply = |path: &Path| {
+            reconcile_event_paths(
+                &BTreeSet::from([path.to_owned()]),
+                &BTreeMap::new(),
+                &roots,
+                &[],
+                &IndexActivityConfig::default(),
+                &mut activity,
+                &Arc::default(),
+                0,
+                None,
+                None,
+                &index,
+                Some(&guard),
+            )
+        };
+        apply(&root);
+        assert!(!guard.exists());
+        let path = root.join("change.txt");
+        fs::write(&path, "searchneedle").unwrap();
+        apply(&path);
+        assert!(guard.exists());
+        assert_eq!(
+            index.candidates("searchneedle").unwrap(),
+            vec![path.clone()]
+        );
+        fs::remove_file(&path).unwrap();
+        apply(&path);
+        assert!(index.candidates("searchneedle").unwrap().is_empty());
     }
 
     #[test]
