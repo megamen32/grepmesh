@@ -14,6 +14,33 @@ const MAX_DOCUMENT: usize = 64 * 1024 * 1024;
 // Outlast the compute client's 60s failed-probe cooldown, then allow re-admission.
 const MESH_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(90);
 const MESH_RETRY_LIMIT: usize = 45;
+// An on-demand cloud file (Yandex Disk, iCloud, OneDrive) can block open/read
+// forever while it downloads; past this deadline the file is skipped.
+const READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Runs one blocking file operation on its own thread. A stuck read becomes
+/// TimedOut instead of hanging the whole export; the stuck thread is left
+/// behind (fail open: one file must not stop the source refresh).
+fn within<T: Send + 'static>(
+    deadline: std::time::Duration,
+    op: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(op());
+    });
+    rx.recv_timeout(deadline).unwrap_or_else(|_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "source read deadline exceeded",
+        ))
+    })
+}
+
+fn open_within(path: &Path, deadline: std::time::Duration) -> std::io::Result<()> {
+    let path = path.to_path_buf();
+    within(deadline, move || File::open(path).map(drop))
+}
 
 fn record(out: &mut impl Write, value: &Value) -> Result<()> {
     serde_json::to_writer(&mut *out, value)?;
@@ -140,7 +167,7 @@ pub fn run(config: &AppConfig, inventory: Option<&Path>) -> Result<()> {
         };
         ensure!(canonical == path, "noncanonical source path: {name}");
         // Test source readability here, so a missing OCR model/remote failure is not a policy skip.
-        let Some(_) = readable(File::open(path), &mut skipped, false)? else {
+        let Some(_) = readable(open_within(path, READ_DEADLINE), &mut skipped, false)? else {
             continue;
         };
         let input_limit = if let Some(e) = stt.as_ref().filter(|e| e.is_media(path)) {
@@ -185,7 +212,7 @@ pub fn run(config: &AppConfig, inventory: Option<&Path>) -> Result<()> {
                         .or_default() += 1;
                     continue;
                 }
-                if readable(File::open(path), &mut skipped, false)?.is_none() {
+                if readable(open_within(path, READ_DEADLINE), &mut skipped, false)?.is_none() {
                     continue;
                 }
                 // Fail open: one file that cannot be extracted right now (for
@@ -262,10 +289,14 @@ fn extract(
             limit != 0 && meta.len() <= limit,
             "source exceeds bounded extraction policy: {name}"
         );
-        let mut bytes = Vec::new();
-        File::open(path)?
-            .take(limit.saturating_add(1))
-            .read_to_end(&mut bytes)?;
+        let owned = path.to_path_buf();
+        let bytes = within(READ_DEADLINE, move || {
+            let mut bytes = Vec::new();
+            File::open(owned)?
+                .take(limit.saturating_add(1))
+                .read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })?;
         let text = if !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok() {
             Some(String::from_utf8(bytes)?)
         } else if anydoc::Format::from_path(path).is_some() {
@@ -303,13 +334,15 @@ fn readable<T>(
             if !root
                 && matches!(
                     error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::PermissionDenied
+                        | std::io::ErrorKind::TimedOut
                 ) =>
         {
-            let reason = if error.kind() == std::io::ErrorKind::NotFound {
-                "disappeared"
-            } else {
-                "permission_denied"
+            let reason = match error.kind() {
+                std::io::ErrorKind::NotFound => "disappeared",
+                std::io::ErrorKind::TimedOut => "read_timeout",
+                _ => "permission_denied",
             };
             *skipped.entry(reason.into()).or_default() += 1;
             Ok(None)
@@ -430,6 +463,12 @@ fn export_retry_allows_failed_worker_to_leave_cooldown() {
 fn extraction_skip_reason(error: &anyhow::Error) -> &'static str {
     if format!("{error:#}").contains("mesh OCR deferred") {
         "ocr_deferred"
+    } else if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+    }) {
+        "read_timeout"
     } else {
         "extraction_failed"
     }
@@ -448,5 +487,53 @@ mod skip_reason_tests {
             extraction_skip_reason(&anyhow::anyhow!("corrupt pdf")),
             "extraction_failed"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod read_deadline_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn fifo(dir: &Path) -> std::path::PathBuf {
+        let path = dir.join("on-demand");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        path
+    }
+
+    // External boundary: a file whose open blocks with no writer behaves like
+    // an on-demand cloud file that never finishes downloading.
+    #[test]
+    fn stuck_open_is_skipped_as_read_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fifo(dir.path());
+        let started = Instant::now();
+        let mut skipped = BTreeMap::new();
+        let opened = readable(
+            open_within(&path, Duration::from_millis(200)),
+            &mut skipped,
+            false,
+        )
+        .unwrap();
+        assert!(opened.is_none());
+        assert_eq!(skipped.get("read_timeout"), Some(&1));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Release the parked thread.
+        let _ = std::fs::OpenOptions::new().write(true).open(&path);
+    }
+
+    #[test]
+    fn within_returns_fast_results_and_timeouts_name_read_timeout() {
+        assert_eq!(within(Duration::from_secs(5), || Ok(7)).unwrap(), 7);
+        let error = anyhow::Error::from(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "source read deadline exceeded",
+        ))
+        .context("extract a.txt");
+        assert_eq!(extraction_skip_reason(&error), "read_timeout");
     }
 }
