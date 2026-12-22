@@ -105,7 +105,23 @@ pub fn spawn_poller(config: UserioConfig) {
             "userio cache adapter enabled"
         );
         loop {
-            match sync_once(&config, &mut downloader) {
+            // sync_once reads SQLite and the cache synchronously; on a runtime
+            // worker it starves the HTTP server (/health) when workers are few.
+            let pass_config = config.clone();
+            let (outcome, returned) = match tokio::task::spawn_blocking(move || {
+                let outcome = sync_once(&pass_config, &mut downloader);
+                (outcome, downloader)
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                Err(error) => {
+                    tracing::warn!(error = %error, "userio cache sync task failed");
+                    return;
+                }
+            };
+            downloader = returned;
+            match outcome {
                 Ok(report) if !report.is_empty() => tracing::info!(
                     conversations = report.conversations,
                     written = report.written,
@@ -1174,6 +1190,42 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poller_never_blocks_a_runtime_worker() {
+        let temp = tempfile::tempdir().unwrap();
+        // Opening a FIFO for reading blocks until a writer appears: a
+        // deterministic stand-in for a slow SQLite read on a busy disk.
+        let fifo = temp.path().join("userio.sqlite");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let config: UserioConfig = serde_json::from_value(json!({
+            "enabled": true,
+            "sqlite_path": fifo,
+            "cache_dir": temp.path().join("cache"),
+            "poll_interval_ms": 1000,
+        }))
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move { spawn_poller(config) });
+        std::thread::sleep(Duration::from_millis(300));
+        runtime.spawn(async move {
+            let _ = sender.send(());
+        });
+        let served = receiver.recv_timeout(Duration::from_secs(3));
+        // Release the blocked open so the runtime can shut down.
+        let _writer = std::fs::OpenOptions::new().write(true).open(&fifo);
+        runtime.shutdown_background();
+        assert!(served.is_ok(), "the poller must leave runtime workers free");
+    }
 
     #[test]
     fn sanitizes_path_components() {
