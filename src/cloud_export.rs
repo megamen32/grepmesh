@@ -37,6 +37,36 @@ fn within<T: Send + 'static>(
     })
 }
 
+const SNIFF_BYTES: usize = 8192;
+
+/// A NUL in the first block marks a binary file, as the text check does.
+fn looks_binary(prefix: &[u8]) -> bool {
+    prefix.contains(&0)
+}
+
+/// Reads a source body, or None for a binary that no converter accepts. The
+/// first block decides, so a large image or archive is not read whole just
+/// to be skipped (on a busy HDD that made the export take longer than 8 h).
+fn read_source(
+    path: &Path,
+    limit: u64,
+    convertible: bool,
+    deadline: std::time::Duration,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let path = path.to_path_buf();
+    within(deadline, move || {
+        let mut file = File::open(path)?.take(limit.saturating_add(1));
+        let mut bytes = vec![0; SNIFF_BYTES];
+        let read = file.read(&mut bytes)?;
+        bytes.truncate(read);
+        if !convertible && looks_binary(&bytes) {
+            return Ok(None);
+        }
+        file.read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    })
+}
+
 fn open_within(path: &Path, deadline: std::time::Duration) -> std::io::Result<()> {
     let path = path.to_path_buf();
     within(deadline, move || File::open(path).map(drop))
@@ -289,14 +319,10 @@ fn extract(
             limit != 0 && meta.len() <= limit,
             "source exceeds bounded extraction policy: {name}"
         );
-        let owned = path.to_path_buf();
-        let bytes = within(READ_DEADLINE, move || {
-            let mut bytes = Vec::new();
-            File::open(owned)?
-                .take(limit.saturating_add(1))
-                .read_to_end(&mut bytes)?;
-            Ok(bytes)
-        })?;
+        let convertible = pdf.is_some() || anydoc::Format::from_path(path).is_some();
+        let Some(bytes) = read_source(path, limit, convertible, READ_DEADLINE)? else {
+            return Ok(None);
+        };
         let text = if !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok() {
             Some(String::from_utf8(bytes)?)
         } else if anydoc::Format::from_path(path).is_some() {
@@ -494,6 +520,44 @@ mod skip_reason_tests {
 mod read_deadline_tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    // External boundary: the body arrives through a pipe that stays open, so
+    // a reader that wants the whole file cannot finish within the deadline.
+    #[test]
+    fn binary_source_is_classified_from_its_first_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fifo(dir.path());
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .open(writer_path)
+                .unwrap();
+            out.write_all(b"RIFF\0\0\0\0WEBPVP8 ").unwrap();
+            out.flush().unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+        });
+        let started = Instant::now();
+        let body = read_source(&path, 1 << 20, false, Duration::from_secs(2)).unwrap();
+        assert!(body.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn text_and_convertible_sources_are_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = dir.path().join("a.txt");
+        let long = "line\n".repeat(5000);
+        std::fs::write(&text, &long).unwrap();
+        let body = read_source(&text, 1 << 20, false, Duration::from_secs(5)).unwrap();
+        assert_eq!(body.unwrap(), long.as_bytes());
+        let doc = dir.path().join("a.docx");
+        std::fs::write(&doc, b"PK\x03\x04\0zip").unwrap();
+        let body = read_source(&doc, 1 << 20, true, Duration::from_secs(5)).unwrap();
+        assert_eq!(body.unwrap(), b"PK\x03\x04\0zip");
+        assert!(looks_binary(b"a\0b") && !looks_binary(b"plain"));
+    }
 
     fn fifo(dir: &Path) -> std::path::PathBuf {
         let path = dir.join("on-demand");
