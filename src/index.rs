@@ -1693,10 +1693,18 @@ impl PersistentIndex {
     ) -> Result<Option<String>, String> {
         let mut statement = connection
             .prepare(
-                "SELECT CASE WHEN cache.body='' THEN documents.body ELSE cache.body END \
+                // Point lookups only. LEFT JOIN on the grepmesh_document_paths
+                // view makes SQLite copy every indexed path into a temp file
+                // and index it, once per file checked.
+                "SELECT CASE WHEN cache.body<>'' THEN cache.body ELSE ( \
+                          SELECT documents.body FROM grepmesh_documents AS documents \
+                          WHERE documents.rowid=COALESCE( \
+                              (SELECT fts_rowid FROM grepmesh_document_rows WHERE path=cache.path), \
+                              (SELECT br.fts_rowid FROM grepmesh_path_bodies AS pb \
+                               JOIN grepmesh_body_refs AS br ON br.content_hash=pb.content_hash \
+                               WHERE pb.path=cache.path)) \
+                      ) END \
                       FROM grepmesh_extraction_cache AS cache \
-                      LEFT JOIN grepmesh_document_paths AS rows ON rows.path=cache.path \
-                      LEFT JOIN grepmesh_documents AS documents ON documents.rowid=rows.fts_rowid \
                       WHERE cache.path=?1 AND cache.size=?2 AND cache.mtime_ns=?3",
             )
             .map_err(|error| error.to_string())?;
@@ -6649,6 +6657,56 @@ mod tests {
             .unwrap();
         assert_eq!(fts_body, "complete searchable transcript text");
         assert!(cache_body.is_empty());
+    }
+
+    #[test]
+    fn cached_body_lookup_does_not_scan_the_whole_index() {
+        // Real SQLite. Counts VM steps, so machine speed does not matter:
+        // reading one file's body must cost the same in a small and a large index.
+        let steps_with = |documents: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let store = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+            let wanted = dir.path().join("wanted.txt");
+            let twin = dir.path().join("twin.txt");
+            for path in [&wanted, &twin] {
+                fs::write(path, "needle body").unwrap();
+                store.replace_document(path, "needle body").unwrap();
+            }
+            for n in 0..documents {
+                store
+                    .replace_document(
+                        &dir.path().join(format!("other-{n}.txt")),
+                        &format!("unrelated body {n}"),
+                    )
+                    .unwrap();
+            }
+            let connection = store.connection().unwrap();
+            let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed = steps.clone();
+            connection.progress_handler(
+                1,
+                Some(move || {
+                    observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }),
+            );
+            for path in [&wanted, &twin] {
+                let metadata = fs::metadata(path).unwrap();
+                let body = store
+                    .cached_body_with_connection(
+                        &connection,
+                        path,
+                        metadata.len(),
+                        metadata_mtime_ns(&metadata),
+                    )
+                    .unwrap();
+                assert_eq!(body.as_deref(), Some("needle body"));
+            }
+            steps.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let small = steps_with(5);
+        let large = steps_with(400);
+        assert!(large < small * 2, "steps small/large: {small}/{large}");
     }
 
     #[test]
