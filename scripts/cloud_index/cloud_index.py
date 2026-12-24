@@ -492,23 +492,30 @@ class Publisher:
 
 def put_gram_filters(store,scope,manifest_sha,shards,filters):
     """Store one scope's shard filters; returns the reference for the reader config."""
-    packed=gram_filter.pack(scope,manifest_sha,shards,[filters[x] for x in shards])
-    if len(packed)>gram_filter.MAX_PACKED:raise ValueError('Gram filter object too large')
-    spec={'key':gram_filter.object_key(scope,digest(packed)),'sha256':digest(packed)}
-    store.put(spec['key'],packed)
-    return spec
+    parts=[];start=0
+    for count in gram_filter.groups([len(filters[x]) for x in shards]):
+        group=shards[start:start+count];start+=count
+        packed=gram_filter.pack(scope,manifest_sha,group,[filters[x] for x in group])
+        if len(packed)>gram_filter.MAX_PACKED:raise ValueError('Gram filter object too large')
+        spec={'key':gram_filter.object_key(scope,digest(packed)),'sha256':digest(packed)}
+        store.put(spec['key'],packed)
+        parts.append({**spec,'filters':count})
+    return spec if len(parts)==1 else {'parts':parts}
 
 
 def get_gram_filters(store,spec,scope,manifest_sha,shards):
-    """{shard: filter}, or {} with a message when they cannot be used."""
+    """{shard: filter}; a part that cannot be used is left out with a message."""
     if spec is None:return {}
-    try:
-        packed=store.get(valid_key(spec['key']),gram_filter.MAX_PACKED)
-        if digest(packed)!=spec['sha256']:raise ValueError('Gram filter checksum mismatch')
-        return gram_filter.unpack(packed,scope,manifest_sha,shards)
-    except Exception as error:
-        print(scope+': gram filter not used: '+type(error).__name__+': '+str(error)[:160],file=sys.stderr,flush=True)
-        return {}
+    found={};start=0
+    for part in spec.get('parts') or [{**spec,'filters':len(shards)}]:
+        group=shards[start:start+part['filters']];start+=part['filters']
+        try:
+            packed=store.get(valid_key(part['key']),gram_filter.MAX_PACKED)
+            if digest(packed)!=part['sha256']:raise ValueError('Gram filter checksum mismatch')
+            found.update(gram_filter.unpack(packed,scope,manifest_sha,group))
+        except Exception as error:
+            print(scope+': gram filter not used: '+type(error).__name__+': '+str(error)[:160],file=sys.stderr,flush=True)
+    return found
 
 
 def prefetched_shards(store, parts, cached, started, deadline_seconds, workers=6, limiter=None):
