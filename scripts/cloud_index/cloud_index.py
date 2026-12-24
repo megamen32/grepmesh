@@ -4,7 +4,7 @@ No source SQLite is required. Scope snapshots replace atomically and retain roll
 The native fleet database is NEVER deleted or modified by this module.
 """
 from __future__ import annotations
-import argparse, base64, collections, contextlib, fnmatch, gzip, hashlib, hmac, io, json
+import argparse, base64, collections, itertools, contextlib, fnmatch, gzip, hashlib, hmac, io, json
 import os, pathlib, re, shlex, shutil, sqlite3, subprocess, sys, threading, time, zlib
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -64,7 +64,18 @@ class CloudStore:
         # rclone's optional scratch/cache are also explicitly in RAM on the gateway.
         if not SOURCE_MACHINE:raise ValueError('Set GREPMESH_CLOUD_GATEWAY to an authorized existing SSH/rclone gateway')
         tmp=os.environ.get('GREPMESH_CLOUD_GATEWAY_TMP', '/run/user/1000/grepmesh-cloud-gateway')
-        cmd='umask 077; mkdir -p '+shlex.quote(tmp)+'; export TMPDIR='+shlex.quote(tmp)+'; export GOMAXPROCS=2; exec '+shlex.join([RCLONE]+args+['--cache-dir',tmp])
+        return self.shell(tmp,'exec '+shlex.join([RCLONE]+args+['--cache-dir',tmp]))
+    def fetch_command(self,source,limit):
+        # "rclone cat" lists the object's whole folder (28 s in a big archive);
+        # "copyto" opens the object itself (1 s) and verifies its hash.
+        # --max-transfer stops a huge response, head bounds what reaches RAM.
+        tmp=os.environ.get('GREPMESH_CLOUD_GATEWAY_TMP', '/run/user/1000/grepmesh-cloud-gateway')
+        copy=shlex.join(['timeout','80',RCLONE,'copyto',source])
+        opts=shlex.join(['--max-transfer',str(limit+MIB)+'B','--cutoff-mode','hard','--cache-dir',tmp])
+        return self.shell(tmp,'d=$(mktemp -d '+shlex.quote(tmp+'/get.XXXXXXXX')+') || exit 1; trap \'rm -rf "$d"\' EXIT; '
+                          +copy+' "$d/o" '+opts+' && head -c '+str(limit+1)+' "$d/o"')
+    def shell(self,tmp,script):
+        cmd='umask 077; mkdir -p '+shlex.quote(tmp)+'; export TMPDIR='+shlex.quote(tmp)+'; export GOMAXPROCS=2; '+script
         if SOURCE_MACHINE == 'local':
             # On the rclone owner host, avoid an SSH round trip to itself.
             # Reuse that user's existing rclone authentication and tmpfs only.
@@ -73,8 +84,7 @@ class CloudStore:
         return ['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8','-o','ServerAliveInterval=15',SOURCE_MACHINE,cmd]
     def get(self,key,limit=MAX_RAW_SHARD):
         key=valid_key(key)
-        # --head bounds even a corrupted/hostile object response before it reaches RAM.
-        r=subprocess.run(self.command(['cat',self.prefix+'/'+key,'--head',str(limit+1)]),stdin=subprocess.DEVNULL,capture_output=True,timeout=90)
+        r=subprocess.run(self.fetch_command(self.prefix+'/'+key,limit),stdin=subprocess.DEVNULL,capture_output=True,timeout=90)
         if r.returncode:raise RuntimeError('Cloud read failed: '+key)
         if len(r.stdout)>limit:raise ValueError('Cloud object exceeds declared bound')
         self.gets+=1;self.bytes_in+=len(r.stdout);return r.stdout
@@ -632,6 +642,14 @@ class SharedShardCache:
                 self.used-=length
 
 
+def part_at(parts,number):
+    """Part that holds the document with this 1-based number in publish order."""
+    for part in parts:
+        if number<=part['documents']:return part
+        number-=part['documents']
+    return None
+
+
 class Reader:
     def __init__(self,store,root,scope,cache_bytes=512*MIB,allowed_host=None,allowed_root=None,quadgram_overlay=None,shared_cache=None):
         self.store=store;self.root=P(root);self.scope=safe_scope(scope);self.limit=cache_bytes
@@ -734,6 +752,17 @@ class Reader:
                 self.shared_cache.commit(self,ident,path,n)
             return path
         finally:temp.unlink(missing_ok=True)
+    def shard_of(self,path):
+        """The one shard holding this path, None if absent.
+
+        publish() writes the path index and the shards in the same order, so
+        the row number of a path selects its shard by document counts.
+        """
+        index=self.load(self.manifest['path_index'])
+        c=sqlite3.connect('file:'+quote(str(index))+'?mode=ro&immutable=1',uri=True)
+        try:row=c.execute('SELECT rowid FROM paths WHERE path=?',(path,)).fetchone()
+        finally:c.close()
+        return None if row is None else part_at(self.manifest['parts'],row[0])
     def read_text(self,path,start_line=1,end_line=None,authorized_roots=None,deadline_seconds=25,source_host=None):
         """Read immutable cloud body for an exact historical path, without host filesystem IO.
 
@@ -773,8 +802,17 @@ class Reader:
             candidates=[part for part in m['parts'] if might_match(part['bloom'],path)
                         and (part['sha256'] not in self.quadgram_filters
                              or quadgram_might_match(self.quadgram_filters[part['sha256']],path))]
-            for part,downloaded in prefetched_shards(
-                    self.store,candidates,self.cache,started,deadline_seconds,workers=2):
+            batches=[candidates]
+            if m.get('path_index'):
+                try:exact=self.shard_of(path)
+                except Exception:pass  # fall back to the slower scan below
+                else:
+                    if exact is None:raise FileNotFoundError('Historical path is not in this scope')
+                    batches=[[exact],[part for part in candidates if part is not exact]]
+            # Lazy: later batches download only if the exact shard lacks the path.
+            for part,downloaded in itertools.chain.from_iterable(
+                    prefetched_shards(self.store,batch,self.cache,started,deadline_seconds,workers=2)
+                    for batch in batches):
                 if time.monotonic()-started>=deadline_seconds:
                     raise TimeoutError('Historical cloud read deadline')
                 if isinstance(downloaded,Exception):
