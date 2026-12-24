@@ -144,8 +144,10 @@ pub(super) fn candidates(c: &Connection, now: u64) -> rusqlite::Result<Candidate
     let mut stmt = c.prepare(
         // Reserve half the batch for fresh and stable versions. A hot path retains its
         // original creation time even when its current version is brand new.
-        "WITH aged AS (SELECT version FROM grepmesh_events WHERE due<=?1
-             ORDER BY max(0,priority-(?1-created)/60000),created,version LIMIT 8),
+        "WITH aged AS (SELECT version FROM (
+                SELECT version,priority,CASE WHEN attempts>0 THEN due ELSE created END AS waiting_since
+                FROM grepmesh_events WHERE due<=?1)
+             ORDER BY max(0,priority-(?1-waiting_since)/60000),waiting_since,version LIMIT 8),
          stable AS (SELECT version FROM grepmesh_events WHERE due<=?1 AND version NOT IN aged
              ORDER BY priority,due,version LIMIT 4)
          SELECT path,version,count,subtree,renamed,version IN aged OR version IN stable AS reserved,created
@@ -261,6 +263,27 @@ mod tests {
         let page = due(&c, 3000).unwrap();
         assert!(has_backlog(&page));
         assert!(!has_backlog(&BTreeMap::new()));
+    }
+
+    #[test]
+    fn retries_age_from_eligibility_without_starving_worktrees() {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&c).unwrap();
+        c.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<16)
+            INSERT INTO grepmesh_events SELECT i,'offline/'||i,1,0,0,1,1,18,190000 FROM n;
+            INSERT INTO grepmesh_events VALUES(17,'worktrees/note',1,0,0,2,10000,0,10000);
+            WITH RECURSIVE n(i) AS (VALUES(18) UNION ALL SELECT i+1 FROM n WHERE i<199)
+            INSERT INTO grepmesh_events SELECT i,'fresh/'||i,1,0,0,0,195000,0,195000 FROM n;",
+        )
+        .unwrap();
+        assert!(due(&c, 200000)
+            .unwrap()
+            .contains_key(Path::new("worktrees/note")));
+        assert!(due(&c, 320000)
+            .unwrap()
+            .contains_key(Path::new("offline/1")));
+        assert_eq!(backlog(&c).unwrap().0, 199);
     }
 
     #[test]
