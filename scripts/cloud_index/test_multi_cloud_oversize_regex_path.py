@@ -17,6 +17,8 @@ class SyntheticIndex:
         self.body_reads=0
     def _require(self):
         pass
+    def may_contain(self,record,wanted):
+        return True
     def first_match(self,record,deadline,**kwargs):
         self.body_reads+=1
         return None  # Synthetic body contains no matching text.

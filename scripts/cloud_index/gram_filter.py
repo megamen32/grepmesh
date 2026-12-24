@@ -1,6 +1,6 @@
 """Shard filter over six-character groups: which shards can contain a query.
 
-One bit per group in 512 KiB. A query has many groups and every one of them must
+One bit per group in 512 KiB (128 KiB for a single smaller document). A query has many groups and every one of them must
 be present, so a shard without the text is almost always ruled out. On the
 December 2026 archives this kept nearly only the shards that really match, while
 the trigram filter in the manifest kept 80-90% of all shards.
@@ -10,6 +10,7 @@ insensitive search. It never rules out a shard that contains the query.
 """
 from __future__ import annotations
 import gzip
+import itertools
 import json
 
 try:
@@ -27,8 +28,8 @@ _MASK = (1 << 64) - 1
 _CHUNK = 1 << 20
 
 
-def positions(text):
-    """Bit numbers of every group in the text."""
+def positions(text, size=BITS):
+    """Bit numbers of every group in the text, for a filter of 2**size bits."""
     folded = text.casefold()
     found = set()
     for start in range(len(folded) - GRAM + 1):
@@ -36,33 +37,33 @@ def positions(text):
         for char in folded[start:start + GRAM]:
             h = (h * _BASE + ord(char)) & _MASK
         h ^= h >> 29
-        found.add(((h * _MIX) & _MASK) >> (64 - BITS))
+        found.add(((h * _MIX) & _MASK) >> (64 - size))
     return found
 
 
-def _positions_array(codes):
+def _positions_array(codes, size):
     count = len(codes) - GRAM + 1
     h = numpy.zeros(max(0, count), numpy.uint64)
     for i in range(GRAM):
         h = h * numpy.uint64(_BASE) + codes[i:i + max(0, count)]
     h ^= h >> numpy.uint64(29)
     h *= numpy.uint64(_MIX)
-    return h >> numpy.uint64(64 - BITS)
+    return h >> numpy.uint64(64 - size)
 
 
-def build(texts):
-    """Filter bytes for one shard."""
+def build(texts, size=BITS):
+    """Filter bytes for one shard or document."""
     if numpy is None:
-        bits = bytearray(SIZE)
+        bits = bytearray((1 << size) // 8)
         for text in texts:
-            for bit in positions(text):
+            for bit in positions(text, size):
                 bits[bit >> 3] |= 1 << (bit & 7)
         return bytes(bits)
-    flags = numpy.zeros(1 << BITS, bool)
+    flags = numpy.zeros(1 << size, bool)
     for text in texts:
         codes = numpy.frombuffer(text.casefold().encode('utf-32-le'), numpy.uint32).astype(numpy.uint64)
         for start in range(0, len(codes), _CHUNK):
-            flags[_positions_array(codes[start:start + _CHUNK + GRAM - 1])] = True
+            flags[_positions_array(codes[start:start + _CHUNK + GRAM - 1], size)] = True
     return numpy.packbits(flags, bitorder='little').tobytes()
 
 
@@ -72,13 +73,22 @@ def query_bits(query):
 
 
 def may_contain(bits, wanted):
-    return all(bits[bit >> 3] & (1 << (bit & 7)) for bit in wanted)
+    # A bit number is the top of a hash, so a smaller filter uses fewer of its bits.
+    shift = BITS + 1 - (len(bits) * 8).bit_length()
+    return all(bits[bit >> shift >> 3] & (1 << (bit >> shift & 7)) for bit in wanted)
+
+
+def document_size(length):
+    """Filter size, as a power of two, for one document of this many bytes."""
+    return BITS - 2 if length <= 4 * 1024 * 1024 else BITS
 
 
 def pack(scope, manifest_sha256, shards, filters):
     """One cloud object for a scope: a header line, then the filters in shard order."""
     header = {'format': 1, 'gram': GRAM, 'bits': BITS, 'scope': scope,
               'manifest_sha256': manifest_sha256, 'shards': list(shards)}
+    if any(len(x) != SIZE for x in filters):
+        header['sizes'] = [len(x) for x in filters]
     raw = json.dumps(header, sort_keys=True).encode() + b'\n' + b''.join(filters)
     return gzip.compress(raw, compresslevel=1, mtime=0)
 
@@ -89,9 +99,11 @@ def unpack(packed, scope, manifest_sha256, shards):
     header = json.loads(line)
     expected = {'format': 1, 'gram': GRAM, 'bits': BITS, 'scope': scope,
                 'manifest_sha256': manifest_sha256, 'shards': list(shards)}
-    if header != expected or len(body) != SIZE * len(expected['shards']):
+    sizes = header.pop('sizes', [SIZE] * len(expected['shards']))
+    if header != expected or len(sizes) != len(expected['shards']) or len(body) != sum(sizes):
         raise ValueError('Gram filter does not belong to this archive')
-    return {shard: body[i * SIZE:(i + 1) * SIZE] for i, shard in enumerate(expected['shards'])}
+    ends = itertools.accumulate(sizes)
+    return {shard: body[end - size:end] for shard, size, end in zip(expected['shards'], sizes, ends)}
 
 
 def object_key(scope, sha256):

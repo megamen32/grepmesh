@@ -86,7 +86,10 @@ class CloudStore:
         return ['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8','-o','ServerAliveInterval=15',SOURCE_MACHINE,cmd]
     def get(self,key,limit=MAX_RAW_SHARD):
         key=valid_key(key)
-        r=subprocess.run(self.fetch_command(self.prefix+'/'+key,limit),stdin=subprocess.DEVNULL,capture_output=True,timeout=90)
+        # Yandex Disk refuses single requests under load; one repeat usually passes.
+        for _ in range(2):
+            r=subprocess.run(self.fetch_command(self.prefix+'/'+key,limit),stdin=subprocess.DEVNULL,capture_output=True,timeout=90)
+            if not r.returncode:break
         if r.returncode:raise RuntimeError('Cloud read failed: '+key)
         if len(r.stdout)>limit:raise ValueError('Cloud object exceeds declared bound')
         self.gets+=1;self.bytes_in+=len(r.stdout);return r.stdout
@@ -496,6 +499,18 @@ def put_gram_filters(store,scope,manifest_sha,shards,filters):
     return spec
 
 
+def get_gram_filters(store,spec,scope,manifest_sha,shards):
+    """{shard: filter}, or {} with a message when they cannot be used."""
+    if spec is None:return {}
+    try:
+        packed=store.get(valid_key(spec['key']),gram_filter.MAX_PACKED)
+        if digest(packed)!=spec['sha256']:raise ValueError('Gram filter checksum mismatch')
+        return gram_filter.unpack(packed,scope,manifest_sha,shards)
+    except Exception as error:
+        print(scope+': gram filter not used: '+type(error).__name__+': '+str(error)[:160],file=sys.stderr,flush=True)
+        return {}
+
+
 def prefetched_shards(store, parts, cached, started, deadline_seconds, workers=6, limiter=None):
     """Fetch a bounded lookahead of cloud blobs concurrently, preserving order.
 
@@ -737,14 +752,7 @@ class Reader:
         self.quadgram_filters=filters;self.manifest=m;return m
     def load_gram_filters(self,m,manifest_sha):
         """Filters only save downloads, so a bad one means a slower full search."""
-        if self.gram_spec is None:return {}
-        try:
-            packed=self.store.get(valid_key(self.gram_spec['key']),gram_filter.MAX_PACKED)
-            if digest(packed)!=self.gram_spec['sha256']:raise ValueError('Gram filter checksum mismatch')
-            return gram_filter.unpack(packed,self.scope,manifest_sha,[p['sha256'] for p in m['parts']])
-        except Exception as error:
-            print(self.scope+': gram filter not used: '+type(error).__name__+': '+str(error)[:160],file=sys.stderr,flush=True)
-            return {}
+        return get_gram_filters(self.store,self.gram_spec,self.scope,manifest_sha,[p['sha256'] for p in m['parts']])
     def clear(self):
         with self.lock:
             if self.shared_cache is not None:self.shared_cache.forget(self)
