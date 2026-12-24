@@ -165,24 +165,32 @@ pub(super) fn next(c: &Connection, root: &Path) -> rusqlite::Result<Vec<PathBuf>
     rows.collect()
 }
 
-pub(super) fn finish(
+pub(super) fn finish_page(
     c: &mut Connection,
     root: &Path,
-    path: &Path,
+    paths: &[PathBuf],
     children: &[PathBuf],
     now: u64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<u64> {
     let tx = c.transaction()?;
-    append(&tx, root, children)?;
-    tx.execute(
-        "DELETE FROM grepmesh_scan_queue WHERE root=?1 AND path=?2",
-        params![name(root)?, name(path)?],
-    )?;
-    tx.execute(
-        "UPDATE grepmesh_scan SET checked=checked+1,last_check=?1 WHERE id=1",
-        [now],
-    )?;
-    tx.commit()
+    let removed = {
+        let mut delete =
+            tx.prepare_cached("DELETE FROM grepmesh_scan_queue WHERE root=?1 AND path=?2")?;
+        paths.iter().try_fold(0u64, |total, path| {
+            delete
+                .execute(params![name(root)?, name(path)?])
+                .map(|n| total + n as u64)
+        })?
+    };
+    if removed > 0 {
+        append(&tx, root, children)?;
+        tx.execute(
+            "UPDATE grepmesh_scan SET checked=checked+?1,last_check=?2 WHERE id=1",
+            params![removed, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -237,13 +245,34 @@ mod tests {
             append(&c, root, page).map_err(|e| e.to_string())
         })
         .unwrap();
-        finish(&mut c, root, root, &[], 2).unwrap();
+        finish_page(&mut c, root, &[root.to_owned()], &[], 2).unwrap();
         assert_eq!(
             c.query_row("SELECT count(*) FROM grepmesh_scan_queue", [], |r| r
                 .get::<_, usize>(0))
                 .unwrap(),
             301
         );
+    }
+
+    #[test]
+    fn interrupted_completion_page_replays_without_double_counting() -> rusqlite::Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        let root = Path::new("/docs");
+        begin(&mut c, "scope", 1)?;
+        let page = vec![root.join("a"), root.join("b")];
+        seed(&mut c, root, &page)?;
+        c.execute_batch("CREATE TRIGGER stop BEFORE DELETE ON grepmesh_scan_queue WHEN OLD.path='/docs/b' BEGIN SELECT RAISE(ABORT,'interrupted'); END;")?;
+        assert!(finish_page(&mut c, root, &page, &[], 2).is_err());
+        assert_eq!(next(&c, root)?, page);
+        c.execute_batch("DROP TRIGGER stop")?;
+        assert_eq!(finish_page(&mut c, root, &page, &[], 3)?, 2);
+        assert_eq!(finish_page(&mut c, root, &page, &[], 4)?, 0);
+        assert_eq!(
+            c.query_row("SELECT checked FROM grepmesh_scan", [], |r| r
+                .get::<_, usize>(0))?,
+            2
+        );
+        Ok(())
     }
 
     #[test]
@@ -255,14 +284,14 @@ mod tests {
         let mut c = Connection::open(&db)?;
         let generation = begin(&mut c, "scope", 100)?;
         seed(&mut c, root, &[child.clone()])?;
-        finish(
+        finish_page(
             &mut c,
             root,
-            &child,
+            std::slice::from_ref(&child),
             &[child.join("a"), child.join("b")],
             101,
         )?;
-        finish(&mut c, root, &child.join("a"), &[], 102)?;
+        finish_page(&mut c, root, &[child.join("a")], &[], 102)?;
         drop(c);
         let mut c = Connection::open(db)?;
         assert_eq!(begin(&mut c, "scope", 200)?, generation);

@@ -5050,6 +5050,8 @@ fn rebuild_pass(
                 }
             }
         };
+        let mut completed = Vec::new();
+        let mut last_commit = Instant::now();
         loop {
             if units.is_empty() && journal.is_some() {
                 match scan_journal::next(writer.as_ref().unwrap(), &root) {
@@ -5183,12 +5185,24 @@ fn rebuild_pass(
                     }
                 }
             }
+            let mut committed = 0;
             if let (Some(index), Some(c)) = (journal, writer.as_mut()) {
-                if let Err(e) = index.write_lease().and_then(|_lease| {
-                    scan_journal::finish(c, &root, &unit, &children, unix_time_ms())
-                        .map_err(|e| e.to_string())
-                }) {
-                    return fail(e);
+                completed.push(unit);
+                // Uncommitted names stay queued for replay; never hold a lease while scanning.
+                if units.is_empty()
+                    || !children.is_empty()
+                    || completed.len() >= 32
+                    || last_commit.elapsed() >= Duration::from_secs(2)
+                {
+                    committed = match index.write_lease().and_then(|_lease| {
+                        scan_journal::finish_page(c, &root, &completed, &children, unix_time_ms())
+                            .map_err(|e| e.to_string())
+                    }) {
+                        Ok(n) => n,
+                        Err(e) => return fail(e),
+                    };
+                    completed.clear();
+                    last_commit = Instant::now();
                 }
             } else {
                 units.extend(children);
@@ -5204,7 +5218,7 @@ fn rebuild_pass(
                 if journal.is_none() {
                     current.indexed_files = count;
                 } else {
-                    current.maintenance.scan_progress += 1;
+                    current.maintenance.scan_progress += committed;
                 }
                 current.generation = *generation;
             }
