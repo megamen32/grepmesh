@@ -4881,9 +4881,7 @@ fn reconcile_loop(
             continue;
         }
         let serving_existing = job.serving_existing || last.is_some();
-        let pace = serving_existing
-            .then(|| reconcile_pace(index.document_count().ok(), job.rebuild_interval_ms))
-            .flatten();
+        let interval_ms = serving_existing.then_some(job.rebuild_interval_ms);
         let mut generation = 0;
         let succeeded = rebuild_index(
             &job.roots,
@@ -4899,7 +4897,7 @@ fn reconcile_loop(
                 persistent: Some(&index),
                 serving_existing,
             },
-            pace,
+            interval_ms,
             &mut generation,
         );
         if succeeded {
@@ -4937,7 +4935,7 @@ fn rebuild_index(
     ocr: Option<&OcrEngine>,
     activity_config: &IndexActivityConfig,
     rebuild: RebuildState<'_>,
-    pace: Option<f64>,
+    interval_ms: Option<u64>,
     generation: &mut u64,
 ) -> bool {
     let started = Instant::now();
@@ -4949,7 +4947,7 @@ fn rebuild_index(
         ocr,
         activity_config,
         &rebuild,
-        pace,
+        interval_ms,
         started,
         generation,
     );
@@ -4967,7 +4965,7 @@ fn rebuild_pass(
     ocr: Option<&OcrEngine>,
     activity_config: &IndexActivityConfig,
     rebuild: &RebuildState<'_>,
-    pace: Option<f64>,
+    interval_ms: Option<u64>,
     started: Instant,
     generation: &mut u64,
 ) -> bool {
@@ -5245,14 +5243,18 @@ fn rebuild_pass(
             if rebuild.serving_existing {
                 set_reconciling(rebuild.snapshot, true);
             }
-            if let Ok(mut current) = rebuild.snapshot.write() {
+            let indexed_files = rebuild.snapshot.write().ok().map(|mut current| {
                 if journal.is_none() {
                     current.indexed_files = count;
                 } else {
                     current.maintenance.scan_progress += committed;
                 }
                 current.generation = *generation;
-            }
+                current.indexed_files
+            });
+            // Start slowly while the single asynchronous count is still reading cold pages.
+            let pace = interval_ms
+                .and_then(|ms| reconcile_pace(Some(indexed_files.unwrap_or(1).max(1)), ms));
             let delay = reconcile_delay(count as u64, started.elapsed(), pace);
             if !delay.is_zero() {
                 thread::sleep(delay);
@@ -8871,6 +8873,11 @@ mod tests {
             .unwrap()
             .replace_document(&path, "countlatertoken")
             .unwrap();
+        fs::write(
+            db.with_extension("activity-guard.json"),
+            r#"{"version":1,"captured_at_ms":0,"buckets":{},"isolated_roots":[]}"#,
+        )
+        .unwrap();
         // A cold disk makes the row count take minutes; startup must not wait.
         let gate = DOCUMENT_COUNT_GATE.write().unwrap();
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -8881,7 +8888,10 @@ mod tests {
                 vec![],
                 1 << 20,
                 604_800_000,
-                RebuildGuardConfig::default(),
+                RebuildGuardConfig {
+                    min_free_percent: 0.,
+                    max_io_pressure_percent: 0.,
+                },
                 Default::default(),
                 Some(db),
                 Default::default(),
@@ -8915,7 +8925,25 @@ mod tests {
                 break;
             }
         }
+        let until = Instant::now() + Duration::from_secs(5);
+        let started = loop {
+            if index
+                .snapshot
+                .read()
+                .unwrap()
+                .maintenance
+                .scan_generation
+                .is_some()
+            {
+                break true;
+            }
+            if Instant::now() >= until {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
         drop(gate);
+        assert!(started, "cold row count blocked reconciliation");
         assert!(observed, "cold row count blocked event intake");
         assert_eq!(
             ready,
