@@ -48,9 +48,7 @@ pub(crate) fn plan<'a>(
     hold: Option<(String, Option<String>)>,
 ) -> OcrStep<'a> {
     match hold {
-        // A held task without a result is asked again under the same
-        // content-hash id: mesh-core deduplicates it, so a lost response
-        // never becomes a permanent hold.
+        // OCR is side-effect free. A lost response can require recomputation.
         Some((id, None)) if id == task => socket.map_or(OcrStep::Held, OcrStep::Submit),
         Some((id, Some(result))) if id == task => OcrStep::Reuse(result),
         _ => socket
@@ -71,6 +69,94 @@ pub(crate) fn stable_task_id(bytes: &[u8]) -> String {
     hash.update(bytes);
     hash.update(CLASS.as_bytes());
     format!("ocr-{:x}", hash.finalize())
+}
+
+fn fits_batch(count: usize, total: usize, next: usize) -> bool {
+    count < 8 && total.saturating_add(next) <= 8 * 1024 * 1024
+}
+
+fn batch_text(rows: &serde_json::Value, id: &str) -> Result<String> {
+    let mut matching = rows
+        .as_array()
+        .context("invalid batch")?
+        .iter()
+        .filter(|row| row["id"] == id);
+    let row = matching.next().context("missing OCR result")?;
+    anyhow::ensure!(
+        matching.next().is_none() && row.get("error").is_none(),
+        "duplicate or failed OCR result"
+    );
+    Ok(row["text"].as_str().context("invalid OCR text")?.to_owned())
+}
+
+struct Input {
+    data: Vec<u8>,
+    reply: std::sync::mpsc::Sender<Result<String>>,
+}
+
+#[derive(Default)]
+pub(crate) struct Batch(std::sync::Mutex<Vec<Input>>);
+
+impl Batch {
+    pub(crate) fn run(&self, socket: &Path, data: Vec<u8>, limit: ByteLimit) -> Result<String> {
+        let (reply, receive) = std::sync::mpsc::channel();
+        let leader = {
+            let mut queue = self
+                .0
+                .lock()
+                .map_err(|_| anyhow!("OCR batch unavailable"))?;
+            if !fits_batch(
+                queue.len(),
+                queue.iter().map(|x| x.data.len()).sum(),
+                data.len(),
+            ) {
+                drop(queue);
+                return submit(socket, &data, limit);
+            }
+            queue.push(Input { data, reply });
+            queue.len() == 1
+        };
+        if leader {
+            std::thread::sleep(Duration::from_millis(25));
+            self.flush(socket, limit)?;
+        }
+        receive
+            .recv_timeout(Duration::from_secs(35))
+            .context(OutcomeUnknown)?
+    }
+
+    fn flush(&self, socket: &Path, limit: ByteLimit) -> Result<()> {
+        let inputs = std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .map_err(|_| anyhow!("OCR batch unavailable"))?,
+        );
+        if inputs.len() == 1 {
+            let _ = inputs[0].reply.send(submit(socket, &inputs[0].data, limit));
+            return Ok(());
+        }
+        let unique = inputs
+            .iter()
+            .map(|x| (stable_task_id(&x.data), &x.data))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let items = unique
+            .iter()
+            .map(|(id, data)| serde_json::json!({"id":id,"data":STANDARD.encode(data)}))
+            .collect::<Vec<_>>();
+        let payload = format!("GMOCR1\n{}", serde_json::Value::Array(items));
+        let result = submit(socket, payload.as_bytes(), limit)
+            .and_then(|text| Ok(serde_json::from_str(&text)?));
+        for input in inputs {
+            let answer = match &result {
+                Ok(rows) => batch_text(rows, &stable_task_id(&input.data)),
+                Err(e) if e.is::<NotDispatched>() => Err(anyhow!(NotDispatched)),
+                Err(e) => Err(anyhow!("{e}").context(OutcomeUnknown)),
+            };
+            let _ = input.reply.send(answer);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn submit(socket: &Path, bytes: &[u8], limit: ByteLimit) -> Result<String> {
@@ -154,6 +240,16 @@ fn submit_connected(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn batch_matches_by_content_and_rejects_missing_or_duplicate_results() {
+        let rows = serde_json::json!([{"id":"b","error":"busy"},{"id":"a","text":"ok"},{"id":"c","text":"1"},{"id":"c","text":"2"}]);
+        assert_eq!(batch_text(&rows, "a").unwrap(), "ok");
+        for id in ["b", "c", "d"] {
+            assert!(batch_text(&rows, id).is_err());
+        }
+        assert!(!fits_batch(8, 0, 1));
+        assert!(!fits_batch(1, 8 * 1024 * 1024, 1));
+    }
     use super::*;
     const LIMIT: ByteLimit = ByteLimit::new("ocr.max_response_bytes", 1024);
     use std::{os::unix::net::UnixListener, thread};
@@ -223,6 +319,31 @@ mod tests {
             .unwrap();
         });
         (dir, socket)
+    }
+
+    #[test]
+    fn one_task_serves_two_inputs_with_partial_failure() {
+        let rows = serde_json::json!([{"id":stable_task_id(b"second"),"error":"busy"},{"id":stable_task_id(b"first"),"text":"ok"}]);
+        let encoded = STANDARD.encode(rows.to_string());
+        let (_dir, socket) = fake_response(&format!(
+            r#"{{"status":"completed","result_base64":"{encoded}"}}"#
+        ));
+        let (reply, receive) = std::sync::mpsc::channel();
+        let batch = Batch::default();
+        // Seed the waiting item, then exercise the same flush as a leader.
+        let first = Input {
+            data: b"first".to_vec(),
+            reply,
+        };
+        let (reply, failed) = std::sync::mpsc::channel();
+        let second = Input {
+            data: b"second".to_vec(),
+            reply,
+        };
+        batch.0.lock().unwrap().extend([first, second]);
+        batch.flush(&socket, LIMIT).unwrap();
+        assert_eq!(receive.recv().unwrap().unwrap(), "ok");
+        assert!(failed.recv().unwrap().is_err());
     }
 
     #[test]
