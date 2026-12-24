@@ -65,6 +65,7 @@ pub(super) fn begin(c: &mut Connection, scope: &str, now: u64) -> rusqlite::Resu
     let tx = c.transaction()?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS grepmesh_scan(id INTEGER PRIMARY KEY,scope TEXT,generation INTEGER,checked INTEGER,last_check INTEGER);
         CREATE TABLE IF NOT EXISTS grepmesh_scan_roots(root TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS grepmesh_scan_skipped(root TEXT,path TEXT,reason TEXT,PRIMARY KEY(root,path));
         CREATE TABLE IF NOT EXISTS grepmesh_scan_queue(root TEXT,path TEXT, UNIQUE(root,path));")?;
     let active: Option<u64> = tx
         .query_row(
@@ -74,9 +75,10 @@ pub(super) fn begin(c: &mut Connection, scope: &str, now: u64) -> rusqlite::Resu
         )
         .optional()?;
     if let Some(generation) = active {
+        tx.commit()?;
         return Ok(generation);
     }
-    tx.execute_batch("DELETE FROM grepmesh_scan_queue; DELETE FROM grepmesh_scan_roots;")?;
+    tx.execute_batch("DELETE FROM grepmesh_scan_queue; DELETE FROM grepmesh_scan_roots; DELETE FROM grepmesh_scan_skipped;")?;
     tx.execute(
         "INSERT OR REPLACE INTO grepmesh_scan VALUES(1,?1,?2,0,NULL)",
         params![scope, now],
@@ -90,6 +92,52 @@ pub(super) fn seeded(c: &Connection, root: &Path) -> rusqlite::Result<bool> {
         "SELECT EXISTS(SELECT 1 FROM grepmesh_scan_roots WHERE root=?1)",
         [name(root)?],
         |r| r.get(0),
+    )
+}
+
+fn pages(
+    entries: impl Iterator<Item = Result<PathBuf, String>>,
+    mut commit: impl FnMut(&[PathBuf]) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut entries = entries.peekable();
+    while entries.peek().is_some() {
+        let page = entries.by_ref().take(128).collect::<Result<Vec<_>, _>>()?;
+        commit(&page)?;
+    }
+    Ok(())
+}
+
+pub(super) fn enqueue_directory(
+    index: &PersistentIndex,
+    c: &mut Connection,
+    root: &Path,
+    dir: &Path,
+) -> Result<(), String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) => {
+            let _lease = index.write_lease()?;
+            c.execute(
+                "INSERT OR REPLACE INTO grepmesh_scan_skipped VALUES(?1,?2,?3)",
+                params![root.to_string_lossy(), dir.to_string_lossy(), e.to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    // Keep the parent queued until EOF. Restart replays only names, deduplicated by (root,path).
+    pages(
+        entries.map(|item| item.map(|e| e.path()).map_err(|e| e.to_string())),
+        |page| {
+            if let Some(reason) = crate::rebuild_guard::disk_block(&index.path) {
+                return Err(reason);
+            }
+            let _lease = index.write_lease()?;
+            let tx = c.transaction().map_err(|e| e.to_string())?;
+            append(&tx, root, page).map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())
+        },
     )
 }
 
@@ -165,6 +213,37 @@ mod tests {
             .unwrap();
         fs::rename(other, &path).unwrap();
         assert!(!unchanged(&c, &path, &fs::metadata(&path).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn interrupted_directory_keeps_parent_and_deduplicates_replayed_pages() {
+        let mut c = Connection::open_in_memory().unwrap();
+        let root = Path::new("/docs");
+        begin(&mut c, "docs", 1).unwrap();
+        seed(&mut c, root, &[root.to_owned()]).unwrap();
+        let files = (0..301).map(|i| Ok(root.join(i.to_string())));
+        let mut sizes = Vec::new();
+        let result = pages(files.clone(), |page| {
+            sizes.push(page.len());
+            if sizes.len() == 2 {
+                return Err("interrupted".into());
+            }
+            append(&c, root, page).map_err(|e| e.to_string())
+        });
+        assert!(result.is_err());
+        assert_eq!(sizes, vec![128, 128]);
+        assert_eq!(next(&c, root).unwrap()[0], root);
+        pages(files, |page| {
+            append(&c, root, page).map_err(|e| e.to_string())
+        })
+        .unwrap();
+        finish(&mut c, root, root, &[], 2).unwrap();
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM grepmesh_scan_queue", [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            301
+        );
     }
 
     #[test]

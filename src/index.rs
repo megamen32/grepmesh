@@ -4890,12 +4890,11 @@ fn rebuild_pass(
             match scan_journal::seeded(c, &root) {
                 Ok(true) => {}
                 Ok(false) => {
-                    let paths = match root_units(&root) {
-                        Ok(p) => p,
-                        Err(e) => return fail(e),
-                    };
+                    if let Err(e) = scan_journal::enqueue_directory(index, c, &root, &root) {
+                        return fail(e);
+                    }
                     if let Err(e) = index.write_lease().and_then(|_lease| {
-                        scan_journal::seed(c, &root, &paths).map_err(|e| e.to_string())
+                        scan_journal::seed(c, &root, &[]).map_err(|e| e.to_string())
                     }) {
                         return fail(e);
                     }
@@ -4932,10 +4931,14 @@ fn rebuild_pass(
             if let Ok(mut current) = rebuild.snapshot.write() {
                 current.current_path = Some(unit.display().to_string());
             }
-            let before = journal
-                .and_then(|_| fs::symlink_metadata(&unit).ok())
-                .filter(|m| m.is_file());
-            let skip = before.as_ref().is_some_and(|meta| {
+            let metadata = journal.and_then(|_| fs::symlink_metadata(&unit).ok());
+            let directory = journal.filter(|index| {
+                metadata.as_ref().is_some_and(|m| m.is_dir())
+                    && index.source_allows_unit(&unit)
+                    && !excluded(&unit, &root, &matcher)
+            });
+            let before = metadata.as_ref().filter(|m| m.is_file());
+            let skip = before.is_some_and(|meta| {
                 !excluded(&unit, &root, &matcher)
                     && !metadata_only
                         .as_ref()
@@ -4943,7 +4946,26 @@ fn rebuild_pass(
                     && scan_journal::unchanged(writer.as_ref().unwrap(), &unit, meta)
                         .unwrap_or(false)
             });
-            let result = if skip {
+            let result = if let Some(index) = directory {
+                let root_meta = match fs::symlink_metadata(&root) {
+                    Ok(m) => m,
+                    Err(e) => return fail(e.to_string()),
+                };
+                if metadata
+                    .as_ref()
+                    .is_some_and(|m| device_id(m) == device_id(&root_meta))
+                {
+                    if let Err(e) = scan_journal::enqueue_directory(
+                        index,
+                        writer.as_mut().unwrap(),
+                        &root,
+                        &unit,
+                    ) {
+                        return fail(e);
+                    }
+                }
+                Ok((0, BTreeMap::new(), Vec::new(), Vec::new()))
+            } else if skip {
                 Ok((1, BTreeMap::new(), Vec::new(), Vec::new()))
             } else {
                 scan_directory_unit(
@@ -4980,7 +5002,7 @@ fn rebuild_pass(
             }
             if let (Some(persistent), Some(connection)) = (rebuild.persistent, writer.as_mut()) {
                 for document in documents {
-                    let stamp = before.as_ref().map(scan_journal::fingerprint);
+                    let stamp = before.map(scan_journal::fingerprint);
                     if let Some(version) = stamp.as_ref() {
                         if fs::symlink_metadata(&document.path)
                             .map(|m| scan_journal::fingerprint(&m))
