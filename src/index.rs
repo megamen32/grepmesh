@@ -4719,7 +4719,8 @@ fn reconcile_due(
 /// `None` means no pacing (first build, or nothing indexed yet).
 fn reconcile_pace(indexed_files: Option<usize>, interval_ms: u64) -> Option<f64> {
     let files = indexed_files.filter(|files| *files > 0)? as f64;
-    (interval_ms > 0).then(|| files * 1000.0 / interval_ms as f64)
+    // A small root must not sleep for days between two offline changes.
+    (interval_ms > 0).then(|| (files * 1000.0 / interval_ms as f64).max(1.0))
 }
 
 /// Sleep that keeps a pass on its pace after `scanned` files took `elapsed`.
@@ -4806,6 +4807,9 @@ fn reconcile_loop(
     ready_roots: &Arc<RwLock<BTreeSet<PathBuf>>>,
 ) {
     let mut last = index.last_full_rebuild_ms().ok().flatten();
+    // inotify has no history. Finish any interrupted generation before revisiting
+    // directories that were already checked when the previous process stopped.
+    let mut restart_gap = job.serving_existing.then(unix_time_ms);
     let mut cycle_start = last.and_then(|_| {
         index
             .connection()
@@ -4821,7 +4825,8 @@ fn reconcile_loop(
     thread::sleep(job.initial_delay);
     loop {
         let watch_recovery = index.watch_recovery();
-        let recovery_required = !matches!(watch_recovery, Ok(None))
+        let recovery_required = restart_gap.is_some()
+            || !matches!(watch_recovery, Ok(None))
             || index.ocr_recovery_full_scan_required().unwrap_or(false);
         if let Ok(mut current) = state.write() {
             current.recovery_required = recovery_required;
@@ -4886,6 +4891,7 @@ fn reconcile_loop(
                 tracing::warn!(%error,"watch recovery remains pending");
             }
             last = Some(completed_ms);
+            restart_gap = restart_gap.filter(|started| generation < *started);
             cycle_start = serving_existing.then_some(generation);
             if let Ok(mut snapshot) = state.write() {
                 snapshot.maintenance.last_full_rebuild_ms = last;
@@ -8996,6 +9002,7 @@ mod tests {
     fn reconcile_waits_so_one_cycle_spans_the_rebuild_interval() {
         // 86400 files over a day is one file per second.
         assert_eq!(reconcile_pace(Some(86_400), 86_400_000), Some(1.0));
+        assert_eq!(reconcile_pace(Some(1), 604_800_000), Some(1.0));
         assert_eq!(reconcile_pace(Some(0), 86_400_000), None);
         assert_eq!(reconcile_pace(None, 86_400_000), None);
         assert_eq!(
