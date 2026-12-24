@@ -303,6 +303,12 @@ pub struct HostStatus {
     pub oldest_pending_event_ms: Option<u64>,
     #[serde(default)]
     pub recovery_required: bool,
+    #[serde(default)]
+    pub db_bytes: Option<u64>,
+    #[serde(default)]
+    pub wal_bytes: Option<u64>,
+    #[serde(default)]
+    pub free_disk_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -686,6 +692,9 @@ impl LocalBackend {
             pending_events: index.pending_events,
             oldest_pending_event_ms: index.oldest_pending_event_ms,
             recovery_required: index.recovery_required,
+            db_bytes: index.db_bytes,
+            wal_bytes: index.wal_bytes,
+            free_disk_bytes: index.free_disk_bytes,
         })
     }
 
