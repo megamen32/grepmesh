@@ -618,7 +618,7 @@ fn mark_document_rows_ready(connection: &Connection) -> Result<(), String> {
     connection
         .execute(
             "INSERT INTO grepmesh_metadata(key, value) VALUES ('document_rows_v1', '1') \
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value IS NOT excluded.value",
             [],
         )
         .map(|_| ())
@@ -1774,13 +1774,7 @@ impl PersistentIndex {
                 params![path, fts_rowid],
             )
             .map_err(|error| error.to_string())?;
-        transaction
-            .execute(
-                "INSERT INTO grepmesh_metadata(key, value) VALUES ('document_rows_v1', '1') \
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                [],
-            )
-            .map_err(|error| error.to_string())?;
+        mark_document_rows_ready(&transaction)?;
         transaction
             .execute(
                 "DELETE FROM grepmesh_pending_ocr WHERE path=?1",
@@ -2059,13 +2053,7 @@ impl PersistentIndex {
                 params![path],
             )
             .map_err(|error| error.to_string())?;
-        transaction
-            .execute(
-                "INSERT INTO grepmesh_metadata(key, value) VALUES ('document_rows_v1', '1') \
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                [],
-            )
-            .map_err(|error| error.to_string())?;
+        mark_document_rows_ready(&transaction)?;
         transaction
             .execute(
                 "DELETE FROM grepmesh_pending_ocr WHERE path=?1",
@@ -5848,6 +5836,23 @@ mod tests {
             .replace_scanned_document(&document, dir.path(), None)
             .is_err());
         assert!(index.candidates("obsolete_token").unwrap().is_empty());
+    }
+
+    #[test]
+    fn removing_an_unindexed_temporary_file_does_not_rewrite_metadata() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let mut c = index.connection().unwrap();
+        let path = dir.path().join("gone.tmp");
+        index
+            .remove_document_with_connection(&mut c, &path)
+            .unwrap();
+        let before = c.total_changes();
+        index
+            .remove_document_with_connection(&mut c, &path)
+            .unwrap();
+        assert_eq!(before, c.total_changes());
     }
 
     #[test]
