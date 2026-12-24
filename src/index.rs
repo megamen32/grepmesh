@@ -2723,6 +2723,7 @@ fn activity_quiet_delay(
         .max()
         .map(Duration::from_millis)
         .unwrap_or_default()
+        .min(RECONCILE_TICK)
 }
 
 impl Default for IndexSnapshot {
@@ -6133,6 +6134,20 @@ mod tests {
             60_000,
             MAX_ACTIVITY_ROOT_STAT_ENTRIES
         ));
+    }
+
+    #[test]
+    fn one_hot_directory_cannot_suspend_all_roots_for_hours() {
+        use super::*;
+        let activity = BTreeMap::from([(
+            PathBuf::from("busy"),
+            DirectoryActivityState {
+                hot_until_ms: 21_600_000,
+                ..Default::default()
+            },
+        )]);
+        assert!(activity_quiet_delay(&activity, 0) <= RECONCILE_TICK);
+        assert_eq!(activity_quiet_delay(&activity, 21_600_000), Duration::ZERO);
     }
 
     #[test]
