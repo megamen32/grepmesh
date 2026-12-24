@@ -174,10 +174,11 @@ def build(staging, scratch, receipt, host, source_root, buckets):
     if receipt['oversized']:
         snapshot = receipt['generation']
         with gzip.open(scratch / 'oversize.gz', 'rt', encoding='utf-8') as stream:
-            publish_oversize(staging, host, snapshot, (json.loads(x) for x in stream),
-                             chunk_bytes=4 * 1024 * 1024)
+            large = publish_oversize(staging, host, snapshot, (json.loads(x) for x in stream),
+                                     chunk_bytes=4 * 1024 * 1024, gram_filter=True)
         (scratch / 'oversize.gz').unlink()
-        entries[0]['oversize'] = {'host': host, 'snapshot': snapshot}
+        entries[0]['oversize'] = {'host': host, 'snapshot': snapshot,
+                                  'gram_filter': large['gram_filter']}
     return entries
 
 

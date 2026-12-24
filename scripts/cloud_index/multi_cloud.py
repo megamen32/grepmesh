@@ -9,7 +9,8 @@ from __future__ import annotations
 import argparse, fnmatch, hashlib, json, os, re, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from cloud_index import CloudStore, Reader, incomplete_note, SharedShardCache, ensure_tmpfs, safe_scope, serve, MIB, HOST, \
+from gram_filter import query_bits
+from cloud_index import CloudStore, Reader, sre_literal_required, incomplete_note, SharedShardCache, ensure_tmpfs, safe_scope, serve, MIB, HOST, \
     compile_bounded_regex, regex_match_positions
 from oversize_support import OversizeIndex, oversize_pointer_key
 
@@ -105,13 +106,14 @@ class MultiReader:
                                       'source_host':source_host,
                                       'host':spec['host'],
                                       'snapshot':spec['snapshot'],
-                                      'pointer_key':pointer,'index':None})
+                                      'pointer_key':pointer,'index':None,
+                                      'gram_filter':spec.get('gram_filter')})
         self.manifest=None
 
     def _oversize_index(self,entry):
         """Lazy-load one oversize index; failures stay honest on first use."""
         if entry['index'] is None:
-            entry['index']=OversizeIndex(self.store,entry['host'],entry['snapshot'])
+            entry['index']=OversizeIndex(self.store,entry['host'],entry['snapshot'],entry['gram_filter'])
         return entry['index']
 
     @property
@@ -235,6 +237,9 @@ class MultiReader:
                 root=entry['source_root']
                 needle='' if glob else (query if case_sensitive else query.casefold())
                 records=sorted(index.by_path.values(),key=lambda r:r['path'])
+                literal='' if glob else (sre_literal_required(query) or '') if regex else query
+                wanted=query_bits(literal)
+                known={}  # the same body is often stored under many paths
                 for record in records:
                     if time.monotonic()>=deadline:
                         warnings.append(entry['scope']+
@@ -254,7 +259,10 @@ class MultiReader:
                             continue
                         line,column,text=0,0,''
                     else:
-                        if regex:
+                        body=record['body_sha256']
+                        if body in known:found=known[body]
+                        elif not index.may_contain(record,wanted):found=None
+                        elif regex:
                             if compiled is None:
                                 compiled=compile_bounded_regex(query)
                                 if compiled is None:
@@ -264,6 +272,7 @@ class MultiReader:
                         else:
                             found=index.first_match(record,deadline,
                                 needle=needle,case_sensitive=case_sensitive)
+                        known[body]=found
                         if found is None:
                             if regex:
                                 # The oversized path obeys the same regex

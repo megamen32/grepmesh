@@ -140,7 +140,8 @@ small receipts and executable code; full index/content staging is tmpfs only.
 
 The trigram filter in a manifest is nearly full and keeps most shards. Each new
 export therefore also stores one 512 KiB filter per shard over six-character
-groups (gram_filter.py), referenced as "gram_filter" in the reader config. The
+groups (gram_filter.py), and one per distinct document over 1 MiB. They are
+referenced as "gram_filter" in the reader config. The
 reader downloads only the shards that can contain the query. A missing or
 damaged filter only makes the search slower. For archives published earlier:
 
