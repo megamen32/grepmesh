@@ -292,26 +292,33 @@ pub(super) fn transient_candidates(
     c: &Connection,
     cutoff: u64,
     aliases: &[PathBuf],
-) -> rusqlite::Result<Vec<i64>> {
-    // Inaccessible old parents must not hide a fresh burst of vanished files.
+    after: i64,
+) -> rusqlite::Result<(Vec<i64>, i64)> {
+    // Advance past inaccessible parents even if no event can be acknowledged.
     let mut stmt = c.prepare(
         "WITH eligible AS NOT MATERIALIZED (
             SELECT version,path,due FROM grepmesh_events
             WHERE due<=?1 AND attempts=0 AND subtree=0 AND renamed=0),
-         oldest AS (SELECT version,path FROM eligible ORDER BY due,version LIMIT 128),
+         page AS (SELECT version,path FROM eligible WHERE version>?2 ORDER BY version LIMIT 128),
          newest AS (SELECT version,path FROM eligible ORDER BY due DESC,version DESC LIMIT 128)
-         SELECT * FROM oldest UNION SELECT * FROM newest",
+         SELECT version,path,1 FROM page UNION ALL SELECT version,path,0 FROM newest",
     )?;
-    let rows = stmt.query_map([cutoff], |r| {
-        Ok((r.get(0)?, PathBuf::from(r.get::<_, String>(1)?)))
-    })?;
-    rows.filter_map(|row| match row {
-        Ok((version, path)) => (!aliases.iter().any(|root| path.starts_with(root))
-            && row_evidence(&path) == RowEvidence::Missing)
-            .then_some(Ok(version)),
-        Err(e) => Some(Err(e)),
-    })
-    .collect()
+    let mut rows = stmt.query(params![cutoff, after])?;
+    let mut missing = BTreeSet::new();
+    let mut next = 0;
+    while let Some(row) = rows.next()? {
+        let version = row.get::<_, i64>(0)?;
+        if row.get::<_, bool>(2)? {
+            next = next.max(version);
+        }
+        let path = PathBuf::from(row.get::<_, String>(1)?);
+        if !aliases.iter().any(|root| path.starts_with(root))
+            && row_evidence(&path) == RowEvidence::Missing
+        {
+            missing.insert(version);
+        }
+    }
+    Ok((missing.into_iter().collect(), next))
 }
 
 pub(super) fn ack_batch(
@@ -379,6 +386,31 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sweep_reaches_middle_even_when_both_ends_are_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.db")).unwrap();
+        let mut c = index.connection().unwrap();
+        init(&c).unwrap();
+        let changes = (0..640)
+            .map(|i| {
+                let name = if i == 320 {
+                    "320.txt".into()
+                } else {
+                    format!("{i:03}/offline.txt")
+                };
+                (dir.path().join(name), PendingIndexEvent::default())
+            })
+            .collect();
+        enqueue(&mut c, &changes, 1).unwrap();
+        let mut cursor = 0;
+        for _ in 0..4 {
+            let (missing, next) = transient_candidates(&c, 2, &[], cursor).unwrap();
+            cursor = next;
+            ack_batch(&mut c, &[], &missing, 4).unwrap();
+        }
+        assert_eq!(backlog(&c).unwrap().0, 639);
+    }
 
     #[test]
     fn document_between_two_temporary_bursts_survives_sweep() {
@@ -407,7 +439,7 @@ mod tests {
         .unwrap();
         enqueue(&mut c, &burst("new"), 3).unwrap();
         assert!(due(&c, 4).unwrap().contains_key(&note));
-        let missing = transient_candidates(&c, 4, &[]).unwrap();
+        let missing = transient_candidates(&c, 4, &[], 0).unwrap().0;
         ack_batch(&mut c, &[], &missing, 4).unwrap();
         assert_eq!(backlog(&c).unwrap().0, 257);
         assert!(due(&c, 4).unwrap().contains_key(&note));
@@ -591,10 +623,11 @@ mod tests {
         .collect();
         fs::write(path("present"), "keep").unwrap();
         enqueue(&mut c, &changes, 1).unwrap();
-        assert!(transient_candidates(&c, 2, &[dir.path().to_owned()])
+        assert!(transient_candidates(&c, 2, &[dir.path().to_owned()], 0)
             .unwrap()
+            .0
             .is_empty());
-        let missing = transient_candidates(&c, 2, &[]).unwrap();
+        let missing = transient_candidates(&c, 2, &[], 0).unwrap().0;
         index.replace_document(&path("indexed"), "keep").unwrap();
         c.execute(
             "INSERT INTO grepmesh_pending_ocr VALUES(?1)",
