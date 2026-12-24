@@ -12,9 +12,6 @@ fn intake_batch(
         event.count += 1;
         event.new_subtree |= subtree;
         event.renamed |= renamed;
-        if batch.len() == 256 {
-            break;
-        }
     }
     batch
 }
@@ -28,22 +25,29 @@ pub(super) fn intake(
     thread::spawn(move || {
         while let Ok(first) = rx.recv() {
             // Drain only already waiting notifications. Debounce begins after commit.
-            let mut batch = intake_batch(first, &rx);
+            let mut pending = intake_batch(first, &rx).into_iter();
+            // A burst can revisit the same paths across several writer pages.
             loop {
-                let result = {
-                    let mut slot = queue.lock().unwrap_or_else(|e| e.into_inner());
-                    persist(&index, &mut slot, &mut batch, unix_time_ms())
-                };
-                match result {
-                    Ok(()) => break,
-                    Err(error) => {
-                        tracing::error!(%error, "watcher commit failed; retaining batch");
-                        let _ = index.request_watch_recovery();
-                        thread::sleep(Duration::from_secs(1));
+                let mut batch = pending.by_ref().take(256).collect::<BTreeMap<_, _>>();
+                if batch.is_empty() {
+                    break;
+                }
+                loop {
+                    let result = {
+                        let mut slot = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        persist(&index, &mut slot, &mut batch, unix_time_ms())
+                    };
+                    match result {
+                        Ok(()) => break,
+                        Err(error) => {
+                            tracing::error!(%error, "watcher commit failed; retaining batch");
+                            let _ = index.request_watch_recovery();
+                            thread::sleep(Duration::from_secs(1));
+                        }
                     }
                 }
+                let _ = wake.try_send(());
             }
-            let _ = wake.try_send(());
         }
     });
     tx
@@ -407,6 +411,21 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_bursts_coalesce_across_transaction_boundaries() {
+        let (tx, rx) = mpsc::sync_channel(4096);
+        for i in 0..4000 {
+            tx.send((PathBuf::from((i % 400).to_string()), i < 400, i >= 3600))
+                .unwrap();
+        }
+        let batch = intake_batch(rx.recv().unwrap(), &rx);
+        assert_eq!(batch.len(), 400);
+        assert!(batch
+            .values()
+            .all(|e| e.count == 10 && e.new_subtree && e.renamed));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn burst_is_coalesced_before_one_durable_commit() {
         let (tx, rx) = mpsc::sync_channel(512);
         let path = PathBuf::from("note.txt");
@@ -421,8 +440,7 @@ mod tests {
             tx.send((PathBuf::from(i.to_string()), false, false))
                 .unwrap();
         }
-        assert_eq!(intake_batch(rx.recv().unwrap(), &rx).len(), 256);
-        assert_eq!(intake_batch(rx.recv().unwrap(), &rx).len(), 44);
+        assert_eq!(intake_batch(rx.recv().unwrap(), &rx).len(), 300);
     }
 
     #[test]
