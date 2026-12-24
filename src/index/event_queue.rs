@@ -5,12 +5,12 @@ pub(super) struct Job {
     pub event: PendingIndexEvent,
 }
 
-pub(super) fn stage(
+pub(super) fn persist(
     index: &PersistentIndex,
     slot: &mut Option<Connection>,
-    events: &BTreeMap<PathBuf, PendingIndexEvent>,
+    events: &mut BTreeMap<PathBuf, PendingIndexEvent>,
     now: u64,
-) -> Result<BTreeMap<PathBuf, Job>, String> {
+) -> Result<(), String> {
     let c = match slot {
         Some(c) => c,
         None => {
@@ -21,8 +21,9 @@ pub(super) fn stage(
     };
     if !events.is_empty() {
         enqueue(c, events, now).map_err(|e| e.to_string())?;
+        events.clear();
     }
-    due(c, now).map_err(|e| e.to_string())
+    Ok(())
 }
 
 fn priority(path: &Path, subtree: bool) -> i64 {
@@ -129,6 +130,27 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intake_survives_restart_before_debounce() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.db");
+        let path = dir.path().join("note.txt");
+        let index = PersistentIndex::open(db.clone()).unwrap();
+        let mut pending = BTreeMap::from([(
+            path.clone(),
+            PendingIndexEvent {
+                count: 1,
+                ..Default::default()
+            },
+        )]);
+        let mut slot = None;
+        persist(&index, &mut slot, &mut pending, 100).unwrap();
+        assert!(pending.is_empty());
+        drop(slot);
+        let reader = Connection::open(db).unwrap();
+        assert_eq!(due(&reader, 101).unwrap()[&path].event.count, 1);
+    }
 
     #[test]
     fn worktrees_follow_files_and_recovery() {

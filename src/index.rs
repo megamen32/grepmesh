@@ -2763,6 +2763,9 @@ impl IndexManager {
             let pending_event_paths =
                 Arc::new(Mutex::new(BTreeMap::<PathBuf, PendingIndexEvent>::new()));
             let watcher_pending_paths = Arc::clone(&pending_event_paths);
+            let queue = Arc::new(Mutex::new(None));
+            let intake_queue = Arc::clone(&queue);
+            let intake_index = persistent_state.clone();
             let watched_index_storage_path = index_storage_path.clone();
             let watch_roots = ordered_roots(&roots);
             let watch_excludes = compile_excludes(&excludes).unwrap_or_default();
@@ -2827,6 +2830,18 @@ impl IndexManager {
                                         event.count = event.count.saturating_add(1);
                                         event.new_subtree |= new_subtree && is_target;
                                         event.renamed |= renamed;
+                                    }
+                                    if let Some(index) = intake_index.as_ref() {
+                                        let mut slot =
+                                            intake_queue.lock().unwrap_or_else(|e| e.into_inner());
+                                        if let Err(error) = event_queue::persist(
+                                            index,
+                                            &mut slot,
+                                            &mut pending,
+                                            unix_time_ms(),
+                                        ) {
+                                            tracing::error!(%error,"watcher persistence failed; retaining batch for retry");
+                                        }
                                     }
                                 }
                                 let _ = events.try_send(());
@@ -3020,7 +3035,6 @@ impl IndexManager {
                 });
             }
             let mut pending = persistent_state.is_none();
-            let mut queue = None;
             let mut hot_batches = HotBatches::new();
             let mut generation = 0;
             loop {
@@ -3092,7 +3106,17 @@ impl IndexManager {
                         .collect::<BTreeMap<_, _>>();
                     let mut jobs = BTreeMap::new();
                     if let Some(index) = persistent_state.as_ref() {
-                        match event_queue::stage(index, &mut queue, &event_batch, unix_time_ms()) {
+                        let staged = {
+                            let mut slot = queue.lock().unwrap_or_else(|e| e.into_inner());
+                            let now = unix_time_ms();
+                            event_queue::persist(index, &mut slot, &mut event_batch, now).and_then(
+                                |()| {
+                                    event_queue::due(slot.as_ref().expect("initialized queue"), now)
+                                        .map_err(|e| e.to_string())
+                                },
+                            )
+                        };
+                        match staged {
                             Ok(batch) => {
                                 jobs = batch;
                                 event_batch = jobs
@@ -3162,7 +3186,8 @@ impl IndexManager {
                                 index,
                             )
                         };
-                        if let Some(c) = queue.as_mut() {
+                        let mut slot = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(c) = slot.as_mut() {
                             let outcomes = jobs
                                 .into_iter()
                                 .map(|(path, job)| {
