@@ -922,8 +922,16 @@ impl PersistentIndex {
             ensure_content_hash_column(&connection)?;
             *schema_initialized = true;
         }
-        Self::enable_persistent_wal(&connection)?;
+        Self::configure_writer_wal(&connection)?;
         Ok(connection)
+    }
+
+    fn configure_writer_wal(connection: &Connection) -> Result<(), String> {
+        Self::enable_persistent_wal(connection)?;
+        // SQLite applies this per connection when it can safely recycle the WAL.
+        connection
+            .execute_batch("PRAGMA journal_size_limit=67108864;")
+            .map_err(|error| error.to_string())
     }
 
     fn compaction_connection(&self) -> Result<Connection, String> {
@@ -931,7 +939,7 @@ impl PersistentIndex {
         connection
             .busy_timeout(Duration::from_secs(10))
             .map_err(|error| error.to_string())?;
-        Self::enable_persistent_wal(&connection)?;
+        Self::configure_writer_wal(&connection)?;
         Ok(connection)
     }
 
@@ -5136,6 +5144,17 @@ mod tests {
             handle.join().unwrap().is_ok(),
             "reader must wait for a transient SQLite lock"
         );
+    }
+
+    #[test]
+    fn reopened_writer_limits_retained_wal_after_checkpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = super::PersistentIndex::open(temp.path().join("index.sqlite")).unwrap();
+        let connection = store.connection().unwrap();
+        let limit: i64 = connection
+            .query_row("PRAGMA journal_size_limit", [], |row| row.get(0))
+            .unwrap();
+        assert!((0..1_000_000_000).contains(&limit));
     }
 
     #[test]
