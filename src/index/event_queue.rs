@@ -1,5 +1,53 @@
 use super::*;
 
+type Change = (PathBuf, bool, bool);
+
+fn intake_batch(
+    first: Change,
+    rx: &mpsc::Receiver<Change>,
+) -> BTreeMap<PathBuf, PendingIndexEvent> {
+    std::iter::once(first).chain(rx.try_iter()).take(256).fold(
+        BTreeMap::new(),
+        |mut batch, (path, subtree, renamed)| {
+            let event: &mut PendingIndexEvent = batch.entry(path).or_default();
+            event.count += 1;
+            event.new_subtree |= subtree;
+            event.renamed |= renamed;
+            batch
+        },
+    )
+}
+
+pub(super) fn intake(
+    index: PersistentIndex,
+    queue: Arc<Mutex<Option<Connection>>>,
+    wake: mpsc::SyncSender<()>,
+) -> mpsc::SyncSender<Change> {
+    let (tx, rx) = mpsc::sync_channel(4096);
+    thread::spawn(move || {
+        while let Ok(first) = rx.recv() {
+            // Drain only already waiting notifications. Debounce begins after commit.
+            let mut batch = intake_batch(first, &rx);
+            loop {
+                let result = {
+                    let mut slot = queue.lock().unwrap_or_else(|e| e.into_inner());
+                    persist(&index, &mut slot, &mut batch, unix_time_ms())
+                };
+                match result {
+                    Ok(()) => break,
+                    Err(error) => {
+                        tracing::error!(%error, "watcher commit failed; retaining batch");
+                        let _ = index.request_watch_recovery();
+                        thread::sleep(Duration::from_secs(1));
+                    }
+                }
+            }
+            let _ = wake.try_send(());
+        }
+    });
+    tx
+}
+
 pub(super) struct Job {
     pub version: i64,
     pub event: PendingIndexEvent,
@@ -142,6 +190,19 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn burst_is_coalesced_before_one_durable_commit() {
+        let (tx, rx) = mpsc::sync_channel(512);
+        let path = PathBuf::from("note.txt");
+        for i in 0..300 {
+            tx.send((path.clone(), i == 0, i == 1)).unwrap();
+        }
+        let batch = intake_batch(rx.recv().unwrap(), &rx);
+        assert_eq!(batch[&path].count, 256);
+        assert!(batch[&path].new_subtree && batch[&path].renamed);
+        assert_eq!(intake_batch(rx.recv().unwrap(), &rx)[&path].count, 44);
+    }
 
     #[test]
     fn intake_survives_restart_before_debounce() {

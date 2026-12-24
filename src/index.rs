@@ -2984,8 +2984,10 @@ impl IndexManager {
                 Arc::new(Mutex::new(BTreeMap::<PathBuf, PendingIndexEvent>::new()));
             let watcher_pending_paths = Arc::clone(&pending_event_paths);
             let queue = Arc::new(Mutex::new(None));
-            let intake_queue = Arc::clone(&queue);
             let intake_index = persistent_state.clone();
+            let intake = intake_index
+                .clone()
+                .map(|index| event_queue::intake(index, queue.clone(), events.clone()));
             let watched_index_storage_path = index_storage_path.clone();
             let watch_roots = ordered_roots(&roots);
             let watch_excludes = compile_excludes(&excludes).unwrap_or_default();
@@ -3051,43 +3053,36 @@ impl IndexManager {
                                         })
                                 })
                                 .collect::<Vec<_>>();
-                            if !paths.is_empty() {
-                                if let Ok(mut pending) = watcher_pending_paths.lock() {
-                                    for path in paths {
-                                        let is_target = rename_target
-                                            .as_ref()
-                                            .is_none_or(|target| target == &path);
-                                        if new_subtree && is_target && path.is_dir() {
-                                            if let Err(error) = watch_events.try_send(path.clone())
-                                            {
-                                                if let Some(index) = intake_index.as_ref() {
-                                                    if let Err(error) = retry_sqlite_write(|| {
-                                                        index.request_watch_recovery()
-                                                    }) {
-                                                        tracing::error!(%error,"failed to persist watch registration overflow");
-                                                    }
-                                                }
-                                                tracing::error!(path = %path.display(), error = %error, "queue new GrepMesh watch failed");
+                            for path in paths {
+                                let is_target =
+                                    rename_target.as_ref().is_none_or(|target| target == &path);
+                                if new_subtree && is_target && path.is_dir() {
+                                    if let Err(error) = watch_events.try_send(path.clone()) {
+                                        if let Some(index) = intake_index.as_ref() {
+                                            if let Err(error) = retry_sqlite_write(|| {
+                                                index.request_watch_recovery()
+                                            }) {
+                                                tracing::error!(%error,"failed to persist watch registration overflow");
                                             }
                                         }
-                                        let event = pending.entry(path).or_default();
-                                        event.count = event.count.saturating_add(1);
-                                        event.new_subtree |= new_subtree && is_target;
-                                        event.renamed |= renamed;
-                                    }
-                                    if let Some(index) = intake_index.as_ref() {
-                                        let mut slot =
-                                            intake_queue.lock().unwrap_or_else(|e| e.into_inner());
-                                        if let Err(error) = event_queue::persist(
-                                            index,
-                                            &mut slot,
-                                            &mut pending,
-                                            unix_time_ms(),
-                                        ) {
-                                            tracing::error!(%error,"watcher persistence failed; retaining batch for retry");
-                                        }
+                                        tracing::error!(path = %path.display(), error = %error, "queue new GrepMesh watch failed");
                                     }
                                 }
+                                if let Some(tx) = &intake {
+                                    if tx
+                                        .send((path.clone(), new_subtree && is_target, renamed))
+                                        .is_ok()
+                                    {
+                                        continue;
+                                    }
+                                }
+                                let mut pending = watcher_pending_paths
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let event = pending.entry(path).or_default();
+                                event.count = event.count.saturating_add(1);
+                                event.new_subtree |= new_subtree && is_target;
+                                event.renamed |= renamed;
                                 let _ = events.try_send(());
                             }
                         }
