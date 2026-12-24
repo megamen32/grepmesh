@@ -1311,14 +1311,15 @@ impl PersistentIndex {
     #[cfg(unix)]
     pub(crate) fn claim_mesh_ocr(&self, path: &Path, task: &str) -> anyhow::Result<()> {
         let _writer = self.write_lease().map_err(anyhow::Error::msg)?;
-        // Commit before sending: even an abrupt process exit must not replay this input.
+        // The retry lease serializes dispatch. Resume unfinished claims, never replay a saved reply.
         let changed = self.connection().map_err(anyhow::Error::msg)?.execute(
             "INSERT INTO grepmesh_ocr_holds(path,task_id) VALUES (?1,?2)
              ON CONFLICT(path) DO UPDATE SET task_id=excluded.task_id
-             WHERE task_id<>excluded.task_id",
+             WHERE task_id<>excluded.task_id OR NOT EXISTS (
+                 SELECT 1 FROM grepmesh_ocr_results WHERE path=?1 AND task_id=?2)",
             rusqlite::params![path.to_string_lossy(), task],
         )?;
-        anyhow::ensure!(changed == 1, "mesh-core OCR outcome unknown; input held");
+        anyhow::ensure!(changed == 1, "mesh-core OCR reply already saved");
         Ok(())
     }
 
@@ -5371,7 +5372,8 @@ fn walk(
                 .skip_recognition_for_version(path, size, mtime_ns)
                 .map_err(|error| error.to_string())?;
             match deferred_input_action(metadata_only_match, exhausted) {
-                DeferredInputAction::LeaveToWorker => return Ok(0),
+                DeferredInputAction::LeaveToWorker if !context.dispatch_mesh => return Ok(0),
+                DeferredInputAction::LeaveToWorker => {}
                 DeferredInputAction::CompleteExhausted => {
                     return complete_empty_ocr(path, context, ocr, Some(&metadata))
                 }
@@ -8645,6 +8647,40 @@ mod tests {
         assert!(scan.2.is_empty());
         assert_eq!(persistent.document_count().unwrap(), 0);
         assert!(ocr.is_deferred(&path), "the durable OCR entry is untouched");
+    }
+
+    #[test]
+    #[cfg(all(feature = "ocr", unix))]
+    fn retry_worker_consumes_a_durable_mesh_result() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, path) = seeded_root(temp.path(), "held.png", "fixture bytes");
+        let index = PersistentIndex::open(temp.path().join("index.sqlite")).unwrap();
+        let ocr = OcrEngine::new(OcrConfig {
+            backend: "mesh".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        ocr.attach_pending_store(index.clone()).unwrap();
+        ocr.defer_path(&path).unwrap();
+        let task = crate::mesh_ocr_task::stable_task_id(&fs::read(&path).unwrap());
+        index.claim_mesh_ocr(&path, &task).unwrap();
+        // A restart can leave the claim without a reply. Only unfinished work can resume.
+        index.claim_mesh_ocr(&path, &task).unwrap();
+        index.save_mesh_result(&path, &task, "heldneedle").unwrap();
+        assert!(index.claim_mesh_ocr(&path, &task).is_err());
+        retry_ocr_path(
+            &path,
+            &BTreeMap::from([("docs".into(), vec![root])]),
+            &[],
+            &Default::default(),
+            1 << 20,
+            None,
+            &ocr,
+            &index,
+        );
+        assert_eq!(index.candidates("heldneedle").unwrap(), vec![path.clone()]);
+        assert!(!ocr.is_deferred(&path));
+        assert!(index.load_pending_ocr().unwrap().0.is_empty());
     }
 
     #[test]
