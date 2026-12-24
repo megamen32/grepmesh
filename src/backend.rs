@@ -1047,7 +1047,8 @@ impl LocalBackend {
             }
         }
         roots = resolved_roots;
-        roots.retain(|root| !excluded_path(root, &configured, &self.exclude_globs));
+        let exclusions = CompiledExclusions::new(&self.exclude_globs);
+        roots.retain(|root| !excluded_path(root, &configured, &exclusions));
         roots.sort();
         roots.dedup();
         let remote_relevant = self.remote_index.as_ref().is_some_and(|store| {
@@ -2414,9 +2415,13 @@ fn admissible_roots(
     owner_roots: Option<&[PathBuf]>,
     exclude_globs: &[String],
 ) -> Vec<PathBuf> {
+    let Some(roots) = owner_roots else {
+        return requested.to_vec();
+    };
+    let exclusions = CompiledExclusions::new(exclude_globs);
     requested
         .iter()
-        .filter(|path| owner_roots.is_none_or(|roots| !excluded_path(path, roots, exclude_globs)))
+        .filter(|path| !excluded_path(path, roots, &exclusions))
         .cloned()
         .collect()
 }
@@ -2426,15 +2431,16 @@ fn rejects_explicit_roots(explicit: bool, requested: &[PathBuf], admitted: &[Pat
     explicit && !requested.is_empty() && admitted.is_empty()
 }
 
-fn excluded_path(path: &Path, roots: &[PathBuf], exclude_globs: &[String]) -> bool {
+fn excluded_path(path: &Path, roots: &[PathBuf], exclusions: &CompiledExclusions) -> bool {
     roots
         .iter()
         .filter(|root| path.starts_with(root))
         .max_by_key(|root| root.components().count())
         .and_then(|root| path.strip_prefix(root).ok())
-        .is_some_and(|relative| excluded_relative_path(relative, exclude_globs))
+        .is_some_and(|relative| exclusions.matches(relative))
 }
 
+#[cfg(test)]
 fn excluded_relative_path(path: &Path, exclude_globs: &[String]) -> bool {
     CompiledExclusions::new(exclude_globs).matches(path)
 }
