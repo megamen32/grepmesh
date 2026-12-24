@@ -227,6 +227,16 @@ fn register_watch_subtree(
     excludes: &GlobSet,
     watch: &mut impl FnMut(&Path) -> notify::Result<()>,
 ) -> Vec<(PathBuf, notify::Error)> {
+    register_watch_pages(start, root, excludes, watch, MAX_WATCH_RECOVERY_UNITS)
+}
+
+fn register_watch_pages(
+    start: &Path,
+    root: &Path,
+    excludes: &GlobSet,
+    watch: &mut impl FnMut(&Path) -> notify::Result<()>,
+    page_size: usize,
+) -> Vec<(PathBuf, notify::Error)> {
     let mut failures = Vec::new();
     let mut remaining = VecDeque::from([start.to_path_buf()]);
     let root_device = fs::symlink_metadata(root)
@@ -250,14 +260,11 @@ fn register_watch_subtree(
         {
             continue;
         }
-        attempted += 1;
-        if attempted > MAX_WATCH_RECOVERY_UNITS {
-            failures.push((
-                unit.clone(),
-                notify::Error::generic("bounded watch recovery exhausted").add_path(unit),
-            ));
-            break;
+        if attempted == page_size {
+            thread::yield_now();
+            attempted = 0;
         }
+        attempted += 1;
         if let Err(error) = watch(&unit) {
             if watch_path_not_found(&error) {
                 // The directory may disappear after metadata inspection and
@@ -5788,6 +5795,28 @@ fn excluded(path: &Path, root: &Path, excludes: &GlobSet) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn watch_pages_keep_pending_siblings_after_yield() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["a/child", "b/child", "c/child"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let mut seen = BTreeSet::new();
+        let errors = register_watch_pages(
+            root,
+            root,
+            &compile_excludes(&[]).unwrap(),
+            &mut |path| {
+                assert!(seen.insert(path.to_owned()));
+                Ok(())
+            },
+            2,
+        );
+        assert_eq!(seen.len(), 7);
+        assert!(errors.is_empty());
+    }
+
     #[test]
     fn missing_watch_root_is_a_coverage_gap() {
         let dir = tempfile::tempdir().unwrap();
