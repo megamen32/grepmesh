@@ -882,7 +882,9 @@ impl PersistentIndex {
                 .map_err(|error| error.to_string())?;
             connection
                 .execute_batch(
-                    "CREATE TABLE IF NOT EXISTS grepmesh_pending_ocr (path TEXT PRIMARY KEY);\
+                    "CREATE TABLE IF NOT EXISTS grepmesh_file_versions(path TEXT PRIMARY KEY,stamp TEXT NOT NULL);\
+                     CREATE TRIGGER IF NOT EXISTS grepmesh_version_delete AFTER DELETE ON grepmesh_extraction_cache BEGIN DELETE FROM grepmesh_file_versions WHERE path=OLD.path; END;\
+                     CREATE TABLE IF NOT EXISTS grepmesh_pending_ocr (path TEXT PRIMARY KEY);\
                  CREATE TABLE IF NOT EXISTS grepmesh_ocr_holds (path TEXT PRIMARY KEY, task_id TEXT NOT NULL);\
                  CREATE TABLE IF NOT EXISTS grepmesh_ocr_results (path TEXT PRIMARY KEY, task_id TEXT NOT NULL, body TEXT NOT NULL);\
                  CREATE TRIGGER IF NOT EXISTS grepmesh_release_ocr_result AFTER DELETE ON grepmesh_pending_ocr BEGIN \
@@ -1759,6 +1761,20 @@ impl PersistentIndex {
         size: u64,
         mtime_ns: u128,
     ) -> Result<Option<String>, String> {
+        let prior: Option<String> = connection
+            .query_row(
+                "SELECT stamp FROM grepmesh_file_versions WHERE path=?1",
+                [path.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(prior) = prior {
+            let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+            if prior != scan_journal::fingerprint(&meta) {
+                return Ok(None);
+            }
+        }
         let mut statement = connection
             .prepare(
                 // Point lookups only. LEFT JOIN on the grepmesh_document_paths
@@ -4710,19 +4726,34 @@ fn rebuild_pass(
             if let Ok(mut current) = rebuild.snapshot.write() {
                 current.current_path = Some(unit.display().to_string());
             }
-            let result = scan_directory_unit(
-                &unit,
-                &root,
-                &matcher,
-                max_file_bytes,
-                rebuild.persistent.is_none(),
-                stt,
-                ocr,
-                rebuild.persistent,
-                metadata_only.as_ref(),
-                false,
-                writer.as_ref(),
-            );
+            let before = journal
+                .and_then(|_| fs::symlink_metadata(&unit).ok())
+                .filter(|m| m.is_file());
+            let skip = before.as_ref().is_some_and(|meta| {
+                !excluded(&unit, &root, &matcher)
+                    && !metadata_only
+                        .as_ref()
+                        .is_some_and(|m| excluded(&unit, &root, m))
+                    && scan_journal::unchanged(writer.as_ref().unwrap(), &unit, meta)
+                        .unwrap_or(false)
+            });
+            let result = if skip {
+                Ok((1, BTreeMap::new(), Vec::new(), Vec::new()))
+            } else {
+                scan_directory_unit(
+                    &unit,
+                    &root,
+                    &matcher,
+                    max_file_bytes,
+                    rebuild.persistent.is_none(),
+                    stt,
+                    ocr,
+                    rebuild.persistent,
+                    metadata_only.as_ref(),
+                    false,
+                    writer.as_ref(),
+                )
+            };
             let (unit_count, next, documents, children) = match result {
                 Ok(result) => result,
                 Err(error) => {
@@ -4743,6 +4774,17 @@ fn rebuild_pass(
             }
             if let (Some(persistent), Some(connection)) = (rebuild.persistent, writer.as_mut()) {
                 for document in documents {
+                    let stamp = before.as_ref().map(scan_journal::fingerprint);
+                    if let Some(version) = stamp.as_ref() {
+                        if fs::symlink_metadata(&document.path)
+                            .map(|m| scan_journal::fingerprint(&m))
+                            .ok()
+                            .as_ref()
+                            != Some(version)
+                        {
+                            return fail("file changed during reconciliation".into());
+                        }
+                    }
                     if journal.is_none() {
                         seen_paths.insert(document.path.clone());
                     }
@@ -4754,6 +4796,14 @@ fn rebuild_pass(
                             .replace_indexed_document_with_mode_on(connection, &document, preserve)
                     }) {
                         Ok(_) => {
+                            if let Some(stamp) = stamp.as_ref().filter(|_| !preserve) {
+                                if let Err(e) = persistent.write_lease().and_then(|_lease| {
+                                    scan_journal::remember(connection, &document.path, stamp)
+                                        .map_err(|e| e.to_string())
+                                }) {
+                                    return fail(e);
+                                }
+                            }
                             if let Some(ocr) = ocr {
                                 ocr.forget_deferred(&document.path);
                             }

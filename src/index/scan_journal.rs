@@ -1,5 +1,46 @@
 use super::*;
 
+pub(super) fn fingerprint(meta: &fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}:{}:{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+            meta.len(),
+            metadata_mtime_ns(meta)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        format!(
+            "{}:{}:{:?}",
+            meta.len(),
+            metadata_mtime_ns(meta),
+            meta.created().ok()
+        )
+    }
+}
+
+pub(super) fn remember(c: &Connection, path: &Path, stamp: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT OR REPLACE INTO grepmesh_file_versions(path,stamp) VALUES(?1,?2)",
+        params![name(path)?, stamp],
+    )?;
+    Ok(())
+}
+
+pub(super) fn unchanged(
+    c: &Connection,
+    path: &Path,
+    meta: &fs::Metadata,
+) -> rusqlite::Result<bool> {
+    c.prepare_cached("SELECT EXISTS(SELECT 1 FROM grepmesh_file_versions v JOIN grepmesh_extraction_cache x ON x.path=v.path WHERE v.path=?1 AND v.stamp=?2 AND x.size=?3 AND x.mtime_ns=?4 AND NOT EXISTS(SELECT 1 FROM grepmesh_pending_ocr WHERE path=?1))")?.query_row(params![name(path)?,fingerprint(meta),meta.len(),metadata_mtime_ns(meta).to_string()],|r|r.get(0))
+}
+
 fn name(path: &Path) -> rusqlite::Result<&str> {
     path.to_str()
         .ok_or_else(|| rusqlite::Error::InvalidPath(path.to_owned()))
@@ -84,6 +125,32 @@ pub(super) fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_file_skips_body_and_replacement_with_same_time_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source");
+        fs::write(&path, "old").unwrap();
+        let index = PersistentIndex::open(dir.path().join("db")).unwrap();
+        index.replace_document(&path, "old").unwrap();
+        let mut c = index.connection().unwrap();
+        begin(&mut c, "scope", 42).unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let stamp = fingerprint(&meta);
+        remember(&c, &path, &stamp).unwrap();
+        assert!(unchanged(&c, &path, &meta).unwrap());
+        let other = dir.path().join("other");
+        fs::write(&other, "new").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(meta.modified().unwrap())
+            .unwrap();
+        fs::rename(other, &path).unwrap();
+        assert!(!unchanged(&c, &path, &fs::metadata(&path).unwrap()).unwrap());
+    }
 
     #[test]
     fn restart_resumes_pending_children_only() -> rusqlite::Result<()> {
