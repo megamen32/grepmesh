@@ -374,9 +374,14 @@ class MultiReader:
                     name,out=read_with_shared_deadline(reader)
                     add_result(name,out)
             else:
-                with ThreadPoolExecutor(max_workers=min(4,len(selected))) as pool:
+                # Results keep scope order, so once there are enough of them the
+                # scopes still waiting cannot change the answer.
+                pool=ThreadPoolExecutor(max_workers=min(4,len(selected)))
+                try:
                     for name,out in pool.map(read_with_shared_deadline,selected):
                         add_result(name,out)
+                        if len(results)>limit:break
+                finally:pool.shutdown(wait=False,cancel_futures=True)
         truncated |= len(results)>limit
         if self.oversize:
             if len(results)>=limit:
