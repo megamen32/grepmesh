@@ -1416,6 +1416,13 @@ impl PersistentIndex {
         if metadata_only {
             self.replace_metadata_only_document_with_connection(connection, document)?;
         } else {
+            let current = fs::symlink_metadata(&document.path).map_err(|e| e.to_string())?;
+            if !current.is_file()
+                || current.len() != document.size
+                || metadata_mtime_ns(&current) != document.mtime_ns
+            {
+                return Err("file changed during extraction".into());
+            }
             self.replace_indexed_document_with_connection(connection, document)?;
         }
         Ok(metadata_only)
@@ -5242,6 +5249,26 @@ mod tests {
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
             .unwrap();
         assert_eq!(timeout_ms, 10_000);
+    }
+
+    #[test]
+    fn event_rejects_document_changed_after_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("changing.txt");
+        fs::write(&path, "obsolete_token").unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let document = IndexedDocument {
+            path: path.clone(),
+            body: "obsolete_token".into(),
+            size: metadata.len(),
+            mtime_ns: metadata_mtime_ns(&metadata),
+        };
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        fs::write(&path, "newer_longer_content").unwrap();
+        assert!(index
+            .replace_scanned_document(&document, dir.path(), None)
+            .is_err());
+        assert!(index.candidates("obsolete_token").unwrap().is_empty());
     }
 
     #[test]
