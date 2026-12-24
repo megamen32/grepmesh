@@ -27,7 +27,7 @@ pub(super) fn fingerprint(meta: &fs::Metadata) -> String {
 
 pub(super) fn remember(c: &Connection, path: &Path, stamp: &str) -> rusqlite::Result<()> {
     c.execute(
-        "INSERT OR REPLACE INTO grepmesh_file_versions(path,stamp) VALUES(?1,?2)",
+        "INSERT INTO grepmesh_file_versions(path,stamp) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp WHERE stamp<>excluded.stamp",
         params![name(path)?, stamp],
     )?;
     Ok(())

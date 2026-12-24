@@ -357,6 +357,7 @@ fn new_subtree_event(kind: EventKind) -> bool {
 
 #[derive(Clone, Debug)]
 struct IndexedDocument {
+    stamp: Option<String>,
     path: PathBuf,
     body: String,
     size: u64,
@@ -1577,6 +1578,16 @@ impl PersistentIndex {
             .transaction()
             .map_err(|error| error.to_string())?;
         let path = document.path.display().to_string();
+        let commit = |tx: rusqlite::Transaction<'_>| -> Result<(), String> {
+            if let Some(stamp) = &document.stamp {
+                let current = fs::symlink_metadata(&document.path).map_err(|e| e.to_string())?;
+                if !current.is_file() || scan_journal::fingerprint(&current) != *stamp {
+                    return Err("file changed during extraction".into());
+                }
+                scan_journal::remember(&tx, &document.path, stamp).map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())
+        };
         // FTS5 cannot index an UNINDEXED path column. Looking up a path there
         // scans the complete content table and turns a rebuild into O(files^2).
         // Keep the FTS rowid in an ordinary keyed table and validate exactly
@@ -1628,8 +1639,7 @@ impl PersistentIndex {
                     clear_ocr_state(&transaction, &path, document.size, document.mtime_ns)?;
                 }
                 mark_document_rows_ready(&transaction)?;
-                transaction.commit().map_err(|error| error.to_string())?;
-                return Ok(());
+                return commit(transaction);
             }
         }
         if preserve_existing_body {
@@ -1653,8 +1663,7 @@ impl PersistentIndex {
                             params![path, document.size as i64, document.mtime_ns.to_string()],
                         )
                         .map_err(|error| error.to_string())?;
-                    transaction.commit().map_err(|error| error.to_string())?;
-                    return Ok(());
+                    return commit(transaction);
                 }
             }
         }
@@ -1679,8 +1688,13 @@ impl PersistentIndex {
                     params![path, body_content_hash(&document.body)],
                 )
                 .map_err(|error| error.to_string())?;
-            if acknowledged != 0 || cleared != 0 || empty_cleared != 0 || digest_backfilled != 0 {
-                transaction.commit().map_err(|error| error.to_string())?;
+            if document.stamp.is_some()
+                || acknowledged != 0
+                || cleared != 0
+                || empty_cleared != 0
+                || digest_backfilled != 0
+            {
+                return commit(transaction);
             }
             return Ok(());
         }
@@ -1719,8 +1733,7 @@ impl PersistentIndex {
                     params![path, document.size as i64, document.mtime_ns.to_string()],
                 )
                 .map_err(|error| error.to_string())?;
-            transaction.commit().map_err(|error| error.to_string())?;
-            return Ok(());
+            return commit(transaction);
         }
         let was_shared = release_shared_path(&transaction, &path)?;
         if let Some(rowid) = fts_rowid {
@@ -1751,8 +1764,7 @@ impl PersistentIndex {
             )?;
             clear_ocr_state(&transaction, &path, document.size, document.mtime_ns)?;
             mark_document_rows_ready(&transaction)?;
-            transaction.commit().map_err(|error| error.to_string())?;
-            return Ok(());
+            return commit(transaction);
         }
         transaction
             .execute(
@@ -1793,13 +1805,13 @@ impl PersistentIndex {
                 params![path, document.size as i64, document.mtime_ns.to_string()],
             )
             .map_err(|error| error.to_string())?;
-        transaction.commit().map_err(|error| error.to_string())?;
-        Ok(())
+        commit(transaction)
     }
 
     pub fn replace_document(&self, path: &Path, body: &str) -> Result<(), String> {
         let metadata = fs::metadata(path).ok();
         let document = IndexedDocument {
+            stamp: None,
             path: path.to_path_buf(),
             body: body.to_string(),
             size: metadata.as_ref().map(|m| m.len()).unwrap_or(0),
@@ -4320,6 +4332,7 @@ fn reconcile_event_paths(
         if is_metadata_only {
             if let Ok(metadata) = fs::metadata(path) {
                 let document = IndexedDocument {
+                    stamp: None,
                     path: path.to_path_buf(),
                     body: format!(
                         "{}\npath: {}\nsize: {}\nmodified_ns: {}",
@@ -4344,6 +4357,13 @@ fn reconcile_event_paths(
                 }
                 stats.last_indexed_ms = now;
             }
+            continue;
+        }
+        if fs::symlink_metadata(path).is_ok_and(|meta| {
+            meta.is_file()
+                && scan_journal::unchanged(&batch_connection, path, &meta).unwrap_or(false)
+        }) {
+            completed.insert(key);
             continue;
         }
         match scan_directory_unit(
@@ -5033,14 +5053,6 @@ fn rebuild_pass(
                             .replace_indexed_document_with_mode_on(connection, &document, preserve)
                     }) {
                         Ok(_) => {
-                            if let Some(stamp) = stamp.as_ref().filter(|_| !preserve) {
-                                if let Err(e) = persistent.write_lease().and_then(|_lease| {
-                                    scan_journal::remember(connection, &document.path, stamp)
-                                        .map_err(|e| e.to_string())
-                                }) {
-                                    return fail(e);
-                                }
-                            }
                             if let Some(ocr) = ocr {
                                 ocr.forget_deferred(&document.path);
                             }
@@ -5415,6 +5427,7 @@ fn walk(
             // Scanning is not a durable ACK. The caller commits the metadata
             // document/FTS/cache and only then removes the deferred entry.
             documents.push(IndexedDocument {
+                stamp: None,
                 path: path.clone(),
                 body: format!(
                     "{}\npath: {}\nsize: {}\nmodified_ns: {}",
@@ -5447,6 +5460,7 @@ fn walk(
                     }
                 }
                 documents.push(IndexedDocument {
+                    stamp: Some(scan_journal::fingerprint(&metadata)),
                     path: path.clone(),
                     body,
                     size,
@@ -5564,6 +5578,7 @@ fn walk(
             }
         }
         documents.push(IndexedDocument {
+            stamp: Some(scan_journal::fingerprint(&metadata)),
             path: path.clone(),
             body: text,
             size,
@@ -5825,6 +5840,7 @@ mod tests {
         fs::write(&path, "obsolete_token").unwrap();
         let metadata = fs::metadata(&path).unwrap();
         let document = IndexedDocument {
+            stamp: Some(scan_journal::fingerprint(&metadata)),
             path: path.clone(),
             body: "obsolete_token".into(),
             size: metadata.len(),
@@ -5864,6 +5880,7 @@ mod tests {
         fs::write(&path, "EVENT_BATCH_CONNECTION_TOKEN").unwrap();
         let metadata = fs::metadata(&path).unwrap();
         let document = IndexedDocument {
+            stamp: Some(scan_journal::fingerprint(&metadata)),
             path: path.clone(),
             body: "EVENT_BATCH_CONNECTION_TOKEN".into(),
             size: metadata.len(),
@@ -5874,6 +5891,16 @@ mod tests {
         assert!(!store
             .replace_scanned_document_with_connection(&mut connection, &document, &root, None,)
             .unwrap());
+        assert!(scan_journal::unchanged(&connection, &path, &metadata).unwrap());
+        let stale = IndexedDocument {
+            stamp: Some("previous identity".into()),
+            body: "staleidentitytoken".into(),
+            ..document.clone()
+        };
+        assert!(store
+            .replace_scanned_document_with_connection(&mut connection, &stale, &root, None)
+            .is_err());
+        assert!(store.candidates("staleidentitytoken").unwrap().is_empty());
         assert_eq!(
             store
                 .cached_body_with_connection(&connection, &path, document.size, document.mtime_ns,)
@@ -6436,6 +6463,7 @@ mod tests {
         assert_eq!(store.record_ocr_failures(&path, 14, 101, 1).unwrap(), 1);
         store
             .replace_indexed_document(&IndexedDocument {
+                stamp: None,
                 path: path.clone(),
                 size: 14,
                 mtime_ns: 101,
@@ -6896,6 +6924,7 @@ mod tests {
         for path in [ignored.clone(), document.clone()] {
             index
                 .replace_indexed_document(&IndexedDocument {
+                    stamp: None,
                     path,
                     size: 1,
                     mtime_ns: 1,
@@ -7288,6 +7317,7 @@ mod tests {
         };
         index
             .replace_indexed_document(&IndexedDocument {
+                stamp: None,
                 path: first.clone(),
                 body: "stable searchable text".into(),
                 size: 12,
@@ -7296,6 +7326,7 @@ mod tests {
             .unwrap();
         index
             .replace_indexed_document(&IndexedDocument {
+                stamp: None,
                 path: second.clone(),
                 body: "second searchable text".into(),
                 size: 13,
@@ -7307,6 +7338,7 @@ mod tests {
 
         index
             .replace_indexed_document(&IndexedDocument {
+                stamp: None,
                 path: first.clone(),
                 body: "stable searchable text".into(),
                 size: 14,
@@ -7329,6 +7361,7 @@ mod tests {
         let path = dir.path().join("transcript.md");
         index
             .replace_indexed_document(&IndexedDocument {
+                stamp: None,
                 path: path.clone(),
                 body: "complete searchable transcript text".into(),
                 size: 20,
@@ -7352,6 +7385,7 @@ mod tests {
         assert!(index
             .replace_scanned_document(
                 &IndexedDocument {
+                    stamp: None,
                     path: path.clone(),
                     body: "transcript.md\\npath: placeholder\\nsize: 27\\nmodified_ns: 200".into(),
                     size: 27,
@@ -9306,6 +9340,7 @@ mod body_dedup_tests {
         assert!(removal < 4, "removal took {removal} thousand steps");
 
         let rewritten = IndexedDocument {
+            stamp: None,
             path: c.clone(),
             body: "rewritten text".to_string(),
             size: 14,
