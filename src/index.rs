@@ -3329,6 +3329,7 @@ impl IndexManager {
                 });
             }
             let mut pending = persistent_state.is_none();
+            let mut draining = false;
             let mut hot_batches = HotBatches::new();
             let mut generation = 0;
             loop {
@@ -3353,7 +3354,11 @@ impl IndexManager {
                     );
                 }
                 let hot_deadline = next_hot_deadline(&hot_batches);
-                let wake = if persistent_state.is_some() {
+                // A full durable page already waited for debounce. Drain the next page now.
+                let continuing = std::mem::take(&mut draining);
+                let wake = if continuing {
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                } else if persistent_state.is_some() {
                     rx.recv_timeout(Duration::from_secs(2))
                 } else if let Some(deadline) = hot_deadline {
                     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -3412,7 +3417,12 @@ impl IndexManager {
                                             snapshot.oldest_pending_event_ms = oldest;
                                         }
                                     }
-                                    event_queue::due(c, now).map_err(|e| e.to_string())
+                                    let cutoff = if continuing {
+                                        now.saturating_sub(2_000)
+                                    } else {
+                                        now
+                                    };
+                                    event_queue::due(c, cutoff).map_err(|e| e.to_string())
                                 },
                             )
                         };
@@ -3488,6 +3498,7 @@ impl IndexManager {
                         };
                         let mut slot = queue.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(c) = slot.as_mut() {
+                            let full_page = event_queue::has_backlog(&jobs);
                             let outcomes = jobs
                                 .into_iter()
                                 .map(|(path, job)| {
@@ -3501,6 +3512,8 @@ impl IndexManager {
                                     .map_err(|e| e.to_string())
                             }) {
                                 tracing::error!(%error,"event queue completion failed");
+                            } else {
+                                draining = full_page;
                             }
                         }
                     }
