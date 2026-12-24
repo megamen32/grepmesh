@@ -133,6 +133,10 @@ pub(super) fn backlog(c: &Connection) -> rusqlite::Result<(usize, Option<u64>)> 
     )
 }
 
+pub(super) fn has_backlog(page: &BTreeMap<PathBuf, Job>) -> bool {
+    page.len() == 16
+}
+
 pub(super) fn due(c: &Connection, now: u64) -> rusqlite::Result<BTreeMap<PathBuf, Job>> {
     let mut stmt = c.prepare(
         // Reserve half the batch for fresh and stable versions. A hot path retains its
@@ -201,6 +205,24 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_page_continues_without_waiting_for_a_new_notification() {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&c).unwrap();
+        let changes = (0..32)
+            .map(|i| {
+                (
+                    PathBuf::from(format!("{i}.txt")),
+                    PendingIndexEvent::default(),
+                )
+            })
+            .collect();
+        enqueue(&mut c, &changes, 1).unwrap();
+        let page = due(&c, 3000).unwrap();
+        assert!(has_backlog(&page));
+        assert!(!has_backlog(&BTreeMap::new()));
+    }
 
     #[test]
     fn document_between_two_database_bursts_gets_a_fresh_slot() {
