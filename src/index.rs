@@ -859,6 +859,13 @@ impl PersistentIndex {
                    (SELECT 1 FROM grepmesh_documents_config WHERE k='automerge' AND v=0)",
             [],
         )?;
+        // Leave headroom for bursts between bounded merges, retaining a finite safety limit.
+        c.execute(
+            "INSERT INTO grepmesh_documents(grepmesh_documents,rank)
+             SELECT 'crisismerge',64 WHERE NOT EXISTS
+             (SELECT 1 FROM grepmesh_documents_config WHERE k='crisismerge' AND v=64)",
+            [],
+        )?;
         Ok(())
     }
 
@@ -885,8 +892,9 @@ impl PersistentIndex {
                     delay = Duration::from_secs(5);
                     continue;
                 }
-                let Ok(_lease) = writer.try_lock() else {
-                    continue;
+                // A busy event stream can otherwise skip every maintenance turn.
+                let Ok(_lease) = writer.lock() else {
+                    break;
                 };
                 delay = match Self::merge_step(&c) {
                     Ok(true) => Duration::from_millis(100),
@@ -5926,7 +5934,8 @@ mod tests {
         let (index, c) =
             PersistentIndex::open_for_service(temp.path().join("index.sqlite")).unwrap();
         PersistentIndex::schedule_fts_merges(&c).unwrap();
-        for i in 0..8 {
+        // Cross the default FTS5 crisis threshold before maintenance gets a turn.
+        for i in 0..32 {
             c.execute(
                 "INSERT INTO grepmesh_documents(path,body) VALUES(?1,'searchablemarker')",
                 [i],
@@ -5950,10 +5959,10 @@ mod tests {
             .unwrap(),
             0
         );
-        assert_eq!(segments(), 8);
+        assert_eq!(segments(), 32);
         assert!(PersistentIndex::merge_step(&c).unwrap());
-        assert!(segments() < 8);
-        assert_eq!(c.query_row("SELECT count(*) FROM grepmesh_documents WHERE grepmesh_documents MATCH 'searchablemarker'", [], |r|r.get::<_,usize>(0)).unwrap(),8);
+        assert!(segments() < 32);
+        assert_eq!(c.query_row("SELECT count(*) FROM grepmesh_documents WHERE grepmesh_documents MATCH 'searchablemarker'", [], |r|r.get::<_,usize>(0)).unwrap(),32);
         drop(index);
     }
 
