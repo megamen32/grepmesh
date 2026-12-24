@@ -520,8 +520,14 @@ fn test_limits() -> grepmesh::config::LimitsConfig {
     }
 }
 
+const TEST_OWNER: &str = "grepmesh-loopback-integration-test-owner";
+
 fn spawn_server(config: &PathBuf) -> Child {
     Command::new(env!("CARGO_BIN_EXE_grepmesh-mcp"))
+        .env("GREPMESH_OWNER_KEY", TEST_OWNER)
+        .env_remove("GREPMESH_MESHD_SOCKET")
+        .env_remove("GREPMESH_OWNER_ROOTS")
+        .env_remove("GREPMESH_DIRECT_READERS")
         .arg("--config")
         .arg(config)
         .stdout(Stdio::null())
@@ -534,6 +540,7 @@ async fn rpc(url: &str, method: &str, params: serde_json::Value) -> serde_json::
     let client = reqwest::Client::new();
     let mut request = client
         .post(url)
+        .bearer_auth(TEST_OWNER)
         .header("Accept", "application/json, text/event-stream")
         .header("MCP-Protocol-Version", "2026-07-28")
         .header("Mcp-Method", method);
@@ -563,39 +570,25 @@ async fn wait_for_server(url: &str) {
 }
 
 async fn wait_for_search_hit(url: &str, query: &str, suffix: &str) {
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_millis(100))
-        .build()
-        .unwrap();
-    for _ in 0..300 {
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline {
+        let response = rpc(
+            url,
+            "tools/call",
+            serde_json::json!({
                 "name": "search_text",
-                "arguments": {"query": query, "hosts": ["local"], "limit": 10}
-            }
-        });
-        if let Ok(response) = client.post(url).json(&body).send().await {
-            if let Ok(value) = response.json::<serde_json::Value>().await {
-                if let Some(text) = value
-                    .pointer("/result/content/0/text")
-                    .and_then(serde_json::Value::as_str)
-                {
-                    if let Ok(data) = serde_json::from_str::<serde_json::Value>(text) {
-                        if data["results"].as_array().is_some_and(|results| {
-                            results.iter().any(|result| {
-                                result["path"]
-                                    .as_str()
-                                    .is_some_and(|path| path.ends_with(suffix))
-                            })
-                        }) {
-                            return;
-                        }
-                    }
-                }
-            }
+                "arguments": {"query": query, "hosts": ["local"], "limit": 10, "wait_ms": 1500}
+            }),
+        )
+        .await;
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        let data = wait_for_terminal_search(url, serde_json::from_str(text).unwrap()).await;
+        if data["results"].as_array().unwrap().iter().any(|hit| {
+            hit["path"]
+                .as_str()
+                .is_some_and(|path| path.ends_with(suffix))
+        }) {
+            return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -754,11 +747,6 @@ async fn black_box_two_process_peer_fanout_and_partial_results() {
         "tools/call",
         serde_json::json!({
             "name": "search_text",
-            "_meta": {"io.gptadmin/filesystem-acl": {
-                "version": 1, "profile_id": "fixture", "profile_version": 1,
-                "roots_digest": "a".repeat(64), "job_id": "fixture", "target": "fixture",
-                "tool": "mcp_call", "args_sha256": "b".repeat(64), "read_roots": [root_a, root_b]
-            }},
             "arguments": {"query": "canary", "limit": 10, "wait_ms": 5000}
         }),
     )
@@ -799,11 +787,6 @@ async fn black_box_two_process_peer_fanout_and_partial_results() {
         "tools/call",
         serde_json::json!({
             "name": "find_paths",
-            "_meta": {"io.gptadmin/filesystem-acl": {
-                "version": 1, "profile_id": "fixture", "profile_version": 1,
-                "roots_digest": "a".repeat(64), "job_id": "fixture", "target": "fixture",
-                "tool": "mcp_call", "args_sha256": "b".repeat(64), "read_roots": [root_a, root_b]
-            }},
             "arguments": {"pattern": "*canary*", "hosts": "*", "max_matches": 10}
         }),
     )
@@ -822,17 +805,6 @@ async fn black_box_two_process_peer_fanout_and_partial_results() {
         "tools/call",
         serde_json::json!({
             "name": "read_text",
-            "_meta": {"io.gptadmin/filesystem-acl": {
-                "version": 1,
-                "profile_id": "fixture",
-                "profile_version": 1,
-                "roots_digest": "a".repeat(64),
-                "job_id": "fixture",
-                "target": "fixture",
-                "tool": "mcp_call",
-                "args_sha256": "b".repeat(64),
-                "read_roots": [root_b]
-            }},
             "arguments": {
                 "host": "B",
                 "path": root_b.join("b-canary.txt"),
@@ -902,11 +874,6 @@ async fn black_box_two_process_peer_fanout_and_partial_results() {
         "tools/call",
         serde_json::json!({
             "name": "search_text",
-            "_meta": {"io.gptadmin/filesystem-acl": {
-                "version": 1, "profile_id": "fixture", "profile_version": 1,
-                "roots_digest": "a".repeat(64), "job_id": "fixture", "target": "fixture",
-                "tool": "mcp_call", "args_sha256": "b".repeat(64), "read_roots": [root_a, root_b]
-            }},
             "arguments": {"query": "canary", "hosts": "*", "limit": 10, "wait_ms": 5000}
         }),
     )
@@ -1040,11 +1007,6 @@ async fn remote_partial_status_and_local_results_survive_fanout() {
         "tools/call",
         serde_json::json!({
             "name": "search_text",
-            "_meta": {"io.gptadmin/filesystem-acl": {
-                "version": 1, "profile_id": "fixture", "profile_version": 1,
-                "roots_digest": "a".repeat(64), "job_id": "fixture", "target": "fixture",
-                "tool": "mcp_call", "args_sha256": "b".repeat(64), "read_roots": ["/"]
-            }},
             "arguments": {"query": "partial", "hosts": "*", "limit": 10, "wait_ms": 5000}
         }),
     )
@@ -1176,11 +1138,6 @@ async fn stalled_peer_body_keeps_completed_local_results() {
         "tools/call",
         serde_json::json!({
             "name": "search_text",
-            "_meta": {"io.gptadmin/filesystem-acl": {
-                "version": 1, "profile_id": "fixture", "profile_version": 1,
-                "roots_digest": "a".repeat(64), "job_id": "fixture", "target": "fixture",
-                "tool": "mcp_call", "args_sha256": "b".repeat(64), "read_roots": ["/"]
-            }},
             "arguments": {"query": "stalled", "hosts": "*", "limit": 10}
         }),
     )
@@ -1318,11 +1275,6 @@ async fn async_search_status_returns_a_bounded_final_page() {
         "tools/call",
         serde_json::json!({
             "name": "search_text",
-            "_meta": {"io.gptadmin/filesystem-acl": {
-                "version":1,"profile_id":"fixture","profile_version":1,
-                "roots_digest":"a".repeat(64),"job_id":"fixture","target":"fixture",
-                "tool":"mcp_call","args_sha256":"b".repeat(64),"read_roots":["/"]
-            }},
             "arguments": {
                 "query": "async canary", "hosts": "*", "limit": 10, "wait_ms": 100, "verbose": true
             }
@@ -1612,7 +1564,7 @@ async fn search_tool_defaults_to_compact_ranges_with_search_text_compat_alias() 
         "tools/call",
         serde_json::json!({
             "name": "search_text",
-            "arguments": {"query": "needle", "context_lines": 0, "verbose": true}
+            "arguments": {"query": "needle", "context_lines": 0, "verbose": true, "wait_ms": 5000}
         }),
     )
     .await;
