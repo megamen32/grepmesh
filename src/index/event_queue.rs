@@ -56,8 +56,21 @@ fn intake_batch(
     rx: &mpsc::Receiver<PathBuf>,
     pending: &Pending,
 ) -> BTreeMap<PathBuf, PendingIndexEvent> {
+    // One fixed deadline per group: continuous traffic must not postpone the commit.
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let mut paths = vec![first];
+    while paths.len() < 256 {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        let Ok(path) = rx.recv_timeout(left) else {
+            break;
+        };
+        paths.push(path);
+    }
     let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-    std::iter::once(first)
+    paths
+        .into_iter()
         .chain(rx.try_iter())
         .take(4096)
         .map(|path| {
@@ -78,9 +91,8 @@ pub(super) fn intake(
     let waiting = tx.pending.clone();
     thread::spawn(move || {
         while let Ok(first) = rx.recv() {
-            // Drain only already waiting notifications. Debounce begins after commit.
             let mut pending = intake_batch(first, &rx, &waiting).into_iter();
-            // A burst can revisit the same paths across several writer pages.
+            // Yield between full pages so document commits can take the writer.
             loop {
                 let mut batch = pending.by_ref().take(256).collect::<BTreeMap<_, _>>();
                 if batch.is_empty() {
@@ -101,6 +113,9 @@ pub(super) fn intake(
                     }
                 }
                 let _ = wake.try_send(());
+                if pending.len() != 0 {
+                    thread::sleep(Duration::from_millis(5));
+                }
             }
         }
     });
@@ -462,6 +477,29 @@ mod tests {
         let jobs = due(&c, 4).unwrap();
         assert!(jobs.contains_key(&stable));
         assert!(jobs.len() <= 16);
+    }
+
+    #[test]
+    fn spaced_notifications_share_a_commit_without_waiting_for_quiet() {
+        let (tx, rx) = Intake::channel();
+        let pending = tx.pending.clone();
+        tx.send((PathBuf::from("first"), false, false)).unwrap();
+        let producer = thread::spawn(move || {
+            for i in 0..30 {
+                thread::sleep(Duration::from_millis(3));
+                tx.send((PathBuf::from(i.to_string()), false, false))
+                    .unwrap();
+            }
+        });
+        let mut commits = 0;
+        let mut paths = 0;
+        while let Ok(first) = rx.recv() {
+            paths += intake_batch(first, &rx, &pending).len();
+            commits += 1;
+        }
+        producer.join().unwrap();
+        assert_eq!(paths, 31);
+        assert!(commits <= 8, "{commits} commits for 31 paths");
     }
 
     #[test]
