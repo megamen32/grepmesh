@@ -24,12 +24,14 @@ impl Drop for ConsoleHarness {
     }
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+fn console_ports() -> (u16, u16) {
+    // Keep both reservations alive so the kernel cannot reuse the first port.
+    let remote = TcpListener::bind("127.0.0.1:0").unwrap();
+    let local = TcpListener::bind("127.0.0.1:0").unwrap();
+    (
+        remote.local_addr().unwrap().port(),
+        local.local_addr().unwrap().port(),
+    )
 }
 
 async fn wait_until_ready(client: &Client, base: &str) {
@@ -107,8 +109,8 @@ async fn search_event_stream_returns_all_matches_without_pages() {
 
 async fn start_console_with_sso(root: &Path, require_sso: bool) -> ConsoleHarness {
     let temp = tempfile::tempdir().unwrap();
-    let remote_port = free_port();
-    let local_port = free_port();
+    let (remote_port, local_port) = console_ports();
+    assert_ne!(remote_port, local_port);
     let remote_base = format!("http://127.0.0.1:{remote_port}");
     let local_base = format!("http://127.0.0.1:{local_port}");
     let config: AppConfig = serde_json::from_value(json!({
