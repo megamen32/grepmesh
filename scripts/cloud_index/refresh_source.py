@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -31,11 +32,53 @@ class StagingStore:
 
     def put(self, key, data):
         path = self.root / valid_key(key)
-        if shutil.disk_usage(self.root).free < len(data) + self.reserve:
+        if not staging_headroom_ok(self.root, len(data), self.reserve):
             raise RuntimeError('RAM staging reserve exhausted')
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         self.puts += 1
+
+
+def host_available_bytes():
+    """Real memory headroom of this host, in bytes.
+
+    The staging root is tmpfs. On a host without swap, tmpfs pages ARE the
+    host's memory, so the filesystem's free space is not headroom:
+    `/dev/shm` can report tens of gigabytes free while the host has a few
+    gigabytes left for everything else. `MemAvailable` is the number that
+    counts, and it is the same number the fleet-health RAM signal measures.
+    """
+    try:
+        with open('/proc/meminfo', 'rb') as handle:
+            for line in handle:
+                if line.startswith(b'MemAvailable:'):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def staging_headroom_ok(root, need_bytes, reserve_bytes):
+    """True when the staging may take `need_bytes` and still keep the reserve.
+
+    Two bounds apply and both must hold: the tmpfs must have room for the
+    bytes, and the host must keep the reserve of real memory afterwards.
+    The second bound is the one that was missing: the free space of a tmpfs
+    filesystem is not the host's memory headroom, so a staging of several
+    gigabytes could be admitted on a host that had no memory left for
+    anything else. That is what pushed server-100 into the fleet-health RAM
+    episode `inc_d9813600f2e64b5b8b46e686d56b6668` (2026-11-09).
+    """
+    try:
+        free = shutil.disk_usage(root).free
+    except OSError:
+        return False
+    if free < need_bytes + reserve_bytes:
+        return False
+    available = host_available_bytes()
+    if available is None:
+        return True
+    return available - need_bytes >= reserve_bytes
 
 
 def partition(stream, root, host, source_root, buckets, reserve):
@@ -90,7 +133,7 @@ def partition(stream, root, host, source_root, buckets, reserve):
                 for out in outputs:
                     out.flush()
                 large.flush()
-                if shutil.disk_usage(root).free < reserve:
+                if not staging_headroom_ok(root, 0, reserve):
                     raise RuntimeError('RAM stream reserve exhausted')
         if (not footer or footer.get('complete_for_policy') is not True
                 or footer.get('count') != total
@@ -122,11 +165,12 @@ def build(staging, scratch, receipt, host, source_root, buckets):
     for i in range(buckets):
         scope = safe_scope(stem + f'-b{i:02}')
         with gzip.open(scratch / f'{i}.gz', 'rt', encoding='utf-8') as stream:
-            Publisher(staging, scratch, 16 * 1024 * 1024, 8192).publish(scope, stream)
+            publisher = Publisher(staging, scratch, 16 * 1024 * 1024, 8192, gram_filter=True)
+            publisher.publish(scope, stream)
         # Staging lives in RAM: release each partition once it is indexed.
         (scratch / f'{i}.gz').unlink()
         entries.append({'scope': scope, 'source_host': host, 'source_root': source_root,
-                        'partition_count': buckets})
+                        'partition_count': buckets, 'gram_filter': publisher.gram_spec})
     if receipt['oversized']:
         snapshot = receipt['generation']
         with gzip.open(scratch / 'oversize.gz', 'rt', encoding='utf-8') as stream:
@@ -135,6 +179,45 @@ def build(staging, scratch, receipt, host, source_root, buckets):
         (scratch / 'oversize.gz').unlink()
         entries[0]['oversize'] = {'host': host, 'snapshot': snapshot}
     return entries
+
+
+def prune_orphan_staging(root: Path) -> list:
+    """Remove staging directories left behind by an interrupted earlier run.
+
+    The caller holds this host's exclusive `refresh.lock` for the whole run,
+    so no other refresh can be working under this root: every `source-*`
+    directory that exists here belongs to a run that was killed and never
+    released its RAM. The root is tmpfs, so such a directory is
+    unreclaimable without swap and counts fully against the host's memory.
+    """
+    removed = []
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return removed
+    for entry in entries:
+        if not entry.name.startswith('source-') or not entry.is_dir():
+            continue
+        try:
+            shutil.rmtree(entry)
+        except OSError:
+            continue
+        removed.append(entry.name)
+    return removed
+
+
+def _terminate(signum, _frame):
+    """Turn a stop signal into an exception so the staging directory unwinds.
+
+    SIGTERM is systemd's default stop signal and it ends the process without
+    unwinding, so `tempfile.TemporaryDirectory.__exit__` never runs and the
+    RAM staging directory survives the process. Exiting through an exception
+    runs the cleanup instead. The fleet-health RAM incident
+    inc_ce74f52d22584d69bb2b0f223ee8d988 on server-100 was caused by exactly
+    that: a refresh killed on its three hour limit left 3536 MB of staging
+    directory in the host's tmpfs, unreclaimable without swap.
+    """
+    raise SystemExit(128 + signum)
 
 
 def atomic_json(path, data):
@@ -185,6 +268,7 @@ def main():
     ap.add_argument('--outbox-dir', type=Path)
     ap.add_argument('--resume', action='store_true')
     args = ap.parse_args()
+    signal.signal(signal.SIGTERM, _terminate)
     safe_scope(args.host)
     ensure_tmpfs(args.root)
     if not Path(args.source_root).is_absolute() or args.reserve_mib < 256:
@@ -194,6 +278,10 @@ def main():
         raise ValueError('Only a GrepMesh reader service may be restarted')
     with open(args.root / 'refresh.lock', 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        pruned = prune_orphan_staging(args.root)
+        if pruned:
+            print(json.dumps({'action': 'pruned_orphan_staging', 'host': args.host,
+                              'removed': pruned}), file=sys.stderr, flush=True)
         outbox = Outbox(args.outbox_dir, args.host) if args.outbox_dir else None
         if args.resume:
             packet = outbox.load() if outbox else None
@@ -206,7 +294,8 @@ def main():
             return
         if outbox and outbox.load():
             raise RuntimeError('Resume pending cloud packet before scanning source again')
-        with tempfile.TemporaryDirectory(prefix='source-', dir=args.root) as tmp:
+        with tempfile.TemporaryDirectory(prefix='source-', dir=args.root,
+                                         ignore_cleanup_errors=True) as tmp:
             scratch = Path(tmp)
             reserve = args.reserve_mib * 1024 * 1024
             receipt = partition(sys.stdin, scratch, args.host, args.source_root,

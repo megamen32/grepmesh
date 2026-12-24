@@ -241,3 +241,10 @@ test("basic view groups service sources under one physical device", async () => 
   const body = JSON.parse(f.requests.find((request) => request.url === "/api/search").options.body);
   assert.deepEqual(body.hosts, ["server-100", "server-100-cloud-text", "server-100-cloud-ocr"]);
 });
+test("an unfinished search says that it is incomplete, with and without matches",async()=>{
+  const run=async(results,extra={})=>{const f=fixture({responses:{"/api/search":{state:"complete",results,partial:true,host_status:[{host_id:"server-100-cloud-full",ok:false,state:"partial",error:"Поиск неполный: не просмотрено частей архива: 20 из 30"}],...extra}}});await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();return f;};
+  const hit={path:"/docs/result.txt",preview_id:"result",host_id:"server-100",line_number:3,snippet:"needle"};
+  for(const extra of [{},{truncated:true}]){const f=await run([hit],extra);assert.match(content(f.nodes["search-state"]),/Поиск неполный.*server-100-cloud-full/);assert.match(content(f.nodes["host-failures"]),/20 из 30/);}
+  const empty=await run([]);
+  assert.match(content(empty.nodes.results),/поиск неполный/i);assert.doesNotMatch(content(empty.nodes.results),/No matching files/);
+});

@@ -10,11 +10,12 @@ class RefreshBuild(unittest.TestCase):
                 with gzip.open(d/(n+'.gz'),'wt') as f: f.write('{}\n')
             left=[]
             class P:
-                def __init__(s,*a): pass
+                gram_spec={'key':'k','sha256':'s'}
+                def __init__(s,*a,**k): pass
                 def publish(s,scope,stream): list(stream); left.append(sorted(p.name for p in d.glob('*.gz')))
             with mock.patch.object(r,'Publisher',P), mock.patch.object(r,'publish_oversize',lambda *a,**k: list(a[3])):
                 e=r.build(None,d,{'generation':'g'*8,'oversized':1},'h','/',3)
-            self.assertEqual(len(e),3)
+            self.assertEqual([x['gram_filter'] for x in e],[P.gram_spec]*3)
             self.assertEqual([len(x) for x in left],[4,3,2])
             self.assertEqual(list(d.glob('*.gz')),[])
 

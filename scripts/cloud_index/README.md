@@ -135,3 +135,16 @@ generation. They write a failure receipt and do not recreate any native index.
 Source files are preserved. Old cloud objects/history remain available; only the
 reader's current source generation changes. Local durable files are configuration,
 small receipts and executable code; full index/content staging is tmpfs only.
+
+## Shard filters
+
+The trigram filter in a manifest is nearly full and keeps most shards. Each new
+export therefore also stores one 512 KiB filter per shard over six-character
+groups (gram_filter.py), referenced as "gram_filter" in the reader config. The
+reader downloads only the shards that can contain the query. A missing or
+damaged filter only makes the search slower. For archives published earlier:
+
+    build_gram_filters.py --reader-config scopes.json --root /dev/shm/<dir>
+
+An unfinished search is marked partial, and its first warning says how many
+shards were not searched.
