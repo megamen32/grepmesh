@@ -135,8 +135,16 @@ pub(super) fn backlog(c: &Connection) -> rusqlite::Result<(usize, Option<u64>)> 
 
 pub(super) fn due(c: &Connection, now: u64) -> rusqlite::Result<BTreeMap<PathBuf, Job>> {
     let mut stmt = c.prepare(
-        "SELECT path,version,count,subtree,renamed FROM grepmesh_events WHERE due<=?1
-        ORDER BY max(0,priority-(?1-created)/60000),created,version LIMIT 128",
+        // Reserve half the batch for fresh and stable versions. A hot path retains its
+        // original creation time even when its current version is brand new.
+        "WITH aged AS (SELECT version FROM grepmesh_events WHERE due<=?1
+             ORDER BY max(0,priority-(?1-created)/60000),created,version LIMIT 8),
+         fresh AS (SELECT version FROM grepmesh_events WHERE due<=?1 AND version NOT IN aged
+             ORDER BY priority,created DESC,version LIMIT 4),
+         stable AS (SELECT version FROM grepmesh_events WHERE due<=?1 AND version NOT IN aged AND version NOT IN fresh
+             ORDER BY priority,due,version LIMIT 4)
+         SELECT path,version,count,subtree,renamed FROM grepmesh_events
+         WHERE version IN (SELECT version FROM aged UNION ALL SELECT version FROM fresh UNION ALL SELECT version FROM stable)",
     )?;
     let rows = stmt.query_map([now], |r| {
         Ok((
@@ -190,6 +198,32 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rewritten_hot_files_do_not_starve_a_stable_change() {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&c).unwrap();
+        let hot = (0..256)
+            .map(|i| {
+                (
+                    PathBuf::from(format!("hot{i}")),
+                    PendingIndexEvent::default(),
+                )
+            })
+            .collect();
+        enqueue(&mut c, &hot, 1).unwrap();
+        let stable = PathBuf::from("stable.txt");
+        enqueue(
+            &mut c,
+            &BTreeMap::from([(stable.clone(), PendingIndexEvent::default())]),
+            2,
+        )
+        .unwrap();
+        enqueue(&mut c, &hot, 3).unwrap();
+        let jobs = due(&c, 4).unwrap();
+        assert!(jobs.contains_key(&stable));
+        assert!(jobs.len() <= 16);
+    }
 
     #[test]
     fn burst_is_coalesced_before_one_durable_commit() {
