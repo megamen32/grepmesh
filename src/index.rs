@@ -274,6 +274,7 @@ fn register_watch_subtree(
 }
 
 mod event_queue;
+mod scan_journal;
 
 #[derive(Default, Debug, Clone)]
 struct PendingIndexEvent {
@@ -1193,6 +1194,14 @@ impl PersistentIndex {
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
+        if transaction
+            .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='grepmesh_scan')",[],|r|r.get::<_,bool>(0))
+            .map_err(|e| e.to_string())?
+        {
+            transaction
+                .execute("DELETE FROM grepmesh_scan WHERE id=1", [])
+                .map_err(|e| e.to_string())?;
+        }
         transaction
             .execute(
                 "INSERT INTO grepmesh_metadata(key, value) VALUES ('last_full_rebuild_ms', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -1779,6 +1788,31 @@ impl PersistentIndex {
                 .get::<_, Option<String>>(0)
                 .map_err(|error| error.to_string()),
             None => Ok(None),
+        }
+    }
+
+    fn prune_pages(&self, excluded: impl Fn(&Path) -> bool) -> Result<(), String> {
+        let mut c = self.connection()?;
+        let mut cursor = String::new();
+        loop {
+            let page = {
+                let mut stmt=c.prepare_cached("SELECT path FROM grepmesh_document_rows WHERE path>?1 UNION SELECT path FROM grepmesh_path_bodies WHERE path>?1 ORDER BY path LIMIT 128").map_err(|e|e.to_string())?;
+                let rows = stmt
+                    .query_map([&cursor], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())?
+            };
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            cursor.clone_from(last);
+            for path in page.iter().map(Path::new) {
+                if row_is_removable(row_evidence(path), excluded(path)) {
+                    self.remove_document_with_connection(&mut c, path)?;
+                }
+            }
+            thread::yield_now();
         }
     }
 
@@ -4614,19 +4648,65 @@ fn rebuild_pass(
             ready.clear();
         }
     }
+    let journal = rebuild.persistent.filter(|_| rebuild.serving_existing);
+    let fail = |error: String| {
+        if let Ok(mut current) = rebuild.snapshot.write() {
+            current.state = IndexState::Degraded;
+            current.last_error = Some(error);
+        }
+        false
+    };
+    if let (Some(index), Some(c)) = (journal, writer.as_mut()) {
+        let scope = format!(
+            "{roots:?}:{excludes:?}:{max_file_bytes}:{:?}",
+            activity_config.metadata_only_globs
+        );
+        match index.write_lease().and_then(|_lease| {
+            scan_journal::begin(c, &scope, unix_time_ms()).map_err(|e| e.to_string())
+        }) {
+            Ok(id) => *generation = id,
+            Err(e) => return fail(e),
+        }
+    }
     for root in ordered_roots(roots) {
-        let mut units: VecDeque<_> = match root_units(&root) {
-            Ok(units) => units.into(),
-            Err(error) => {
-                if let Ok(mut current) = rebuild.snapshot.write() {
-                    current.state = IndexState::Degraded;
-                    current.last_error = Some(error);
-                    current.generation = generation.saturating_add(1);
+        let mut units: VecDeque<_> = if let (Some(index), Some(c)) = (journal, writer.as_mut()) {
+            match scan_journal::seeded(c, &root) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let paths = match root_units(&root) {
+                        Ok(p) => p,
+                        Err(e) => return fail(e),
+                    };
+                    if let Err(e) = index.write_lease().and_then(|_lease| {
+                        scan_journal::seed(c, &root, &paths).map_err(|e| e.to_string())
+                    }) {
+                        return fail(e);
+                    }
                 }
-                return false;
+                Err(e) => return fail(e.to_string()),
+            }
+            VecDeque::new()
+        } else {
+            match root_units(&root) {
+                Ok(units) => units.into(),
+                Err(error) => {
+                    if let Ok(mut current) = rebuild.snapshot.write() {
+                        current.state = IndexState::Degraded;
+                        current.last_error = Some(error);
+                        current.generation = generation.saturating_add(1);
+                    }
+                    return false;
+                }
             }
         };
-        while let Some(unit) = units.pop_front() {
+        loop {
+            if units.is_empty() && journal.is_some() {
+                match scan_journal::next(writer.as_ref().unwrap(), &root) {
+                    Ok(batch) => units.extend(batch),
+                    Err(e) => return fail(e.to_string()),
+                }
+            }
+            let Some(unit) = units.pop_front() else { break };
             if let Ok(mut current) = rebuild.snapshot.write() {
                 current.current_path = Some(unit.display().to_string());
             }
@@ -4663,7 +4743,9 @@ fn rebuild_pass(
             }
             if let (Some(persistent), Some(connection)) = (rebuild.persistent, writer.as_mut()) {
                 for document in documents {
-                    seen_paths.insert(document.path.clone());
+                    if journal.is_none() {
+                        seen_paths.insert(document.path.clone());
+                    }
                     let preserve = metadata_only
                         .as_ref()
                         .is_some_and(|m| excluded(&document.path, &root, m));
@@ -4699,14 +4781,27 @@ fn rebuild_pass(
                     }
                 }
             }
-            units.extend(children);
+            if let (Some(index), Some(c)) = (journal, writer.as_mut()) {
+                if let Err(e) = index.write_lease().and_then(|_lease| {
+                    scan_journal::finish(c, &root, &unit, &children, unix_time_ms())
+                        .map_err(|e| e.to_string())
+                }) {
+                    return fail(e);
+                }
+            } else {
+                units.extend(children);
+            }
             count += unit_count;
-            *generation += 1;
+            if journal.is_none() {
+                *generation += 1;
+            }
             if rebuild.serving_existing {
                 set_reconciling(rebuild.snapshot, true);
             }
             if let Ok(mut current) = rebuild.snapshot.write() {
-                current.indexed_files = count;
+                if journal.is_none() {
+                    current.indexed_files = count;
+                }
                 current.generation = *generation;
             }
             let delay = reconcile_delay(count as u64, started.elapsed(), pace);
@@ -4722,13 +4817,19 @@ fn rebuild_pass(
     }
     if let Some(persistent) = rebuild.persistent {
         let ordered = ordered_roots(roots);
-        if let Err(error) = persistent.prune_unseen(&seen_paths, |path| {
+        let excluded_path = |path: &Path| {
             ordered
                 .iter()
                 .filter(|root| path.starts_with(root))
                 .max_by_key(|root| root.components().count())
                 .is_some_and(|root| excluded(path, root, &matcher))
-        }) {
+        };
+        let result = if journal.is_some() {
+            persistent.prune_pages(excluded_path)
+        } else {
+            persistent.prune_unseen(&seen_paths, excluded_path)
+        };
+        if let Err(error) = result {
             if let Ok(mut current) = rebuild.snapshot.write() {
                 current.state = IndexState::Degraded;
                 current.last_error = Some(error);
@@ -5335,6 +5436,35 @@ mod tests {
             handle.join().unwrap().is_ok(),
             "reader must wait for a transient SQLite lock"
         );
+    }
+
+    #[test]
+    fn journal_cleanup_preserves_existing_and_drops_missing_across_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("cleanup.sqlite")).unwrap();
+        let file = dir.path().join("keep.txt");
+        fs::write(&file, "surviving_text").unwrap();
+        index.replace_document(&file, "surviving_text").unwrap();
+        let mut c = index.connection().unwrap();
+        let tx = c.transaction().unwrap();
+        for i in 0..130 {
+            let path = dir.path().join(format!("removed{i}"));
+            let path = path.to_str().unwrap();
+            tx.execute(
+                "INSERT INTO grepmesh_documents(path,body) VALUES(?1,'gone_token')",
+                [path],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO grepmesh_document_rows(path,fts_rowid) VALUES(?1,?2)",
+                params![path, tx.last_insert_rowid()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        index.prune_pages(|_| false).unwrap();
+        assert_eq!(index.candidates("surviving_text").unwrap(), vec![file]);
+        assert!(index.candidates("gone_token").unwrap().is_empty());
     }
 
     #[test]
