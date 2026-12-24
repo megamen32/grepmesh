@@ -240,7 +240,7 @@ pub(super) fn candidates(c: &Connection, now: u64) -> rusqlite::Result<Candidate
          SELECT path,version,count,subtree,renamed,version IN aged OR version IN stable AS reserved,created
          FROM grepmesh_events WHERE due<=?1
          ORDER BY reserved DESC,priority,(path GLOB '*.db' OR path GLOB '*.sqlite' OR path GLOB '*.sqlite3'
-             OR path GLOB '*-wal' OR path GLOB '*-shm'),created DESC,version LIMIT 140",
+             OR path GLOB '*-wal' OR path GLOB '*-shm'),created DESC,version LIMIT 524",
     )?;
     let rows = stmt.query_map([now], |r| {
         Ok((
@@ -293,7 +293,15 @@ pub(super) fn transient_candidates(
     cutoff: u64,
     aliases: &[PathBuf],
 ) -> rusqlite::Result<Vec<i64>> {
-    let mut stmt = c.prepare("SELECT version,path FROM grepmesh_events WHERE due<=?1 AND attempts=0 AND subtree=0 AND renamed=0 ORDER BY due,version LIMIT 128")?;
+    // Inaccessible old parents must not hide a fresh burst of vanished files.
+    let mut stmt = c.prepare(
+        "WITH eligible AS NOT MATERIALIZED (
+            SELECT version,path,due FROM grepmesh_events
+            WHERE due<=?1 AND attempts=0 AND subtree=0 AND renamed=0),
+         oldest AS (SELECT version,path FROM eligible ORDER BY due,version LIMIT 128),
+         newest AS (SELECT version,path FROM eligible ORDER BY due DESC,version DESC LIMIT 128)
+         SELECT * FROM oldest UNION SELECT * FROM newest",
+    )?;
     let rows = stmt.query_map([cutoff], |r| {
         Ok((r.get(0)?, PathBuf::from(r.get::<_, String>(1)?)))
     })?;
@@ -372,6 +380,38 @@ fn finish(
 mod tests {
     use super::*;
 
+    #[test]
+    fn document_between_two_temporary_bursts_survives_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.db")).unwrap();
+        let mut c = index.connection().unwrap();
+        init(&c).unwrap();
+        let note = dir.path().join("note.txt");
+        fs::write(&note, "needle").unwrap();
+        let burst = |prefix| {
+            (0..256)
+                .map(|i| {
+                    (
+                        dir.path().join(format!("{prefix}{i}.json")),
+                        PendingIndexEvent::default(),
+                    )
+                })
+                .collect()
+        };
+        enqueue(&mut c, &burst("old"), 1).unwrap();
+        enqueue(
+            &mut c,
+            &BTreeMap::from([(note.clone(), PendingIndexEvent::default())]),
+            2,
+        )
+        .unwrap();
+        enqueue(&mut c, &burst("new"), 3).unwrap();
+        assert!(due(&c, 4).unwrap().contains_key(&note));
+        let missing = transient_candidates(&c, 4, &[]).unwrap();
+        ack_batch(&mut c, &[], &missing, 4).unwrap();
+        assert_eq!(backlog(&c).unwrap().0, 257);
+        assert!(due(&c, 4).unwrap().contains_key(&note));
+    }
     #[test]
     fn full_page_continues_without_waiting_for_a_new_notification() {
         let mut c = Connection::open_in_memory().unwrap();
