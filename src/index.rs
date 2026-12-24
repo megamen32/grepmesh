@@ -1502,6 +1502,9 @@ impl PersistentIndex {
         if !self.source_allows_file(&document.path) {
             return Err("source-only manifest denies document ingestion".into());
         }
+        if let Some(reason) = crate::rebuild_guard::disk_block(&self.path) {
+            return Err(reason);
+        }
         let _writer = self.write_lease()?;
         let transaction = connection
             .transaction()
@@ -2343,6 +2346,9 @@ pub struct IndexSnapshot {
     pub pending_events: usize,
     pub oldest_pending_event_ms: Option<u64>,
     pub recovery_required: bool,
+    pub db_bytes: Option<u64>,
+    pub wal_bytes: Option<u64>,
+    pub free_disk_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -2621,6 +2627,9 @@ impl Default for IndexSnapshot {
             pending_events: 0,
             oldest_pending_event_ms: None,
             recovery_required: false,
+            db_bytes: None,
+            wal_bytes: None,
+            free_disk_bytes: None,
         }
     }
 }
@@ -3360,6 +3369,13 @@ impl IndexManager {
                 state: IndexState::Degraded,
                 ..Default::default()
             });
+        if let Some(index) = self.persistent.as_ref() {
+            let mut wal = index.path.as_os_str().to_owned();
+            wal.push("-wal");
+            snapshot.db_bytes = fs::metadata(&index.path).ok().map(|m| m.len());
+            snapshot.wal_bytes = fs::metadata(wal).ok().map(|m| m.len());
+            snapshot.free_disk_bytes = crate::rebuild_guard::free_bytes(&index.path);
+        }
         if snapshot.state != IndexState::Building {
             snapshot.current_path = None;
         }
@@ -4723,6 +4739,11 @@ fn rebuild_pass(
                 }
             }
             let Some(unit) = units.pop_front() else { break };
+            if let Some(reason) =
+                journal.and_then(|index| crate::rebuild_guard::disk_block(&index.path))
+            {
+                return fail(reason);
+            }
             if let Ok(mut current) = rebuild.snapshot.write() {
                 current.current_path = Some(unit.display().to_string());
             }
@@ -4809,9 +4830,6 @@ fn rebuild_pass(
                             }
                         }
                         Err(error) => {
-                            if let Some(ocr) = ocr {
-                                let _ = ocr.defer_path(&document.path);
-                            }
                             if let Ok(mut current) = rebuild.snapshot.write() {
                                 current.state = IndexState::Degraded;
                                 current.last_error =
