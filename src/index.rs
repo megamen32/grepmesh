@@ -3904,7 +3904,7 @@ fn reconcile_event_paths(
             continue;
         }
         if !path.is_file() {
-            if !path.exists() {
+            if row_evidence(path) == RowEvidence::Missing {
                 let _ = persistent.remove_document_with_connection(&mut batch_connection, path);
             }
             continue;
@@ -4210,7 +4210,11 @@ fn row_evidence(path: &Path) -> RowEvidence {
             RowEvidence::Present
         }
         Ok(_) => RowEvidence::NotRegular,
-        Err(error) if error.kind() == ErrorKind::NotFound => RowEvidence::Missing,
+        Err(error)
+            if error.kind() == ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir) =>
+        {
+            RowEvidence::Missing
+        }
         Err(_) => RowEvidence::Unreadable,
     }
 }
@@ -7954,6 +7958,19 @@ mod tests {
         assert_eq!(
             reconcile_delay(1_000_000, Duration::from_secs(1), None),
             Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn missing_parent_does_not_prove_file_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            row_evidence(&dir.path().join("offline/file")),
+            RowEvidence::Unreadable
+        );
+        assert_eq!(
+            row_evidence(&dir.path().join("deleted")),
+            RowEvidence::Missing
         );
     }
 
