@@ -2,30 +2,84 @@ use super::*;
 
 type Change = (PathBuf, bool, bool);
 
-fn intake_batch(
-    first: Change,
-    rx: &mpsc::Receiver<Change>,
-) -> BTreeMap<PathBuf, PendingIndexEvent> {
-    let mut batch = BTreeMap::new();
-    for (path, subtree, renamed) in std::iter::once(first).chain(rx.try_iter()).take(4096) {
-        let event: &mut PendingIndexEvent = batch.entry(path).or_default();
-        event.count += 1;
-        event.new_subtree |= subtree;
-        event.renamed |= renamed;
+type Pending = Arc<Mutex<BTreeMap<PathBuf, PendingIndexEvent>>>;
+
+pub(super) struct Intake {
+    paths: mpsc::SyncSender<PathBuf>,
+    pending: Pending,
+}
+
+fn accumulated(event: &PendingIndexEvent, subtree: bool, renamed: bool) -> PendingIndexEvent {
+    PendingIndexEvent {
+        count: event.count.saturating_add(1),
+        new_subtree: event.new_subtree || subtree,
+        renamed: event.renamed || renamed,
     }
-    batch
+}
+
+impl Intake {
+    fn channel() -> (Self, mpsc::Receiver<PathBuf>) {
+        let (paths, rx) = mpsc::sync_channel(4096);
+        (
+            Self {
+                paths,
+                pending: Pending::default(),
+            },
+            rx,
+        )
+    }
+
+    pub(super) fn send(
+        &self,
+        (path, subtree, renamed): Change,
+    ) -> Result<(), mpsc::SendError<PathBuf>> {
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let event = pending.entry(path.clone()).or_default();
+            *event = accumulated(event, subtree, renamed);
+            if event.count > 1 {
+                return Ok(());
+            }
+        }
+        // Never hold the map while waiting for capacity: the consumer needs it to drain.
+        self.paths.send(path).inspect_err(|err| {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&err.0);
+        })
+    }
+}
+
+fn intake_batch(
+    first: PathBuf,
+    rx: &mpsc::Receiver<PathBuf>,
+    pending: &Pending,
+) -> BTreeMap<PathBuf, PendingIndexEvent> {
+    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+    std::iter::once(first)
+        .chain(rx.try_iter())
+        .take(4096)
+        .map(|path| {
+            let event = pending
+                .remove(&path)
+                .expect("one notification per pending path");
+            (path, event)
+        })
+        .collect()
 }
 
 pub(super) fn intake(
     index: PersistentIndex,
     queue: Arc<Mutex<Option<Connection>>>,
     wake: mpsc::SyncSender<()>,
-) -> mpsc::SyncSender<Change> {
-    let (tx, rx) = mpsc::sync_channel(4096);
+) -> Intake {
+    let (tx, rx) = Intake::channel();
+    let waiting = tx.pending.clone();
     thread::spawn(move || {
         while let Ok(first) = rx.recv() {
             // Drain only already waiting notifications. Debounce begins after commit.
-            let mut pending = intake_batch(first, &rx).into_iter();
+            let mut pending = intake_batch(first, &rx, &waiting).into_iter();
             // A burst can revisit the same paths across several writer pages.
             loop {
                 let mut batch = pending.by_ref().take(256).collect::<BTreeMap<_, _>>();
@@ -411,13 +465,45 @@ mod tests {
     }
 
     #[test]
+    fn stalled_writer_does_not_block_a_distinct_path_behind_duplicate_notifications() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.db")).unwrap();
+        let lease = index.write_lease().unwrap();
+        let (wake, _rx) = mpsc::sync_channel(1);
+        let queue = Arc::new(Mutex::new(None));
+        let tx = intake(index.clone(), queue.clone(), wake);
+        let (done, ready) = mpsc::channel();
+        let sender = thread::spawn(move || {
+            for i in 0..20000 {
+                tx.send((PathBuf::from("busy.db-wal"), i == 0, i == 19999))
+                    .unwrap();
+            }
+            tx.send((PathBuf::from("note.txt"), false, false)).unwrap();
+            let _ = done.send(());
+        });
+        let sent = ready.recv_timeout(Duration::from_secs(2));
+        drop(lease);
+        sender.join().unwrap();
+        sent.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let saved = queue.lock().unwrap().as_ref().is_some_and(|c| c.query_row("SELECT count(*)=2 AND sum(count)=20001 AND max(subtree)=1 AND max(renamed)=1 FROM grepmesh_events",[],|r|r.get::<_,bool>(0)).unwrap());
+            if saved {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
     fn interleaved_bursts_coalesce_across_transaction_boundaries() {
-        let (tx, rx) = mpsc::sync_channel(4096);
+        let (tx, rx) = Intake::channel();
         for i in 0..4000 {
             tx.send((PathBuf::from((i % 400).to_string()), i < 400, i >= 3600))
                 .unwrap();
         }
-        let batch = intake_batch(rx.recv().unwrap(), &rx);
+        let batch = intake_batch(rx.recv().unwrap(), &rx, &tx.pending);
         assert_eq!(batch.len(), 400);
         assert!(batch
             .values()
@@ -427,12 +513,12 @@ mod tests {
 
     #[test]
     fn burst_is_coalesced_before_one_durable_commit() {
-        let (tx, rx) = mpsc::sync_channel(512);
+        let (tx, rx) = Intake::channel();
         let path = PathBuf::from("note.txt");
         for i in 0..300 {
             tx.send((path.clone(), i == 0, i == 1)).unwrap();
         }
-        let batch = intake_batch(rx.recv().unwrap(), &rx);
+        let batch = intake_batch(rx.recv().unwrap(), &rx, &tx.pending);
         assert_eq!(batch[&path].count, 300);
         assert!(batch[&path].new_subtree && batch[&path].renamed);
         assert!(rx.try_recv().is_err());
@@ -440,7 +526,10 @@ mod tests {
             tx.send((PathBuf::from(i.to_string()), false, false))
                 .unwrap();
         }
-        assert_eq!(intake_batch(rx.recv().unwrap(), &rx).len(), 300);
+        assert_eq!(
+            intake_batch(rx.recv().unwrap(), &rx, &tx.pending).len(),
+            300
+        );
     }
 
     #[test]
