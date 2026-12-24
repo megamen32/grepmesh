@@ -17,7 +17,8 @@ that share one line number on read, so no line is fabricated, split or
 lost. ``ends_mid_line`` means "the next chunk continues this logical line".
 """
 from __future__ import annotations
-import base64, bisect, hashlib, json, os, re, threading, time, zlib
+import base64, bisect, collections, contextlib, hashlib, itertools, json, os, re, threading, time, zlib
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path as P
 import gram_filter as grams
 from cloud_index import MAX_DOCUMENT, MIB, valid_key, json_bytes, digest, \
@@ -26,6 +27,7 @@ from cloud_index import MAX_DOCUMENT, MIB, valid_key, json_bytes, digest, \
 
 CHUNK_TARGET_BYTES = 512 * 1024
 MAX_CHUNK_BYTES = 8 * MIB
+CHUNKS_AHEAD = 12
 MAX_OVERSIZE_DOCUMENT = 64 * MIB
 MAX_OVERSIZE_MANIFEST = 48 * MIB
 MAX_POINTER_BYTES = 65536
@@ -254,6 +256,31 @@ def load_chunk(store,chunk):
     return payload
 
 
+class ChunksAhead:
+    """Fetches the next chunks of a scan side by side, keeping their order.
+
+    A cloud read costs about a second whatever its size, so one at a time a scan
+    gets through some fifty chunks before its deadline.
+    """
+    def __init__(self,load,chunks,window=CHUNKS_AHEAD):
+        self.load=load;self.rest=iter(chunks);self.window=window
+        self.pool=ThreadPoolExecutor(window,thread_name_prefix='grepmesh-oversize')
+        self.queue=collections.deque();self.fill()
+    def fill(self):
+        for chunk in itertools.islice(self.rest,self.window-len(self.queue)):
+            self.queue.append((chunk['key'],self.pool.submit(self.load,chunk)))
+    def take(self,chunk,deadline):
+        """The chunk's text; chunks before it belong to bodies already decided."""
+        while self.queue:
+            key,future=self.queue.popleft();self.fill()
+            if key!=chunk['key']:
+                future.cancel();continue
+            try:return future.result(max(deadline-time.monotonic(),0))
+            except FutureTimeout:raise TimeoutError('Historical oversize scan deadline')
+        return self.load(chunk)
+    def close(self):self.pool.shutdown(wait=False,cancel_futures=True)
+
+
 class OversizeIndex:
     """Lazy lazy loader for one historical oversize index (host+snapshot).
 
@@ -264,7 +291,7 @@ class OversizeIndex:
         self.store=store;self.host=_ident(host,'host')
         self.snapshot=_ident(snapshot,'snapshot')
         self.manifest=None;self.by_path=None
-        self.gram_spec=gram_spec;self.gram_filters={}
+        self.gram_spec=gram_spec;self.gram_filters={};self.ahead=None
         self.lock=threading.RLock()
     @property
     def pointer_key(self):return oversize_pointer_key(self.host,self.snapshot)
@@ -471,7 +498,13 @@ class OversizeIndex:
         for chunk in record['chunks']:
             if time.monotonic()>=deadline:
                 raise TimeoutError('Historical oversize scan deadline')
-            yield self._load_chunk(chunk)
+            yield self._load_chunk(chunk) if self.ahead is None else self.ahead.take(chunk,deadline)
+    @contextlib.contextmanager
+    def reading_ahead(self,records):
+        """Scans inside, in this order of records, get their chunks fetched ahead."""
+        self.ahead=ChunksAhead(self._load_chunk,(c for r in records for c in r['chunks']))
+        try:yield
+        finally:self.ahead.close();self.ahead=None
     def scan_lines(self,record,deadline):
         """Stream (line_number,text) for one oversize body. Line semantics
         match the shard reader exactly, including a '\r\n' terminator that

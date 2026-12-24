@@ -2,6 +2,7 @@
 
 No network, cloud data, credentials, reader process, or profiler tests.
 """
+import contextlib
 import threading
 import time
 import unittest
@@ -17,6 +18,8 @@ class SyntheticIndex:
         self.body_reads=0
     def _require(self):
         pass
+    def reading_ahead(self,records):
+        return contextlib.nullcontext()
     def may_contain(self,record,wanted):
         return True
     def first_match(self,record,deadline,**kwargs):
