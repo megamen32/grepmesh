@@ -674,11 +674,38 @@ fn device_id(_: &fs::Metadata) -> Option<u64> {
 
 #[derive(Clone, Debug)]
 pub struct PersistentIndex {
+    readers: Arc<Mutex<Vec<Connection>>>,
     recent: Arc<Mutex<VecDeque<PathBuf>>>,
     writer: Arc<Mutex<()>>,
     path: PathBuf,
     schema_initialized: Arc<Mutex<bool>>,
     source_policy: Option<Arc<SourcePolicy>>,
+}
+
+struct ReadSnapshot<'a> {
+    pool: &'a Mutex<Vec<Connection>>,
+    connection: Option<Connection>,
+}
+
+impl std::ops::Deref for ReadSnapshot<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.connection.as_ref().unwrap()
+    }
+}
+
+impl Drop for ReadSnapshot<'_> {
+    fn drop(&mut self) {
+        let c = self.connection.take().unwrap();
+        c.progress_handler(0, None::<fn() -> bool>);
+        if c.execute_batch("ROLLBACK").is_ok() {
+            if let Ok(mut idle) = self.pool.lock() {
+                if idle.len() < 4 {
+                    idle.push(c);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -824,6 +851,7 @@ impl PersistentIndex {
         let store = Self {
             path,
             schema_initialized: Arc::new(Mutex::new(false)),
+            readers: Arc::default(),
             recent: Arc::default(),
             writer: Arc::default(),
             source_policy: None,
@@ -845,6 +873,7 @@ impl PersistentIndex {
         let store = Self {
             path,
             schema_initialized: Arc::new(Mutex::new(false)),
+            readers: Arc::default(),
             recent: Arc::default(),
             writer: Arc::default(),
             source_policy: None,
@@ -2223,16 +2252,20 @@ impl PersistentIndex {
             .collect()
     }
 
-    fn read_connection(&self, deadline: Instant) -> Result<Connection, String> {
+    fn read_connection(&self, deadline: Instant) -> Result<ReadSnapshot<'_>, String> {
         if Instant::now() >= deadline {
             return Err("indexed search deadline".into());
         }
         // No schema/PRAGMA writes on an interactive read. Each worker owns its connection.
-        let connection = Connection::open_with_flags(
-            &self.path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|e| e.to_string())?;
+        let idle = self.readers.lock().ok().and_then(|mut pool| pool.pop());
+        let connection = match idle {
+            Some(c) => c,
+            None => Connection::open_with_flags(
+                &self.path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| e.to_string())?,
+        };
         connection
             .busy_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|e| e.to_string())?;
@@ -2241,7 +2274,10 @@ impl PersistentIndex {
         connection
             .execute_batch("BEGIN DEFERRED;")
             .map_err(|e| e.to_string())?;
-        Ok(connection)
+        Ok(ReadSnapshot {
+            pool: &self.readers,
+            connection: Some(connection),
+        })
     }
 
     #[cfg(test)]
@@ -6713,6 +6749,7 @@ mod tests {
         manager.persistent = Some(super::PersistentIndex {
             path,
             schema_initialized: Arc::new(Mutex::new(false)),
+            readers: Arc::default(),
             recent: Arc::default(),
             writer: Arc::default(),
             source_policy: None,
@@ -7569,6 +7606,9 @@ mod tests {
             .unwrap();
         assert_eq!(bodies, vec!["needle initial"]);
         assert!(reader.execute("DELETE FROM grepmesh_metadata", []).is_err());
+        drop(reader);
+        assert_eq!(store.readers.lock().unwrap().len(), 1);
+        assert_eq!(store.candidates("changed").unwrap(), vec![pdf]);
     }
 
     #[test]
