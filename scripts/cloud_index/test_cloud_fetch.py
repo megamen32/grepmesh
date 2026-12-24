@@ -14,6 +14,10 @@ root = os.path.dirname(os.path.abspath(__file__))
 source = os.path.join(root, 'disk', a[1].split(':', 1)[1].split('/')[-1])
 with open(os.path.join(root, 'log'), 'a') as log:
     log.write(a[0] + chr(10))
+flaky = os.path.join(root, 'fail-once')
+if os.path.exists(flaky):
+    os.unlink(flaky)
+    sys.exit(1)
 if not os.path.exists(source):
     sys.exit(3)
 data = open(source, 'rb').read()
@@ -64,6 +68,10 @@ class CloudFetch(unittest.TestCase):
         for size in (1001, 5 << 20):
             with self.assertRaises((ValueError, RuntimeError)):
                 self.get(b'z' * size, 1000)
+
+    def test_one_failed_download_is_repeated(self):
+        (self.root / 'fail-once').touch()
+        self.assertEqual(self.get(b'data', 1000), b'data')
 
     def test_missing_object_is_an_error(self):
         with self.assertRaises(RuntimeError):

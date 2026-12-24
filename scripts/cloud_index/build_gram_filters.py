@@ -13,7 +13,9 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
+import time
 import zlib
 
 from cloud_index import (CloudStore, MAX_MANIFEST, digest, ensure_tmpfs, put_gram_filters)
@@ -23,7 +25,7 @@ from refresh_source import atomic_json
 
 
 def shard_filter(store, part, scratch):
-    packed = store.get(part['key'], part['packed_bytes'])
+    packed = patiently(store.get, part['key'], part['packed_bytes'])
     if digest(packed) != part['packed_sha256']:
         raise ValueError('Cloud shard checksum mismatch')
     with tempfile.NamedTemporaryFile(dir=scratch, suffix='.sqlite') as file:
@@ -52,8 +54,18 @@ def scope_filter(store, scope, scratch, run=map):
     return put_gram_filters(store, scope, pointer['sha256'], shards, dict(zip(shards, filters)))
 
 
+def patiently(load, *args, waits=(5, 20, 60, 120)):
+    """A run takes tens of minutes, so it outlasts short cloud failures."""
+    for wait in waits:
+        try:
+            return load(*args)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired):
+            time.sleep(wait)
+    return load(*args)
+
+
 def record_filter(store, record):
-    return body_filter(''.join(load_chunk(store, chunk) for chunk in record['chunks']))
+    return body_filter(''.join(patiently(load_chunk, store, chunk) for chunk in record['chunks']))
 
 
 def oversize_filter(store, host, snapshot, run=map):

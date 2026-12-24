@@ -86,7 +86,10 @@ class CloudStore:
         return ['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8','-o','ServerAliveInterval=15',SOURCE_MACHINE,cmd]
     def get(self,key,limit=MAX_RAW_SHARD):
         key=valid_key(key)
-        r=subprocess.run(self.fetch_command(self.prefix+'/'+key,limit),stdin=subprocess.DEVNULL,capture_output=True,timeout=90)
+        # Yandex Disk refuses single requests under load; one repeat usually passes.
+        for _ in range(2):
+            r=subprocess.run(self.fetch_command(self.prefix+'/'+key,limit),stdin=subprocess.DEVNULL,capture_output=True,timeout=90)
+            if not r.returncode:break
         if r.returncode:raise RuntimeError('Cloud read failed: '+key)
         if len(r.stdout)>limit:raise ValueError('Cloud object exceeds declared bound')
         self.gets+=1;self.bytes_in+=len(r.stdout);return r.stdout
