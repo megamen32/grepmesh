@@ -46,6 +46,7 @@ pub struct OcrEngine {
     pipeline: Mutex<Option<OcrRuntime>>,
     mesh: Mutex<Vec<ComputeClient>>,
     deferred: Mutex<BTreeSet<PathBuf>>,
+    retry_wake: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>>,
     active_paths: Mutex<BTreeSet<PathBuf>>,
     last_retry: Mutex<Instant>,
     retry_cursor: Mutex<Option<PathBuf>>,
@@ -147,6 +148,7 @@ impl OcrEngine {
             pipeline: Mutex::new(None),
             mesh: Mutex::new(clients),
             deferred: Mutex::new(BTreeSet::new()),
+            retry_wake: Default::default(),
             active_paths: Mutex::new(BTreeSet::new()),
             last_retry: Mutex::new(
                 Instant::now()
@@ -193,6 +195,10 @@ impl OcrEngine {
                 Err(error)
             }
         }
+    }
+
+    pub(crate) fn register_retry_worker(&self, wake: std::sync::mpsc::SyncSender<()>) {
+        let _ = self.retry_wake.set(wake);
     }
 
     pub(crate) fn retry_poll_interval(&self) -> Duration {
@@ -312,7 +318,7 @@ impl OcrEngine {
                 "deferred mesh OCR queue is full; input was not queued and requires reconciliation"
             ));
         }
-        paths.insert(path.to_path_buf());
+        let inserted = paths.insert(path.to_path_buf());
         if let Some(store) = self
             .pending_store
             .lock()
@@ -337,6 +343,11 @@ impl OcrEngine {
                 undurable.is_empty() && !self.pending_store_load_failed.load(Ordering::Relaxed),
                 Ordering::Relaxed,
             );
+        }
+        if inserted {
+            if let Some(wake) = self.retry_wake.get() {
+                let _ = wake.try_send(());
+            }
         }
         Ok(())
     }
@@ -1154,6 +1165,19 @@ mod tests {
             "metadata selection must not consume GPU cooldown"
         );
         assert_eq!(ocr.deferred_count(), 71, "selection must not ACK");
+    }
+
+    #[test]
+    fn new_mesh_input_wakes_idle_dispatch_even_before_wait() {
+        let ocr = OcrEngine::new(OcrConfig {
+            backend: "mesh".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let (wake, ready) = std::sync::mpsc::sync_channel(1);
+        ocr.register_retry_worker(wake);
+        ocr.defer_path(Path::new("new.png")).unwrap();
+        assert_eq!(ready.try_recv(), Ok(()));
     }
 
     #[test]

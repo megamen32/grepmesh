@@ -33,6 +33,7 @@ impl OcrEngine {
     ) -> std::result::Result<(), String> {
         Ok(())
     }
+    pub(crate) fn register_retry_worker(&self, _wake: std::sync::mpsc::SyncSender<()>) {}
     pub(crate) fn retry_poll_interval(&self) -> std::time::Duration {
         std::time::Duration::from_secs(30)
     }
