@@ -14,7 +14,7 @@ Environment=GREPMESH_CLOUD_HOST_ID=server-88-cloud-full
 Environment=GREPMESH_CLOUD_REQUIRE_VERIFIED_ACL=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStartPre=/usr/bin/mkdir -p -m 0700 /dev/shm/grepmesh-source-host-qa-I8waXR6X/cache
-ExecStart=/usr/bin/python3 %h/.local/lib/grepmesh-full-reader/multi_cloud.py serve --config %h/.config/grepmesh-full-reader/scopes.json --root /dev/shm/grepmesh-source-host-qa-I8waXR6X/cache --cache-mib 32768 --port 19461
+ExecStart=/usr/bin/python3 %h/.local/lib/grepmesh-full-reader/multi_cloud.py serve --config %h/.config/grepmesh-full-reader/scopes.json --root /dev/shm/grepmesh-source-host-qa-I8waXR6X/cache --cache-mib 8192 --port 19461
 Restart=on-failure
 RestartSec=30
 MemoryHigh=11G
