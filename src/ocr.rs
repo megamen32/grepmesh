@@ -53,6 +53,8 @@ pub struct OcrEngine {
     metadata_retry_cursor: Mutex<Option<PathBuf>>,
     deferred_overflow: AtomicBool,
     pending_store: Mutex<Option<PersistentIndex>>,
+    #[cfg(unix)]
+    mesh_batch: crate::mesh_ocr_task::Batch,
     pending_store_healthy: AtomicBool,
     pending_store_load_failed: AtomicBool,
     undurable: Mutex<BTreeSet<PathBuf>>,
@@ -156,6 +158,8 @@ impl OcrEngine {
             metadata_retry_cursor: Mutex::new(None),
             deferred_overflow: AtomicBool::new(false),
             pending_store: Mutex::new(None),
+            #[cfg(unix)]
+            mesh_batch: Default::default(),
             pending_store_healthy: AtomicBool::new(true),
             pending_store_load_failed: AtomicBool::new(false),
             undurable: Mutex::new(BTreeSet::new()),
@@ -521,6 +525,7 @@ impl OcrEngine {
         let limit = self.limits.ocr_input(self.config.max_image_bytes);
         let bytes = limit.read(fs::File::open(path)?)?;
         let task = crate::mesh_ocr_task::stable_task_id(&bytes);
+        let retry_single = matches!(&hold, Some((id, None)) if id == &task);
         match plan(socket.as_deref(), &task, hold) {
             OcrStep::Held => Err(anyhow!("mesh-core OCR outcome unknown; input held")),
             OcrStep::Reuse(text) => Ok(Some(text)),
@@ -529,9 +534,20 @@ impl OcrEngine {
                 if let Some(index) = &store {
                     index.claim_mesh_ocr(path, &task)?;
                 }
-                match crate::mesh_ocr_task::submit(Path::new(socket), &bytes, self.limits.response)
-                {
+                let result = if retry_single {
+                    crate::mesh_ocr_task::submit(Path::new(socket), &bytes, self.limits.response)
+                } else {
+                    self.mesh_batch
+                        .run(Path::new(socket), bytes, self.limits.response)
+                };
+                match result {
                     Ok(text) => {
+                        anyhow::ensure!(
+                            crate::mesh_ocr_task::stable_task_id(
+                                &limit.read(fs::File::open(path)?)?
+                            ) == task,
+                            "OCR input changed during dispatch"
+                        );
                         if let Some(index) = &store {
                             index.save_mesh_result(path, &task, &text)?;
                         }
