@@ -2245,6 +2245,8 @@ pub struct IndexSnapshot {
     pub reconciling: bool,
     /// Inputs waiting in the durable OCR queue. Never part of readiness.
     pub pending_ocr: usize,
+    pub pending_events: usize,
+    pub oldest_pending_event_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -2520,6 +2522,8 @@ impl Default for IndexSnapshot {
             search_ready: false,
             reconciling: false,
             pending_ocr: 0,
+            pending_events: 0,
+            oldest_pending_event_ms: None,
         }
     }
 }
@@ -3111,8 +3115,14 @@ impl IndexManager {
                             let now = unix_time_ms();
                             event_queue::persist(index, &mut slot, &mut event_batch, now).and_then(
                                 |()| {
-                                    event_queue::due(slot.as_ref().expect("initialized queue"), now)
-                                        .map_err(|e| e.to_string())
+                                    let c = slot.as_ref().expect("initialized queue");
+                                    if let Ok((count, oldest)) = event_queue::backlog(c) {
+                                        if let Ok(mut snapshot) = state.write() {
+                                            snapshot.pending_events = count;
+                                            snapshot.oldest_pending_event_ms = oldest;
+                                        }
+                                    }
+                                    event_queue::due(c, now).map_err(|e| e.to_string())
                                 },
                             )
                         };

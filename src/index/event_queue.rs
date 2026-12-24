@@ -73,6 +73,14 @@ pub(super) fn enqueue(
     tx.commit()
 }
 
+pub(super) fn backlog(c: &Connection) -> rusqlite::Result<(usize, Option<u64>)> {
+    c.query_row(
+        "SELECT count(*),min(created) FROM grepmesh_events",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
 pub(super) fn due(c: &Connection, now: u64) -> rusqlite::Result<BTreeMap<PathBuf, Job>> {
     let mut stmt = c.prepare(
         "SELECT path,version,count,subtree,renamed FROM grepmesh_events WHERE due<=?1
@@ -149,6 +157,7 @@ mod tests {
         assert!(pending.is_empty());
         drop(slot);
         let reader = Connection::open(db).unwrap();
+        assert_eq!(backlog(&reader).unwrap(), (1, Some(100)));
         assert_eq!(due(&reader, 101).unwrap()[&path].event.count, 1);
     }
 
