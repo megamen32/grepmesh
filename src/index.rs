@@ -3457,9 +3457,16 @@ impl IndexManager {
                         .filter(|(_, event)| event.new_subtree)
                         .map(|(path, _)| path.clone())
                         .collect::<BTreeSet<_>>();
-                    let renamed = event_batch
+                    let now_ms = unix_time_ms();
+                    let immediate = event_batch
                         .iter()
-                        .filter(|(_, e)| e.renamed)
+                        .filter(|(path, e)| {
+                            e.renamed
+                                || jobs.get(*path).is_some_and(|job| {
+                                    job.created.saturating_add(activity_config.hot_debounce_ms)
+                                        <= now_ms
+                                })
+                        })
                         .map(|(p, _)| p.clone())
                         .collect::<BTreeSet<_>>();
                     let event_counts = event_batch
@@ -3482,7 +3489,7 @@ impl IndexManager {
                             ocr.as_deref(),
                             index,
                             Some(&guard_path),
-                            Some((&mut hot_batches, batch_start, &renamed)),
+                            Some((&mut hot_batches, batch_start, &immediate)),
                         );
                         let subtree_ok = new_subtrees.is_empty() || {
                             reconcile_new_subtrees(
@@ -3497,17 +3504,32 @@ impl IndexManager {
                                 index,
                             )
                         };
+                        // Only the durable queue may release a delayed version for extraction.
+                        let delayed = std::mem::take(&mut hot_batches)
+                            .into_values()
+                            .flat_map(|(_, paths)| paths)
+                            .collect::<BTreeSet<_>>();
+                        let full_page = event_queue::has_backlog(&jobs);
+                        let outcomes = jobs
+                            .into_iter()
+                            .map(|(path, job)| {
+                                use event_queue::Outcome;
+                                let outcome = if completed.contains(&path)
+                                    || (path.is_dir() && subtree_ok)
+                                {
+                                    Outcome::Done
+                                } else if delayed.contains(&path) {
+                                    Outcome::Deferred(
+                                        job.created.saturating_add(activity_config.hot_debounce_ms),
+                                    )
+                                } else {
+                                    Outcome::Retry
+                                };
+                                (path, job.version, outcome)
+                            })
+                            .collect::<Vec<_>>();
                         let mut slot = queue.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(c) = slot.as_mut() {
-                            let full_page = event_queue::has_backlog(&jobs);
-                            let outcomes = jobs
-                                .into_iter()
-                                .map(|(path, job)| {
-                                    let done =
-                                        completed.contains(&path) || (path.is_dir() && subtree_ok);
-                                    (path, job.version, done)
-                                })
-                                .collect::<Vec<_>>();
                             if let Err(error) = index.write_lease().and_then(|_writer| {
                                 event_queue::ack_batch(c, &outcomes, unix_time_ms())
                                     .map_err(|e| e.to_string())

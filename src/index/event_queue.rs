@@ -49,6 +49,7 @@ pub(super) fn intake(
 }
 
 pub(super) struct Job {
+    pub created: u64,
     pub version: i64,
     pub event: PendingIndexEvent,
 }
@@ -147,7 +148,7 @@ pub(super) fn candidates(c: &Connection, now: u64) -> rusqlite::Result<Candidate
              ORDER BY max(0,priority-(?1-created)/60000),created,version LIMIT 8),
          stable AS (SELECT version FROM grepmesh_events WHERE due<=?1 AND version NOT IN aged
              ORDER BY priority,due,version LIMIT 4)
-         SELECT path,version,count,subtree,renamed,version IN aged OR version IN stable AS reserved
+         SELECT path,version,count,subtree,renamed,version IN aged OR version IN stable AS reserved,created
          FROM grepmesh_events WHERE due<=?1
          ORDER BY reserved DESC,priority,(path GLOB '*.db' OR path GLOB '*.sqlite' OR path GLOB '*.sqlite3'
              OR path GLOB '*-wal' OR path GLOB '*-shm'),created DESC,version LIMIT 140",
@@ -156,6 +157,7 @@ pub(super) fn candidates(c: &Connection, now: u64) -> rusqlite::Result<Candidate
         Ok((
             PathBuf::from(r.get::<_, String>(0)?),
             Job {
+                created: r.get(6)?,
                 version: r.get(1)?,
                 event: PendingIndexEvent {
                     count: r.get(2)?,
@@ -191,14 +193,29 @@ fn due(c: &Connection, now: u64) -> rusqlite::Result<BTreeMap<PathBuf, Job>> {
     candidates(c, now).map(select_page)
 }
 
+pub(super) enum Outcome {
+    Done,
+    Deferred(u64),
+    Retry,
+}
+
 pub(super) fn ack_batch(
     c: &mut Connection,
-    outcomes: &[(PathBuf, i64, bool)],
+    outcomes: &[(PathBuf, i64, Outcome)],
     now: u64,
 ) -> rusqlite::Result<()> {
     let tx = c.transaction()?;
-    for (path, version, done) in outcomes {
-        finish(&tx, path, *version, *done, now)?;
+    for (path, version, outcome) in outcomes {
+        match outcome {
+            Outcome::Deferred(due) => {
+                tx.execute(
+                    "UPDATE grepmesh_events SET due=?1 WHERE version=?2",
+                    params![due, version],
+                )?;
+            }
+            Outcome::Done => finish(&tx, path, *version, true, now)?,
+            Outcome::Retry => finish(&tx, path, *version, false, now)?,
+        }
     }
     tx.commit()
 }
@@ -244,6 +261,44 @@ mod tests {
         let page = due(&c, 3000).unwrap();
         assert!(has_backlog(&page));
         assert!(!has_backlog(&BTreeMap::new()));
+    }
+
+    #[test]
+    fn hot_delay_survives_reopen_without_spending_retry_budget() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut c = Connection::open(file.path()).unwrap();
+        init(&c).unwrap();
+        let path = PathBuf::from("hot.txt");
+        enqueue(
+            &mut c,
+            &BTreeMap::from([(path.clone(), PendingIndexEvent::default())]),
+            100,
+        )
+        .unwrap();
+        let job = due(&c, 100).unwrap().remove(&path).unwrap();
+        ack_batch(
+            &mut c,
+            &[(
+                path.clone(),
+                job.version,
+                Outcome::Deferred(job.created + 8000),
+            )],
+            200,
+        )
+        .unwrap();
+        drop(c);
+        let c = Connection::open(file.path()).unwrap();
+        assert!(due(&c, 8099).unwrap().is_empty());
+        assert_eq!(due(&c, 8100).unwrap()[&path].version, job.version);
+        assert_eq!(
+            c.query_row(
+                "SELECT attempts, priority FROM grepmesh_events",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            )
+            .unwrap(),
+            (0, 0)
+        );
     }
 
     #[test]
