@@ -3478,25 +3478,21 @@ impl IndexManager {
                     let mut jobs = BTreeMap::new();
                     if let Some(index) = persistent_state.as_ref() {
                         let staged = {
-                            let mut slot = queue.lock().unwrap_or_else(|e| e.into_inner());
                             let now = unix_time_ms();
-                            event_queue::persist(index, &mut slot, &mut event_batch, now).and_then(
-                                |()| {
-                                    let c = slot.as_ref().expect("initialized queue");
-                                    if let Ok((count, oldest)) = event_queue::backlog(c) {
-                                        if let Ok(mut snapshot) = state.write() {
-                                            snapshot.pending_events = count;
-                                            snapshot.oldest_pending_event_ms = oldest;
-                                        }
+                            event_queue::stage(index, &queue, &mut event_batch, now).and_then(|c| {
+                                if let Ok((count, oldest)) = event_queue::backlog(&c) {
+                                    if let Ok(mut snapshot) = state.write() {
+                                        snapshot.pending_events = count;
+                                        snapshot.oldest_pending_event_ms = oldest;
                                     }
-                                    let cutoff = if continuing {
-                                        now.saturating_sub(2_000)
-                                    } else {
-                                        now
-                                    };
-                                    event_queue::candidates(c, cutoff).map_err(|e| e.to_string())
-                                },
-                            )
+                                }
+                                let cutoff = if continuing {
+                                    now.saturating_sub(2_000)
+                                } else {
+                                    now
+                                };
+                                event_queue::candidates(&c, cutoff).map_err(|e| e.to_string())
+                            })
                         };
                         match staged {
                             Ok(batch) => {

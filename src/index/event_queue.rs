@@ -128,6 +128,19 @@ pub(super) struct Job {
     pub event: PendingIndexEvent,
 }
 
+pub(super) fn stage<'a>(
+    index: &'a PersistentIndex,
+    queue: &Mutex<Option<Connection>>,
+    events: &mut BTreeMap<PathBuf, PendingIndexEvent>,
+    now: u64,
+) -> Result<ReadSnapshot<'a>, String> {
+    {
+        let mut slot = queue.lock().unwrap_or_else(|e| e.into_inner());
+        persist(index, &mut slot, events, now)?;
+    }
+    index.read_connection(Instant::now() + Duration::from_secs(10))
+}
+
 pub(super) fn persist(
     index: &PersistentIndex,
     slot: &mut Option<Connection>,
@@ -477,6 +490,25 @@ mod tests {
         let jobs = due(&c, 4).unwrap();
         assert!(jobs.contains_key(&stable));
         assert!(jobs.len() <= 16);
+    }
+
+    #[test]
+    fn candidate_snapshot_does_not_hold_the_intake_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.db")).unwrap();
+        let queue = Mutex::new(None);
+        let mut batch = BTreeMap::from([(PathBuf::from("note.txt"), PendingIndexEvent::default())]);
+        let snapshot = stage(&index, &queue, &mut batch, 1).unwrap();
+        assert_eq!(backlog(&snapshot).unwrap().0, 1);
+        let mut slot = queue.try_lock().expect("candidate scan blocked intake");
+        enqueue(
+            slot.as_mut().unwrap(),
+            &BTreeMap::from([(PathBuf::from("later.txt"), PendingIndexEvent::default())]),
+            2,
+        )
+        .unwrap();
+        assert_eq!(candidates(&snapshot, 3).unwrap().len(), 1);
+        assert_eq!(backlog(slot.as_ref().unwrap()).unwrap().0, 2);
     }
 
     #[test]
