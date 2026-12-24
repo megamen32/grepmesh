@@ -1202,9 +1202,7 @@ impl PersistentIndex {
             .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='grepmesh_scan')",[],|r|r.get::<_,bool>(0))
             .map_err(|e| e.to_string())?
         {
-            transaction
-                .execute("DELETE FROM grepmesh_scan WHERE id=1", [])
-                .map_err(|e| e.to_string())?;
+            scan_journal::finish_cycle(&transaction).map_err(|e| e.to_string())?;
         }
         transaction
             .execute(
@@ -4510,6 +4508,12 @@ fn reconcile_loop(
     ready_roots: &Arc<RwLock<BTreeSet<PathBuf>>>,
 ) {
     let mut last = index.last_full_rebuild_ms().ok().flatten();
+    let mut cycle_start = last.and_then(|_| {
+        index
+            .connection()
+            .ok()
+            .and_then(|c| scan_journal::cycle_start(&c).ok().flatten())
+    });
     let configured = ordered_roots(&job.roots)
         .into_iter()
         .collect::<BTreeSet<_>>();
@@ -4522,7 +4526,7 @@ fn reconcile_loop(
             current.recovery_required = recovery_required;
         }
         if !reconcile_due(
-            last,
+            cycle_start,
             recovery_required,
             unix_time_ms(),
             job.rebuild_interval_ms,
@@ -4583,6 +4587,7 @@ fn reconcile_loop(
                 tracing::warn!(%error,"watch recovery remains pending");
             }
             last = Some(completed_ms);
+            cycle_start = serving_existing.then_some(generation);
         }
         thread::sleep(RECONCILE_TICK);
     }
@@ -8381,6 +8386,27 @@ mod tests {
         assert!(scan.2.is_empty());
         assert_eq!(persistent.document_count().unwrap(), 0);
         assert!(ocr.is_deferred(&path), "the durable OCR entry is untouched");
+    }
+
+    #[test]
+    fn paced_scan_does_not_wait_a_second_interval_after_restart() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE grepmesh_metadata(key TEXT PRIMARY KEY,value TEXT)")
+            .unwrap();
+        scan_journal::begin(&mut c, "scope", 100).unwrap();
+        scan_journal::finish_cycle(&c).unwrap();
+        assert!(reconcile_due(
+            scan_journal::cycle_start(&c).unwrap(),
+            false,
+            200,
+            100
+        ));
+        assert!(!reconcile_due(
+            scan_journal::cycle_start(&c).unwrap(),
+            false,
+            199,
+            100
+        ));
     }
 
     #[test]

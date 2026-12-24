@@ -46,6 +46,21 @@ fn name(path: &Path) -> rusqlite::Result<&str> {
         .ok_or_else(|| rusqlite::Error::InvalidPath(path.to_owned()))
 }
 
+pub(super) fn cycle_start(c: &Connection) -> rusqlite::Result<Option<u64>> {
+    c.query_row(
+        "SELECT CAST(value AS INTEGER) FROM grepmesh_metadata WHERE key='last_scan_start_ms'",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+pub(super) fn finish_cycle(c: &Connection) -> rusqlite::Result<()> {
+    c.execute("INSERT OR REPLACE INTO grepmesh_metadata(key,value) SELECT 'last_scan_start_ms',generation FROM grepmesh_scan WHERE id=1",[])?;
+    c.execute("DELETE FROM grepmesh_scan WHERE id=1", [])?;
+    Ok(())
+}
+
 pub(super) fn begin(c: &mut Connection, scope: &str, now: u64) -> rusqlite::Result<u64> {
     let tx = c.transaction()?;
     tx.execute_batch("CREATE TABLE IF NOT EXISTS grepmesh_scan(id INTEGER PRIMARY KEY,scope TEXT,generation INTEGER,checked INTEGER,last_check INTEGER);
