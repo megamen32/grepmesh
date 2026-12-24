@@ -1,0 +1,180 @@
+use super::*;
+
+pub(super) fn fingerprint(meta: &fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}:{}:{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+            meta.len(),
+            metadata_mtime_ns(meta)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        format!(
+            "{}:{}:{:?}",
+            meta.len(),
+            metadata_mtime_ns(meta),
+            meta.created().ok()
+        )
+    }
+}
+
+pub(super) fn remember(c: &Connection, path: &Path, stamp: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT OR REPLACE INTO grepmesh_file_versions(path,stamp) VALUES(?1,?2)",
+        params![name(path)?, stamp],
+    )?;
+    Ok(())
+}
+
+pub(super) fn unchanged(
+    c: &Connection,
+    path: &Path,
+    meta: &fs::Metadata,
+) -> rusqlite::Result<bool> {
+    c.prepare_cached("SELECT EXISTS(SELECT 1 FROM grepmesh_file_versions v JOIN grepmesh_extraction_cache x ON x.path=v.path WHERE v.path=?1 AND v.stamp=?2 AND x.size=?3 AND x.mtime_ns=?4 AND NOT EXISTS(SELECT 1 FROM grepmesh_pending_ocr WHERE path=?1))")?.query_row(params![name(path)?,fingerprint(meta),meta.len(),metadata_mtime_ns(meta).to_string()],|r|r.get(0))
+}
+
+fn name(path: &Path) -> rusqlite::Result<&str> {
+    path.to_str()
+        .ok_or_else(|| rusqlite::Error::InvalidPath(path.to_owned()))
+}
+
+pub(super) fn begin(c: &mut Connection, scope: &str, now: u64) -> rusqlite::Result<u64> {
+    let tx = c.transaction()?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS grepmesh_scan(id INTEGER PRIMARY KEY,scope TEXT,generation INTEGER,checked INTEGER,last_check INTEGER);
+        CREATE TABLE IF NOT EXISTS grepmesh_scan_roots(root TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS grepmesh_scan_queue(root TEXT,path TEXT, UNIQUE(root,path));")?;
+    let active: Option<u64> = tx
+        .query_row(
+            "SELECT generation FROM grepmesh_scan WHERE id=1 AND scope=?1",
+            [scope],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(generation) = active {
+        return Ok(generation);
+    }
+    tx.execute_batch("DELETE FROM grepmesh_scan_queue; DELETE FROM grepmesh_scan_roots;")?;
+    tx.execute(
+        "INSERT OR REPLACE INTO grepmesh_scan VALUES(1,?1,?2,0,NULL)",
+        params![scope, now],
+    )?;
+    tx.commit()?;
+    Ok(now)
+}
+
+pub(super) fn seeded(c: &Connection, root: &Path) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM grepmesh_scan_roots WHERE root=?1)",
+        [name(root)?],
+        |r| r.get(0),
+    )
+}
+
+fn append(c: &Connection, root: &Path, paths: &[PathBuf]) -> rusqlite::Result<()> {
+    let mut insert =
+        c.prepare_cached("INSERT OR IGNORE INTO grepmesh_scan_queue(root,path) VALUES(?1,?2)")?;
+    for path in paths {
+        insert.execute(params![name(root)?, name(path)?])?;
+    }
+    Ok(())
+}
+
+pub(super) fn seed(c: &mut Connection, root: &Path, paths: &[PathBuf]) -> rusqlite::Result<()> {
+    let tx = c.transaction()?;
+    append(&tx, root, paths)?;
+    tx.execute("INSERT INTO grepmesh_scan_roots VALUES(?1)", [name(root)?])?;
+    tx.commit()
+}
+
+pub(super) fn next(c: &Connection, root: &Path) -> rusqlite::Result<Vec<PathBuf>> {
+    let mut q = c.prepare_cached(
+        "SELECT path FROM grepmesh_scan_queue WHERE root=?1 ORDER BY path LIMIT 64",
+    )?;
+    let rows = q.query_map([name(root)?], |r| r.get::<_, String>(0).map(PathBuf::from))?;
+    rows.collect()
+}
+
+pub(super) fn finish(
+    c: &mut Connection,
+    root: &Path,
+    path: &Path,
+    children: &[PathBuf],
+    now: u64,
+) -> rusqlite::Result<()> {
+    let tx = c.transaction()?;
+    append(&tx, root, children)?;
+    tx.execute(
+        "DELETE FROM grepmesh_scan_queue WHERE root=?1 AND path=?2",
+        params![name(root)?, name(path)?],
+    )?;
+    tx.execute(
+        "UPDATE grepmesh_scan SET checked=checked+1,last_check=?1 WHERE id=1",
+        [now],
+    )?;
+    tx.commit()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_file_skips_body_and_replacement_with_same_time_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source");
+        fs::write(&path, "old").unwrap();
+        let index = PersistentIndex::open(dir.path().join("db")).unwrap();
+        index.replace_document(&path, "old").unwrap();
+        let mut c = index.connection().unwrap();
+        begin(&mut c, "scope", 42).unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let stamp = fingerprint(&meta);
+        remember(&c, &path, &stamp).unwrap();
+        assert!(unchanged(&c, &path, &meta).unwrap());
+        let other = dir.path().join("other");
+        fs::write(&other, "new").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(meta.modified().unwrap())
+            .unwrap();
+        fs::rename(other, &path).unwrap();
+        assert!(!unchanged(&c, &path, &fs::metadata(&path).unwrap()).unwrap());
+    }
+
+    #[test]
+    fn restart_resumes_pending_children_only() -> rusqlite::Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("scan.sqlite");
+        let root = dir.path();
+        let child = root.join("child");
+        let mut c = Connection::open(&db)?;
+        let generation = begin(&mut c, "scope", 100)?;
+        seed(&mut c, root, &[child.clone()])?;
+        finish(
+            &mut c,
+            root,
+            &child,
+            &[child.join("a"), child.join("b")],
+            101,
+        )?;
+        finish(&mut c, root, &child.join("a"), &[], 102)?;
+        drop(c);
+        let mut c = Connection::open(db)?;
+        assert_eq!(begin(&mut c, "scope", 200)?, generation);
+        assert_eq!(next(&c, root)?, vec![child.join("b")]);
+        assert_ne!(begin(&mut c, "different", 300)?, generation);
+        assert!(next(&c, root)?.is_empty());
+        Ok(())
+    }
+}
