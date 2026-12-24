@@ -2841,9 +2841,6 @@ impl IndexManager {
         }
         thread::spawn(move || {
             let _wal = wal;
-            if indexed_at_start.is_some() {
-                publish_indexed_files(&state, persistent_state.as_ref());
-            }
             let index_storage_path = persistent_state.as_ref().map(|index| index.path.clone());
             let mut directory_activity = persistent_state
                 .as_ref()
@@ -3018,6 +3015,11 @@ impl IndexManager {
                 }
             });
             // Cache repair is background work: it delays neither events nor search.
+            if indexed_at_start.is_some() {
+                let state = Arc::clone(&state);
+                let index = persistent_state.clone();
+                thread::spawn(move || publish_indexed_files(&state, index.as_ref()));
+            }
             if let Some(index) = persistent_state.clone() {
                 thread::spawn(move || {
                     if let Err(error) = index.backfill_cache_from_fts() {
@@ -8300,14 +8302,38 @@ mod tests {
             index
         });
         let ready = receiver.recv_timeout(std::time::Duration::from_secs(5));
+        let changed = root.join("early.rs");
+        let index = starter.join().unwrap();
+        let until = Instant::now() + Duration::from_secs(6);
+        let mut observed = false;
+        while Instant::now() < until {
+            fs::write(&changed, "earlywatchtoken").unwrap();
+            thread::sleep(Duration::from_millis(150));
+            if index
+                .persistent
+                .as_ref()
+                .unwrap()
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM grepmesh_events WHERE path=?1)",
+                    [changed.to_str().unwrap()],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+            {
+                observed = true;
+                break;
+            }
+        }
         drop(gate);
+        assert!(observed, "cold row count blocked event intake");
         assert_eq!(
             ready,
             Ok(true),
             "a slow row count must not hold back startup"
         );
-        let index = starter.join().unwrap();
-        wait_for(|| index.status().indexed_files == 1);
+        wait_for(|| index.status().indexed_files >= 1);
     }
 
     #[test]
