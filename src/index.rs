@@ -111,7 +111,7 @@ fn table_columns(connection: &Connection, table: &str) -> Result<Vec<String>, St
 
 #[cfg(target_os = "linux")]
 fn written_bytes() -> Option<u64> {
-    fs::read_to_string("/proc/self/io")
+    fs::read_to_string("/proc/thread-self/io")
         .ok()?
         .lines()
         .find_map(|line| line.strip_prefix("write_bytes: ")?.parse().ok())
@@ -7896,6 +7896,18 @@ mod tests {
             rebuild_delay(previous, 400_100, now + Duration::from_millis(400)).1,
             Duration::ZERO
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_budget_ignores_sibling_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sibling");
+        let before = written_bytes().unwrap();
+        thread::spawn(move || fs::write(path, vec![1u8; 1048576]).unwrap())
+            .join()
+            .unwrap();
+        assert_eq!(written_bytes(), Some(before));
     }
 
     #[test]
