@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -87,6 +88,18 @@ class OversizeSearch(unittest.TestCase):
         self.assertGreater(len(self.fetched), 36)
         self.assertEqual(len(self.fetched), len(set(self.fetched)))
         self.assertFalse(out['partial'], out['warnings'])
+
+    def test_first_query_does_not_wait_for_the_list_of_large_documents(self):
+        entry = {'scope': 's', 'source_host': 'h', 'source_root': '/',
+                 'oversize': {'host': 'h', 'snapshot': 'snap', 'gram_filter': self.spec}}
+        reader = MultiReader(self.store, self.root / 'cache', [entry])
+        reader.refresh()
+        for thread in threading.enumerate():
+            if thread.name == 'grepmesh-warm-oversize':
+                thread.join()
+        before = self.store.gets
+        self.assertFalse(reader.query('autoseller_quorum')['partial'])
+        self.assertEqual(self.store.gets, before)
 
     def test_path_still_matches(self):
         self.assertEqual([h['path'] for h in self.query('log-07.txt', self.spec)['results']], ['/big/log-07.txt'])

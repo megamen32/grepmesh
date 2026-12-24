@@ -6,7 +6,7 @@ peer per cloud corpus. Every scope's durable shards remain in Yandex.Disk,
 while each reader uses only bounded tmpfs cache. No native index is changed.
 """
 from __future__ import annotations
-import argparse, contextlib, fnmatch, hashlib, json, os, re, time
+import argparse, contextlib, fnmatch, hashlib, json, os, re, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from gram_filter import query_bits
@@ -159,7 +159,18 @@ class MultiReader:
                                  'pointer_key':e['pointer_key']}
                                 for e in self.oversize],
         }
+        # The list and filters of a host's large documents take up to 44 s to
+        # load. Start now, so that neither startup nor the first query waits.
+        for entry in self.oversize:
+            threading.Thread(target=self._warm_oversize,args=(self._oversize_index(entry),),
+                             name='grepmesh-warm-oversize',daemon=True).start()
         return self.manifest
+
+    @staticmethod
+    def _warm_oversize(index):
+        try:
+            with index.lock:index._require()
+        except Exception:pass  # the query that needs this list loads it again and reports
 
     def read_text(self,path,start_line=1,end_line=None,authorized_roots=None,deadline_seconds=25,
                   byte_offset=None,byte_limit=None,expected_body_sha256=None,source_host=None):
