@@ -11,6 +11,10 @@ pub(super) fn persist(
     events: &mut BTreeMap<PathBuf, PendingIndexEvent>,
     now: u64,
 ) -> Result<(), String> {
+    if slot.is_some() && events.is_empty() {
+        return Ok(());
+    }
+    let _writer = index.write_lease()?;
     let c = match slot {
         Some(c) => c,
         None => {

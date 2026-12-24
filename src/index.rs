@@ -649,6 +649,7 @@ fn device_id(_: &fs::Metadata) -> Option<u64> {
 
 #[derive(Clone, Debug)]
 pub struct PersistentIndex {
+    writer: Arc<Mutex<()>>,
     path: PathBuf,
     schema_initialized: Arc<Mutex<bool>>,
     source_policy: Option<Arc<SourcePolicy>>,
@@ -745,6 +746,12 @@ pub struct CacheBodyCompactionBatch {
 }
 
 impl PersistentIndex {
+    fn write_lease(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        self.writer
+            .lock()
+            .map_err(|_| "index writer lock poisoned".into())
+    }
+
     fn enable_persistent_wal(connection: &Connection) -> Result<(), String> {
         let mut enabled = 1i32;
         // SAFETY: the connection owns a live sqlite3 handle for this call;
@@ -791,6 +798,7 @@ impl PersistentIndex {
         let store = Self {
             path,
             schema_initialized: Arc::new(Mutex::new(false)),
+            writer: Arc::default(),
             source_policy: None,
         };
         // Keep one idle handle (no transaction) so SQLite doesn't rebuild
@@ -810,6 +818,7 @@ impl PersistentIndex {
         let store = Self {
             path,
             schema_initialized: Arc::new(Mutex::new(false)),
+            writer: Arc::default(),
             source_policy: None,
         };
         // Maintenance must coexist with the live index writer. The normal
@@ -1155,6 +1164,7 @@ impl PersistentIndex {
     }
 
     fn mark_full_rebuild_ms(&self, now_ms: u64) -> Result<(), String> {
+        let _writer = self.write_lease()?;
         let mut connection = self.connection()?;
         let transaction = connection
             .transaction()
@@ -1200,6 +1210,7 @@ impl PersistentIndex {
         task: &str,
         body: &str,
     ) -> anyhow::Result<()> {
+        let _writer = self.write_lease().map_err(anyhow::Error::msg)?;
         let changed = self.connection().map_err(anyhow::Error::msg)?.execute(
             "INSERT OR REPLACE INTO grepmesh_ocr_results(path,task_id,body) SELECT path,task_id,?3 FROM grepmesh_ocr_holds WHERE path=?1 AND task_id=?2",
             rusqlite::params![path.to_string_lossy(),task,body],
@@ -1210,6 +1221,7 @@ impl PersistentIndex {
 
     #[cfg(unix)]
     pub(crate) fn claim_mesh_ocr(&self, path: &Path, task: &str) -> anyhow::Result<()> {
+        let _writer = self.write_lease().map_err(anyhow::Error::msg)?;
         // Commit before sending: even an abrupt process exit must not replay this input.
         let changed = self.connection().map_err(anyhow::Error::msg)?.execute(
             "INSERT INTO grepmesh_ocr_holds(path,task_id) VALUES (?1,?2)
@@ -1223,6 +1235,7 @@ impl PersistentIndex {
 
     #[cfg(unix)]
     pub(crate) fn release_mesh_ocr(&self, path: &Path, task: &str) -> anyhow::Result<()> {
+        let _writer = self.write_lease().map_err(anyhow::Error::msg)?;
         self.connection().map_err(anyhow::Error::msg)?.execute(
             "DELETE FROM grepmesh_ocr_holds WHERE path=?1 AND task_id=?2",
             rusqlite::params![path.to_string_lossy(), task],
@@ -1253,6 +1266,7 @@ impl PersistentIndex {
     }
 
     pub(crate) fn defer_ocr(&self, path: &Path) -> Result<(), String> {
+        let _writer = self.write_lease()?;
         let mut connection = self.connection()?;
         let transaction = connection
             .transaction()
@@ -1289,6 +1303,7 @@ impl PersistentIndex {
     }
 
     pub(crate) fn ack_pending_ocr(&self, path: &Path) -> Result<(), String> {
+        let _writer = self.write_lease()?;
         self.connection()?
             .execute(
                 "DELETE FROM grepmesh_pending_ocr WHERE path=?1",
@@ -1299,6 +1314,7 @@ impl PersistentIndex {
     }
 
     pub(crate) fn set_ocr_overflow(&self, overflow: bool) -> Result<(), String> {
+        let _writer = self.write_lease()?;
         let connection = self.connection()?;
         if overflow {
             connection.execute_batch("BEGIN; INSERT INTO grepmesh_metadata(key,value) VALUES ('pending_ocr_overflow','1'), ('ocr_recovery_full_scan_required','1') ON CONFLICT(key) DO UPDATE SET value='1'; COMMIT;")
@@ -1336,6 +1352,7 @@ impl PersistentIndex {
         mtime_ns: u128,
         attempts: usize,
     ) -> Result<usize, String> {
+        let _writer = self.write_lease()?;
         let mut connection = self.connection()?;
         let transaction = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -1450,6 +1467,7 @@ impl PersistentIndex {
         if !self.source_allows_file(&document.path) {
             return Err("source-only manifest denies document ingestion".into());
         }
+        let _writer = self.write_lease()?;
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
@@ -1769,6 +1787,7 @@ impl PersistentIndex {
                 .map_err(|error| error.to_string())?;
             (legacy, rows.filter_map(Result::ok).collect::<Vec<_>>())
         };
+        let _writer = self.write_lease()?;
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
@@ -1848,6 +1867,7 @@ impl PersistentIndex {
         path: &Path,
         empty: Option<(u64, u128)>,
     ) -> Result<(), String> {
+        let _writer = self.write_lease()?;
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
@@ -1995,6 +2015,7 @@ impl PersistentIndex {
         };
         // Short transactions yield the single writer to live indexing.
         for chunk in missing.chunks(CACHE_BACKFILL_ROWS) {
+            let _writer = self.write_lease()?;
             let transaction = connection
                 .transaction()
                 .map_err(|error| error.to_string())?;
@@ -3206,8 +3227,10 @@ impl IndexManager {
                                     (path, job.version, done)
                                 })
                                 .collect::<Vec<_>>();
-                            if let Err(error) = event_queue::ack_batch(c, &outcomes, unix_time_ms())
-                            {
+                            if let Err(error) = index.write_lease().and_then(|_writer| {
+                                event_queue::ack_batch(c, &outcomes, unix_time_ms())
+                                    .map_err(|e| e.to_string())
+                            }) {
                                 tracing::error!(%error,"event queue completion failed");
                             }
                         }
@@ -5265,6 +5288,21 @@ mod tests {
     }
 
     #[test]
+    fn cloned_index_shares_writer_without_blocking_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("writer.db")).unwrap();
+        let other = index.clone();
+        let lease = index.writer.lock().unwrap();
+        assert!(other.writer.try_lock().is_err());
+        let reader = other
+            .read_connection(Instant::now() + Duration::from_secs(3))
+            .unwrap();
+        assert!(reader.is_readonly(rusqlite::DatabaseName::Main).unwrap());
+        drop(lease);
+        assert!(other.writer.try_lock().is_ok());
+    }
+
+    #[test]
     fn reopened_writer_limits_retained_wal_after_checkpoint() {
         let temp = tempfile::tempdir().unwrap();
         let store = super::PersistentIndex::open(temp.path().join("index.sqlite")).unwrap();
@@ -6245,6 +6283,7 @@ mod tests {
         manager.persistent = Some(super::PersistentIndex {
             path,
             schema_initialized: Arc::new(Mutex::new(false)),
+            writer: Arc::default(),
             source_policy: None,
         });
         assert_eq!(manager.database_bytes(), Some(21));
