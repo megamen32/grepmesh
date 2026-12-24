@@ -3422,13 +3422,14 @@ impl IndexManager {
                                     } else {
                                         now
                                     };
-                                    event_queue::due(c, cutoff).map_err(|e| e.to_string())
+                                    event_queue::candidates(c, cutoff).map_err(|e| e.to_string())
                                 },
                             )
                         };
                         match staged {
                             Ok(batch) => {
-                                jobs = batch;
+                                // Probe candidate paths only after releasing the queue lock.
+                                jobs = event_queue::select_page(batch);
                                 event_batch = jobs
                                     .iter()
                                     .map(|(p, j)| (p.clone(), j.event.clone()))
