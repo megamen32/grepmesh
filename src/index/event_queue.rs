@@ -1,0 +1,169 @@
+use super::*;
+
+pub(super) struct Job {
+    pub version: i64,
+    pub event: PendingIndexEvent,
+}
+
+pub(super) fn stage(
+    index: &PersistentIndex,
+    slot: &mut Option<Connection>,
+    events: &BTreeMap<PathBuf, PendingIndexEvent>,
+    now: u64,
+) -> Result<BTreeMap<PathBuf, Job>, String> {
+    let c = match slot {
+        Some(c) => c,
+        None => {
+            let c = index.connection()?;
+            init(&c).map_err(|e| e.to_string())?;
+            slot.insert(c)
+        }
+    };
+    if !events.is_empty() {
+        enqueue(c, events, now).map_err(|e| e.to_string())?;
+    }
+    due(c, now).map_err(|e| e.to_string())
+}
+
+fn priority(path: &Path, subtree: bool) -> i64 {
+    if path
+        .components()
+        .any(|c| matches!(c.as_os_str().to_str(), Some("worktrees" | ".worktrees")))
+    {
+        2
+    } else {
+        i64::from(subtree)
+    }
+}
+
+pub(super) fn init(c: &Connection) -> rusqlite::Result<()> {
+    c.execute_batch("CREATE TABLE IF NOT EXISTS grepmesh_events(
+        version INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE NOT NULL,
+        count INTEGER NOT NULL, subtree INTEGER NOT NULL, renamed INTEGER NOT NULL,
+        priority INTEGER NOT NULL, created INTEGER NOT NULL, attempts INTEGER NOT NULL, due INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS grepmesh_events_due ON grepmesh_events(due);")
+}
+
+pub(super) fn enqueue(
+    c: &mut Connection,
+    events: &BTreeMap<PathBuf, PendingIndexEvent>,
+    now: u64,
+) -> rusqlite::Result<()> {
+    let tx = c.transaction()?;
+    {
+        let mut stmt=tx.prepare("INSERT INTO grepmesh_events(path,count,subtree,renamed,priority,created,attempts,due)
+            VALUES(?1,?2,?3,?4,?5,?6,0,?6) ON CONFLICT(path) DO UPDATE SET
+            version=excluded.version,count=count+excluded.count,subtree=max(subtree,excluded.subtree),
+            renamed=max(renamed,excluded.renamed),priority=min(priority,excluded.priority),attempts=0,due=excluded.due")?;
+        for (path, event) in events {
+            let name = path
+                .to_str()
+                .ok_or(rusqlite::Error::InvalidPath(path.clone()))?;
+            stmt.execute(params![
+                name,
+                event.count,
+                event.new_subtree,
+                event.renamed,
+                priority(path, event.new_subtree),
+                now
+            ])?;
+        }
+    }
+    tx.commit()
+}
+
+pub(super) fn due(c: &Connection, now: u64) -> rusqlite::Result<BTreeMap<PathBuf, Job>> {
+    let mut stmt = c.prepare(
+        "SELECT path,version,count,subtree,renamed FROM grepmesh_events WHERE due<=?1
+        ORDER BY max(0,priority-(?1-created)/60000),created,version LIMIT 128",
+    )?;
+    let rows = stmt.query_map([now], |r| {
+        Ok((
+            PathBuf::from(r.get::<_, String>(0)?),
+            Job {
+                version: r.get(1)?,
+                event: PendingIndexEvent {
+                    count: r.get(2)?,
+                    new_subtree: r.get(3)?,
+                    renamed: r.get(4)?,
+                },
+            },
+        ))
+    })?;
+    rows.collect()
+}
+
+pub(super) fn ack_batch(
+    c: &mut Connection,
+    outcomes: &[(PathBuf, i64, bool)],
+    now: u64,
+) -> rusqlite::Result<()> {
+    let tx = c.transaction()?;
+    for (path, version, done) in outcomes {
+        finish(&tx, path, *version, *done, now)?;
+    }
+    tx.commit()
+}
+
+fn finish(
+    c: &Connection,
+    path: &Path,
+    version: i64,
+    success: bool,
+    now: u64,
+) -> rusqlite::Result<()> {
+    let name = path
+        .to_str()
+        .ok_or_else(|| rusqlite::Error::InvalidPath(path.to_owned()))?;
+    if success {
+        c.execute(
+            "DELETE FROM grepmesh_events WHERE path=?1 AND version=?2",
+            params![name, version],
+        )?;
+    } else {
+        c.execute("UPDATE grepmesh_events SET due=?3+(1000 << min(attempts,8)), attempts=attempts+1, priority=max(priority,1) WHERE path=?1 AND version=?2",params![name,version,now])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worktrees_follow_files_and_recovery() {
+        assert_eq!(priority(Path::new("code/a"), false), 0);
+        assert_eq!(priority(Path::new("code/new"), true), 1);
+        assert_eq!(priority(Path::new("code/.worktrees/a"), false), 2);
+    }
+
+    #[test]
+    fn restart_deduplicates_and_stale_ack_preserves_new_event() -> rusqlite::Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("events.db");
+        let path = PathBuf::from("normal.txt");
+        let events = BTreeMap::from([(
+            path.clone(),
+            PendingIndexEvent {
+                count: 1,
+                ..Default::default()
+            },
+        )]);
+        let mut c = Connection::open(&db)?;
+        init(&c)?;
+        enqueue(&mut c, &events, 100)?;
+        let old = due(&c, 100)?.remove(&path).unwrap();
+        enqueue(&mut c, &events, 101)?;
+        finish(&c, &path, old.version, true, 101)?;
+        drop(c);
+        let c = Connection::open(db)?;
+        let new = due(&c, 102)?.remove(&path).unwrap();
+        assert_eq!(new.event.count, 2);
+        finish(&c, &path, new.version, false, 102)?;
+        assert!(due(&c, 103)?.is_empty());
+        assert_eq!(due(&c, 100_000)?.len(), 1);
+        finish(&c, &path, new.version, true, 100_000)?;
+        assert!(due(&c, 100_000)?.is_empty());
+        Ok(())
+    }
+}

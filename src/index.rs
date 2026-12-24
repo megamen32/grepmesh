@@ -273,7 +273,9 @@ fn register_watch_subtree(
     failures
 }
 
-#[derive(Default)]
+mod event_queue;
+
+#[derive(Default, Debug, Clone)]
 struct PendingIndexEvent {
     count: u64,
     new_subtree: bool,
@@ -3011,6 +3013,7 @@ impl IndexManager {
                 });
             }
             let mut pending = persistent_state.is_none();
+            let mut queue = None;
             let mut hot_batches = HotBatches::new();
             let mut generation = 0;
             loop {
@@ -3035,7 +3038,9 @@ impl IndexManager {
                     );
                 }
                 let hot_deadline = next_hot_deadline(&hot_batches);
-                let wake = if let Some(deadline) = hot_deadline {
+                let wake = if persistent_state.is_some() {
+                    rx.recv_timeout(Duration::from_secs(2))
+                } else if let Some(deadline) = hot_deadline {
                     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 } else if pending {
                     rx.recv_timeout(Duration::from_secs(30))
@@ -3052,23 +3057,25 @@ impl IndexManager {
                         thread::sleep(Duration::from_secs(30));
                     }
                 }
-                if wake.is_ok() || hot_deadline.is_some() {
+                if wake.is_ok() || hot_deadline.is_some() || persistent_state.is_some() {
                     let batch_start = Instant::now();
                     let normal = batch_start + Duration::from_secs(2);
                     let debounce_deadline = hot_deadline.map_or(normal, |due| due.min(normal));
-                    while let Some(remaining) =
-                        debounce_deadline.checked_duration_since(Instant::now())
-                    {
-                        match rx.recv_timeout(remaining) {
-                            Ok(()) => continue,
-                            Err(_) => break,
+                    if wake.is_ok() {
+                        while let Some(remaining) =
+                            debounce_deadline.checked_duration_since(Instant::now())
+                        {
+                            match rx.recv_timeout(remaining) {
+                                Ok(()) => continue,
+                                Err(_) => break,
+                            }
                         }
                     }
                     let event_batch = pending_event_paths
                         .lock()
                         .map(|mut pending| std::mem::take(&mut *pending))
                         .unwrap_or_default();
-                    let event_batch = event_batch
+                    let mut event_batch = event_batch
                         .into_iter()
                         .filter(|(path, _)| {
                             !index_storage_path
@@ -3076,6 +3083,30 @@ impl IndexManager {
                                 .is_some_and(|index_path| is_index_storage_path(path, index_path))
                         })
                         .collect::<BTreeMap<_, _>>();
+                    let mut jobs = BTreeMap::new();
+                    if let Some(index) = persistent_state.as_ref() {
+                        match event_queue::stage(index, &mut queue, &event_batch, unix_time_ms()) {
+                            Ok(batch) => {
+                                jobs = batch;
+                                event_batch = jobs
+                                    .iter()
+                                    .map(|(p, j)| (p.clone(), j.event.clone()))
+                                    .collect();
+                            }
+                            Err(error) => {
+                                tracing::error!(%error,"durable event queue unavailable");
+                                if let Ok(mut pending) = pending_event_paths.lock() {
+                                    for (path, event) in event_batch {
+                                        let e = pending.entry(path).or_default();
+                                        e.count = e.count.saturating_add(event.count);
+                                        e.renamed |= event.renamed;
+                                        e.new_subtree |= event.new_subtree;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     if event_batch.is_empty() && hot_batches.is_empty() {
                         continue;
                     }
@@ -3096,7 +3127,7 @@ impl IndexManager {
                     let changed_paths = event_counts.keys().cloned().collect::<BTreeSet<_>>();
                     if let Some(index) = persistent_state.as_ref() {
                         let guard_path = index.activity_guard_path();
-                        reconcile_event_paths(
+                        let completed = reconcile_event_paths(
                             &changed_paths,
                             &event_counts,
                             &roots,
@@ -3111,7 +3142,7 @@ impl IndexManager {
                             Some(&guard_path),
                             Some((&mut hot_batches, batch_start, &renamed)),
                         );
-                        if !new_subtrees.is_empty() {
+                        let subtree_ok = new_subtrees.is_empty() || {
                             reconcile_new_subtrees(
                                 &new_subtrees,
                                 &roots,
@@ -3122,7 +3153,21 @@ impl IndexManager {
                                 stt.as_ref(),
                                 ocr.as_deref(),
                                 index,
-                            );
+                            )
+                        };
+                        if let Some(c) = queue.as_mut() {
+                            let outcomes = jobs
+                                .into_iter()
+                                .map(|(path, job)| {
+                                    let done =
+                                        completed.contains(&path) || (path.is_dir() && subtree_ok);
+                                    (path, job.version, done)
+                                })
+                                .collect::<Vec<_>>();
+                            if let Err(error) = event_queue::ack_batch(c, &outcomes, unix_time_ms())
+                            {
+                                tracing::error!(%error,"event queue completion failed");
+                            }
                         }
                     }
                     pending = persistent_state.is_none();
@@ -3594,14 +3639,15 @@ fn reconcile_new_subtrees(
     stt: Option<&SttEngine>,
     ocr: Option<&OcrEngine>,
     persistent: &PersistentIndex,
-) {
+) -> bool {
+    let mut success = true;
     let combined_excludes = excludes
         .iter()
         .chain(&activity_config.exclude_globs)
         .cloned()
         .collect::<Vec<_>>();
     let Ok(matcher) = compile_excludes(&combined_excludes) else {
-        return;
+        return false;
     };
     let configured_roots = ordered_roots(roots)
         .into_iter()
@@ -3619,7 +3665,7 @@ fn reconcile_new_subtrees(
         Ok(connection) => connection,
         Err(error) => {
             tracing::warn!(error = %error, "new subtree index connection failed");
-            return;
+            return false;
         }
     };
     for raw_path in paths {
@@ -3682,20 +3728,20 @@ fn reconcile_new_subtrees(
                                 }
                             }
                             Err(error) => {
-                                if let Some(ocr) = ocr {
-                                    let _ = ocr.defer_path(&document.path);
-                                }
+                                success = false;
                                 tracing::warn!(path = %document.path.display(), error = %error, "new subtree index update failed");
                             }
                         }
                     }
                 }
                 Err(error) => {
+                    success = false;
                     tracing::warn!(path = %unit.display(), error = %error, "new subtree index update failed")
                 }
             }
         }
     }
+    success
 }
 
 fn reconcile_event_paths(
@@ -3712,7 +3758,8 @@ fn reconcile_event_paths(
     persistent: &PersistentIndex,
     activity_guard_path: Option<&Path>,
     scheduling: Option<(&mut HotBatches, Instant, &BTreeSet<PathBuf>)>,
-) {
+) -> BTreeSet<PathBuf> {
+    let mut completed = BTreeSet::new();
     // New directories are scanned by reconcile_new_subtrees. Missing paths
     // must still reach deletion handling, including rename sources.
     if scheduling
@@ -3720,13 +3767,13 @@ fn reconcile_event_paths(
         .is_none_or(|(batches, ..)| batches.is_empty())
         && paths.iter().all(|path| path.is_dir())
     {
-        return;
+        return completed;
     }
     let matcher = match compile_excludes(excludes) {
         Ok(matcher) => matcher,
         Err(error) => {
             tracing::warn!(error = %error, "incremental index update skipped");
-            return;
+            return completed;
         }
     };
     let activity_excludes = compile_excludes(&activity_config.exclude_globs).ok();
@@ -3835,11 +3882,11 @@ fn reconcile_event_paths(
             if let Ok(mut current) = snapshot.write() {
                 current.last_error = Some(format!("persist index activity guard: {error}"));
             }
-            return;
+            return completed;
         }
     }
     if ready.is_empty() {
-        return;
+        return completed;
     }
     let mut batch_connection = match persistent.connection() {
         Ok(connection) => connection,
@@ -3848,10 +3895,11 @@ fn reconcile_event_paths(
             if let Ok(mut current) = snapshot.write() {
                 current.last_error = Some(format!("incremental index connection: {error}"));
             }
-            return;
+            return completed;
         }
     };
     for path in &ready {
+        let key = path.clone();
         let Some((root, canonical_root)) = configured_roots
             .iter()
             .filter(|(_, canonical)| path.starts_with(canonical))
@@ -3865,7 +3913,12 @@ fn reconcile_event_paths(
             .unwrap_or_else(|_| path.clone());
         let path = logical_path.as_path();
         if !persistent.source_allows_file(path) {
-            let _ = persistent.remove_document_with_connection(&mut batch_connection, path);
+            if persistent
+                .remove_document_with_connection(&mut batch_connection, path)
+                .is_ok()
+            {
+                completed.insert(key);
+            }
             if let Some(ocr) = ocr {
                 ocr.forget_deferred(path);
             }
@@ -3897,15 +3950,26 @@ fn reconcile_event_paths(
             2_000
         };
         if is_activity_excluded {
-            let _ = persistent.remove_document_with_connection(&mut batch_connection, path);
+            if persistent
+                .remove_document_with_connection(&mut batch_connection, path)
+                .is_ok()
+            {
+                completed.insert(key);
+            }
             continue;
         }
         if excluded(path, root, &matcher) {
+            completed.insert(key);
             continue;
         }
         if !path.is_file() {
             if row_evidence(path) == RowEvidence::Missing {
-                let _ = persistent.remove_document_with_connection(&mut batch_connection, path);
+                if persistent
+                    .remove_document_with_connection(&mut batch_connection, path)
+                    .is_ok()
+                {
+                    completed.insert(key);
+                }
             }
             continue;
         }
@@ -3925,10 +3989,15 @@ fn reconcile_event_paths(
                     size: metadata.len(),
                     mtime_ns: metadata_mtime_ns(&metadata),
                 };
-                let _ = persistent.replace_metadata_only_document_with_connection(
-                    &mut batch_connection,
-                    &document,
-                );
+                if persistent
+                    .replace_metadata_only_document_with_connection(
+                        &mut batch_connection,
+                        &document,
+                    )
+                    .is_ok()
+                {
+                    completed.insert(key);
+                }
                 stats.last_indexed_ms = now;
             }
             continue;
@@ -3947,8 +4016,12 @@ fn reconcile_event_paths(
             Some(&batch_connection),
         ) {
             Ok((_, _, documents, _)) if documents.is_empty() => {
-                if !ocr.is_some_and(|engine| engine.is_deferred(path)) {
-                    let _ = persistent.remove_document_with_connection(&mut batch_connection, path);
+                if ocr.is_some_and(|engine| engine.is_deferred(path))
+                    || persistent
+                        .remove_document_with_connection(&mut batch_connection, path)
+                        .is_ok()
+                {
+                    completed.insert(key);
                 }
             }
             Ok((_, _, documents, _)) => {
@@ -3960,14 +4033,12 @@ fn reconcile_event_paths(
                         metadata_only.as_ref(),
                     ) {
                         Ok(_) => {
+                            completed.insert(key.clone());
                             if let Some(ocr) = ocr {
                                 ocr.forget_deferred(&document.path);
                             }
                         }
                         Err(error) => {
-                            if let Some(ocr) = ocr {
-                                let _ = ocr.defer_path(&document.path);
-                            }
                             tracing::warn!(path = %path.display(), error = %error, "incremental index update failed");
                         }
                     }
@@ -3979,6 +4050,7 @@ fn reconcile_event_paths(
             }
         }
     }
+    completed
 }
 
 fn activity_bucket(path: &Path, root: &Path, isolated_roots: &[PathBuf]) -> PathBuf {
