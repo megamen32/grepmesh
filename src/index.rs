@@ -3476,6 +3476,7 @@ impl IndexManager {
                         })
                         .collect::<BTreeMap<_, _>>();
                     let mut jobs = BTreeMap::new();
+                    let mut missing = Vec::new();
                     if let Some(index) = persistent_state.as_ref() {
                         let staged = {
                             let now = unix_time_ms();
@@ -3491,7 +3492,21 @@ impl IndexManager {
                                 } else {
                                     now
                                 };
-                                event_queue::candidates(&c, cutoff).map_err(|e| e.to_string())
+                                let batch = event_queue::candidates(&c, cutoff)
+                                    .map_err(|e| e.to_string())?;
+                                if continuing {
+                                    let aliases = roots
+                                        .values()
+                                        .flatten()
+                                        .filter_map(|root| {
+                                            fs::canonicalize(root).ok().filter(|p| p != root)
+                                        })
+                                        .collect::<Vec<_>>();
+                                    missing =
+                                        event_queue::transient_candidates(&c, cutoff, &aliases)
+                                            .map_err(|e| e.to_string())?;
+                                }
+                                Ok(batch)
                             })
                         };
                         match staged {
@@ -3599,7 +3614,7 @@ impl IndexManager {
                         let mut slot = queue.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(c) = slot.as_mut() {
                             if let Err(error) = index.write_lease().and_then(|_writer| {
-                                event_queue::ack_batch(c, &outcomes, unix_time_ms())
+                                event_queue::ack_batch(c, &outcomes, &missing, unix_time_ms())
                                     .map_err(|e| e.to_string())
                             }) {
                                 tracing::error!(%error,"event queue completion failed");
