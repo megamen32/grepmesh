@@ -273,7 +273,9 @@ fn register_watch_subtree(
     failures
 }
 
-#[derive(Default)]
+mod event_queue;
+
+#[derive(Default, Debug, Clone)]
 struct PendingIndexEvent {
     count: u64,
     new_subtree: bool,
@@ -649,6 +651,7 @@ fn device_id(_: &fs::Metadata) -> Option<u64> {
 
 #[derive(Clone, Debug)]
 pub struct PersistentIndex {
+    writer: Arc<Mutex<()>>,
     path: PathBuf,
     schema_initialized: Arc<Mutex<bool>>,
     source_policy: Option<Arc<SourcePolicy>>,
@@ -745,6 +748,12 @@ pub struct CacheBodyCompactionBatch {
 }
 
 impl PersistentIndex {
+    fn write_lease(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        self.writer
+            .lock()
+            .map_err(|_| "index writer lock poisoned".into())
+    }
+
     fn enable_persistent_wal(connection: &Connection) -> Result<(), String> {
         let mut enabled = 1i32;
         // SAFETY: the connection owns a live sqlite3 handle for this call;
@@ -791,6 +800,7 @@ impl PersistentIndex {
         let store = Self {
             path,
             schema_initialized: Arc::new(Mutex::new(false)),
+            writer: Arc::default(),
             source_policy: None,
         };
         // Keep one idle handle (no transaction) so SQLite doesn't rebuild
@@ -810,6 +820,7 @@ impl PersistentIndex {
         let store = Self {
             path,
             schema_initialized: Arc::new(Mutex::new(false)),
+            writer: Arc::default(),
             source_policy: None,
         };
         // Maintenance must coexist with the live index writer. The normal
@@ -1138,6 +1149,30 @@ impl PersistentIndex {
             .map_err(|error| error.to_string())
     }
 
+    fn request_watch_recovery(&self) -> Result<(), String> {
+        let _writer = self.write_lease()?;
+        self.connection()?.execute("INSERT INTO grepmesh_metadata(key,value) VALUES('watch_recovery',1) ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1",[]).map(|_|()).map_err(|e|e.to_string())
+    }
+
+    fn watch_recovery(&self) -> Result<Option<i64>, String> {
+        self.connection()?
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM grepmesh_metadata WHERE key='watch_recovery'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    fn finish_watch_recovery(&self, version: Option<i64>) -> Result<(), String> {
+        let Some(version) = version else {
+            return Ok(());
+        };
+        let _writer = self.write_lease()?;
+        self.connection()?.execute("DELETE FROM grepmesh_metadata WHERE key='watch_recovery' AND CAST(value AS INTEGER)=?1",[version]).map(|_|()).map_err(|e|e.to_string())
+    }
+
     fn last_full_rebuild_ms(&self) -> Result<Option<u64>, String> {
         let connection = self.connection()?;
         match connection.query_row(
@@ -1155,6 +1190,7 @@ impl PersistentIndex {
     }
 
     fn mark_full_rebuild_ms(&self, now_ms: u64) -> Result<(), String> {
+        let _writer = self.write_lease()?;
         let mut connection = self.connection()?;
         let transaction = connection
             .transaction()
@@ -1200,6 +1236,7 @@ impl PersistentIndex {
         task: &str,
         body: &str,
     ) -> anyhow::Result<()> {
+        let _writer = self.write_lease().map_err(anyhow::Error::msg)?;
         let changed = self.connection().map_err(anyhow::Error::msg)?.execute(
             "INSERT OR REPLACE INTO grepmesh_ocr_results(path,task_id,body) SELECT path,task_id,?3 FROM grepmesh_ocr_holds WHERE path=?1 AND task_id=?2",
             rusqlite::params![path.to_string_lossy(),task,body],
@@ -1210,6 +1247,7 @@ impl PersistentIndex {
 
     #[cfg(unix)]
     pub(crate) fn claim_mesh_ocr(&self, path: &Path, task: &str) -> anyhow::Result<()> {
+        let _writer = self.write_lease().map_err(anyhow::Error::msg)?;
         // Commit before sending: even an abrupt process exit must not replay this input.
         let changed = self.connection().map_err(anyhow::Error::msg)?.execute(
             "INSERT INTO grepmesh_ocr_holds(path,task_id) VALUES (?1,?2)
@@ -1223,6 +1261,7 @@ impl PersistentIndex {
 
     #[cfg(unix)]
     pub(crate) fn release_mesh_ocr(&self, path: &Path, task: &str) -> anyhow::Result<()> {
+        let _writer = self.write_lease().map_err(anyhow::Error::msg)?;
         self.connection().map_err(anyhow::Error::msg)?.execute(
             "DELETE FROM grepmesh_ocr_holds WHERE path=?1 AND task_id=?2",
             rusqlite::params![path.to_string_lossy(), task],
@@ -1253,6 +1292,7 @@ impl PersistentIndex {
     }
 
     pub(crate) fn defer_ocr(&self, path: &Path) -> Result<(), String> {
+        let _writer = self.write_lease()?;
         let mut connection = self.connection()?;
         let transaction = connection
             .transaction()
@@ -1289,6 +1329,7 @@ impl PersistentIndex {
     }
 
     pub(crate) fn ack_pending_ocr(&self, path: &Path) -> Result<(), String> {
+        let _writer = self.write_lease()?;
         self.connection()?
             .execute(
                 "DELETE FROM grepmesh_pending_ocr WHERE path=?1",
@@ -1299,6 +1340,7 @@ impl PersistentIndex {
     }
 
     pub(crate) fn set_ocr_overflow(&self, overflow: bool) -> Result<(), String> {
+        let _writer = self.write_lease()?;
         let connection = self.connection()?;
         if overflow {
             connection.execute_batch("BEGIN; INSERT INTO grepmesh_metadata(key,value) VALUES ('pending_ocr_overflow','1'), ('ocr_recovery_full_scan_required','1') ON CONFLICT(key) DO UPDATE SET value='1'; COMMIT;")
@@ -1336,6 +1378,7 @@ impl PersistentIndex {
         mtime_ns: u128,
         attempts: usize,
     ) -> Result<usize, String> {
+        let _writer = self.write_lease()?;
         let mut connection = self.connection()?;
         let transaction = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -1416,6 +1459,13 @@ impl PersistentIndex {
         if metadata_only {
             self.replace_metadata_only_document_with_connection(connection, document)?;
         } else {
+            let current = fs::symlink_metadata(&document.path).map_err(|e| e.to_string())?;
+            if !current.is_file()
+                || current.len() != document.size
+                || metadata_mtime_ns(&current) != document.mtime_ns
+            {
+                return Err("file changed during extraction".into());
+            }
             self.replace_indexed_document_with_connection(connection, document)?;
         }
         Ok(metadata_only)
@@ -1443,6 +1493,7 @@ impl PersistentIndex {
         if !self.source_allows_file(&document.path) {
             return Err("source-only manifest denies document ingestion".into());
         }
+        let _writer = self.write_lease()?;
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
@@ -1762,6 +1813,7 @@ impl PersistentIndex {
                 .map_err(|error| error.to_string())?;
             (legacy, rows.filter_map(Result::ok).collect::<Vec<_>>())
         };
+        let _writer = self.write_lease()?;
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
@@ -1841,6 +1893,7 @@ impl PersistentIndex {
         path: &Path,
         empty: Option<(u64, u128)>,
     ) -> Result<(), String> {
+        let _writer = self.write_lease()?;
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
@@ -1988,6 +2041,7 @@ impl PersistentIndex {
         };
         // Short transactions yield the single writer to live indexing.
         for chunk in missing.chunks(CACHE_BACKFILL_ROWS) {
+            let _writer = self.write_lease()?;
             let transaction = connection
                 .transaction()
                 .map_err(|error| error.to_string())?;
@@ -2238,6 +2292,9 @@ pub struct IndexSnapshot {
     pub reconciling: bool,
     /// Inputs waiting in the durable OCR queue. Never part of readiness.
     pub pending_ocr: usize,
+    pub pending_events: usize,
+    pub oldest_pending_event_ms: Option<u64>,
+    pub recovery_required: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -2513,6 +2570,9 @@ impl Default for IndexSnapshot {
             search_ready: false,
             reconciling: false,
             pending_ocr: 0,
+            pending_events: 0,
+            oldest_pending_event_ms: None,
+            recovery_required: false,
         }
     }
 }
@@ -2756,6 +2816,9 @@ impl IndexManager {
             let pending_event_paths =
                 Arc::new(Mutex::new(BTreeMap::<PathBuf, PendingIndexEvent>::new()));
             let watcher_pending_paths = Arc::clone(&pending_event_paths);
+            let queue = Arc::new(Mutex::new(None));
+            let intake_queue = Arc::clone(&queue);
+            let intake_index = persistent_state.clone();
             let watched_index_storage_path = index_storage_path.clone();
             let watch_roots = ordered_roots(&roots);
             let watch_excludes = compile_excludes(&excludes).unwrap_or_default();
@@ -2768,6 +2831,15 @@ impl IndexManager {
             thread::spawn(move || {
                 let mut watcher: RecommendedWatcher = match notify::recommended_watcher(
                     move |event: notify::Result<notify::Event>| {
+                        if event.as_ref().map_or(true, |event| event.need_rescan()) {
+                            if let Some(index) = intake_index.as_ref() {
+                                if let Err(error) =
+                                    retry_sqlite_write(|| index.request_watch_recovery())
+                                {
+                                    tracing::error!(%error,"failed to persist watcher recovery request");
+                                }
+                            }
+                        }
                         if let Ok(event) = event {
                             let new_subtree = new_subtree_event(event.kind);
                             let renamed =
@@ -2813,6 +2885,13 @@ impl IndexManager {
                                         if new_subtree && is_target && path.is_dir() {
                                             if let Err(error) = watch_events.try_send(path.clone())
                                             {
+                                                if let Some(index) = intake_index.as_ref() {
+                                                    if let Err(error) = retry_sqlite_write(|| {
+                                                        index.request_watch_recovery()
+                                                    }) {
+                                                        tracing::error!(%error,"failed to persist watch registration overflow");
+                                                    }
+                                                }
                                                 tracing::error!(path = %path.display(), error = %error, "queue new GrepMesh watch failed");
                                             }
                                         }
@@ -2820,6 +2899,18 @@ impl IndexManager {
                                         event.count = event.count.saturating_add(1);
                                         event.new_subtree |= new_subtree && is_target;
                                         event.renamed |= renamed;
+                                    }
+                                    if let Some(index) = intake_index.as_ref() {
+                                        let mut slot =
+                                            intake_queue.lock().unwrap_or_else(|e| e.into_inner());
+                                        if let Err(error) = event_queue::persist(
+                                            index,
+                                            &mut slot,
+                                            &mut pending,
+                                            unix_time_ms(),
+                                        ) {
+                                            tracing::error!(%error,"watcher persistence failed; retaining batch for retry");
+                                        }
                                     }
                                 }
                                 let _ = events.try_send(());
@@ -3037,7 +3128,9 @@ impl IndexManager {
                     );
                 }
                 let hot_deadline = next_hot_deadline(&hot_batches);
-                let wake = if let Some(deadline) = hot_deadline {
+                let wake = if persistent_state.is_some() {
+                    rx.recv_timeout(Duration::from_secs(2))
+                } else if let Some(deadline) = hot_deadline {
                     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 } else if pending {
                     rx.recv_timeout(Duration::from_secs(30))
@@ -3054,23 +3147,25 @@ impl IndexManager {
                         thread::sleep(Duration::from_secs(30));
                     }
                 }
-                if wake.is_ok() || hot_deadline.is_some() {
+                if wake.is_ok() || hot_deadline.is_some() || persistent_state.is_some() {
                     let batch_start = Instant::now();
                     let normal = batch_start + Duration::from_secs(2);
                     let debounce_deadline = hot_deadline.map_or(normal, |due| due.min(normal));
-                    while let Some(remaining) =
-                        debounce_deadline.checked_duration_since(Instant::now())
-                    {
-                        match rx.recv_timeout(remaining) {
-                            Ok(()) => continue,
-                            Err(_) => break,
+                    if wake.is_ok() {
+                        while let Some(remaining) =
+                            debounce_deadline.checked_duration_since(Instant::now())
+                        {
+                            match rx.recv_timeout(remaining) {
+                                Ok(()) => continue,
+                                Err(_) => break,
+                            }
                         }
                     }
                     let event_batch = pending_event_paths
                         .lock()
                         .map(|mut pending| std::mem::take(&mut *pending))
                         .unwrap_or_default();
-                    let event_batch = event_batch
+                    let mut event_batch = event_batch
                         .into_iter()
                         .filter(|(path, _)| {
                             !index_storage_path
@@ -3078,6 +3173,46 @@ impl IndexManager {
                                 .is_some_and(|index_path| is_index_storage_path(path, index_path))
                         })
                         .collect::<BTreeMap<_, _>>();
+                    let mut jobs = BTreeMap::new();
+                    if let Some(index) = persistent_state.as_ref() {
+                        let staged = {
+                            let mut slot = queue.lock().unwrap_or_else(|e| e.into_inner());
+                            let now = unix_time_ms();
+                            event_queue::persist(index, &mut slot, &mut event_batch, now).and_then(
+                                |()| {
+                                    let c = slot.as_ref().expect("initialized queue");
+                                    if let Ok((count, oldest)) = event_queue::backlog(c) {
+                                        if let Ok(mut snapshot) = state.write() {
+                                            snapshot.pending_events = count;
+                                            snapshot.oldest_pending_event_ms = oldest;
+                                        }
+                                    }
+                                    event_queue::due(c, now).map_err(|e| e.to_string())
+                                },
+                            )
+                        };
+                        match staged {
+                            Ok(batch) => {
+                                jobs = batch;
+                                event_batch = jobs
+                                    .iter()
+                                    .map(|(p, j)| (p.clone(), j.event.clone()))
+                                    .collect();
+                            }
+                            Err(error) => {
+                                tracing::error!(%error,"durable event queue unavailable");
+                                if let Ok(mut pending) = pending_event_paths.lock() {
+                                    for (path, event) in event_batch {
+                                        let e = pending.entry(path).or_default();
+                                        e.count = e.count.saturating_add(event.count);
+                                        e.renamed |= event.renamed;
+                                        e.new_subtree |= event.new_subtree;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     if event_batch.is_empty() && hot_batches.is_empty() {
                         continue;
                     }
@@ -3098,7 +3233,7 @@ impl IndexManager {
                     let changed_paths = event_counts.keys().cloned().collect::<BTreeSet<_>>();
                     if let Some(index) = persistent_state.as_ref() {
                         let guard_path = index.activity_guard_path();
-                        reconcile_event_paths(
+                        let completed = reconcile_event_paths(
                             &changed_paths,
                             &event_counts,
                             &roots,
@@ -3113,7 +3248,7 @@ impl IndexManager {
                             Some(&guard_path),
                             Some((&mut hot_batches, batch_start, &renamed)),
                         );
-                        if !new_subtrees.is_empty() {
+                        let subtree_ok = new_subtrees.is_empty() || {
                             reconcile_new_subtrees(
                                 &new_subtrees,
                                 &roots,
@@ -3124,7 +3259,24 @@ impl IndexManager {
                                 stt.as_ref(),
                                 ocr.as_deref(),
                                 index,
-                            );
+                            )
+                        };
+                        let mut slot = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(c) = slot.as_mut() {
+                            let outcomes = jobs
+                                .into_iter()
+                                .map(|(path, job)| {
+                                    let done =
+                                        completed.contains(&path) || (path.is_dir() && subtree_ok);
+                                    (path, job.version, done)
+                                })
+                                .collect::<Vec<_>>();
+                            if let Err(error) = index.write_lease().and_then(|_writer| {
+                                event_queue::ack_batch(c, &outcomes, unix_time_ms())
+                                    .map_err(|e| e.to_string())
+                            }) {
+                                tracing::error!(%error,"event queue completion failed");
+                            }
                         }
                     }
                     pending = persistent_state.is_none();
@@ -3596,14 +3748,15 @@ fn reconcile_new_subtrees(
     stt: Option<&SttEngine>,
     ocr: Option<&OcrEngine>,
     persistent: &PersistentIndex,
-) {
+) -> bool {
+    let mut success = true;
     let combined_excludes = excludes
         .iter()
         .chain(&activity_config.exclude_globs)
         .cloned()
         .collect::<Vec<_>>();
     let Ok(matcher) = compile_excludes(&combined_excludes) else {
-        return;
+        return false;
     };
     let configured_roots = ordered_roots(roots)
         .into_iter()
@@ -3621,7 +3774,7 @@ fn reconcile_new_subtrees(
         Ok(connection) => connection,
         Err(error) => {
             tracing::warn!(error = %error, "new subtree index connection failed");
-            return;
+            return false;
         }
     };
     for raw_path in paths {
@@ -3684,20 +3837,20 @@ fn reconcile_new_subtrees(
                                 }
                             }
                             Err(error) => {
-                                if let Some(ocr) = ocr {
-                                    let _ = ocr.defer_path(&document.path);
-                                }
+                                success = false;
                                 tracing::warn!(path = %document.path.display(), error = %error, "new subtree index update failed");
                             }
                         }
                     }
                 }
                 Err(error) => {
+                    success = false;
                     tracing::warn!(path = %unit.display(), error = %error, "new subtree index update failed")
                 }
             }
         }
     }
+    success
 }
 
 fn reconcile_event_paths(
@@ -3714,7 +3867,8 @@ fn reconcile_event_paths(
     persistent: &PersistentIndex,
     activity_guard_path: Option<&Path>,
     scheduling: Option<(&mut HotBatches, Instant, &BTreeSet<PathBuf>)>,
-) {
+) -> BTreeSet<PathBuf> {
+    let mut completed = BTreeSet::new();
     // New directories are scanned by reconcile_new_subtrees. Missing paths
     // must still reach deletion handling, including rename sources.
     if scheduling
@@ -3722,13 +3876,13 @@ fn reconcile_event_paths(
         .is_none_or(|(batches, ..)| batches.is_empty())
         && paths.iter().all(|path| path.is_dir())
     {
-        return;
+        return completed;
     }
     let matcher = match compile_excludes(excludes) {
         Ok(matcher) => matcher,
         Err(error) => {
             tracing::warn!(error = %error, "incremental index update skipped");
-            return;
+            return completed;
         }
     };
     let activity_excludes = compile_excludes(&activity_config.exclude_globs).ok();
@@ -3837,11 +3991,11 @@ fn reconcile_event_paths(
             if let Ok(mut current) = snapshot.write() {
                 current.last_error = Some(format!("persist index activity guard: {error}"));
             }
-            return;
+            return completed;
         }
     }
     if ready.is_empty() {
-        return;
+        return completed;
     }
     let mut batch_connection = match persistent.connection() {
         Ok(connection) => connection,
@@ -3850,10 +4004,11 @@ fn reconcile_event_paths(
             if let Ok(mut current) = snapshot.write() {
                 current.last_error = Some(format!("incremental index connection: {error}"));
             }
-            return;
+            return completed;
         }
     };
     for path in &ready {
+        let key = path.clone();
         let Some((root, canonical_root)) = configured_roots
             .iter()
             .filter(|(_, canonical)| path.starts_with(canonical))
@@ -3867,7 +4022,12 @@ fn reconcile_event_paths(
             .unwrap_or_else(|_| path.clone());
         let path = logical_path.as_path();
         if !persistent.source_allows_file(path) {
-            let _ = persistent.remove_document_with_connection(&mut batch_connection, path);
+            if persistent
+                .remove_document_with_connection(&mut batch_connection, path)
+                .is_ok()
+            {
+                completed.insert(key);
+            }
             if let Some(ocr) = ocr {
                 ocr.forget_deferred(path);
             }
@@ -3899,15 +4059,26 @@ fn reconcile_event_paths(
             2_000
         };
         if is_activity_excluded {
-            let _ = persistent.remove_document_with_connection(&mut batch_connection, path);
+            if persistent
+                .remove_document_with_connection(&mut batch_connection, path)
+                .is_ok()
+            {
+                completed.insert(key);
+            }
             continue;
         }
         if excluded(path, root, &matcher) {
+            completed.insert(key);
             continue;
         }
         if !path.is_file() {
             if row_evidence(path) == RowEvidence::Missing {
-                let _ = persistent.remove_document_with_connection(&mut batch_connection, path);
+                if persistent
+                    .remove_document_with_connection(&mut batch_connection, path)
+                    .is_ok()
+                {
+                    completed.insert(key);
+                }
             }
             continue;
         }
@@ -3927,10 +4098,15 @@ fn reconcile_event_paths(
                     size: metadata.len(),
                     mtime_ns: metadata_mtime_ns(&metadata),
                 };
-                let _ = persistent.replace_metadata_only_document_with_connection(
-                    &mut batch_connection,
-                    &document,
-                );
+                if persistent
+                    .replace_metadata_only_document_with_connection(
+                        &mut batch_connection,
+                        &document,
+                    )
+                    .is_ok()
+                {
+                    completed.insert(key);
+                }
                 stats.last_indexed_ms = now;
             }
             continue;
@@ -3949,8 +4125,12 @@ fn reconcile_event_paths(
             Some(&batch_connection),
         ) {
             Ok((_, _, documents, _)) if documents.is_empty() => {
-                if !ocr.is_some_and(|engine| engine.is_deferred(path)) {
-                    let _ = persistent.remove_document_with_connection(&mut batch_connection, path);
+                if ocr.is_some_and(|engine| engine.is_deferred(path))
+                    || persistent
+                        .remove_document_with_connection(&mut batch_connection, path)
+                        .is_ok()
+                {
+                    completed.insert(key);
                 }
             }
             Ok((_, _, documents, _)) => {
@@ -3962,14 +4142,12 @@ fn reconcile_event_paths(
                         metadata_only.as_ref(),
                     ) {
                         Ok(_) => {
+                            completed.insert(key.clone());
                             if let Some(ocr) = ocr {
                                 ocr.forget_deferred(&document.path);
                             }
                         }
                         Err(error) => {
-                            if let Some(ocr) = ocr {
-                                let _ = ocr.defer_path(&document.path);
-                            }
                             tracing::warn!(path = %path.display(), error = %error, "incremental index update failed");
                         }
                     }
@@ -3981,6 +4159,7 @@ fn reconcile_event_paths(
             }
         }
     }
+    completed
 }
 
 fn activity_bucket(path: &Path, root: &Path, isolated_roots: &[PathBuf]) -> PathBuf {
@@ -4270,7 +4449,12 @@ fn reconcile_loop(
         .collect::<BTreeSet<_>>();
     thread::sleep(job.initial_delay);
     loop {
-        let recovery_required = index.ocr_recovery_full_scan_required().unwrap_or(false);
+        let watch_recovery = index.watch_recovery();
+        let recovery_required = !matches!(watch_recovery, Ok(None))
+            || index.ocr_recovery_full_scan_required().unwrap_or(false);
+        if let Ok(mut current) = state.write() {
+            current.recovery_required = recovery_required;
+        }
         if !reconcile_due(
             last,
             recovery_required,
@@ -4328,6 +4512,9 @@ fn reconcile_loop(
                         Some(format!("persist full reconciliation marker: {error}"));
                 }
                 return;
+            }
+            if let Err(error) = index.finish_watch_recovery(watch_recovery.ok().flatten()) {
+                tracing::warn!(%error,"watch recovery remains pending");
             }
             last = Some(completed_ms);
         }
@@ -5153,6 +5340,40 @@ mod tests {
     }
 
     #[test]
+    fn overflow_during_reconciliation_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("overflow.db");
+        let index = PersistentIndex::open(db.clone()).unwrap();
+        index.request_watch_recovery().unwrap();
+        let first = index.watch_recovery().unwrap();
+        assert!(first.is_some());
+        index.request_watch_recovery().unwrap();
+        index.finish_watch_recovery(first).unwrap();
+        drop(index);
+        let index = PersistentIndex::open(db).unwrap();
+        let second = index.watch_recovery().unwrap();
+        assert!(second.is_some());
+        assert_ne!(first, second);
+        index.finish_watch_recovery(second).unwrap();
+        assert_eq!(index.watch_recovery().unwrap(), None);
+    }
+
+    #[test]
+    fn cloned_index_shares_writer_without_blocking_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("writer.db")).unwrap();
+        let other = index.clone();
+        let lease = index.writer.lock().unwrap();
+        assert!(other.writer.try_lock().is_err());
+        let reader = other
+            .read_connection(Instant::now() + Duration::from_secs(3))
+            .unwrap();
+        assert!(reader.is_readonly(rusqlite::DatabaseName::Main).unwrap());
+        drop(lease);
+        assert!(other.writer.try_lock().is_ok());
+    }
+
+    #[test]
     fn reopened_writer_limits_retained_wal_after_checkpoint() {
         let temp = tempfile::tempdir().unwrap();
         let store = super::PersistentIndex::open(temp.path().join("index.sqlite")).unwrap();
@@ -5172,6 +5393,26 @@ mod tests {
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
             .unwrap();
         assert_eq!(timeout_ms, 10_000);
+    }
+
+    #[test]
+    fn event_rejects_document_changed_after_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("changing.txt");
+        fs::write(&path, "obsolete_token").unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let document = IndexedDocument {
+            path: path.clone(),
+            body: "obsolete_token".into(),
+            size: metadata.len(),
+            mtime_ns: metadata_mtime_ns(&metadata),
+        };
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        fs::write(&path, "newer_longer_content").unwrap();
+        assert!(index
+            .replace_scanned_document(&document, dir.path(), None)
+            .is_err());
+        assert!(index.candidates("obsolete_token").unwrap().is_empty());
     }
 
     #[test]
@@ -6113,6 +6354,7 @@ mod tests {
         manager.persistent = Some(super::PersistentIndex {
             path,
             schema_initialized: Arc::new(Mutex::new(false)),
+            writer: Arc::default(),
             source_policy: None,
         });
         assert_eq!(manager.database_bytes(), Some(21));
