@@ -140,7 +140,10 @@ pub(super) fn due(c: &Connection, now: u64) -> rusqlite::Result<BTreeMap<PathBuf
         "WITH aged AS (SELECT version FROM grepmesh_events WHERE due<=?1
              ORDER BY max(0,priority-(?1-created)/60000),created,version LIMIT 8),
          fresh AS (SELECT version FROM grepmesh_events WHERE due<=?1 AND version NOT IN aged
-             ORDER BY priority,created DESC,version LIMIT 4),
+             ORDER BY priority,
+                (path GLOB '*.db' OR path GLOB '*.sqlite' OR path GLOB '*.sqlite3'
+                 OR path GLOB '*-wal' OR path GLOB '*-shm'),
+                created DESC,version LIMIT 4),
          stable AS (SELECT version FROM grepmesh_events WHERE due<=?1 AND version NOT IN aged AND version NOT IN fresh
              ORDER BY priority,due,version LIMIT 4)
          SELECT path,version,count,subtree,renamed FROM grepmesh_events
@@ -198,6 +201,34 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_between_two_database_bursts_gets_a_fresh_slot() {
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&c).unwrap();
+        let burst = |prefix| {
+            (0..256)
+                .map(|i| {
+                    (
+                        PathBuf::from(format!("{prefix}{i}.db-wal")),
+                        PendingIndexEvent::default(),
+                    )
+                })
+                .collect()
+        };
+        enqueue(&mut c, &burst("old"), 1).unwrap();
+        let path = PathBuf::from("note.txt");
+        enqueue(
+            &mut c,
+            &BTreeMap::from([(path.clone(), PendingIndexEvent::default())]),
+            2,
+        )
+        .unwrap();
+        enqueue(&mut c, &burst("new"), 3).unwrap();
+        let jobs = due(&c, 4).unwrap();
+        assert!(jobs.contains_key(&path));
+        assert_eq!(jobs.len(), 16);
+    }
 
     #[test]
     fn rewritten_hot_files_do_not_starve_a_stable_change() {
