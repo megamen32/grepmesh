@@ -352,6 +352,11 @@ fn schedule_paths(
     (batches, ready)
 }
 
+fn needs_subtree_scan(target: bool, is_dir: Option<bool>) -> bool {
+    // A racing or inaccessible target still needs a durable recovery request.
+    target && is_dir != Some(false)
+}
+
 fn new_subtree_event(kind: EventKind) -> bool {
     matches!(
         kind,
@@ -3148,7 +3153,12 @@ impl IndexManager {
                             for path in paths {
                                 let is_target =
                                     rename_target.as_ref().is_none_or(|target| target == &path);
-                                if new_subtree && is_target && path.is_dir() {
+                                let target = new_subtree && is_target;
+                                let is_dir = target
+                                    .then(|| path.metadata().ok().map(|m| m.is_dir()))
+                                    .flatten();
+                                let subtree = needs_subtree_scan(target, is_dir);
+                                if is_dir == Some(true) {
                                     if let Err(error) = watch_events.try_send(path.clone()) {
                                         if let Some(index) = intake_index.as_ref() {
                                             if let Err(error) = retry_sqlite_write(|| {
@@ -3161,10 +3171,7 @@ impl IndexManager {
                                     }
                                 }
                                 if let Some(tx) = &intake {
-                                    if tx
-                                        .send((path.clone(), new_subtree && is_target, renamed))
-                                        .is_ok()
-                                    {
+                                    if tx.send((path.clone(), subtree, renamed)).is_ok() {
                                         continue;
                                     }
                                 }
@@ -3173,7 +3180,7 @@ impl IndexManager {
                                     .unwrap_or_else(|e| e.into_inner());
                                 let event = pending.entry(path).or_default();
                                 event.count = event.count.saturating_add(1);
-                                event.new_subtree |= new_subtree && is_target;
+                                event.new_subtree |= subtree;
                                 event.renamed |= renamed;
                                 let _ = events.try_send(());
                             }
@@ -7080,6 +7087,14 @@ mod tests {
     }
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn rename_only_schedules_subtree_for_directory_or_unknown_target() {
+        assert!(!needs_subtree_scan(true, Some(false)));
+        assert!(needs_subtree_scan(true, Some(true)));
+        assert!(needs_subtree_scan(true, None));
+        assert!(!needs_subtree_scan(false, None));
+    }
 
     #[test]
     fn created_subtree_recovers_nested_files_but_directory_metadata_does_not_rescan() {
