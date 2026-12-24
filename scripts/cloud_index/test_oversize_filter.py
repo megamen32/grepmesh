@@ -7,6 +7,7 @@ from unittest import mock
 
 import build_gram_filters
 import cloud_index as ci
+import gram_filter
 from multi_cloud import MultiReader
 from oversize_support import publish_oversize
 from test_gram_filter import stream
@@ -60,6 +61,18 @@ class OversizeSearch(unittest.TestCase):
     def test_absent_text_downloads_nothing(self):
         self.assertEqual(self.query('autoseller_quorum', self.spec)['results'], [])
         self.assertEqual(self.fetched, [])
+
+    def test_filters_too_large_for_one_object_are_split(self):
+        # server-100 has 3767 large bodies; their filters do not fit one object.
+        with mock.patch.object(gram_filter, 'MAX_PACKED', 40000), mock.patch.object(gram_filter, 'MAX_GROUP', 3 << 17):
+            spec = publish_oversize(self.store, 'h', 'snap', DOCS, gram_filter=True)['gram_filter']
+        self.assertGreater(len(spec['parts']), 2)
+        self.assertEqual(len(self.query('needle_in_haystack', spec)['results']), 2)
+        self.assertLessEqual(len(self.fetched), 4)
+        self.store.objects[spec['parts'][0]['key']] = b'damaged'
+        with mock.patch('sys.stderr'):
+            self.assertEqual(len(self.query('needle_in_haystack', spec)['results']), 2)
+        self.assertLess(len(self.fetched), 20)
 
     def test_path_still_matches(self):
         self.assertEqual([h['path'] for h in self.query('log-07.txt', self.spec)['results']], ['/big/log-07.txt'])

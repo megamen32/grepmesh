@@ -22,6 +22,7 @@ GRAM = 6
 BITS = 22
 SIZE = (1 << BITS) // 8
 MAX_PACKED = 256 * 1024 * 1024
+MAX_GROUP = 64 * 1024 * 1024  # filters per cloud object, before packing
 _BASE = 0x100000001B3
 _MIX = 0x9E3779B97F4A7C15
 _MASK = (1 << 64) - 1
@@ -83,8 +84,20 @@ def document_size(length):
     return BITS - 2 if length <= 4 * 1024 * 1024 else BITS
 
 
+def groups(sizes):
+    """Consecutive counts of filters that share one cloud object."""
+    counts, used = [], MAX_GROUP
+    for size in sizes:
+        if used + size > MAX_GROUP:
+            counts.append(0)
+            used = 0
+        counts[-1] += 1
+        used += size
+    return counts
+
+
 def pack(scope, manifest_sha256, shards, filters):
-    """One cloud object for a scope: a header line, then the filters in shard order."""
+    """One cloud object of filters: a header line, then the filters in shard order."""
     header = {'format': 1, 'gram': GRAM, 'bits': BITS, 'scope': scope,
               'manifest_sha256': manifest_sha256, 'shards': list(shards)}
     if any(len(x) != SIZE for x in filters):

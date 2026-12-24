@@ -51,7 +51,7 @@ def scope_filter(store, scope, scratch, run=map):
     parts = json.loads(blob)['parts']
     filters = run(shard_filter, [store] * len(parts), parts, [scratch] * len(parts))
     shards = [part['sha256'] for part in parts]
-    return put_gram_filters(store, scope, pointer['sha256'], shards, dict(zip(shards, filters)))
+    return patiently(put_gram_filters, store, scope, pointer['sha256'], shards, dict(zip(shards, filters)))
 
 
 def patiently(load, *args, waits=(5, 20, 60, 120)):
@@ -74,7 +74,7 @@ def oversize_filter(store, host, snapshot, run=map):
     pointer = json.loads(store.get(index.pointer_key, 65536))
     bodies = {r['body_sha256']: r for r in index.refresh()['records']}
     filters = dict(zip(bodies, run(record_filter, [store] * len(bodies), bodies.values())))
-    return put_gram_filters(store, filter_scope(host, snapshot), pointer['sha256'], sorted(filters), filters)
+    return patiently(put_gram_filters, store, filter_scope(host, snapshot), pointer['sha256'], sorted(filters), filters)
 
 
 def update(config, scope, change):
