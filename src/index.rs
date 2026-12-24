@@ -3166,6 +3166,8 @@ impl IndexManager {
                 let (roots, excludes, activity_config) =
                     (roots.clone(), excludes.clone(), activity_config.clone());
                 thread::spawn(move || {
+                    let (wake, ready) = mpsc::sync_channel(1);
+                    ocr.register_retry_worker(wake.clone());
                     let mut running = BTreeMap::<PathBuf, thread::JoinHandle<()>>::new();
                     loop {
                         let finished: Vec<_> = running
@@ -3259,7 +3261,12 @@ impl IndexManager {
                             }
                             ocr.clear_overflow_if_drained();
                         }
-                        thread::sleep(ocr.retry_poll_interval().max(Duration::from_secs(1)));
+                        let delay = ocr.retry_poll_interval().max(Duration::from_secs(1));
+                        if delay > Duration::from_secs(1) {
+                            let _ = ready.recv_timeout(delay);
+                        } else {
+                            thread::sleep(delay);
+                        }
                     }
                 });
             }
