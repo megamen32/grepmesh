@@ -296,6 +296,12 @@ pub struct HostStatus {
     #[serde(default)]
     pub index_reconciling: bool,
     #[serde(default)]
+    pub search_ready: bool,
+    #[serde(default)]
+    pub reconciling: bool,
+    #[serde(flatten)]
+    pub maintenance: crate::index::MaintenanceStatus,
+    #[serde(default)]
     pub pending_ocr: usize,
     #[serde(default)]
     pub pending_events: usize,
@@ -688,6 +694,9 @@ impl LocalBackend {
             index_directory_activity: index.directory_activity,
             index_search_ready: index.search_ready,
             index_reconciling: index.reconciling,
+            search_ready: index.search_ready,
+            reconciling: index.reconciling,
+            maintenance: index.maintenance,
             pending_ocr: index.pending_ocr,
             pending_events: index.pending_events,
             oldest_pending_event_ms: index.oldest_pending_event_ms,
