@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -73,6 +74,19 @@ class OversizeSearch(unittest.TestCase):
         with mock.patch('sys.stderr'):
             self.assertEqual(len(self.query('needle_in_haystack', spec)['results']), 2)
         self.assertLess(len(self.fetched), 20)
+
+    def test_chunks_are_fetched_ahead_of_the_scan(self):
+        # One cloud read takes about a second, however small the object is.
+        real = self.store.get
+
+        def slow(key, *args):
+            time.sleep(0.25 if '/chunk-' in key else 0)
+            return real(key, *args)
+        with mock.patch.object(self.store, 'get', slow):
+            out = self.query('autoseller_quorum', None, deadline_seconds=7)
+        self.assertGreater(len(self.fetched), 36)
+        self.assertEqual(len(self.fetched), len(set(self.fetched)))
+        self.assertFalse(out['partial'], out['warnings'])
 
     def test_path_still_matches(self):
         self.assertEqual([h['path'] for h in self.query('log-07.txt', self.spec)['results']], ['/big/log-07.txt'])

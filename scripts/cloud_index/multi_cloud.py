@@ -6,13 +6,20 @@ peer per cloud corpus. Every scope's durable shards remain in Yandex.Disk,
 while each reader uses only bounded tmpfs cache. No native index is changed.
 """
 from __future__ import annotations
-import argparse, fnmatch, hashlib, json, os, re, time
+import argparse, contextlib, fnmatch, hashlib, json, os, re, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from gram_filter import query_bits
 from cloud_index import CloudStore, Reader, sre_literal_required, incomplete_note, SharedShardCache, ensure_tmpfs, safe_scope, serve, MIB, HOST, \
     compile_bounded_regex, regex_match_positions
 from oversize_support import OversizeIndex, oversize_pointer_key
+
+def in_view(path, root, authorized_roots, path_globs):
+    """Whether a query over this root may show this path."""
+    def under(top):return path==top or path.startswith(top.rstrip('/')+'/')
+    return (under(root) and (authorized_roots is None or any(map(under,authorized_roots)))
+            and (not path_globs or any(fnmatch.fnmatchcase(path,g) for g in path_globs)))
+
 
 def route_frozen_readers(readers, path):
     """Narrow only complete, explicitly identified frozen partition sets.
@@ -232,26 +239,26 @@ class MultiReader:
         except Exception as error:
             return [],[entry['scope']+': '+type(error).__name__+': '+str(error)[:140]]
         try:
-            with index.lock:
+            with index.lock,contextlib.ExitStack() as stack:
                 index._require()
                 root=entry['source_root']
                 needle='' if glob else (query if case_sensitive else query.casefold())
-                records=sorted(index.by_path.values(),key=lambda r:r['path'])
+                records=[r for r in sorted(index.by_path.values(),key=lambda r:r['path'])
+                         if in_view(r['path'],root,authorized_roots,path_globs)]
                 literal='' if glob else (sre_literal_required(query) or '') if regex else query
                 wanted=query_bits(literal)
-                known={}  # the same body is often stored under many paths
+                # The same body is often stored under many paths: scan it once.
+                bodies={r['body_sha256']:r for r in reversed(records)}
+                to_scan=[] if glob else [r for r in records if bodies[r['body_sha256']] is r
+                                         and index.may_contain(r,wanted)]
+                known={}
+                stack.enter_context(index.reading_ahead(to_scan))
                 for record in records:
                     if time.monotonic()>=deadline:
                         warnings.append(entry['scope']+
                             ': oversize scan deadline; remaining documents not searched')
                         break
                     path=record['path']
-                    if not (path==root or path.startswith(root.rstrip('/')+'/')):continue
-                    if authorized_roots is not None and not any(
-                            path==v or path.startswith(v.rstrip('/')+'/')
-                            for v in authorized_roots):continue
-                    if path_globs and not any(fnmatch.fnmatchcase(path,g)
-                                              for g in path_globs):continue
                     if glob:
                         probe=query.casefold()
                         if not (fnmatch.fnmatchcase(path.casefold(),probe) or
