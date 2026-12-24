@@ -10,6 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote
 
+import gram_filter
+
 P = pathlib.Path
 DEFAULT_ROOT = P('/run/user') / str(os.getuid()) / 'grepmesh-cloud-index'
 PREFIX = 'yadisk:Backups/GrepMesh/cloud-index-v1'
@@ -381,11 +383,13 @@ def scan_git(root: P, host: str, output):
 
 
 class Publisher:
-    def __init__(self,store,root,shard_text_bytes=8*MIB, max_shard_documents=512):
+    def __init__(self,store,root,shard_text_bytes=8*MIB, max_shard_documents=512, gram_filter=False):
         if type(max_shard_documents) is not int or not 1 <= max_shard_documents <= 8192:
             raise ValueError('Invalid shard document limit')
         self.store=store;self.root=P(root);self.target=max(64*1024,min(shard_text_bytes,16*MIB))
         self.max_shard_documents=max_shard_documents
+        # Filters of the scope being published, and where the finished object is.
+        self.gram_filters={} if gram_filter else None;self.gram_spec=None
     def shard(self,docs):
         scratch=self.root/('build-'+os.urandom(8).hex()+'.sqlite')
         c=sqlite3.connect(scratch)
@@ -409,6 +413,8 @@ class Publisher:
             raw=scratch.read_bytes();sha=digest(raw);packed=gzip.compress(raw,compresslevel=3,mtime=0)
             key='objects/'+sha+'.sqlite.gz'
             self.store.put(key,packed)
+            if self.gram_filters is not None:
+                self.gram_filters[sha]=gram_filter.build(['\n'.join(d['body']+'\n'+d['path'] for d in docs)])
             return [{'key':key,'sha256':sha,'packed_sha256':digest(packed),'raw_bytes':len(raw),'packed_bytes':len(packed),'documents':len(docs),'bloom':bloom_for([d['body']+'\n'+d['path'] for d in docs]),'expanding_casefold':expanding}]
         finally:
             with contextlib.suppress(Exception):c.close()
@@ -474,7 +480,20 @@ class Publisher:
         # Publish the pointer last. Complete old generations remain valid for rollback.
         pointer={'manifest':key,'sha256':digest(blob),'documents':count,'source_host':head['source_host'],'source_root':str(source)}
         self.store.put('scopes/'+scope+'/latest.json',json_bytes(pointer))
+        if self.gram_filters is not None:
+            self.gram_spec=put_gram_filters(self.store,scope,pointer['sha256'],
+                                            [p['sha256'] for p in parts],self.gram_filters)
+            self.gram_filters={}
         return manifest
+
+
+def put_gram_filters(store,scope,manifest_sha,shards,filters):
+    """Store one scope's shard filters; returns the reference for the reader config."""
+    packed=gram_filter.pack(scope,manifest_sha,shards,[filters[x] for x in shards])
+    if len(packed)>gram_filter.MAX_PACKED:raise ValueError('Gram filter object too large')
+    spec={'key':gram_filter.object_key(scope,digest(packed)),'sha256':digest(packed)}
+    store.put(spec['key'],packed)
+    return spec
 
 
 def prefetched_shards(store, parts, cached, started, deadline_seconds, workers=6, limiter=None):
@@ -651,13 +670,14 @@ def part_at(parts,number):
 
 
 class Reader:
-    def __init__(self,store,root,scope,cache_bytes=512*MIB,allowed_host=None,allowed_root=None,quadgram_overlay=None,shared_cache=None):
+    def __init__(self,store,root,scope,cache_bytes=512*MIB,allowed_host=None,allowed_root=None,quadgram_overlay=None,shared_cache=None,gram_spec=None):
         self.store=store;self.root=P(root);self.scope=safe_scope(scope);self.limit=cache_bytes
         self.allowed_host=allowed_host;self.allowed_root=allowed_root;self.manifest=None
         self.shared_cache=shared_cache
         self.cache=collections.OrderedDict();self.used=0
         self.lock=shared_cache.lock if shared_cache is not None else threading.RLock()
         self.quadgram_overlay=quadgram_overlay;self.quadgram_filters={}
+        self.gram_spec=gram_spec;self.gram_filters={}
         self.directory=self.root/('cache-'+scope);self.directory.mkdir(mode=0o700,parents=True,exist_ok=True)
         # Reuse immutable RAM shards only after checking their content identity.
         # Restarting a reader must not discard a previously downloaded archive.
@@ -713,7 +733,18 @@ class Reader:
                 if len(bits)!=QUADGRAM_BLOOM_BYTES:raise ValueError('Invalid quadgram filter length')
                 if part['sha256'] in filters:raise ValueError('Duplicate quadgram shard')
                 filters[part['sha256']]=bits
+        self.gram_filters=self.load_gram_filters(m,pointer['sha256'])
         self.quadgram_filters=filters;self.manifest=m;return m
+    def load_gram_filters(self,m,manifest_sha):
+        """Filters only save downloads, so a bad one means a slower full search."""
+        if self.gram_spec is None:return {}
+        try:
+            packed=self.store.get(valid_key(self.gram_spec['key']),gram_filter.MAX_PACKED)
+            if digest(packed)!=self.gram_spec['sha256']:raise ValueError('Gram filter checksum mismatch')
+            return gram_filter.unpack(packed,self.scope,manifest_sha,[p['sha256'] for p in m['parts']])
+        except Exception as error:
+            print(self.scope+': gram filter not used: '+type(error).__name__+': '+str(error)[:160],file=sys.stderr,flush=True)
+            return {}
     def clear(self):
         with self.lock:
             if self.shared_cache is not None:self.shared_cache.forget(self)
@@ -895,10 +926,14 @@ class Reader:
                     'cloud_fetches':self.store.gets-reads0,
                     'elapsed_ms':round((time.monotonic()-started)*1000,2),
                     'complete_for_policy':m['complete_for_policy']}
+            wanted=gram_filter.query_bits(gram_source)
             candidates=[part for part in m['parts'] if glob or (
                 might_match(part['bloom'],gram_source.casefold()) and
                 (part['sha256'] not in self.quadgram_filters or
-                 quadgram_might_match(self.quadgram_filters[part['sha256']],gram_source)))]
+                 quadgram_might_match(self.quadgram_filters[part['sha256']],gram_source)) and
+                (part['sha256'] not in self.gram_filters or
+                 gram_filter.may_contain(self.gram_filters[part['sha256']],wanted)))]
+            searched=0
             prefetched=prefetched_shards(self.store,candidates,self.cache,started,deadline_seconds,
                 workers=2 if self.shared_cache else 6, limiter=self.shared_cache.fetch_slots if self.shared_cache else None)
             for part,downloaded in prefetched:
@@ -957,10 +992,26 @@ class Reader:
                                 hits.append({'host_id':HOST,'source_host':m['source_host'],'path':r['path'],'line_number':line,'column':column,'context':[],'text':text[:3000],'size':r['size'],'modified_ms':r['mtime_ns']//1000000,'created_ms':None,'body_sha256':r['sha'],'snapshot_at':m['generated_at']})
                             if len(hits)>=limit+1:break
                     finally:c.close()
+                    searched+=1
                 except Exception as e:incomplete.append(type(e).__name__+': '+str(e)[:180])
                 if len(hits)>limit:break
             prefetched.close()
-        return {'results':hits[:limit],'partial':bool(incomplete),'truncated':len(hits)>limit,'warnings':incomplete,'content_indexed':True,'scope':self.scope,'source_documents':m['documents'],'cache_bytes':self.used,'cache_limit_bytes':self.limit,'cloud_fetches':self.store.gets-reads0,'elapsed_ms':round((time.monotonic()-started)*1000,2),'complete_for_policy':m['complete_for_policy']}
+        return {'shards_total':len(candidates),'shards_missed':len(candidates)-searched if incomplete else 0,'results':hits[:limit],'partial':bool(incomplete),'truncated':len(hits)>limit,'warnings':incomplete,'content_indexed':True,'scope':self.scope,'source_documents':m['documents'],'cache_bytes':self.used,'cache_limit_bytes':self.limit,'cloud_fetches':self.store.gets-reads0,'elapsed_ms':round((time.monotonic()-started)*1000,2),'complete_for_policy':m['complete_for_policy']}
+
+
+def incomplete_note(missed,total,unopened):
+    """First warning of an unfinished search: how much was left out."""
+    left=[]
+    if missed:left.append(f'не просмотрено частей архива: {missed} из {total}')
+    if unopened:left.append(f'не открыто разделов архива: {unopened}')
+    return 'Поиск неполный: '+', '.join(left) if left else None
+
+
+def short_error(warnings,keep=3):
+    """One readable line instead of hundreds of repeated shard errors."""
+    unique=list(dict.fromkeys(warnings))
+    rest=len(unique)-keep
+    return '; '.join(unique[:keep])+(f'; и ещё {rest}' if rest>0 else '') or None
 
 
 def envelope(args,partial=False,error=None):
@@ -1134,7 +1185,7 @@ def serve(reader,port):
                         path_only=name=='find_paths' or (name in ('search','search_text') and query.startswith('path:') and args.get('mode')!='regex')
                         if name!='find_paths' and path_only:query=query[5:]
                         out=reader.query(query,int(args.get('limit',args.get('max_matches',20))),glob=path_only,case_sensitive=args.get('mode')=='literal',roots=args.get('roots'),path_globs=args.get('path_globs'),authorized_roots=allowed,regex=args.get('mode')=='regex')
-                        env=envelope(args,out['partial'],'; '.join(out['warnings']) if out['warnings'] else None);env['truncated']=out['truncated'];out.update(env)
+                        env=envelope(args,out['partial'],short_error(out['warnings']));env['truncated']=out['truncated'];out.update(env)
                         if name=='find_paths':out['paths']=[{'host':HOST,'path':r['path'],'kind':'file'} for r in out['results']]
                     else:raise ValueError('Unsupported tool')
                     result={'content':[{'type':'text','text':json.dumps(out,ensure_ascii=False)}],'isError':False}

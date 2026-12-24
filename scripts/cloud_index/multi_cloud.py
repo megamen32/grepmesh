@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse, fnmatch, hashlib, json, os, re, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from cloud_index import CloudStore, Reader, SharedShardCache, ensure_tmpfs, safe_scope, serve, MIB, HOST, \
+from cloud_index import CloudStore, Reader, incomplete_note, SharedShardCache, ensure_tmpfs, safe_scope, serve, MIB, HOST, \
     compile_bounded_regex, regex_match_positions
 from oversize_support import OversizeIndex, oversize_pointer_key
 
@@ -86,7 +86,8 @@ class MultiReader:
                 raise ValueError('Invalid cloud source admission')
             seen.add(scope)
             self.readers.append(Reader(store,root,scope,quota,source_host,source_root,
-                                       quadgram_overlay=entry.get('quadgram_overlay'), shared_cache=self.shared_cache))
+                                       quadgram_overlay=entry.get('quadgram_overlay'), shared_cache=self.shared_cache,
+                                       gram_spec=entry.get('gram_filter')))
             self.readers[-1].partition_count=entry.get('partition_count')
             spec=entry.get('oversize')
             if spec is not None:
@@ -315,6 +316,7 @@ class MultiReader:
         if not selected and roots:
             raise ValueError('Requested root is outside the cloud corpus set')
         results=[];seen=set();warnings=[];truncated=False;cloud_fetches=0
+        total=missed=unopened=0
         started=time.monotonic()
         def read_scope(reader,budget):
             try:
@@ -327,10 +329,12 @@ class MultiReader:
             except Exception as error:
                 return reader.scope,error
         def add_result(name,out):
-            nonlocal cloud_fetches,truncated
+            nonlocal cloud_fetches,truncated,total,missed,unopened
             if isinstance(out,Exception):
+                unopened+=1
                 warnings.append(name+': '+type(out).__name__+': '+str(out)[:160])
                 return
+            total+=out.get('shards_total',0);missed+=out.get('shards_missed',0)
             cloud_fetches+=out['cloud_fetches']
             truncated |= bool(out['truncated'])
             if out['partial']:
@@ -395,6 +399,8 @@ class MultiReader:
                             ident=(hit['source_host'],hit['path'])
                             if ident not in seen:
                                 seen.add(ident);results.append(hit)
+        note=incomplete_note(missed,total,unopened)
+        if note:warnings.insert(0,note)
         elapsed_ms=round((time.monotonic()-started)*1000,2)
         return {
             'results':results[:limit],'partial':bool(warnings),'truncated':truncated,
