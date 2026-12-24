@@ -674,6 +674,7 @@ fn device_id(_: &fs::Metadata) -> Option<u64> {
 
 #[derive(Clone, Debug)]
 pub struct PersistentIndex {
+    recent: Arc<Mutex<VecDeque<PathBuf>>>,
     writer: Arc<Mutex<()>>,
     path: PathBuf,
     schema_initialized: Arc<Mutex<bool>>,
@@ -823,6 +824,7 @@ impl PersistentIndex {
         let store = Self {
             path,
             schema_initialized: Arc::new(Mutex::new(false)),
+            recent: Arc::default(),
             writer: Arc::default(),
             source_policy: None,
         };
@@ -843,6 +845,7 @@ impl PersistentIndex {
         let store = Self {
             path,
             schema_initialized: Arc::new(Mutex::new(false)),
+            recent: Arc::default(),
             writer: Arc::default(),
             source_policy: None,
         };
@@ -1168,7 +1171,7 @@ impl PersistentIndex {
             .read()
             .map_err(|error| error.to_string())?;
         self.connection()?
-            .query_row("SELECT count(*) FROM grepmesh_document_paths", [], |row| {
+            .query_row("SELECT (SELECT count(*) FROM grepmesh_document_rows) + (SELECT count(*) FROM grepmesh_path_bodies)", [], |row| {
                 row.get(0)
             })
             .map_err(|error| error.to_string())
@@ -1439,8 +1442,18 @@ impl PersistentIndex {
         Ok(failures)
     }
 
+    fn remember_commit(&self, path: &Path) {
+        if let Ok(mut recent) = self.recent.lock() {
+            recent.retain(|p| p != path);
+            recent.push_front(path.to_owned());
+            recent.truncate(16);
+        }
+    }
+
     fn replace_indexed_document(&self, document: &IndexedDocument) -> Result<(), String> {
-        retry_sqlite_write(|| self.replace_indexed_document_with_mode(document, false))
+        retry_sqlite_write(|| self.replace_indexed_document_with_mode(document, false))?;
+        self.remember_commit(&document.path);
+        Ok(())
     }
 
     fn replace_indexed_document_with_connection(
@@ -1450,7 +1463,9 @@ impl PersistentIndex {
     ) -> Result<(), String> {
         retry_sqlite_write(|| {
             paced_write(|| self.replace_indexed_document_with_mode_on(connection, document, false))
-        })
+        })?;
+        self.remember_commit(&document.path);
+        Ok(())
     }
 
     fn replace_metadata_only_document_with_connection(
@@ -2278,7 +2293,7 @@ impl PersistentIndex {
         const BODY_BUDGET: usize = 64 * 1024 * 1024;
         // Paths/row IDs first; never materialize global document bodies or rank-sort them.
         let names = exact_glob_basenames(path_globs);
-        let queries: Vec<(&str, String)> = if let Some(names) = names {
+        let mut queries: Vec<(&str, String)> = if let Some(names) = names {
             // A known filename must not first traverse global FTS postings.
             // This is only a conservative prefilter; allow() still applies
             // complete glob/root/exclusion semantics before loading a body.
@@ -2311,10 +2326,26 @@ impl PersistentIndex {
                 ),
             ]
         };
+        let normal_queries = queries.len();
+        // Check a bounded set of freshly committed paths before cold FTS postings.
+        // Only paths are cached; content and access checks use the same read snapshot.
+        if path_globs.is_empty() {
+            let recent = self
+                .recent
+                .lock()
+                .map(|paths| paths.clone())
+                .unwrap_or_default();
+            for path in recent.iter().rev().filter(|p| p.starts_with(root)) {
+                if let Some(name) = path.to_str() {
+                    queries.insert(0,("SELECT fts_rowid,path FROM grepmesh_document_paths WHERE path=?1 AND (path=?2 OR (path>=?3 AND path<?4))",name.to_owned()));
+                }
+            }
+        }
         let mut body = connection.prepare(
             "SELECT body FROM grepmesh_documents WHERE rowid=?1 AND length(CAST(body AS BLOB))<=?2")
             .map_err(|e| e.to_string())?;
-        for (sql, term) in queries {
+        let recent_count = queries.len() - normal_queries;
+        for (position, (sql, term)) in queries.into_iter().enumerate() {
             let mut statement = connection.prepare(sql).map_err(|e| e.to_string())?;
             let mut rows = statement
                 .query(params![term, root_text, prefix, upper])
@@ -2328,19 +2359,29 @@ impl PersistentIndex {
                 if !path.starts_with(root)
                     || !self.source_allows_file(&path)
                     || !allow(&path)
-                    || !seen.insert(id)
+                    || seen.contains(&id)
                 {
                     continue;
                 }
-                if seen.len() > 20_000 {
+                if seen.len() >= 20_000 {
                     return Err("indexed search candidate budget".into());
                 }
+                let recent = position < recent_count;
                 let remaining = BODY_BUDGET.saturating_sub(body_bytes);
+                let remaining = if recent {
+                    remaining.min(65536)
+                } else {
+                    remaining
+                };
                 let text: Option<String> = body
                     .query_row(params![id, remaining as i64], |r| r.get(0))
                     .optional()
                     .map_err(|e| e.to_string())?;
+                if recent && !text.as_ref().is_some_and(|s| s.contains(query)) {
+                    continue;
+                }
                 let text = text.ok_or_else(|| "indexed search body budget".to_string())?;
+                seen.insert(id);
                 body_bytes += text.len();
                 if !visit(path, text) {
                     return Ok(false);
@@ -3082,18 +3123,11 @@ impl IndexManager {
                     }
                 }
             });
-            // Cache repair is background work: it delays neither events nor search.
+            // Count outside the event thread; reconciliation repairs missing fingerprints.
             if indexed_at_start.is_some() {
                 let state = Arc::clone(&state);
                 let index = persistent_state.clone();
                 thread::spawn(move || publish_indexed_files(&state, index.as_ref()));
-            }
-            if let Some(index) = persistent_state.clone() {
-                thread::spawn(move || {
-                    if let Err(error) = index.backfill_cache_from_fts() {
-                        tracing::warn!(error = %error, "backfill index extraction cache failed");
-                    }
-                });
             }
             // OCR owns its queue and its threads; it never holds up reconciliation.
             if let (Some(ocr), Some(index)) = (ocr.clone(), persistent_state.clone()) {
@@ -4583,10 +4617,11 @@ fn serve_existing_roots(
     if let Ok(mut ready) = ready_roots.write() {
         *ready = configured.clone();
     }
+    let count = indexed_files();
     if let Ok(mut current) = state.write() {
         current.state = IndexState::Ready;
         current.search_ready = true;
-        if let Some(count) = indexed_files() {
+        if let Some(count) = count {
             current.indexed_files = count;
         }
     }
@@ -4631,9 +4666,7 @@ fn reconcile_loop(
             job.rebuild_interval_ms,
         ) {
             if last.is_some() {
-                serve_existing_roots(ready_roots, state, &configured, || {
-                    index.document_count().ok()
-                });
+                serve_existing_roots(ready_roots, state, &configured, || None);
             }
             thread::sleep(RECONCILE_TICK);
             continue;
@@ -6680,6 +6713,7 @@ mod tests {
         manager.persistent = Some(super::PersistentIndex {
             path,
             schema_initialized: Arc::new(Mutex::new(false)),
+            recent: Arc::default(),
             writer: Arc::default(),
             source_policy: None,
         });
@@ -7360,6 +7394,35 @@ mod tests {
         );
         assert!(exact_glob_basenames(&["**/*.pdf".into()]).is_none());
         assert!(exact_glob_basenames(&["**/wanted.pdf".into(), "**/*.pdf".into()]).is_none());
+    }
+
+    #[test]
+    fn recent_literal_hit_precedes_cold_postings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PersistentIndex::open(dir.path().join("db")).unwrap();
+        let newest = dir.path().join("new.txt");
+        store
+            .replace_document(&dir.path().join("old.txt"), "distinctive old")
+            .unwrap();
+        store.replace_document(&newest, "distinctive new").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let c = store.read_connection(deadline).unwrap();
+        let mut hits = Vec::new();
+        store
+            .visit_matching_documents(
+                &c,
+                "distinctive",
+                dir.path(),
+                deadline,
+                |_| true,
+                |path, _| {
+                    hits.push(path);
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0], newest);
     }
 
     #[test]
@@ -8392,6 +8455,20 @@ mod tests {
         assert!(index
             .search_text_hits("immediatesearchtoken", &root, 10, 0, true)
             .is_some_and(|hits| hits.iter().any(|hit| hit.path == path)));
+    }
+
+    #[test]
+    fn status_remains_readable_while_refreshing_file_count() {
+        let state = Arc::new(RwLock::new(IndexSnapshot::default()));
+        let roots = Arc::new(RwLock::new(BTreeSet::new()));
+        serve_existing_roots(&roots, &state, &BTreeSet::new(), || {
+            assert!(
+                state.try_read().is_ok(),
+                "count blocks status and event updates"
+            );
+            Some(42)
+        });
+        assert_eq!(state.read().unwrap().indexed_files, 42);
     }
 
     #[test]
