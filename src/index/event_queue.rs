@@ -6,16 +6,17 @@ fn intake_batch(
     first: Change,
     rx: &mpsc::Receiver<Change>,
 ) -> BTreeMap<PathBuf, PendingIndexEvent> {
-    std::iter::once(first).chain(rx.try_iter()).take(256).fold(
-        BTreeMap::new(),
-        |mut batch, (path, subtree, renamed)| {
-            let event: &mut PendingIndexEvent = batch.entry(path).or_default();
-            event.count += 1;
-            event.new_subtree |= subtree;
-            event.renamed |= renamed;
-            batch
-        },
-    )
+    let mut batch = BTreeMap::new();
+    for (path, subtree, renamed) in std::iter::once(first).chain(rx.try_iter()).take(4096) {
+        let event: &mut PendingIndexEvent = batch.entry(path).or_default();
+        event.count += 1;
+        event.new_subtree |= subtree;
+        event.renamed |= renamed;
+        if batch.len() == 256 {
+            break;
+        }
+    }
+    batch
 }
 
 pub(super) fn intake(
@@ -413,9 +414,15 @@ mod tests {
             tx.send((path.clone(), i == 0, i == 1)).unwrap();
         }
         let batch = intake_batch(rx.recv().unwrap(), &rx);
-        assert_eq!(batch[&path].count, 256);
+        assert_eq!(batch[&path].count, 300);
         assert!(batch[&path].new_subtree && batch[&path].renamed);
-        assert_eq!(intake_batch(rx.recv().unwrap(), &rx)[&path].count, 44);
+        assert!(rx.try_recv().is_err());
+        for i in 0..300 {
+            tx.send((PathBuf::from(i.to_string()), false, false))
+                .unwrap();
+        }
+        assert_eq!(intake_batch(rx.recv().unwrap(), &rx).len(), 256);
+        assert_eq!(intake_batch(rx.recv().unwrap(), &rx).len(), 44);
     }
 
     #[test]
