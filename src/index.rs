@@ -1147,6 +1147,30 @@ impl PersistentIndex {
             .map_err(|error| error.to_string())
     }
 
+    fn request_watch_recovery(&self) -> Result<(), String> {
+        let _writer = self.write_lease()?;
+        self.connection()?.execute("INSERT INTO grepmesh_metadata(key,value) VALUES('watch_recovery',1) ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1",[]).map(|_|()).map_err(|e|e.to_string())
+    }
+
+    fn watch_recovery(&self) -> Result<Option<i64>, String> {
+        self.connection()?
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM grepmesh_metadata WHERE key='watch_recovery'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    fn finish_watch_recovery(&self, version: Option<i64>) -> Result<(), String> {
+        let Some(version) = version else {
+            return Ok(());
+        };
+        let _writer = self.write_lease()?;
+        self.connection()?.execute("DELETE FROM grepmesh_metadata WHERE key='watch_recovery' AND CAST(value AS INTEGER)=?1",[version]).map(|_|()).map_err(|e|e.to_string())
+    }
+
     fn last_full_rebuild_ms(&self) -> Result<Option<u64>, String> {
         let connection = self.connection()?;
         match connection.query_row(
@@ -2268,6 +2292,7 @@ pub struct IndexSnapshot {
     pub pending_ocr: usize,
     pub pending_events: usize,
     pub oldest_pending_event_ms: Option<u64>,
+    pub recovery_required: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -2545,6 +2570,7 @@ impl Default for IndexSnapshot {
             pending_ocr: 0,
             pending_events: 0,
             oldest_pending_event_ms: None,
+            recovery_required: false,
         }
     }
 }
@@ -2803,6 +2829,15 @@ impl IndexManager {
             thread::spawn(move || {
                 let mut watcher: RecommendedWatcher = match notify::recommended_watcher(
                     move |event: notify::Result<notify::Event>| {
+                        if event.as_ref().map_or(true, |event| event.need_rescan()) {
+                            if let Some(index) = intake_index.as_ref() {
+                                if let Err(error) =
+                                    retry_sqlite_write(|| index.request_watch_recovery())
+                                {
+                                    tracing::error!(%error,"failed to persist watcher recovery request");
+                                }
+                            }
+                        }
                         if let Ok(event) = event {
                             let new_subtree = new_subtree_event(event.kind);
                             let renamed =
@@ -2848,6 +2883,13 @@ impl IndexManager {
                                         if new_subtree && is_target && path.is_dir() {
                                             if let Err(error) = watch_events.try_send(path.clone())
                                             {
+                                                if let Some(index) = intake_index.as_ref() {
+                                                    if let Err(error) = retry_sqlite_write(|| {
+                                                        index.request_watch_recovery()
+                                                    }) {
+                                                        tracing::error!(%error,"failed to persist watch registration overflow");
+                                                    }
+                                                }
                                                 tracing::error!(path = %path.display(), error = %error, "queue new GrepMesh watch failed");
                                             }
                                         }
@@ -4405,7 +4447,12 @@ fn reconcile_loop(
         .collect::<BTreeSet<_>>();
     thread::sleep(job.initial_delay);
     loop {
-        let recovery_required = index.ocr_recovery_full_scan_required().unwrap_or(false);
+        let watch_recovery = index.watch_recovery();
+        let recovery_required = !matches!(watch_recovery, Ok(None))
+            || index.ocr_recovery_full_scan_required().unwrap_or(false);
+        if let Ok(mut current) = state.write() {
+            current.recovery_required = recovery_required;
+        }
         if !reconcile_due(
             last,
             recovery_required,
@@ -4463,6 +4510,9 @@ fn reconcile_loop(
                         Some(format!("persist full reconciliation marker: {error}"));
                 }
                 return;
+            }
+            if let Err(error) = index.finish_watch_recovery(watch_recovery.ok().flatten()) {
+                tracing::warn!(%error,"watch recovery remains pending");
             }
             last = Some(completed_ms);
         }
@@ -5285,6 +5335,25 @@ mod tests {
             handle.join().unwrap().is_ok(),
             "reader must wait for a transient SQLite lock"
         );
+    }
+
+    #[test]
+    fn overflow_during_reconciliation_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("overflow.db");
+        let index = PersistentIndex::open(db.clone()).unwrap();
+        index.request_watch_recovery().unwrap();
+        let first = index.watch_recovery().unwrap();
+        assert!(first.is_some());
+        index.request_watch_recovery().unwrap();
+        index.finish_watch_recovery(first).unwrap();
+        drop(index);
+        let index = PersistentIndex::open(db).unwrap();
+        let second = index.watch_recovery().unwrap();
+        assert!(second.is_some());
+        assert_ne!(first, second);
+        index.finish_watch_recovery(second).unwrap();
+        assert_eq!(index.watch_recovery().unwrap(), None);
     }
 
     #[test]

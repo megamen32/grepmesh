@@ -301,6 +301,8 @@ pub struct HostStatus {
     pub pending_events: usize,
     #[serde(default)]
     pub oldest_pending_event_ms: Option<u64>,
+    #[serde(default)]
+    pub recovery_required: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -683,6 +685,7 @@ impl LocalBackend {
             pending_ocr: index.pending_ocr,
             pending_events: index.pending_events,
             oldest_pending_event_ms: index.oldest_pending_event_ms,
+            recovery_required: index.recovery_required,
         })
     }
 
