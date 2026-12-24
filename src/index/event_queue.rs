@@ -137,21 +137,20 @@ pub(super) fn has_backlog(page: &BTreeMap<PathBuf, Job>) -> bool {
     page.len() == 16
 }
 
-pub(super) fn due(c: &Connection, now: u64) -> rusqlite::Result<BTreeMap<PathBuf, Job>> {
+pub(super) type Candidates = Vec<(PathBuf, Job, bool)>;
+
+pub(super) fn candidates(c: &Connection, now: u64) -> rusqlite::Result<Candidates> {
     let mut stmt = c.prepare(
         // Reserve half the batch for fresh and stable versions. A hot path retains its
         // original creation time even when its current version is brand new.
         "WITH aged AS (SELECT version FROM grepmesh_events WHERE due<=?1
              ORDER BY max(0,priority-(?1-created)/60000),created,version LIMIT 8),
-         fresh AS (SELECT version FROM grepmesh_events WHERE due<=?1 AND version NOT IN aged
-             ORDER BY priority,
-                (path GLOB '*.db' OR path GLOB '*.sqlite' OR path GLOB '*.sqlite3'
-                 OR path GLOB '*-wal' OR path GLOB '*-shm'),
-                created DESC,version LIMIT 4),
-         stable AS (SELECT version FROM grepmesh_events WHERE due<=?1 AND version NOT IN aged AND version NOT IN fresh
+         stable AS (SELECT version FROM grepmesh_events WHERE due<=?1 AND version NOT IN aged
              ORDER BY priority,due,version LIMIT 4)
-         SELECT path,version,count,subtree,renamed FROM grepmesh_events
-         WHERE version IN (SELECT version FROM aged UNION ALL SELECT version FROM fresh UNION ALL SELECT version FROM stable)",
+         SELECT path,version,count,subtree,renamed,version IN aged OR version IN stable AS reserved
+         FROM grepmesh_events WHERE due<=?1
+         ORDER BY reserved DESC,priority,(path GLOB '*.db' OR path GLOB '*.sqlite' OR path GLOB '*.sqlite3'
+             OR path GLOB '*-wal' OR path GLOB '*-shm'),created DESC,version LIMIT 140",
     )?;
     let rows = stmt.query_map([now], |r| {
         Ok((
@@ -164,9 +163,32 @@ pub(super) fn due(c: &Connection, now: u64) -> rusqlite::Result<BTreeMap<PathBuf
                     renamed: r.get(4)?,
                 },
             },
+            r.get(5)?,
         ))
     })?;
     rows.collect()
+}
+
+pub(super) fn select_page(rows: Candidates) -> BTreeMap<PathBuf, Job> {
+    let mut page = BTreeMap::new();
+    let mut fallback = Vec::new();
+    for (path, job, reserved) in rows {
+        if reserved || path.is_file() {
+            page.insert(path, job);
+            if has_backlog(&page) {
+                break;
+            }
+        } else {
+            fallback.push((path, job));
+        }
+    }
+    page.extend(fallback.into_iter().take(16 - page.len()));
+    page
+}
+
+#[cfg(test)]
+fn due(c: &Connection, now: u64) -> rusqlite::Result<BTreeMap<PathBuf, Job>> {
+    candidates(c, now).map(select_page)
 }
 
 pub(super) fn ack_batch(
@@ -222,6 +244,33 @@ mod tests {
         let page = due(&c, 3000).unwrap();
         assert!(has_backlog(&page));
         assert!(!has_backlog(&BTreeMap::new()));
+    }
+
+    #[test]
+    fn existing_document_survives_transient_file_bursts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&c).unwrap();
+        let note = dir.path().join("note.txt");
+        fs::write(&note, "needle").unwrap();
+        for i in 0..129 {
+            let path = if i == 65 {
+                note.clone()
+            } else {
+                dir.path().join(format!("{i}.tmp"))
+            };
+            enqueue(
+                &mut c,
+                &BTreeMap::from([(path, PendingIndexEvent::default())]),
+                i,
+            )
+            .unwrap();
+        }
+        let page = due(&c, 130).unwrap();
+        assert!(page.contains_key(&note));
+        assert!(page.contains_key(&dir.path().join("0.tmp")));
+        assert_eq!(page.len(), 16);
+        assert_eq!(backlog(&c).unwrap().0, 129);
     }
 
     #[test]
