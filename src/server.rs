@@ -734,7 +734,7 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
             if state.service.native_full_access && state.require_peer_auth {
                 tools.push(tool_meta("access","Manage GrepMesh client grants by SHA-256 digest. Never supply the raw credential."));
             }
-            json!({"tools":tools})
+            json!({"resultType":"complete", "tools":tools})
         }
 
         "tools/call" => match params.get("name").and_then(Value::as_str) {
@@ -753,6 +753,7 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
                 )?;
                 let result = state.compute.extract(request).await?;
                 let content = json!({
+                    "resultType": "complete",
                     "content": [{"type": "text", "text": serde_json::to_string(&result)?}],
                     "isError": false,
                 });
@@ -1055,6 +1056,7 @@ fn tool_content(data: Value, service: &MeshService) -> Result<Value> {
     let data = crate::redact::redact_mcp_value(data, &policy);
     let bounded = bound_tool_data(data, service.local.limits.max_response_bytes)?;
     Ok(json!({
+        "resultType": "complete",
         "content": [{"type": "text", "text": serde_json::to_string(&bounded)?}],
         "isError": false
     }))
@@ -1343,6 +1345,18 @@ mod tests {
             .json(&json!({"jsonrpc":"2.0", "id":2, "method":"server/discover", "params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}))
             .send().await.unwrap().json().await.unwrap();
         assert_eq!(discover["result"]["resultType"], "complete");
+        let listed: Value = client
+            .post(format!("http://{address}/mcp"))
+            .bearer_auth("fixture-peer-token")
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(listed["result"]["resultType"], "complete");
         assert!(discover["result"]["supportedVersions"]
             .as_array()
             .unwrap()
@@ -1366,6 +1380,8 @@ mod tests {
             .unwrap();
         assert_eq!(allowed.status(), StatusCode::OK);
         let allowed_body = allowed.text().await.unwrap();
+        let reply: Value = serde_json::from_str(&allowed_body).unwrap();
+        assert_eq!(reply["result"]["resultType"], "complete");
         assert!(
             allowed_body.contains(marker),
             "authorized MCP search did not return its fixture hit"
