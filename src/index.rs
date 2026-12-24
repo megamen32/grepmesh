@@ -883,8 +883,25 @@ impl PersistentIndex {
         let path = self.path.clone();
         thread::spawn(move || {
             let mut delay = Duration::from_secs(1);
+            let mut checkpoint = Instant::now();
             loop {
                 thread::sleep(delay);
+                // PASSIVE can sync the database while intake appends to the WAL.
+                if checkpoint.elapsed() >= Duration::from_secs(5) {
+                    if writer.strong_count() == 0 {
+                        break;
+                    }
+                    match c.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                        Ok((row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+                    }) {
+                        Ok((log, done)) if log - done >= 16384 => {
+                            tracing::warn!(log, done, "WAL checkpoint lag; check active readers");
+                        }
+                        Err(error) => tracing::warn!(%error, "passive WAL checkpoint failed"),
+                        _ => {}
+                    }
+                    checkpoint = Instant::now();
+                }
                 let Some(writer) = writer.upgrade() else {
                     break;
                 };
@@ -1063,8 +1080,9 @@ impl PersistentIndex {
     fn configure_writer_wal(connection: &Connection) -> Result<(), String> {
         Self::enable_persistent_wal(connection)?;
         // SQLite applies this per connection when it can safely recycle the WAL.
+        // Keep a finite fallback for standalone writers and stalled maintenance.
         connection
-            .execute_batch("PRAGMA journal_size_limit=67108864;")
+            .execute_batch("PRAGMA journal_size_limit=67108864; PRAGMA wal_autocheckpoint=16384;")
             .map_err(|error| error.to_string())
     }
 
@@ -5995,6 +6013,33 @@ mod tests {
         assert!(segments() < 32);
         assert_eq!(c.query_row("SELECT count(*) FROM grepmesh_documents WHERE grepmesh_documents MATCH 'searchablemarker'", [], |r|r.get::<_,usize>(0)).unwrap(),32);
         drop(index);
+    }
+
+    #[test]
+    fn normal_commits_leave_checkpoint_work_for_maintenance() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, maintenance) =
+            PersistentIndex::open_for_service(temp.path().join("index.sqlite")).unwrap();
+        let c = store.connection().unwrap();
+        maintenance
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        c.execute_batch("CREATE TABLE burst(body); INSERT INTO burst VALUES(zeroblob(5242880));")
+            .unwrap();
+        let wal = temp.path().join("index.sqlite-wal");
+        let before = std::fs::metadata(&wal).unwrap().len();
+        c.execute_batch("INSERT INTO burst VALUES(zeroblob(4096));")
+            .unwrap();
+        assert!(
+            std::fs::metadata(wal).unwrap().len() > before,
+            "foreground commit already checkpointed the burst"
+        );
+        let (log, done): (i64, i64) = maintenance
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok((r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert!(log > 1000 && done == log);
     }
 
     #[test]
