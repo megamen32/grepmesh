@@ -288,9 +288,28 @@ pub(super) enum Outcome {
     Retry,
 }
 
+pub(super) fn transient_candidates(
+    c: &Connection,
+    cutoff: u64,
+    aliases: &[PathBuf],
+) -> rusqlite::Result<Vec<i64>> {
+    let mut stmt = c.prepare("SELECT version,path FROM grepmesh_events WHERE due<=?1 AND attempts=0 AND subtree=0 AND renamed=0 ORDER BY due,version LIMIT 128")?;
+    let rows = stmt.query_map([cutoff], |r| {
+        Ok((r.get(0)?, PathBuf::from(r.get::<_, String>(1)?)))
+    })?;
+    rows.filter_map(|row| match row {
+        Ok((version, path)) => (!aliases.iter().any(|root| path.starts_with(root))
+            && row_evidence(&path) == RowEvidence::Missing)
+            .then_some(Ok(version)),
+        Err(e) => Some(Err(e)),
+    })
+    .collect()
+}
+
 pub(super) fn ack_batch(
     c: &mut Connection,
     outcomes: &[(PathBuf, i64, Outcome)],
+    missing: &[i64],
     now: u64,
 ) -> rusqlite::Result<()> {
     let tx = c.transaction()?;
@@ -304,6 +323,25 @@ pub(super) fn ack_batch(
             }
             Outcome::Done => finish(&tx, path, *version, true, now)?,
             Outcome::Retry => finish(&tx, path, *version, false, now)?,
+        }
+    }
+    if !missing.is_empty() {
+        // Check the version and all stored state under the same writer as the acknowledgement.
+        let mut clear = tx.prepare("DELETE FROM grepmesh_events WHERE version=?1 AND attempts=0
+            AND NOT EXISTS(SELECT 1 FROM grepmesh_extraction_cache WHERE path=grepmesh_events.path)
+            AND NOT EXISTS(SELECT 1 FROM grepmesh_document_rows WHERE path=grepmesh_events.path)
+            AND NOT EXISTS(SELECT 1 FROM grepmesh_path_bodies WHERE path=grepmesh_events.path)
+            AND NOT EXISTS(SELECT 1 FROM grepmesh_file_versions WHERE path=grepmesh_events.path)
+            AND NOT EXISTS(SELECT 1 FROM grepmesh_pending_ocr WHERE path=grepmesh_events.path)
+            AND NOT EXISTS(SELECT 1 FROM grepmesh_ocr_holds WHERE path=grepmesh_events.path)
+            AND NOT EXISTS(SELECT 1 FROM grepmesh_ocr_results WHERE path=grepmesh_events.path)
+            AND NOT EXISTS(SELECT 1 FROM grepmesh_ocr_attempts WHERE path=grepmesh_events.path)
+            AND NOT EXISTS(SELECT 1 FROM grepmesh_ocr_empty_results WHERE path=grepmesh_events.path)")?;
+        for version in missing
+            .iter()
+            .filter(|v| !outcomes.iter().any(|(_, id, _)| id == *v))
+        {
+            clear.execute([version])?;
         }
     }
     tx.commit()
@@ -393,6 +431,7 @@ mod tests {
                 job.version,
                 Outcome::Deferred(job.created + 8000),
             )],
+            &[],
             200,
         )
         .unwrap();
@@ -490,6 +529,48 @@ mod tests {
         let jobs = due(&c, 4).unwrap();
         assert!(jobs.contains_key(&stable));
         assert!(jobs.len() <= 16);
+    }
+
+    #[test]
+    fn transient_sweep_preserves_offline_indexed_ocr_and_superseded_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.db")).unwrap();
+        let mut c = index.connection().unwrap();
+        init(&c).unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let changes = [
+            "gone",
+            "indexed",
+            "pending",
+            "offline/note",
+            "newer",
+            "present",
+        ]
+        .into_iter()
+        .map(|name| (path(name), PendingIndexEvent::default()))
+        .collect();
+        fs::write(path("present"), "keep").unwrap();
+        enqueue(&mut c, &changes, 1).unwrap();
+        assert!(transient_candidates(&c, 2, &[dir.path().to_owned()])
+            .unwrap()
+            .is_empty());
+        let missing = transient_candidates(&c, 2, &[]).unwrap();
+        index.replace_document(&path("indexed"), "keep").unwrap();
+        c.execute(
+            "INSERT INTO grepmesh_pending_ocr VALUES(?1)",
+            [path("pending").to_str().unwrap()],
+        )
+        .unwrap();
+        enqueue(
+            &mut c,
+            &BTreeMap::from([(path("newer"), PendingIndexEvent::default())]),
+            3,
+        )
+        .unwrap();
+        ack_batch(&mut c, &[], &missing, 4).unwrap();
+        let remaining = due(&c, 5).unwrap();
+        assert_eq!(remaining.len(), 5);
+        assert!(!remaining.contains_key(&path("gone")));
     }
 
     #[test]
