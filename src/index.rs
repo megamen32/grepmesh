@@ -484,9 +484,11 @@ fn write_shared_body(connection: &Connection, path: &str, body: &str) -> Result<
 
 /// Drops this path's reference to its shared body. The body goes with its last
 /// reference; otherwise a remaining path takes over the body's search path.
-fn release_shared_path(connection: &Connection, path: &str) -> Result<(), String> {
+/// Drops this path's claim on a shared body; true when it had one. Such a path
+/// has no FTS row of its own, so callers have nothing more to look for.
+fn release_shared_path(connection: &Connection, path: &str) -> Result<bool, String> {
     let Some(hash) = path_body_hash(connection, path)? else {
-        return Ok(());
+        return Ok(false);
     };
     connection
         .execute(
@@ -501,7 +503,7 @@ fn release_shared_path(connection: &Connection, path: &str) -> Result<(), String
         )
         .map_err(|error| error.to_string())?;
     let Some(body) = body_ref_row(connection, &hash)? else {
-        return Ok(());
+        return Ok(true);
     };
     match plan_body_release(body.refs) {
         BodyRelease::DeleteBody => {
@@ -532,7 +534,7 @@ fn release_shared_path(connection: &Connection, path: &str) -> Result<(), String
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn upsert_shared_fingerprint(
@@ -1590,6 +1592,7 @@ impl PersistentIndex {
             transaction.commit().map_err(|error| error.to_string())?;
             return Ok(());
         }
+        let was_shared = release_shared_path(&transaction, &path)?;
         if let Some(rowid) = fts_rowid {
             transaction
                 .execute(
@@ -1597,7 +1600,7 @@ impl PersistentIndex {
                     params![rowid],
                 )
                 .map_err(|error| error.to_string())?;
-        } else if cache_exists {
+        } else if cache_exists && !was_shared {
             // A cache row without the row map is an interrupted migration or
             // external corruption. Pay for one legacy scan to repair it; the
             // normal new-document path never scans FTS by path.
@@ -1608,7 +1611,6 @@ impl PersistentIndex {
                 )
                 .map_err(|error| error.to_string())?;
         }
-        release_shared_path(&transaction, &path)?;
         if write_shared_body(&transaction, &path, &document.body)? {
             upsert_shared_fingerprint(
                 &transaction,
@@ -1843,7 +1845,7 @@ impl PersistentIndex {
             .transaction()
             .map_err(|error| error.to_string())?;
         let path = path.display().to_string();
-        release_shared_path(&transaction, &path)?;
+        let was_shared = release_shared_path(&transaction, &path)?;
         let rowid = transaction
             .query_row(
                 "SELECT fts_rowid FROM grepmesh_document_rows WHERE path=?1",
@@ -1866,7 +1868,7 @@ impl PersistentIndex {
                     params![rowid],
                 )
                 .map_err(|error| error.to_string())?;
-        } else if cache_exists {
+        } else if cache_exists && !was_shared {
             transaction
                 .execute(
                     "DELETE FROM grepmesh_documents WHERE path=?1 AND rowid NOT IN (SELECT fts_rowid FROM grepmesh_body_refs)",
@@ -8435,6 +8437,66 @@ mod body_dedup_tests {
             scalar(&index, "SELECT count(*) FROM grepmesh_path_bodies"),
             1
         );
+    }
+
+    /// SQLite steps, in thousands, that one call spends on this connection.
+    fn thousands_of_steps(connection: &mut Connection, run: impl FnOnce(&mut Connection)) -> usize {
+        let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&steps);
+        connection.progress_handler(
+            1000,
+            Some(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                false
+            }),
+        );
+        run(connection);
+        connection.progress_handler(0, None::<fn() -> bool>);
+        steps.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn dropping_or_rewriting_a_duplicate_never_scans_the_whole_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let [a, b, c] = ["a.txt", "b.txt", "c.txt"]
+            .map(|name| write_file(dir.path(), name, "one body in three files"));
+        for path in [&a, &b, &c] {
+            index
+                .replace_document(path, "one body in three files")
+                .unwrap();
+        }
+        let mut connection = index.connection().unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO grepmesh_documents(path, body) \
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4000) \
+                 SELECT '/filler/' || i, 'filler' FROM n",
+            )
+            .unwrap();
+
+        let removal = thousands_of_steps(&mut connection, |connection| {
+            index
+                .remove_document_with_connection(connection, &b)
+                .unwrap()
+        });
+        assert!(removal < 4, "removal took {removal} thousand steps");
+
+        let rewritten = IndexedDocument {
+            path: c.clone(),
+            body: "rewritten text".to_string(),
+            size: 14,
+            mtime_ns: 1,
+        };
+        let rewrite = thousands_of_steps(&mut connection, |connection| {
+            index
+                .replace_indexed_document_with_connection(connection, &rewritten)
+                .unwrap()
+        });
+        assert!(rewrite < 4, "rewrite took {rewrite} thousand steps");
+        drop(connection);
+        assert_eq!(index.candidates("three files").unwrap(), vec![a]);
+        assert_eq!(index.candidates("rewritten").unwrap(), vec![c]);
     }
 
     #[test]
