@@ -845,6 +845,54 @@ impl PersistentIndex {
         Ok(store)
     }
 
+    fn schedule_fts_merges(c: &Connection) -> rusqlite::Result<()> {
+        c.execute(
+            "INSERT INTO grepmesh_documents(grepmesh_documents,rank)
+                   SELECT 'automerge',0 WHERE NOT EXISTS
+                   (SELECT 1 FROM grepmesh_documents_config WHERE k='automerge' AND v=0)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    fn merge_step(c: &Connection) -> rusqlite::Result<bool> {
+        let before = c.total_changes();
+        c.execute(
+            "INSERT INTO grepmesh_documents(grepmesh_documents,rank) VALUES('merge',8)",
+            [],
+        )?;
+        Ok(c.total_changes() - before > 1)
+    }
+
+    fn start_fts_maintenance(&self, c: Connection) {
+        let writer = Arc::downgrade(&self.writer);
+        let path = self.path.clone();
+        thread::spawn(move || {
+            let mut delay = Duration::from_secs(1);
+            loop {
+                thread::sleep(delay);
+                let Some(writer) = writer.upgrade() else {
+                    break;
+                };
+                if crate::rebuild_guard::disk_block(&path).is_some() {
+                    delay = Duration::from_secs(5);
+                    continue;
+                }
+                let Ok(_lease) = writer.try_lock() else {
+                    continue;
+                };
+                delay = match Self::merge_step(&c) {
+                    Ok(true) => Duration::from_millis(100),
+                    Ok(false) => Duration::from_secs(1),
+                    Err(error) => {
+                        tracing::warn!(%error, "incremental FTS merge failed");
+                        Duration::from_secs(5)
+                    }
+                };
+            }
+        });
+    }
+
     fn open_for_service(path: PathBuf) -> Result<(Self, Connection), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
@@ -2955,7 +3003,16 @@ impl IndexManager {
             serve_existing_roots(&ready_root_state, &state, &configured_roots, || None);
         }
         thread::spawn(move || {
-            let _wal = wal;
+            if let (Some(index), Some(c)) = (&persistent_state, wal) {
+                // A default FTS flush can merge hundreds of pages while intake waits.
+                let configured = index.write_lease().and_then(|_lease| {
+                    PersistentIndex::schedule_fts_merges(&c).map_err(|e| e.to_string())
+                });
+                if let Err(error) = configured {
+                    tracing::warn!(%error, "could not switch FTS to incremental maintenance");
+                }
+                index.start_fts_maintenance(c);
+            }
             let index_storage_path = persistent_state.as_ref().map(|index| index.path.clone());
             let mut directory_activity = persistent_state
                 .as_ref()
@@ -5832,6 +5889,43 @@ mod tests {
         assert!(reader.is_readonly(rusqlite::DatabaseName::Main).unwrap());
         drop(lease);
         assert!(other.writer.try_lock().is_ok());
+    }
+
+    #[test]
+    fn service_moves_fts_merges_out_of_document_commits() {
+        let temp = tempfile::tempdir().unwrap();
+        let (index, c) =
+            PersistentIndex::open_for_service(temp.path().join("index.sqlite")).unwrap();
+        PersistentIndex::schedule_fts_merges(&c).unwrap();
+        for i in 0..8 {
+            c.execute(
+                "INSERT INTO grepmesh_documents(path,body) VALUES(?1,'searchablemarker')",
+                [i],
+            )
+            .unwrap();
+        }
+        let segments = || {
+            c.query_row(
+                "SELECT count(DISTINCT segid) FROM grepmesh_documents_idx",
+                [],
+                |r| r.get::<_, usize>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            c.query_row(
+                "SELECT coalesce((SELECT v FROM grepmesh_documents_config WHERE k='automerge'),4)",
+                [],
+                |r| r.get::<_, usize>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(segments(), 8);
+        assert!(PersistentIndex::merge_step(&c).unwrap());
+        assert!(segments() < 8);
+        assert_eq!(c.query_row("SELECT count(*) FROM grepmesh_documents WHERE grepmesh_documents MATCH 'searchablemarker'", [], |r|r.get::<_,usize>(0)).unwrap(),8);
+        drop(index);
     }
 
     #[test]
