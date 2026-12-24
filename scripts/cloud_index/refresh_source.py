@@ -22,7 +22,7 @@ import tempfile
 from cloud_index import (CloudStore, Publisher, MAX_DOCUMENT, digest,
                          ensure_tmpfs, json_bytes, safe_scope, valid_key)
 from oversize_support import MAX_OVERSIZE_DOCUMENT, publish_oversize
-from cloud_outbox import Outbox
+from cloud_outbox import Outbox, OutboxFull
 
 
 class StagingStore:
@@ -123,6 +123,8 @@ def build(staging, scratch, receipt, host, source_root, buckets):
         scope = safe_scope(stem + f'-b{i:02}')
         with gzip.open(scratch / f'{i}.gz', 'rt', encoding='utf-8') as stream:
             Publisher(staging, scratch, 16 * 1024 * 1024, 8192).publish(scope, stream)
+        # Staging lives in RAM: release each partition once it is indexed.
+        (scratch / f'{i}.gz').unlink()
         entries.append({'scope': scope, 'source_host': host, 'source_root': source_root,
                         'partition_count': buckets})
     if receipt['oversized']:
@@ -130,6 +132,7 @@ def build(staging, scratch, receipt, host, source_root, buckets):
         with gzip.open(scratch / 'oversize.gz', 'rt', encoding='utf-8') as stream:
             publish_oversize(staging, host, snapshot, (json.loads(x) for x in stream),
                              chunk_bytes=4 * 1024 * 1024)
+        (scratch / 'oversize.gz').unlink()
         entries[0]['oversize'] = {'host': host, 'snapshot': snapshot}
     return entries
 
@@ -225,8 +228,15 @@ def main():
             if len(replacement) > 128:
                 raise ValueError('Reader scope capacity exceeded')
             if outbox:
-                outbox.prepare(staging_dir, entries, receipt)
-                staging_dir = outbox.pending / 'payload'
+                try:
+                    outbox.prepare(staging_dir, entries, receipt)
+                    staging_dir = outbox.pending / 'payload'
+                except OutboxFull as error:
+                    # Hours of finished work: upload it from RAM without the
+                    # resumable copy instead of throwing it away.
+                    print(json.dumps({'action': 'outbox_skipped', 'host': args.host,
+                                      'warning': str(error)}), file=sys.stderr, flush=True)
+                    outbox = None
             deliver(args, staging_dir, entries)
             print(json.dumps({'action': 'published', 'host': args.host,
                               'objects': staging.puts, 'outbox_pending': bool(outbox),
