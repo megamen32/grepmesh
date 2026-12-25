@@ -305,6 +305,17 @@ impl Default for IndexActivityConfig {
     }
 }
 
+/// A caller may ask for this many results; `max_results` is what it gets without asking.
+const MOST_RESULTS: usize = 1000;
+
+impl LimitsConfig {
+    pub(crate) fn result_limit(&self, asked: Option<usize>) -> usize {
+        asked.map_or(self.max_results, |asked| {
+            asked.min(self.max_results.max(MOST_RESULTS))
+        })
+    }
+}
+
 fn default_max_results() -> usize {
     64
 }
@@ -1014,6 +1025,13 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::{default_exclude_globs, default_exclude_globs_for, AppConfig};
+
+    #[test]
+    fn a_caller_may_ask_for_more_results_than_the_default() {
+        let limits = super::LimitsConfig::default();
+        let given = [None, Some(5), Some(400), Some(5000)].map(|asked| limits.result_limit(asked));
+        assert_eq!(given, [limits.max_results, 5, 400, 1000]);
+    }
 
     #[test]
     fn a_settings_form_keeps_fields_it_does_not_have() {

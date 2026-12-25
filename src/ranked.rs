@@ -305,7 +305,7 @@ impl LocalBackend {
                     RankedCoverage::StrongMatch => {}
                 }
             }
-            let limit = request.limit.min(backend.limits.max_results);
+            let limit = backend.limits.result_limit(Some(request.limit));
             outcome.truncated |= outcome.hits.len() > limit;
             outcome.hits.truncate(limit);
             let mut response_bytes = 0;

@@ -86,6 +86,10 @@ The built-in exclusions are operational rather than security policy: dependency/
 
 Type the password (or any other string) into the ordinary search. Credential files (`.env`, keys, `*secret*` and the like) stay out of the index, but the live scan reads them. There a hit gives only the place and the setting's name, for example `DB_PASS=[REDACTED]`, without neighbouring lines, and only when the whole value was typed: parts of a value and regular expressions find nothing in such files, so a value cannot be guessed piece by piece. `limits.search_live_exclude_globs` still keeps a path out of the live scan too.
 
+Every hit names its machine when several machines answered. `old_copy: true` marks a path that looks like a kept copy (`*.bak*`, `*.before-*`, dated folders); such rows come last on a page. `limit` may go up to 1000 when every place matters.
+
+Files that only root may read need the separate root service, because GrepMesh itself runs as an ordinary user. It answers only whole values of at least 8 characters, and only with places. `deploy/places/` has the unit and example settings; point `limits.search_places_socket` at its socket. With `kubernetes` set it also searches Secrets, ConfigMaps and workload settings (`k8s://namespace/kind/name/...`). Only callers with verified read roots get its places. Without the service, or while it is down, the search works and says that root-only files were not searched.
+
 The typed text is not written to telemetry or search history (only its length is) and is not passed to `rg` in its arguments.
 
 Optionally, `redaction.known_secrets_file` names a file with fingerprints of known secrets, as written by `leakwatch fingerprint` (it holds no values). A known secret in any output is then shown by name: `[REDACTED:name]`. Copy the file over whenever it suits; it is read again within half a minute of a change. Without the file, or with a broken one, search works as usual.

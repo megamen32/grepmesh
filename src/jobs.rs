@@ -166,10 +166,7 @@ impl SearchJobs {
         let started_ms = now_ms();
         let job_id = fresh_handle("job")?;
         let targets = service.resolve_search_hosts(&args)?;
-        let limit = args
-            .limit
-            .unwrap_or(service.local.limits.max_results)
-            .min(service.local.limits.max_results);
+        let limit = service.local.limits.result_limit(args.limit);
         {
             let mut jobs = self
                 .inner

@@ -1,0 +1,21 @@
+[Unit]
+Description=GrepMesh: tells where a typed value is written in root-only files (places only)
+
+[Service]
+# Root runs this copy, so it must live where only root can write.
+ExecStart=/usr/local/lib/grepmesh-places/grepmesh-mcp --places /etc/grepmesh-places.json
+RuntimeDirectory=grepmesh-places
+RuntimeDirectoryMode=0755
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=5
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=1G
+ProtectSystem=strict
+PrivateTmp=no
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_CHOWN
+
+[Install]
+WantedBy=multi-user.target

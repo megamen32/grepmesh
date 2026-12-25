@@ -30,6 +30,7 @@ pub mod ocr;
 pub mod ocr;
 #[cfg(feature = "ocr")]
 mod ocr_png;
+mod old_copy;
 pub(crate) mod placement_client;
 #[cfg(unix)]
 pub mod places;
