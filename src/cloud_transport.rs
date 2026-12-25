@@ -7,37 +7,120 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, time::Duration};
 
-#[derive(Deserialize)]
-struct Route {
+/// The full archive answers from cloud storage: it needs longer than a live host.
+#[derive(Clone, Deserialize)]
+pub(crate) struct Route {
     url: String,
     secret_env: String,
+    /// Folders of the archived hosts that this server may search and read.
+    /// The policy is signed here, never taken from a caller.
+    #[serde(default)]
+    read_roots: Vec<String>,
 }
 
-pub(crate) fn is_signed_route(host: &str) -> bool {
-    std::env::var("GREPMESH_CLOUD_SIGNED_ROUTES")
-        .ok()
-        .and_then(|raw| serde_json::from_str::<BTreeMap<String, Route>>(&raw).ok())
-        .is_some_and(|routes| routes.contains_key(host))
+impl Route {
+    pub(crate) fn as_peer(&self, host_id: &str) -> crate::topology::PeerConfig {
+        crate::topology::PeerConfig {
+            host_id: host_id.to_owned(),
+            local_url: self.url.clone(),
+            routable_url: self.url.clone(),
+            gptadmin_proxy_url: None,
+            gptadmin_relay_url: None,
+        }
+    }
+}
+
+pub(crate) type Routes = BTreeMap<String, Route>;
+
+const ROUTES_ENV: &str = "GREPMESH_CLOUD_SIGNED_ROUTES";
+/// An archive answer is trimmed to the caller's limit after merging with other hosts.
+const MAX_SEARCH_RESPONSE: usize = 4 * 1024 * 1024;
+
+/// Archives this server can sign for. A broken entry only costs that archive.
+pub(crate) fn routes_from_env() -> Routes {
+    let Ok(raw) = std::env::var(ROUTES_ENV) else {
+        return Routes::new();
+    };
+    let (routes, problems) = usable_routes(&raw);
+    for problem in problems {
+        tracing::warn!("cloud archive not connected: {problem}");
+    }
+    routes
+}
+
+fn usable_routes(raw: &str) -> (Routes, Vec<String>) {
+    let entries: BTreeMap<String, Value> = match serde_json::from_str(raw) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return (
+                Routes::new(),
+                vec![format!("invalid {ROUTES_ENV}: {error}")],
+            )
+        }
+    };
+    let mut routes = Routes::new();
+    let mut problems = Vec::new();
+    for (host, entry) in entries {
+        match serde_json::from_value::<Route>(entry) {
+            Err(error) => problems.push(format!("{host}: {error}")),
+            Ok(route) if !valid_read_roots(&route.read_roots) => problems.push(format!(
+                "{host}: read_roots must list absolute folders below /"
+            )),
+            Ok(route) => {
+                routes.insert(host, route);
+            }
+        }
+    }
+    (routes, problems)
+}
+
+/// The reader refuses the filesystem root and device tree, so refuse them here too.
+fn valid_read_roots(roots: &[String]) -> bool {
+    !roots.is_empty()
+        && roots.iter().all(|root| {
+            root.starts_with('/')
+                && root != "/"
+                && root != "/dev"
+                && !root.starts_with("/dev/")
+                && !root.ends_with('/')
+                && !root.contains("//")
+                && !root.split('/').any(|part| part == ".." || part == ".")
+        })
+}
+
+/// The read policy for one request to an archive.
+fn read_policy(host: &str, route: &Route, arguments: &Value) -> Value {
+    let hash = |value: &Value| format!("{:x}", Sha256::digest(value.to_string()));
+    json!({
+        "version": 1,
+        "profile_id": "grepmesh-owner",
+        "profile_version": 1,
+        "roots_digest": hash(&json!(route.read_roots)),
+        "job_id": arguments["request_id"].as_str().filter(|id| !id.is_empty()).unwrap_or("grepmesh"),
+        "target": host,
+        "tool": "mcp_call",
+        "args_sha256": hash(arguments),
+        "read_roots": route.read_roots,
+    })
 }
 
 pub(crate) async fn call(
     host: &str,
+    route: &Route,
     tool: &str,
-    arguments: Value,
+    mut arguments: Value,
     limit: usize,
     timeout_ms: u64,
-) -> Result<Option<Value>> {
-    let Ok(raw) = std::env::var("GREPMESH_CLOUD_SIGNED_ROUTES") else {
-        return Ok(None);
+) -> Result<Value> {
+    let reads_content = !matches!(tool, "list_locations" | "search_status");
+    if reads_content && arguments["filesystem_acl"].is_null() {
+        arguments["filesystem_acl"] = read_policy(host, route, &arguments);
+    }
+    let limit = match tool {
+        "search" | "search_text" | "find_paths" => limit.max(MAX_SEARCH_RESPONSE),
+        _ => limit,
     };
-    let routes: BTreeMap<String, Route> =
-        serde_json::from_str(&raw).context("invalid signed cloud route configuration")?;
-    let Some(route) = routes.get(host) else {
-        return Ok(None);
-    };
-    call_route(route, tool, arguments, limit, timeout_ms)
-        .await
-        .map(Some)
+    call_route(route, tool, arguments, limit, timeout_ms).await
 }
 
 async fn call_route(
@@ -302,11 +385,42 @@ mod tests {
         assert!(bounded_prefix_result(byte_result(b"too long"), &args, 2, 8192).is_err());
     }
 
+    #[test]
+    fn one_broken_archive_does_not_disconnect_the_others() {
+        let good =
+            json!({"url":"http://127.0.0.1:1/mcp","secret_env":"S","read_roots":["/home/a"]});
+        let mut no_roots = good.clone();
+        no_roots.as_object_mut().unwrap().remove("read_roots");
+        let raw = json!({"archive":good,"old":no_roots,"odd":7}).to_string();
+        let (routes, problems) = usable_routes(&raw);
+        assert_eq!(routes.keys().collect::<Vec<_>>(), ["archive"]);
+        assert_eq!(problems.len(), 2);
+        assert_eq!(usable_routes("{").1.len(), 1);
+    }
+
+    #[test]
+    fn read_roots_never_reach_the_filesystem_root_or_devices() {
+        for (roots, valid) in [
+            (vec!["/home/a", "/etc"], true),
+            (vec![], false),
+            (vec!["/"], false),
+            (vec!["/home/a", "/dev"], false),
+            (vec!["/dev/sda"], false),
+            (vec!["home"], false),
+            (vec!["/home/../etc"], false),
+            (vec!["/home/"], false),
+        ] {
+            let roots: Vec<String> = roots.into_iter().map(str::to_owned).collect();
+            assert_eq!(valid_read_roots(&roots), valid, "{roots:?}");
+        }
+    }
+
     #[tokio::test]
     async fn unsigned_content_and_nonloopback_routes_fail_before_network() {
         let local = Route {
             url: "http://127.0.0.1:1/mcp".into(),
             secret_env: "NO_SECRET_FOR_UNSIGNED_TEST".into(),
+            read_roots: vec![],
         };
         for tool in ["search_text", "read_text", "find_paths"] {
             let error = call_route(&local, tool, json!({"path":"/home/allowed"}), 1000, 100)
@@ -322,6 +436,7 @@ mod tests {
             let route = Route {
                 url: url.into(),
                 secret_env: "NO_SECRET_FOR_UNSIGNED_TEST".into(),
+                read_roots: vec![],
             };
             assert!(call_route(&route, "search_status", json!({}), 1000, 100)
                 .await

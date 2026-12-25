@@ -233,6 +233,12 @@ impl SearchJobs {
             self.complete_telemetry(&job_id, None, true, 0, "complete")?;
         }
         let total_hosts = targets.len();
+        // An archive has its own deadline, longer than the wait for a slow host.
+        let patient = targets
+            .iter()
+            .filter(|host| service.is_archive(host))
+            .cloned()
+            .collect();
         for target in targets {
             // A stalled optional source cannot hold fresh results indefinitely.
             // Late pages remain append-only once a live result has been read.
@@ -386,6 +392,7 @@ impl SearchJobs {
         self.watch_stragglers(
             job_id.clone(),
             total_hosts,
+            patient,
             service.local.limits.search_straggler_grace_ms,
         );
         Ok(job_id)
@@ -393,7 +400,13 @@ impl SearchJobs {
 
     /// Fail open on a slow host: once a faster host has finished, report the
     /// remaining ones partial after the grace period. Their late hits still merge.
-    fn watch_stragglers(&self, job_id: String, total_hosts: usize, grace_ms: u64) {
+    fn watch_stragglers(
+        &self,
+        job_id: String,
+        total_hosts: usize,
+        patient: BTreeSet<String>,
+        grace_ms: u64,
+    ) {
         if grace_ms == 0 || total_hosts < 2 {
             return;
         }
@@ -414,8 +427,8 @@ impl SearchJobs {
                 if first_done_ms.is_none() && job.pending_hosts.len() < total_hosts {
                     first_done_ms = Some(now_ms());
                 }
-                let late =
-                    expired_stragglers(&job.pending_hosts, first_done_ms, now_ms(), grace_ms);
+                let hurried = &job.pending_hosts - &patient;
+                let late = expired_stragglers(&hurried, first_done_ms, now_ms(), grace_ms);
                 if late.is_empty() {
                     continue;
                 }
