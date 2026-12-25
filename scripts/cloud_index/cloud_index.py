@@ -10,8 +10,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote
 
 import gram_filter
+import shard_scan
 from shards_ahead import FETCHES, SHARDS_AHEAD, prefetched_shards
-from shared_bodies import copies_of, json_bytes, record_paths, shown_path, snapshot_time
+from shared_bodies import json_bytes, record_paths, snapshot_time
 
 P = pathlib.Path
 DEFAULT_ROOT = P('/run/user') / str(os.getuid()) / 'grepmesh-cloud-index'
@@ -653,10 +654,11 @@ def part_at(parts,number):
 
 
 class Reader:
-    def __init__(self,store,root,scope,cache_bytes=512*MIB,allowed_host=None,allowed_root=None,quadgram_overlay=None,shared_cache=None,gram_spec=None):
+    def __init__(self,store,root,scope,cache_bytes=512*MIB,allowed_host=None,allowed_root=None,quadgram_overlay=None,shared_cache=None,gram_spec=None,scans=None):
         self.store=store;self.root=P(root);self.scope=safe_scope(scope);self.limit=cache_bytes
         self.allowed_host=allowed_host;self.allowed_root=allowed_root;self.manifest=None
         self.shared_cache=shared_cache
+        self.scans=scans or shard_scan.Here()
         self.cache=collections.OrderedDict();self.used=0
         self.lock=shared_cache.lock if shared_cache is not None else threading.RLock()
         self.quadgram_overlay=quadgram_overlay;self.quadgram_filters={}
@@ -869,30 +871,23 @@ class Reader:
     def query(self,query,limit=20,glob=False,case_sensitive=False,roots=None,path_globs=None,deadline_seconds=25,authorized_roots=None,regex=False):
         if not query or len(query)>2048:raise ValueError('Query must be 1..2048 characters')
         limit=max(1,min(limit,MAX_RESULTS));hits=[];incomplete=[];started=time.monotonic();reads0=self.store.gets
-        hard=None
         if regex:
-            compiled=compile_bounded_regex(query)
-            if compiled is None:raise ValueError('Invalid regular expression: not an empty result')
-            std_compiled,hard=compiled
+            if compile_bounded_regex(query) is None:raise ValueError('Invalid regular expression: not an empty result')
             # Sound routing/prefilter: a body without the required literal cannot match.
             gram_source=sre_literal_required(query) or ''
         else:
-            std_compiled=None;gram_source='' if glob else query
+            gram_source='' if glob else query
         if not self.manifest:
             with self.lock:
                 if not self.manifest:self.refresh()
         m=self.manifest
-        # A search by name reads the path index alone, without the shards.
-        candidates=[] if glob and m.get('path_index') else self.candidates(m,gram_source,glob)
-        # Sections share one lock: download before it, or they download one after another.
-        with contextlib.closing(prefetched_shards(self.store,candidates,self.cache,started,deadline_seconds,
-                workers=SHARDS_AHEAD if self.shared_cache else 6,
-                limiter=self.shared_cache.fetch_slots if self.shared_cache else None)) as prefetched, self.lock:
-            if roots and not any(r in ['local',self.scope,m['source_root']] for r in roots):
-                permitted=[str(P(r)) for r in roots if P(r).is_absolute() and P(r).is_relative_to(m['source_root'])]
-                if not permitted:raise ValueError('No authorized root in this corpus')
-            else:permitted=[m['source_root']]
-            if glob and m.get('path_index'):
+        if roots and not any(r in ['local',self.scope,m['source_root']] for r in roots):
+            permitted=[str(P(r)) for r in roots if P(r).is_absolute() and P(r).is_relative_to(m['source_root'])]
+            if not permitted:raise ValueError('No authorized root in this corpus')
+        else:permitted=[m['source_root']]
+        if glob and m.get('path_index'):
+            # A search by name reads the path index alone, without the shards.
+            with self.lock:
                 try:
                     path=self.load(m['path_index'])
                     c=sqlite3.connect('file:'+quote(str(path))+'?mode=ro&immutable=1',uri=True)
@@ -918,75 +913,37 @@ class Reader:
                     'cloud_fetches':self.store.gets-reads0,
                     'elapsed_ms':round((time.monotonic()-started)*1000,2),
                     'complete_for_policy':m['complete_for_policy']}
-            searched=0
+        candidates=self.candidates(m,gram_source,glob)
+        ask=shard_scan.Ask(query,gram_source,glob,case_sensitive,regex,permitted,authorized_roots,path_globs,
+                           started+deadline_seconds,limit,m['source_host'],m['generated_at'])
+        searched=0;pending=collections.deque()
+        def start(part,packed):
+            # The lock keeps the shard in the cache until its search has begun, if it runs here.
+            with self.lock:return self.scans.submit(shard_scan.scan_shard,str(self.load(part,packed=packed)),ask,bool(part.get('expanding_casefold')))
+        def finish():
+            nonlocal searched
+            part,result=pending.popleft()
+            try:
+                try:found,problem=result()
+                except FileNotFoundError:
+                    with self.lock:found,problem=shard_scan.scan_shard(str(self.load(part)),ask,bool(part.get('expanding_casefold')))
+                hits.extend(found[:limit+1-len(hits)])
+                if problem:incomplete.append(problem)
+                else:searched+=1
+            except Exception as e:incomplete.append(type(e).__name__+': '+str(e)[:180])
+        # Sections share one lock: download before it, or they download one after another.
+        with contextlib.closing(prefetched_shards(self.store,candidates,self.cache,started,deadline_seconds,
+                workers=SHARDS_AHEAD if self.shared_cache else 6,
+                limiter=self.shared_cache.fetch_slots if self.shared_cache else None)) as prefetched:
             for part,downloaded in prefetched:
                 if time.monotonic()-started>deadline_seconds:incomplete.append('query deadline reached; remaining shards not searched');break
                 try:
                     if isinstance(downloaded,Exception):raise downloaded
-                    path=self.load(part,packed=downloaded)
-                    c=sqlite3.connect('file:'+quote(str(path))+'?mode=ro&immutable=1',uri=True)
-                    c.row_factory=sqlite3.Row;c.execute('PRAGMA cache_size=-2048');c.execute('PRAGMA temp_store=MEMORY')
-                    c.set_progress_handler(lambda: time.monotonic()-started>deadline_seconds,1000)
-                    try:
-                        gram_query=fts_gram_query(gram_source)
-                        if glob:
-                            rows=sql_path_rows(c,'docs',query,permitted,authorized_roots,path_globs,started+deadline_seconds,limit+1-len(hits))
-                        elif (gram_query and not part.get('expanding_casefold')
-                            and gram_source.casefold()==gram_source.lower()):
-                            found=c.execute('SELECT rowid FROM terms WHERE terms MATCH ?',(gram_query,))
-                        else:found=None
-                        def in_view(r):
-                            def under(tops):return any(r['path']==v or r['path'].startswith(v.rstrip('/')+'/') for v in tops)
-                            return (under(permitted) and (authorized_roots is None or under(authorized_roots))
-                                    and (not path_globs or any(fnmatch.fnmatchcase(r['path'],g) for g in path_globs)))
-                        def hit(r,line=0,column=0,text='',**extra):
-                            return {'host_id':HOST,'source_host':m['source_host'],'path':r['path'],'line_number':line,'column':column,
-                                    'context':[],'text':text[:3000],'size':r['size'],'modified_ms':r['mtime_ns']//1000000,
-                                    'created_ms':None,'body_sha256':r['sha'],'snapshot_at':m['generated_at'],**extra}
-                        # Archives written before shared bodies have one index row per path.
-                        shared='first' in {x[1] for x in c.execute('PRAGMA table_info(docs)')}
-                        if glob:groups=([r] for r in rows)
-                        else:
-                            if found is None:found=c.execute('SELECT id FROM docs'+(' WHERE id=first' if shared else ''))
-                            places='SELECT * FROM docs WHERE '+('first' if shared else 'id')+'=? ORDER BY id'
-                            groups=(c.execute(places,(row[0],)).fetchall() for row in found)
-                        for group in groups:
-                            if time.monotonic()-started>deadline_seconds:raise TimeoutError('query deadline')
-                            group=[r for r in group if in_view(r)]
-                            if not group:continue
-                            if glob:
-                                r=group[0];pattern=query.casefold()
-                                if not (fnmatch.fnmatchcase(r['path'].casefold(),pattern) or fnmatch.fnmatchcase(P(r['path']).name.casefold(),pattern)):continue
-                                hits.append(hit(r))
-                            else:
-                                sha=group[0]['sha']
-                                blob=c.execute('SELECT compressed FROM bodies WHERE sha=?',(sha,)).fetchone()[0]
-                                dec=zlib.decompressobj();raw=dec.decompress(blob,MAX_DOCUMENT+1)
-                                if not dec.eof or len(raw)>MAX_DOCUMENT or digest(raw)!=sha:raise ValueError('Document checksum mismatch')
-                                body=raw.decode('utf-8');match=None
-                                if regex:
-                                    match=regex_match_positions(std_compiled,hard,body,started+deadline_seconds)
-                                    def named(path):
-                                        remaining=started+deadline_seconds-time.monotonic()
-                                        if remaining<=0:raise TimeoutError('query deadline')
-                                        return hard.search(path,timeout=remaining) if hard is not None else std_compiled.search(path)
-                                else:
-                                    needle=query if case_sensitive else query.casefold()
-                                    for number,value in enumerate(body.splitlines(),1):
-                                        if needle in (value if case_sensitive else value.casefold()):match=(number,0,value);break
-                                    def named(path):return needle in (path if case_sensitive else path.casefold())
-                                by_name=[r for r in group if named(r['path'])] if match is None else []
-                                if match is None and not by_name and not regex and needle in (body if case_sensitive else body.casefold()):
-                                    match=(1,0,body[:1000])
-                                if match:
-                                    names=[r['path'] for r in group];shown=shown_path(names)
-                                    hits.append(hit(group[names.index(shown)],*match,**(copies_of(shown,names) if shared else {})))
-                                else:hits.extend(hit(r,text='[path match] '+r['path']) for r in by_name[:limit+1-len(hits)])
-                            if len(hits)>=limit+1:break
-                    finally:c.close()
-                    searched+=1
+                    pending.append((part,start(part,downloaded)))
                 except Exception as e:incomplete.append(type(e).__name__+': '+str(e)[:180])
+                if len(pending)>=self.scans.ahead:finish()
                 if len(hits)>limit:break
+        while pending and len(hits)<=limit:finish()
         return {'shards_total':len(candidates),'shards_missed':len(candidates)-searched if incomplete else 0,'results':hits[:limit],'partial':bool(incomplete),'truncated':len(hits)>limit,'warnings':incomplete,'content_indexed':True,'scope':self.scope,'source_documents':m['documents'],'cache_bytes':self.used,'cache_limit_bytes':self.limit,'cloud_fetches':self.store.gets-reads0,'elapsed_ms':round((time.monotonic()-started)*1000,2),'complete_for_policy':m['complete_for_policy']}
 
 
