@@ -89,9 +89,13 @@ const SYSTEM: &[&str] = &[
     "/sys",
     "/var/lib/dpkg",
 ];
+/// Image layers belong to Docker and containerd: only their own prune may touch them.
+const CONTAINER_STORES: &[&str] = &["overlay2", "io.containerd.snapshotter.v1.overlayfs"];
 
 pub fn kind(path: &str, dir: bool) -> Option<Kind> {
-    if SYSTEM.iter().any(|system| is_inside(path, system)) {
+    if SYSTEM.iter().any(|system| is_inside(path, system))
+        || path.split('/').any(|part| CONTAINER_STORES.contains(&part))
+    {
         return None;
     }
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -208,6 +212,17 @@ mod tests {
             ("/home/r/goldfish", true, None),
             ("/usr/lib/node_modules", true, None),
             ("/usrdata/node_modules", true, Some(Kind::Dependencies)),
+            (
+                "/var/lib/containerd/io.containerd.snapshotter.v1.overlayfs/snapshots",
+                true,
+                None,
+            ),
+            (
+                "/var/lib/docker-ssd/overlay2/d0e7/diff/root/.cache",
+                true,
+                None,
+            ),
+            ("/home/r/overlay2-notes/.cache", true, Some(Kind::Cache)),
         ] {
             assert_eq!(kind(path, dir), expected, "{path}");
         }
