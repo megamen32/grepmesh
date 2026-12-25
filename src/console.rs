@@ -372,14 +372,19 @@ fn persist_config(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
-async fn redaction_test(Json(request): Json<Value>) -> Response {
+async fn redaction_test(State(state): State<ConsoleState>, Json(request): Json<Value>) -> Response {
     let Some(text) = request.get("text").and_then(Value::as_str) else {
         return bad_request("text is required");
     };
     let Some(policy_value) = request.get("policy") else {
         return bad_request("policy is required");
     };
-    let policy: RedactionConfig = match serde_json::from_value(policy_value.clone()) {
+    // The form lacks some fields; the test must show what saving it would do.
+    let current = match state.config.lock() {
+        Ok(config) => config.redaction.clone(),
+        Err(_) => return bad_request("settings lock is unavailable"),
+    };
+    let policy: RedactionConfig = match current.updated(policy_value) {
         Ok(policy) => policy,
         Err(error) => return bad_request(format!("invalid redaction settings: {error}")),
     };

@@ -54,6 +54,15 @@ pub(crate) fn live_exclude_globs(index_globs: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Credential globs the owner wrote into the settings: these files stay unsearched.
+pub(crate) fn own_credential_globs(settings: &[String]) -> Vec<String> {
+    settings
+        .iter()
+        .filter(|glob| SECRET_EXCLUDE_GLOBS.contains(&glob.as_str()))
+        .cloned()
+        .collect()
+}
+
 /// Where `value` stands in `line` on its own, not as a part of a longer value.
 ///
 /// A delimiter such as `=`, `:` or a quote ends a value. Punctuation that passwords contain
@@ -204,6 +213,7 @@ mod tests {
             live_exclude_globs(&globs),
             ["**/node_modules/**", "**/mine.env"]
         );
+        assert_eq!(own_credential_globs(&globs), ["**/.env"]);
     }
 
     #[test]

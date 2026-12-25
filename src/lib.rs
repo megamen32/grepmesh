@@ -13,6 +13,7 @@ mod compute_ratings;
 pub mod config;
 pub mod console;
 mod federation;
+mod hidden_spans;
 pub mod index;
 pub mod jobs;
 mod known_secrets;

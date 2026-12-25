@@ -7,7 +7,10 @@
 //! still see *where* a credential lives.
 
 use crate::config::{ConsoleRedactionMode, McpRedactionMode, RedactionConfig};
-use crate::known_secrets::{is_mark, KnownSecrets};
+use crate::{
+    hidden_spans::{joined, Hidden},
+    known_secrets::{is_mark, mark, written, KnownSecrets, Written},
+};
 use regex::Regex;
 use serde_json::Value;
 use std::{
@@ -26,6 +29,8 @@ pub(crate) struct CompiledRedactionPolicy {
     /// Optional list of fingerprints, filled in by `known_secrets_file`.
     pub(crate) known: Arc<KnownSecrets>,
     pub(crate) known_file: Option<PathBuf>,
+    /// When the file behind `known` was written.
+    pub(crate) known_written: Written,
 }
 
 /// What to mask besides the built-in shapes.
@@ -50,6 +55,7 @@ pub(crate) fn compile_policy(
             .collect::<Result<_, _>>()?,
         known: Arc::default(),
         known_file: config.known_secrets_file.clone(),
+        known_written: None,
     })
 }
 
@@ -58,6 +64,8 @@ pub(crate) fn load_policy(
     config: &RedactionConfig,
 ) -> Result<CompiledRedactionPolicy, regex::Error> {
     compile_policy(config).map(|policy| CompiledRedactionPolicy {
+        // Noted before reading: a write in between is then seen as a change later.
+        known_written: written(policy.known_file.as_deref()),
         known: Arc::new(crate::known_secrets::load(policy.known_file.as_deref())),
         ..policy
     })
@@ -162,38 +170,61 @@ pub(crate) fn redact_line(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 fn redact_line_with_patterns<'a>(text: &'a str, rules: Rules<'_>) -> std::borrow::Cow<'a, str> {
-    let named = rules.known.mask(text);
-    let pass = TOKEN.replace_all(&named, MASK);
-    let assignment = ASSIGNMENT.replace_all(&pass, |caps: &regex::Captures| {
-        let value = &caps[2];
-        if is_mark(value.trim_matches(['"', '\''])) {
-            return caps[0].to_owned();
-        }
-        let open = value
-            .chars()
-            .next()
-            .filter(|c| matches!(c, '"' | '\''))
-            .map(String::from)
-            .unwrap_or_default();
-        // Always emit a closed value, even when a token inside was already
-        // masked: a dangling quote would make a second pass treat the
-        // following lines as still inside the secret. Re-masking a masked
-        // value yields the same text, so this stays idempotent.
-        format!("{}{open}{MASK}{open}", &caps[1])
+    let known = rules
+        .known
+        .find(text)
+        .into_iter()
+        .map(|(range, name)| Hidden {
+            range,
+            quote: None,
+            name: Some(name),
+        });
+    let whole = |found: regex::Match| Hidden {
+        range: found.range(),
+        quote: None,
+        name: None,
+    };
+    let assigned = ASSIGNMENT.captures_iter(text).filter_map(|caps| {
+        let value = caps.get(2).expect("value group");
+        let marked = is_mark(value.as_str().trim_matches(['"', '\'']));
+        (!marked).then(|| Hidden {
+            range: value.range(),
+            quote: value
+                .as_str()
+                .chars()
+                .next()
+                .filter(|c| matches!(c, '"' | '\'')),
+            name: None,
+        })
     });
-    let mut value = assignment.into_owned();
-    let mut changed = value != text;
-    for pattern in rules.extra {
-        let replaced = pattern.replace_all(&value, MASK);
-        if replaced.as_ref() != value {
-            changed = true;
-            value = replaced.into_owned();
-        }
+    let extra = rules
+        .extra
+        .iter()
+        .flat_map(|pattern| pattern.find_iter(text));
+    let hidden = joined(
+        known
+            .chain(TOKEN.find_iter(text).map(whole))
+            .chain(assigned)
+            .chain(extra.map(whole))
+            .filter(|part| !part.range.is_empty())
+            .collect(),
+    );
+    let mut out = String::with_capacity(text.len());
+    let mut end = 0;
+    for part in &hidden {
+        // Always a closed value: a dangling quote would make a second pass treat the
+        // following lines as still inside the secret.
+        let quote = part.quote.map(String::from).unwrap_or_default();
+        let shown = part.name.map_or_else(|| MASK.to_owned(), mark);
+        out.push_str(&text[end..part.range.start]);
+        out.push_str(&format!("{quote}{shown}{quote}"));
+        end = part.range.end;
     }
-    if changed {
-        std::borrow::Cow::Owned(value)
-    } else {
+    out.push_str(&text[end..]);
+    if out == text {
         std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(out)
     }
 }
 

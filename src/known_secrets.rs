@@ -75,7 +75,7 @@ fn top(hash: u64) -> u32 {
 }
 
 /// One word without quotes, so that masking a masked line changes nothing.
-fn mark(name: &str) -> String {
+pub(crate) fn mark(name: &str) -> String {
     let name: String = name
         .chars()
         .map(|c| {
@@ -125,7 +125,7 @@ impl KnownSecrets {
     }
 
     /// Places of known secrets, longest first where they overlap.
-    fn find(&self, text: &str) -> Vec<(Range<usize>, &str)> {
+    pub(crate) fn find(&self, text: &str) -> Vec<(Range<usize>, &str)> {
         let bytes = text.as_bytes();
         let mut found: Vec<(Range<usize>, &str)> = Vec::new();
         for (&len, same) in self
@@ -199,30 +199,44 @@ pub(crate) fn load(path: Option<&Path>) -> KnownSecrets {
     }
 }
 
-type Changed = Option<std::time::SystemTime>;
+/// When the file was last written; none if there is no file.
+pub(crate) type Written = Option<std::time::SystemTime>;
 
-/// The first look only remembers the state: the list was read at start.
-fn must_reload(seen: Option<Changed>, now: Changed) -> bool {
-    seen.is_some_and(|seen| seen != now)
+pub(crate) fn written(path: Option<&Path>) -> Written {
+    fs::metadata(path?).ok()?.modified().ok()
+}
+
+/// A list read from `path` counts only if the settings still name that file and it is not
+/// the one in use already.
+fn takes_over(current: (Option<&Path>, Written), read: (Option<&Path>, Written)) -> bool {
+    current.0 == read.0 && current.1 != read.1
 }
 
 /// Take over a list that was synced again, without a restart.
 pub(crate) fn spawn_refresh(policy: SharedRedactionPolicy) {
     tokio::spawn(async move {
-        let mut seen = None;
         loop {
-            let path = policy.read().ok().and_then(|p| p.known_file.clone());
-            let state = path
-                .as_deref()
-                .and_then(|path| fs::metadata(path).ok()?.modified().ok());
-            if must_reload(seen, state) {
-                let known = load(path.as_deref());
-                if let Ok(mut policy) = policy.write() {
-                    policy.known = Arc::new(known);
+            tokio::time::sleep(REFRESH).await;
+            let Some((path, used)) = policy
+                .read()
+                .ok()
+                .map(|policy| (policy.known_file.clone(), policy.known_written))
+            else {
+                continue;
+            };
+            // Noted before reading: a write in between is then seen as a change next time.
+            let now = written(path.as_deref());
+            if !takes_over((path.as_deref(), used), (path.as_deref(), now)) {
+                continue;
+            }
+            let known = Arc::new(load(path.as_deref()));
+            if let Ok(mut policy) = policy.write() {
+                let current = (policy.known_file.as_deref(), policy.known_written);
+                if takes_over(current, (path.as_deref(), now)) {
+                    policy.known = known;
+                    policy.known_written = now;
                 }
             }
-            seen = Some(state);
-            tokio::time::sleep(REFRESH).await;
         }
     });
 }
@@ -292,17 +306,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_list_is_read_again_only_after_a_change() {
+    fn a_list_takes_over_only_if_newer_and_still_wanted() {
         let at = |seconds| Some(std::time::UNIX_EPOCH + Duration::from_secs(seconds));
-        for (seen, now, reload) in [
-            (None, at(1), false),
-            (Some(at(1)), at(1), false),
-            (Some(at(1)), at(2), true),
-            (Some(at(1)), None, true),
-            (Some(None), None, false),
-            (Some(None), at(1), true),
+        let (one, two) = (Some(Path::new("/1")), Some(Path::new("/2")));
+        for (current, read, expected) in [
+            ((one, at(1)), (one, at(1)), false),
+            ((one, at(1)), (one, at(2)), true),
+            ((one, at(1)), (one, None), true),
+            ((one, None), (one, at(1)), true),
+            ((None, None), (None, None), false),
+            // The settings were saved with another file while this one was read.
+            ((two, at(1)), (one, at(2)), false),
         ] {
-            assert_eq!(must_reload(seen, now), reload, "{seen:?} {now:?}");
+            assert_eq!(takes_over(current, read), expected, "{current:?} {read:?}");
         }
     }
 }

@@ -384,6 +384,12 @@ fn a_known_secret_is_shown_by_name_and_stays_so() {
         assert_eq!(show(&text), shown);
         assert_eq!(show(shown), shown);
     }
+    // A known value in the setting's name does not switch off hiding its other value.
+    let odd = show(&format!("password_{VALUE}=other-private-12345"));
+    assert!(
+        !odd.contains("other-private") && !odd.contains(VALUE),
+        "{odd}"
+    );
     let value = redact_value_with_policy(serde_json::json!({"text": VALUE, "path": "/a"}), &policy);
     assert_eq!(
         value,

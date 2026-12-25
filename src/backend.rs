@@ -523,8 +523,12 @@ impl LocalBackend {
             .collect::<BTreeMap<_, _>>();
         root_paths.insert("local".to_string(), vec![root.clone()]);
         let mut excludes = default_exclude_globs_for(index_secret_files);
-        excludes.extend(exclude_globs);
-        excludes.extend(limits.index_activity.exclude_globs.clone());
+        let mut limits = limits;
+        let own = [exclude_globs, limits.index_activity.exclude_globs.clone()].concat();
+        limits
+            .search_live_exclude_globs
+            .extend(crate::secret_search::own_credential_globs(&own));
+        excludes.extend(own);
         excludes.sort();
         excludes.dedup();
         let primary_index_path = index_path.clone();
@@ -1864,6 +1868,8 @@ async fn search_text_impl(
     command.args([
         "-n",
         "--with-filename",
+        // A file name may hold `:7:`; only NUL cannot be in it.
+        "--null",
         "--line-buffered",
         "--threads=2",
         "--hidden",
@@ -2379,7 +2385,7 @@ fn path_query_matches(pattern: &str, path: &str) -> bool {
 }
 
 fn parse_rg_line(line: &str) -> Option<(&str, usize, &str)> {
-    let (path, rest) = line.split_once(':')?;
+    let (path, rest) = line.split_once('\0')?;
     let (line_no, text) = rest.split_once(':')?;
     Some((path, line_no.parse().ok()?, text))
 }
@@ -2708,7 +2714,7 @@ mod tests {
         let rg = temp.path().join("rg");
         fs::write(
             &rg,
-            "#!/bin/sh\nprintf './doc:1:marker\\n'\nexec /bin/sleep 3\n",
+            "#!/bin/sh\nprintf './doc\\0001:marker\\n'\nexec /bin/sleep 3\n",
         )
         .unwrap();
         fs::set_permissions(&rg, fs::Permissions::from_mode(0o700)).unwrap();
@@ -2782,7 +2788,11 @@ mod tests {
             fs::write(path.join("doc"), "marker\n").unwrap();
         }
         let rg = temp.path().join("rg");
-        fs::write(&rg, "#!/bin/sh\n/bin/sleep 1\nprintf './doc:1:marker\\n'\n").unwrap();
+        fs::write(
+            &rg,
+            "#!/bin/sh\n/bin/sleep 1\nprintf './doc\\0001:marker\\n'\n",
+        )
+        .unwrap();
         fs::set_permissions(&rg, fs::Permissions::from_mode(0o700)).unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -3062,7 +3072,7 @@ mod tests {
         let command = temp.path().join("rg");
         fs::write(
             &command,
-            "#!/bin/bash\necho $$ > pid\nprintf './doc:1:marker\\n'\nexec /bin/sleep 20\n",
+            "#!/bin/bash\necho $$ > pid\nprintf './doc\\0001:marker\\n'\nexec /bin/sleep 20\n",
         )
         .unwrap();
         fs::set_permissions(command, fs::Permissions::from_mode(0o700)).unwrap();

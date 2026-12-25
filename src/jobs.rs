@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -119,6 +119,17 @@ impl Default for SearchJobs {
     }
 }
 
+fn holds_typed_text(history: &Value) -> bool {
+    let mut records = history.as_array().into_iter().flatten();
+    records.any(|record| record.get("query").is_some())
+}
+
+fn write_history(dir: &Path, records: &impl Serialize) -> Result<()> {
+    let temp = dir.join(format!(".telemetry-{}.tmp", fresh_handle("write")?));
+    write_private_file(&temp, &serde_json::to_vec(records)?)?;
+    Ok(fs::rename(temp, dir.join("telemetry.json"))?)
+}
+
 impl SearchJobs {
     pub fn persistent(root: PathBuf, limits: &LimitsConfig) -> Result<Self> {
         let dir = root.join(".grepmesh-jobs");
@@ -135,9 +146,13 @@ impl SearchJobs {
                 fs::metadata(&history_path)?.len() <= MAX_TELEMETRY_BYTES as u64,
                 "search telemetry exceeds maximum size"
             );
-            Ok(serde_json::from_slice::<Vec<SearchTelemetry>>(&fs::read(
-                &history_path,
-            )?)?)
+            let bytes = fs::read(&history_path)?;
+            let records = serde_json::from_slice::<Vec<SearchTelemetry>>(&bytes)?;
+            // Older versions kept the typed text, which may be a password.
+            if holds_typed_text(&serde_json::from_slice(&bytes)?) {
+                write_history(&dir, &records)?;
+            }
+            Ok(records)
         };
         let records = read_history().unwrap_or_else(|_| {
             eprintln!("Ignoring unavailable or invalid optional search telemetry history");
@@ -521,12 +536,7 @@ impl SearchJobs {
         history.records.push(pending.record);
         trim_telemetry(&mut history.records)?;
         if let Some(store) = &self.persistence {
-            let path = store.dir.join("telemetry.json");
-            let temp = store
-                .dir
-                .join(format!(".telemetry-{}.tmp", fresh_handle("write")?));
-            write_private_file(&temp, &serde_json::to_vec(&history.records)?)?;
-            fs::rename(temp, path)?;
+            write_history(&store.dir, &history.records)?;
         }
         Ok(())
     }
@@ -1053,6 +1063,22 @@ mod tests {
         }
         let second = jobs.status(id, Some(next), None).unwrap();
         assert_eq!(second["results"][0]["path"], "/late-index");
+    }
+
+    #[test]
+    fn typed_text_kept_by_an_older_version_leaves_the_disk_at_start() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join(".grepmesh-jobs");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("telemetry.json");
+        let old = json!([{"job_id": "j", "query": "typed-password", "started_ms": 1,
+            "finished_ms": now_ms(), "duration_ms": 1, "status": "complete",
+            "result_count": 2, "host_timings": []}]);
+        fs::write(&path, old.to_string()).unwrap();
+        SearchJobs::persistent(temp.path().into(), &LimitsConfig::default()).unwrap();
+        let kept: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(!kept.to_string().contains("typed-password"));
+        assert_eq!(kept[0]["result_count"], 2);
     }
 
     #[test]

@@ -60,6 +60,21 @@ async fn a_typed_password_is_found_in_credential_files_without_showing_it() {
 }
 
 #[tokio::test]
+async fn a_file_name_with_colons_is_still_a_credential_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("creds:7:backup.env");
+    std::fs::write(&path, "VALUE=unguessable-abc123\n").unwrap();
+    let found = |query| search(temp.path(), query, SearchMode::Literal);
+    assert!(found("unguessable-abc").await.hits.is_empty());
+    let hits = found("unguessable-abc123").await.hits;
+    assert_eq!(hits[0].path, path.display().to_string());
+    assert_eq!(
+        (hits[0].line_number, hits[0].text.as_str()),
+        (1, "VALUE=[REDACTED]")
+    );
+}
+
+#[tokio::test]
 async fn a_credential_cannot_be_guessed_piece_by_piece() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(temp.path().join("app.env"), "TOKEN=abcdef123456\n").unwrap();
