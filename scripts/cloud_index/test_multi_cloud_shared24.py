@@ -156,7 +156,7 @@ class SharedCacheMixedSources(unittest.TestCase):
 
         def record_prefetch(*args, **kwargs):
             seen.append(kwargs.get('workers', 6))
-            yield from original(*args, **kwargs)
+            return original(*args, **kwargs)
 
         with patch.object(cloud_index, 'prefetched_shards', record_prefetch):
             result = reader.query('prefetch concurrency fixture',
