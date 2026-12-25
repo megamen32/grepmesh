@@ -3,14 +3,22 @@
 use crate::backend::SearchMode;
 
 /// What one ripgrep process reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     /// The whole directory it starts in.
     Tree,
+    /// Only settings files, this many levels deep.
+    Settings(usize),
     /// Only this many levels of it.
     Tops(usize),
     /// These files. ripgrep applies no path filter to named files.
     Files(Vec<String>),
 }
+
+/// Names of settings files, and names that begin with a dot.
+const SETTINGS: &str =
+    "settings:*.{json,jsonc,json5,toml,yaml,yml,env,ini,conf,cfg,properties,service,plist,xml}";
+const DOT_FILES: &str = "settings:.*";
 
 pub(crate) fn live_args(
     mode: &SearchMode,
@@ -29,6 +37,16 @@ pub(crate) fn live_args(
     let words = |words: &[&str]| words.iter().map(|word| (*word).to_owned()).collect();
     let (limits, paths): (Vec<String>, Vec<String>) = match target {
         Target::Tree => (vec![], words(&["."])),
+        Target::Settings(depth) => (
+            [
+                flag("--max-depth", depth.to_string()),
+                flag("--type-add", SETTINGS.into()),
+                flag("--type-add", DOT_FILES.into()),
+                flag("--type", "settings".into()),
+            ]
+            .concat(),
+            words(&["."]),
+        ),
         Target::Tops(depth) => (flag("--max-depth", depth.to_string()).into(), words(&["."])),
         // A changed file may be gone by now.
         Target::Files(files) => (words(&["--no-messages"]), files.clone()),
@@ -90,6 +108,8 @@ mod tests {
             line(16, Target::Tree)
         );
         assert!(line(2, Target::Tops(3)).contains(" --max-depth 3 "));
+        assert!(line(2, Target::Settings(3)).contains(" --max-depth 3 "));
+        assert!(line(2, Target::Settings(3)).contains(" --type settings "));
         let files = line(2, Target::Files(vec!["/a/b.md".into()]));
         assert!(files.contains(" --no-messages ") && files.ends_with(" -f - -- /a/b.md"));
     }
