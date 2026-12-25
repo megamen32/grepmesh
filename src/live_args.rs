@@ -15,10 +15,15 @@ pub(crate) enum Target {
     Files(Vec<String>),
 }
 
-/// Names of settings files, and names that begin with a dot.
+/// Names of settings files, of their saved copies (`config.toml.bak-1`), and names that begin
+/// with a dot.
 const SETTINGS: &str =
     "settings:*.{json,jsonc,json5,toml,yaml,yml,env,ini,conf,cfg,properties,service,plist,xml}";
+const COPIES: &str =
+    "settings:*.{json,jsonc,json5,toml,yaml,yml,env,ini,conf,cfg,properties}{.,-,_,~}*";
 const DOT_FILES: &str = "settings:.*";
+/// A few large files would take as long as all the small ones together; the next scans read them.
+const SETTINGS_MAX_BYTES: u64 = 1 << 20;
 
 pub(crate) fn live_args(
     mode: &SearchMode,
@@ -41,6 +46,7 @@ pub(crate) fn live_args(
             [
                 flag("--max-depth", depth.to_string()),
                 flag("--type-add", SETTINGS.into()),
+                flag("--type-add", COPIES.into()),
                 flag("--type-add", DOT_FILES.into()),
                 flag("--type", "settings".into()),
             ]
@@ -50,6 +56,10 @@ pub(crate) fn live_args(
         Target::Tops(depth) => (flag("--max-depth", depth.to_string()).into(), words(&["."])),
         // A changed file may be gone by now.
         Target::Files(files) => (words(&["--no-messages"]), files.clone()),
+    };
+    let max_file_bytes = match target {
+        Target::Settings(_) => max_file_bytes.min(SETTINGS_MAX_BYTES),
+        Target::Tree | Target::Tops(_) | Target::Files(_) => max_file_bytes,
     };
     [
         "-n",
@@ -110,7 +120,19 @@ mod tests {
         assert!(line(2, Target::Tops(3)).contains(" --max-depth 3 "));
         assert!(line(2, Target::Settings(3)).contains(" --max-depth 3 "));
         assert!(line(2, Target::Settings(3)).contains(" --type settings "));
+        assert!(line(2, Target::Settings(3)).contains(" --max-filesize 9 "));
         let files = line(2, Target::Files(vec!["/a/b.md".into()]));
         assert!(files.contains(" --no-messages ") && files.ends_with(" -f - -- /a/b.md"));
+    }
+
+    #[test]
+    fn large_files_wait_until_the_settings_are_read() {
+        let largest = |target| {
+            let args = live_args(&SearchMode::Literal, &[], &[], &target, 2, 16 << 20);
+            let at = args.iter().position(|arg| arg == "--max-filesize").unwrap();
+            args[at + 1].parse::<u64>().unwrap()
+        };
+        assert_eq!(largest(Target::Settings(3)), 1 << 20);
+        assert_eq!(largest(Target::Tops(3)), 16 << 20);
     }
 }
