@@ -346,7 +346,7 @@ pub(super) fn transient_candidates(
     let mut stmt = c.prepare(
         "WITH eligible AS NOT MATERIALIZED (
             SELECT version,path,due FROM grepmesh_events
-            WHERE due<=?1 AND attempts=0 AND subtree=0 AND renamed=0),
+            WHERE due<=?1 AND attempts=0 AND subtree=0),
          page AS (SELECT version,path FROM eligible WHERE version>?2 ORDER BY version LIMIT 128),
          newest AS (SELECT version,path FROM eligible ORDER BY due DESC,version DESC LIMIT 128)
          SELECT version,path,1 FROM page UNION ALL SELECT version,path,0 FROM newest",
@@ -730,6 +730,8 @@ mod tests {
         let path = |name: &str| dir.path().join(name);
         let changes = [
             "gone",
+            "renamed",
+            "subtree",
             "indexed",
             "pending",
             "offline/note",
@@ -737,7 +739,16 @@ mod tests {
             "present",
         ]
         .into_iter()
-        .map(|name| (path(name), PendingIndexEvent::default()))
+        .map(|name| {
+            (
+                path(name),
+                PendingIndexEvent {
+                    renamed: name != "gone",
+                    new_subtree: name == "subtree",
+                    count: 1,
+                },
+            )
+        })
         .collect();
         fs::write(path("present"), "keep").unwrap();
         enqueue(&mut c, &changes, 1).unwrap();
@@ -760,7 +771,9 @@ mod tests {
         .unwrap();
         ack_batch(&mut c, &[], &missing, 4).unwrap();
         let remaining = due(&c, 5).unwrap();
-        assert_eq!(remaining.len(), 5);
+        assert!(!remaining.contains_key(&path("renamed")));
+        assert!(remaining.contains_key(&path("subtree")));
+        assert_eq!(remaining.len(), 6);
         assert!(!remaining.contains_key(&path("gone")));
     }
 
