@@ -82,6 +82,33 @@ fn intake_batch(
         .collect()
 }
 
+// A single directory burst must not occupy every early writer page.
+fn intake_order(
+    batch: BTreeMap<PathBuf, PendingIndexEvent>,
+) -> impl ExactSizeIterator<Item = (PathBuf, PendingIndexEvent)> {
+    let interleave = batch.len() > 256;
+    let mut positions = BTreeMap::new();
+    let mut entries = batch
+        .into_iter()
+        .map(|(path, event)| {
+            let rank = if interleave {
+                let n = positions
+                    .entry(path.parent().unwrap_or(&path).to_owned())
+                    .or_insert(0usize);
+                *n += 1;
+                *n
+            } else {
+                0
+            };
+            (rank, path, event)
+        })
+        .collect::<Vec<_>>();
+    if interleave {
+        entries.sort_by_key(|(rank, _, _)| *rank);
+    }
+    entries.into_iter().map(|(_, path, event)| (path, event))
+}
+
 pub(super) fn intake(
     index: PersistentIndex,
     queue: Arc<Mutex<Option<Connection>>>,
@@ -91,7 +118,7 @@ pub(super) fn intake(
     let waiting = tx.pending.clone();
     thread::spawn(move || {
         while let Ok(first) = rx.recv() {
-            let mut pending = intake_batch(first, &rx, &waiting).into_iter();
+            let mut pending = intake_order(intake_batch(first, &rx, &waiting));
             // Yield between full pages so document commits can take the writer.
             loop {
                 let mut batch = pending.by_ref().take(256).collect::<BTreeMap<_, _>>();
@@ -257,7 +284,7 @@ pub(super) fn candidates(
         "WITH aged AS (SELECT version FROM (
                 SELECT version,priority,CASE WHEN attempts>0 THEN due ELSE created END AS waiting_since
                 FROM grepmesh_events WHERE due<=?1)
-             ORDER BY max(0,priority-(?1-waiting_since)/60000),waiting_since,version LIMIT 8),
+             ORDER BY max(0,priority-(?1-waiting_since)/60000),waiting_since,version LIMIT 4),
          stable AS (SELECT version FROM grepmesh_events WHERE due<=?1 AND version NOT IN aged
              ORDER BY priority,due,version LIMIT 4),
          elapsed AS (SELECT version FROM grepmesh_events WHERE due<=?1 AND attempts=0
@@ -480,6 +507,49 @@ pub(super) fn finish(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn isolated_notification_reaches_first_commit_during_directory_burst() {
+        let (tx, rx) = Intake::channel();
+        for i in 0..1500 {
+            tx.send((PathBuf::from(format!("busy/{i}")), false, false))
+                .unwrap();
+        }
+        let quiet = PathBuf::from("quiet/note");
+        tx.send((quiet.clone(), false, false)).unwrap();
+        let batch = intake_batch(rx.recv().unwrap(), &rx, &tx.pending);
+        let mut pending = intake_order(batch);
+        let first = pending.by_ref().take(256).collect::<BTreeMap<_, _>>();
+        assert!(first.contains_key(&quiet));
+        assert_eq!(first.len() + pending.count(), 1501);
+    }
+    #[test]
+    fn stale_missing_backlog_leaves_half_a_page_for_live_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&c).unwrap();
+        let batch = |prefix: &str| {
+            (0..16)
+                .map(|i| {
+                    (
+                        dir.path().join(format!("{prefix}{i}")),
+                        PendingIndexEvent::default(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        enqueue(&mut c, &batch("gone"), 1).unwrap();
+        let live = batch("live");
+        for path in live.keys() {
+            fs::write(path, "body").unwrap();
+        }
+        enqueue(&mut c, &live, 100000).unwrap();
+        let jobs = due(&c, 100001).unwrap();
+        assert_eq!(
+            jobs.keys().filter(|path| live.contains_key(*path)).count(),
+            8
+        );
+        assert_eq!(jobs.len(), 16);
+    }
     #[test]
     fn only_a_newer_queued_missing_subtree_covers_an_unindexed_child() {
         let dir = tempfile::tempdir().unwrap();
