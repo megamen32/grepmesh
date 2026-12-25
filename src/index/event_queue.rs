@@ -123,6 +123,7 @@ pub(super) fn intake(
 }
 
 pub(super) struct Job {
+    tier: (i64, bool),
     pub created: u64,
     pub version: i64,
     pub event: PendingIndexEvent,
@@ -243,16 +244,17 @@ pub(super) fn candidates(
          elapsed AS (SELECT version FROM grepmesh_events WHERE due<=?1 AND attempts=0
              AND priority=0 AND ?2>0 AND due-created=?2
              ORDER BY due DESC,version DESC LIMIT 2)
-         SELECT path,version,count,subtree,renamed,version IN aged OR version IN stable OR version IN elapsed AS reserved,created
+         SELECT path,version,count,subtree,renamed,version IN aged OR version IN stable OR version IN elapsed AS reserved,created,priority,(path GLOB '*.db' OR path GLOB '*.sqlite' OR path GLOB '*.sqlite3'
+             OR path GLOB '*-wal' OR path GLOB '*-shm') AS churn
          FROM grepmesh_events WHERE due<=?1
-         ORDER BY reserved DESC,priority,(path GLOB '*.db' OR path GLOB '*.sqlite' OR path GLOB '*.sqlite3'
-             OR path GLOB '*-wal' OR path GLOB '*-shm'),created DESC,version LIMIT 524",
+         ORDER BY reserved DESC,priority,churn,created DESC,version LIMIT 524",
     )?;
     let rows = stmt.query_map(params![now, debounce_ms], |r| {
         Ok((
             PathBuf::from(r.get::<_, String>(0)?),
             Job {
                 created: r.get(6)?,
+                tier: (r.get(7)?, r.get(8)?),
                 version: r.get(1)?,
                 event: PendingIndexEvent {
                     count: r.get(2)?,
@@ -266,21 +268,42 @@ pub(super) fn candidates(
     rows.collect()
 }
 
+fn fresh_order(mut rows: Candidates) -> Candidates {
+    let fresh = rows.partition_point(|(_, _, reserved)| *reserved);
+    let rest = &mut rows[fresh..];
+    let Some((_, rest)) = rest.split_first_mut() else {
+        return rows;
+    };
+    let mut counts = BTreeMap::new();
+    for (path, _, _) in rest.iter() {
+        *counts
+            .entry(path.parent().unwrap_or(path).to_owned())
+            .or_insert(0usize) += 1;
+    }
+    // Keep the first fresh slot in SQL order; share the rest with quieter directories.
+    rest.sort_by_cached_key(|(path, job, _)| (job.tier, counts[path.parent().unwrap_or(path)]));
+    rows
+}
+
 pub(super) fn select_page(rows: Candidates) -> BTreeMap<PathBuf, Job> {
-    let mut page = BTreeMap::new();
+    let mut ready = Vec::new();
     let mut fallback = Vec::new();
-    for (path, job, reserved) in rows {
-        if reserved || path.is_file() {
-            page.insert(path, job);
-            if has_backlog(&page) {
+    for row in rows {
+        if row.2 || row.0.is_file() {
+            ready.push(row);
+            if ready.len() == 48 {
                 break;
             }
         } else {
-            fallback.push((path, job));
+            fallback.push(row);
         }
     }
-    page.extend(fallback.into_iter().take(16 - page.len()));
-    page
+    fresh_order(ready)
+        .into_iter()
+        .chain(fallback)
+        .take(16)
+        .map(|(path, job, _)| (path, job))
+        .collect()
 }
 
 #[cfg(test)]
@@ -391,6 +414,40 @@ pub(super) fn finish(
 
 #[cfg(test)]
 mod tests {
+    // Fast unit (<1s, max 5s): two active directories must not take all fresh slots.
+    #[test]
+    fn isolated_edit_survives_newer_existing_file_bursts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&c).unwrap();
+        let batch = |folder: &str, count: usize| {
+            let parent = dir.path().join(folder);
+            fs::create_dir(&parent).unwrap();
+            (0..count)
+                .map(|i| {
+                    let path = parent.join(format!("{i}.rs"));
+                    fs::write(&path, "body").unwrap();
+                    (path, PendingIndexEvent::default())
+                })
+                .collect()
+        };
+        enqueue(&mut c, &batch("old", 16), 1).unwrap();
+        enqueue(&mut c, &batch("quiet", 1), 2).unwrap();
+        enqueue(&mut c, &batch("busy", 12), 3).unwrap();
+        enqueue(&mut c, &batch("new", 12), 4).unwrap();
+        enqueue(
+            &mut c,
+            &BTreeMap::from([(dir.path().join("vanished"), PendingIndexEvent::default())]),
+            5,
+        )
+        .unwrap();
+        let page = due(&c, 5).unwrap();
+        assert!(page.contains_key(&dir.path().join("quiet/0.rs")));
+        assert!(page.contains_key(&dir.path().join("old/0.rs")));
+        assert!(page.contains_key(&dir.path().join("new/0.rs")));
+        assert_eq!(page.len(), 16);
+        assert_eq!(backlog(&c).unwrap().0, 42);
+    }
     use super::*;
     #[test]
     fn sweep_reaches_middle_even_when_both_ends_are_offline() {
