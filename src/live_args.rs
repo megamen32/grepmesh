@@ -20,7 +20,7 @@ pub(crate) enum Target {
 const SETTINGS: &str =
     "settings:*.{json,jsonc,json5,toml,yaml,yml,env,ini,conf,cfg,properties,service,plist,xml}";
 const COPIES: &str =
-    "settings:*.{json,jsonc,json5,toml,yaml,yml,env,ini,conf,cfg,properties}{.,-,_,~}*";
+    "settings:*.{json,jsonc,json5,toml,yaml,yml,env,ini,conf,cfg,properties,service,plist,xml}{.,-,_,~}*";
 const DOT_FILES: &str = "settings:.*";
 /// A few large files would take as long as all the small ones together; the next scans read them.
 const SETTINGS_MAX_BYTES: u64 = 1 << 20;

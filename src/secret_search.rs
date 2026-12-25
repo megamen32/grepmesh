@@ -7,6 +7,7 @@
 use crate::{
     backend::{MatchLine, SearchHit, SearchMode},
     config::SECRET_EXCLUDE_GLOBS,
+    old_copy::is_old_copy,
     redact::MASK,
 };
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -39,17 +40,25 @@ const KEY_KINDS: &[&str] = &[
 ];
 
 static SECRET_FILES: LazyLock<GlobSet> = LazyLock::new(|| {
+    // A subtree glob matches the children only, a name glob the entry only.
+    built_in_set(|glob| [glob.to_string(), format!("{glob}/**")])
+});
+
+/// `credentials.json.bak`: the name of a credential file with something after it.
+static SECRET_FILE_COPIES: LazyLock<GlobSet> =
+    LazyLock::new(|| built_in_set(|glob| [format!("{glob}{{.,-,_,~}}*")]));
+
+fn built_in_set<const N: usize>(patterns: impl Fn(&str) -> [String; N]) -> GlobSet {
     SECRET_EXCLUDE_GLOBS
         .iter()
-        // A subtree glob matches the children only, a name glob the entry only.
-        .flat_map(|glob| [glob.to_string(), format!("{glob}/**")])
+        .flat_map(|glob| patterns(glob))
         .fold(GlobSetBuilder::new(), |mut set, glob| {
             set.add(Glob::new(&glob).expect("valid built-in glob"));
             set
         })
         .build()
         .expect("valid built-in globs")
-});
+}
 
 /// `NAME=value`, `name: value` or `"name": value` at the start of a line. Text that only
 /// ends in `=` is base64 padding, not a name.
@@ -61,7 +70,8 @@ static NAMED_VALUE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(crate) fn is_secret_file(path: &str) -> bool {
-    SECRET_FILES.is_match(path.trim_start_matches('/'))
+    let relative = path.trim_start_matches('/');
+    SECRET_FILES.is_match(relative) || (is_old_copy(path) && SECRET_FILE_COPIES.is_match(relative))
 }
 
 /// Globs for the live scan: the built-in credential globs guard the index only.
@@ -221,6 +231,22 @@ mod tests {
                 },
             ],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_saved_copy_of_a_credential_file_is_guarded_too() {
+        for path in [
+            "/home/me/.config/app/credentials.json.bak",
+            "/home/me/.codex/auth.json.before-login",
+            "/home/me/.kube/config.bak-20261225",
+            "/srv/tls/site.key.old",
+            "/home/me/.npmrc~",
+        ] {
+            assert!(is_secret_file(path), "{path}");
+        }
+        for path in ["/srv/src/api.key.ts", "/home/me/app/config.json.bak"] {
+            assert!(!is_secret_file(path), "{path}");
         }
     }
 
