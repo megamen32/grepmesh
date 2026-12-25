@@ -59,6 +59,9 @@ struct Args {
     /// Walk configured roots and export originals without a persistent index.
     #[arg(long, conflicts_with_all = ["cloud_export", "compact_cache_bodies"])]
     cloud_export_roots: bool,
+    /// Measure disk_usage.roots, save the result for the disk_usage tool, then exit.
+    #[arg(long, conflicts_with_all = ["cloud_export", "cloud_export_roots", "compact_cache_bodies"])]
+    disk_usage_scan: bool,
     /// Compact one bounded batch of verified duplicate extraction-cache bodies and exit.
     #[arg(long)]
     compact_cache_bodies: bool,
@@ -84,6 +87,12 @@ fn main() -> anyhow::Result<()> {
     }
     let config = args.config.expect("required by the argument parser");
     let config = AppConfig::from_path(&config)?;
+    if args.disk_usage_scan {
+        #[cfg(unix)]
+        return grepmesh::disk_usage::scan::run(&config.disk_usage);
+        #[cfg(not(unix))]
+        anyhow::bail!("--disk-usage-scan needs Linux or macOS");
+    }
     if args.cloud_export_roots || args.cloud_export.is_some() {
         return grepmesh::cloud_export::run(&config, args.cloud_export.as_deref());
     }

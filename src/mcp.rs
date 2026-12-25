@@ -1,3 +1,7 @@
+#[path = "mcp_disk_usage.rs"]
+mod disk_usage;
+pub use disk_usage::DiskUsageArgs;
+
 use crate::{
     backend::{
         dedup_hits, DirectoryEntry, DuplicateFileHash, DuplicateScan, LocalBackend, Location,
@@ -474,6 +478,7 @@ fn default_read_roots(
 #[derive(Clone)]
 pub struct MeshService {
     pub local: LocalBackend,
+    pub(crate) disk_usage: Arc<crate::disk_usage::DiskUsageConfig>,
     pub topology: Arc<RwLock<Topology>>,
     pub(crate) redaction_policy: crate::redact::SharedRedactionPolicy,
     pub client: Client,
@@ -490,6 +495,7 @@ impl MeshService {
     pub fn new(local: LocalBackend, topology: Topology) -> Self {
         Self {
             local,
+            disk_usage: Arc::default(),
             topology: Arc::new(RwLock::new(topology)),
             redaction_policy: Arc::new(RwLock::new(crate::redact::default_policy())),
             // Peer URLs are private mesh routes. They must not inherit a

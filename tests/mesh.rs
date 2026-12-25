@@ -637,6 +637,7 @@ async fn black_box_two_process_peer_fanout_and_partial_results() {
     let url_a = format!("http://127.0.0.1:{port_a}/mcp");
     let url_b = format!("http://127.0.0.1:{port_b}/mcp");
     let cfg_b = AppConfig {
+        disk_usage: Default::default(),
         host_id: "B".into(),
         bind: format!("127.0.0.1:{port_b}").parse().unwrap(),
         local_bind: None,
@@ -665,6 +666,7 @@ async fn black_box_two_process_peer_fanout_and_partial_results() {
         config_path: None,
     };
     let cfg_a = AppConfig {
+        disk_usage: Default::default(),
         host_id: "A".into(),
         bind: format!("127.0.0.1:{port_a}").parse().unwrap(),
         local_bind: None,
@@ -958,6 +960,7 @@ async fn remote_partial_status_and_local_results_survive_fanout() {
     let port = free_port();
     let url = format!("http://127.0.0.1:{port}/mcp");
     let cfg = AppConfig {
+        disk_usage: Default::default(),
         host_id: "A".into(),
         bind: format!("127.0.0.1:{port}").parse().unwrap(),
         local_bind: None,
@@ -1089,6 +1092,7 @@ async fn stalled_peer_body_keeps_completed_local_results() {
     let port = free_port();
     let url = format!("http://127.0.0.1:{port}/mcp");
     let cfg = AppConfig {
+        disk_usage: Default::default(),
         host_id: "A".into(),
         bind: format!("127.0.0.1:{port}").parse().unwrap(),
         local_bind: None,
@@ -1212,6 +1216,7 @@ async fn async_search_status_returns_a_bounded_final_page() {
     let port = free_port();
     let url = format!("http://127.0.0.1:{port}/mcp");
     let cfg = AppConfig {
+        disk_usage: Default::default(),
         host_id: "B".into(),
         bind: format!("127.0.0.1:{port}").parse().unwrap(),
         local_bind: None,
@@ -1423,6 +1428,7 @@ async fn search_with_sufficient_wait_returns_the_complete_result_directly() {
     let port = free_port();
     let url = format!("http://127.0.0.1:{port}/mcp");
     let cfg = AppConfig {
+        disk_usage: Default::default(),
         host_id: "A".into(),
         bind: format!("127.0.0.1:{port}").parse().unwrap(),
         local_bind: None,
@@ -1489,6 +1495,7 @@ async fn search_tool_defaults_to_compact_ranges_with_search_text_compat_alias() 
     let port = free_port();
     let url = format!("http://127.0.0.1:{port}/mcp");
     let config = AppConfig {
+        disk_usage: Default::default(),
         host_id: "A".into(),
         bind: format!("127.0.0.1:{port}").parse().unwrap(),
         local_bind: None,

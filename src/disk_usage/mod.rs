@@ -1,0 +1,63 @@
+//! Folder sizes for "what fills this disk", kept apart from the text index.
+//!
+//! The text index skips `node_modules`, build output and caches, which are often the
+//! biggest folders. A scan (`grepmesh-mcp --disk-usage-scan`) walks one filesystem,
+//! writes a small snapshot file, and the `disk_usage` tool only reads that file.
+//! Nothing in this module deletes anything.
+pub mod classify;
+pub mod pace;
+pub mod query;
+#[cfg(unix)]
+pub mod scan;
+pub mod snapshot;
+pub mod tool;
+#[cfg(unix)]
+pub mod walk;
+pub mod worktrees;
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// One folder or file that is at least `min_kib` big.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub path: String,
+    pub kib: u64,
+    /// Newest change anywhere inside, unix seconds.
+    pub changed: i64,
+    pub dir: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Totals {
+    pub seen: u64,
+    pub unreadable: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiskUsageConfig {
+    /// Filesystem roots to measure. Empty: the tool and the scan are off.
+    pub roots: Vec<PathBuf>,
+    pub snapshot_dir: PathBuf,
+    /// Never measured and never shown.
+    pub exclude_globs: Vec<String>,
+    pub min_kib: u64,
+    /// The scan pauses above this share of time stalled on IO, percent.
+    pub pause_io_pressure: u32,
+    /// The scan gives up above this share and keeps the previous snapshot.
+    pub stop_io_pressure: u32,
+}
+
+impl Default for DiskUsageConfig {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            snapshot_dir: PathBuf::from("/var/lib/grepmesh-mcp/disk-usage"),
+            exclude_globs: Vec::new(),
+            min_kib: 1024,
+            pause_io_pressure: 25,
+            stop_io_pressure: 50,
+        }
+    }
+}
