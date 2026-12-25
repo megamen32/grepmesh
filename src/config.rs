@@ -58,8 +58,6 @@ pub fn default_exclude_globs_for(index_secret_files: bool) -> Vec<String> {
 fn base_exclude_globs() -> Vec<String> {
     [
         "**/containerd/**",
-        "**/worktrees/**",
-        "**/.worktrees/**",
         "**/herder-artifacts/**",
         "**/overlay2/**",
         "**/avd-download/**",
@@ -1197,6 +1195,8 @@ mod secret_exclude_tests {
         let set = builder.build().unwrap();
         for path in [
             ".claude/.credentials.json",
+            "home/worktrees/project/task/.env",
+            "project/.worktrees/task/target/debug/app",
             "etc/grepmesh-mcp/peer.env",
             "project/.env",
             "project/.env.local",
@@ -1208,6 +1208,8 @@ mod secret_exclude_tests {
         }
         for path in [
             "src/auth.rs",
+            "home/worktrees/project/task/src/lib.rs",
+            "project/.worktrees/task/src/main.rs",
             "docs/oauth.md",
             "project/env.rs",
             "README.md",
