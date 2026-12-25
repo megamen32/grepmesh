@@ -339,9 +339,8 @@ pub(super) enum Outcome {
 pub(super) fn transient_candidates(
     c: &Connection,
     cutoff: u64,
-    aliases: &[PathBuf],
     after: i64,
-) -> rusqlite::Result<(Vec<i64>, i64)> {
+) -> rusqlite::Result<(BTreeMap<i64, PathBuf>, i64)> {
     // Advance past inaccessible parents even if no event can be acknowledged.
     let mut stmt = c.prepare(
         "WITH eligible AS NOT MATERIALIZED (
@@ -352,7 +351,7 @@ pub(super) fn transient_candidates(
          SELECT version,path,1 FROM page UNION ALL SELECT version,path,0 FROM newest",
     )?;
     let mut rows = stmt.query(params![cutoff, after])?;
-    let mut missing = BTreeSet::new();
+    let mut page = BTreeMap::new();
     let mut next = 0;
     while let Some(row) = rows.next()? {
         let version = row.get::<_, i64>(0)?;
@@ -360,13 +359,31 @@ pub(super) fn transient_candidates(
             next = next.max(version);
         }
         let path = PathBuf::from(row.get::<_, String>(1)?);
-        if !aliases.iter().any(|root| path.starts_with(root))
-            && row_evidence(&path) == RowEvidence::Missing
-        {
-            missing.insert(version);
-        }
+        page.insert(version, path);
     }
-    Ok((missing.into_iter().collect(), next))
+    Ok((page, next))
+}
+
+// Filesystem latency must not pin the WAL during event processing.
+pub(super) fn missing_versions(page: BTreeMap<i64, PathBuf>, aliases: &[PathBuf]) -> Vec<i64> {
+    page.into_iter()
+        .filter(|(_, path)| {
+            !aliases.iter().any(|root| path.starts_with(root))
+                && row_evidence(path) == RowEvidence::Missing
+        })
+        .map(|(version, _)| version)
+        .collect()
+}
+
+#[cfg(test)]
+fn transient_missing(
+    c: &Connection,
+    cutoff: u64,
+    aliases: &[PathBuf],
+    after: i64,
+) -> rusqlite::Result<(Vec<i64>, i64)> {
+    transient_candidates(c, cutoff, after)
+        .map(|(page, next)| (missing_versions(page, aliases), next))
 }
 
 pub(super) fn ack_batch(
@@ -433,6 +450,26 @@ pub(super) fn finish(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sweep_checks_recreated_paths_after_releasing_the_read_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.db")).unwrap();
+        let mut writer = index.connection().unwrap();
+        init(&writer).unwrap();
+        let path = dir.path().join("recreated.txt");
+        let changes = BTreeMap::from([(path.clone(), PendingIndexEvent::default())]);
+        enqueue(&mut writer, &changes, 1).unwrap();
+        let page = {
+            let reader = index
+                .read_connection(Instant::now() + Duration::from_secs(5))
+                .unwrap();
+            transient_candidates(&reader, 2, 0).unwrap().0
+        };
+        fs::write(&path, "returned").unwrap();
+        let missing = missing_versions(page, &[]);
+        ack_batch(&mut writer, &[], &missing, 3).unwrap();
+        assert!(due(&writer, 4).unwrap().contains_key(&path));
+    }
     // Fast unit (<1s, max 5s): two active directories must not take all fresh slots.
     #[test]
     fn isolated_edit_survives_newer_existing_file_bursts() {
@@ -487,7 +524,7 @@ mod tests {
         enqueue(&mut c, &changes, 1).unwrap();
         let mut cursor = 0;
         for _ in 0..4 {
-            let (missing, next) = transient_candidates(&c, 2, &[], cursor).unwrap();
+            let (missing, next) = transient_missing(&c, 2, &[], cursor).unwrap();
             cursor = next;
             ack_batch(&mut c, &[], &missing, 4).unwrap();
         }
@@ -557,7 +594,7 @@ mod tests {
         .unwrap();
         enqueue(&mut c, &burst("new"), 3).unwrap();
         assert!(due(&c, 4).unwrap().contains_key(&note));
-        let missing = transient_candidates(&c, 4, &[], 0).unwrap().0;
+        let missing = transient_missing(&c, 4, &[], 0).unwrap().0;
         ack_batch(&mut c, &[], &missing, 4).unwrap();
         assert_eq!(backlog(&c).unwrap().0, 257);
         assert!(due(&c, 4).unwrap().contains_key(&note));
@@ -752,11 +789,11 @@ mod tests {
         .collect();
         fs::write(path("present"), "keep").unwrap();
         enqueue(&mut c, &changes, 1).unwrap();
-        assert!(transient_candidates(&c, 2, &[dir.path().to_owned()], 0)
+        assert!(transient_missing(&c, 2, &[dir.path().to_owned()], 0)
             .unwrap()
             .0
             .is_empty());
-        let missing = transient_candidates(&c, 2, &[], 0).unwrap().0;
+        let missing = transient_missing(&c, 2, &[], 0).unwrap().0;
         index.replace_document(&path("indexed"), "keep").unwrap();
         c.execute(
             "INSERT INTO grepmesh_pending_ocr VALUES(?1)",

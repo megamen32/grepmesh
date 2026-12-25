@@ -3579,7 +3579,7 @@ impl IndexManager {
                         })
                         .collect::<BTreeMap<_, _>>();
                     let mut jobs = BTreeMap::new();
-                    let mut missing = Vec::new();
+                    let mut sweep = BTreeMap::new();
                     if let Some(index) = persistent_state.as_ref() {
                         let staged = {
                             let now = unix_time_ms();
@@ -3602,20 +3602,9 @@ impl IndexManager {
                                 )
                                 .map_err(|e| e.to_string())?;
                                 if continuing {
-                                    let aliases = roots
-                                        .values()
-                                        .flatten()
-                                        .filter_map(|root| {
-                                            fs::canonicalize(root).ok().filter(|p| p != root)
-                                        })
-                                        .collect::<Vec<_>>();
-                                    (missing, sweep_cursor) = event_queue::transient_candidates(
-                                        &c,
-                                        cutoff,
-                                        &aliases,
-                                        sweep_cursor,
-                                    )
-                                    .map_err(|e| e.to_string())?;
+                                    (sweep, sweep_cursor) =
+                                        event_queue::transient_candidates(&c, cutoff, sweep_cursor)
+                                            .map_err(|e| e.to_string())?;
                                 }
                                 Ok(batch)
                             })
@@ -3729,6 +3718,18 @@ impl IndexManager {
                                 (path, job.version, outcome)
                             })
                             .collect::<Vec<_>>();
+                        let missing = if sweep.is_empty() {
+                            Vec::new()
+                        } else {
+                            let aliases = roots
+                                .values()
+                                .flatten()
+                                .filter_map(|root| {
+                                    fs::canonicalize(root).ok().filter(|p| p != root)
+                                })
+                                .collect::<Vec<_>>();
+                            event_queue::missing_versions(sweep, &aliases)
+                        };
                         let mut slot = queue.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(c) = slot.as_mut() {
                             if let Err(error) = index.write_lease().and_then(|_writer| {
