@@ -12,7 +12,11 @@ from __future__ import annotations
 import gzip
 import itertools
 import json
+import os
 
+# Only integer arrays here. OpenBLAS would start a thread per core in every
+# process that searches shards.
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
 try:
     import numpy
 except ImportError:  # slower, same result
