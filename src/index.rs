@@ -4451,7 +4451,10 @@ fn reconcile_event_paths(
             return completed;
         }
     };
-    for path in &ready {
+    // Keep cold deletion lookups behind searchable files in the same bounded page.
+    let mut ordered = ready.iter().collect::<Vec<_>>();
+    ordered.sort_by_cached_key(|path| !path.is_file());
+    for path in ordered {
         let key = path.clone();
         let Some((root, canonical_root)) = configured_roots
             .iter()
@@ -5927,6 +5930,45 @@ fn excluded(path: &Path, root: &Path, excludes: &GlobSet) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ready_document_commits_before_cold_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let removed = root.join("a.txt");
+        let present = root.join("z.txt");
+        let index = PersistentIndex::open(root.join("index.sqlite")).unwrap();
+        fs::write(&removed, "old").unwrap();
+        index.replace_document(&removed, "old").unwrap();
+        fs::remove_file(&removed).unwrap();
+        fs::write(&present, "first").unwrap();
+        let ready = BTreeSet::from([removed.clone(), present.clone()]);
+        let c = index.connection().unwrap();
+        c.execute_batch("CREATE TABLE changes(seq INTEGER PRIMARY KEY, path TEXT);
+            CREATE TRIGGER record_delete AFTER DELETE ON grepmesh_extraction_cache BEGIN INSERT INTO changes(path) VALUES(old.path); END;
+            CREATE TRIGGER record_write AFTER INSERT ON grepmesh_extraction_cache BEGIN INSERT INTO changes(path) VALUES(new.path); END;").unwrap();
+        let done = reconcile_event_paths(
+            &ready,
+            &BTreeMap::new(),
+            &BTreeMap::from([("docs".into(), vec![root])]),
+            &[],
+            &Default::default(),
+            &mut BTreeMap::new(),
+            &Arc::new(RwLock::new(IndexSnapshot::default())),
+            1 << 20,
+            None,
+            None,
+            &index,
+            None,
+            None,
+        );
+        assert_eq!(done, ready);
+        let first: String = c
+            .query_row("SELECT path FROM changes ORDER BY seq LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(PathBuf::from(first), present);
+    }
     #[test]
     fn exhausted_watch_retries_same_directory_and_keeps_siblings() {
         let dir = tempfile::tempdir().unwrap();
