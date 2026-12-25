@@ -20,6 +20,7 @@ impl SourceAdapter for Herder<'_> {
             indexed: true,
             semantic: true,
             read: true,
+            private: true,
             ..Capabilities::NONE
         }
     }

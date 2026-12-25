@@ -26,6 +26,8 @@ jobs:
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
+      # Registered by build.rs, so cargo fmt does not see them.
+      - run: rustfmt --edition 2021 --check src/federation/adapters/*.rs
 
   rust:
     name: ${{ matrix.check }}

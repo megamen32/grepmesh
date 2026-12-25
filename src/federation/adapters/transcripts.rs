@@ -11,7 +11,7 @@ pub(super) const SOURCE: Source = Source {
     description: "Agent session logs on this host: messages with every word, one hit per session.",
     default_on: true,
     budget_ms: 4000,
-    setup: "",
+    setup: "No agent session logs here. Set GREPMESH_TRANSCRIPT_ROOTS.",
     connect: |_| Box::new(Transcripts::from_env()),
 };
 
@@ -45,6 +45,10 @@ impl SourceAdapter for Transcripts {
             read: true,
             ..Capabilities::NONE
         }
+    }
+
+    fn configured(&self) -> bool {
+        self.0.iter().any(|root| root.exists())
     }
 
     fn search<'a>(&'a self, request: &'a Search, budget: Duration) -> BoxFuture<'a, Result<Page>> {

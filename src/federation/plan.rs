@@ -13,6 +13,8 @@ pub(super) struct Candidate {
     pub default_on: bool,
     pub budget_ms: u64,
     pub configured: bool,
+    /// The caller has the owner's own access.
+    pub owner: bool,
     pub capabilities: Capabilities,
 }
 
@@ -54,6 +56,8 @@ pub(super) enum Outcome {
     Unknown,
     Unsupported,
     Unconfigured,
+    /// Holds personal data and the caller is not the owner.
+    OwnerOnly,
     /// Left out by the caller's own `require` filter.
     LacksCapability {
         missing: Vec<String>,
@@ -83,7 +87,7 @@ impl Outcome {
     pub fn is_partial(&self) -> bool {
         match self {
             Self::Ok { partial, .. } => *partial,
-            Self::Unconfigured | Self::LacksCapability { .. } => false,
+            Self::Unconfigured | Self::OwnerOnly | Self::LacksCapability { .. } => false,
             _ => true,
         }
     }
@@ -153,7 +157,14 @@ fn refusal(candidate: &Candidate, require: &BTreeSet<String>) -> Option<Outcome>
     if !missing.is_empty() {
         return Some(Outcome::LacksCapability { missing });
     }
+    if !may_search(candidate.capabilities, candidate.owner) {
+        return Some(Outcome::OwnerOnly);
+    }
     (!candidate.configured).then_some(Outcome::Unconfigured)
+}
+
+pub(super) fn may_search(capabilities: Capabilities, owner: bool) -> bool {
+    owner || !capabilities.private
 }
 
 fn timeout_ms(candidate: &Candidate, selection: &Selection<'_>) -> u64 {
@@ -176,6 +187,7 @@ mod tests {
             default_on: true,
             budget_ms: 4000,
             configured: true,
+            owner: false,
             capabilities: Capabilities {
                 search: true,
                 ..Capabilities::NONE
@@ -264,6 +276,27 @@ mod tests {
                 skip("mute", Outcome::Unsupported)
             ]
         );
+    }
+
+    #[test]
+    fn private_sources_answer_only_the_owner() {
+        let chats = |owner| Candidate {
+            owner,
+            capabilities: Capabilities {
+                search: true,
+                private: true,
+                ..Capabilities::NONE
+            },
+            ..candidate("chats")
+        };
+        for named in [None, Some(&["chats"][..])] {
+            assert_eq!(
+                run(&[chats(false)], named, &[]).unwrap(),
+                [skip("chats", Outcome::OwnerOnly)]
+            );
+            assert_eq!(run(&[chats(true)], named, &[]).unwrap(), [go(0)]);
+        }
+        assert!(!Outcome::OwnerOnly.is_partial());
     }
 
     #[test]

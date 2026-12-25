@@ -91,7 +91,9 @@ pub(super) struct Search {
     /// Search only sources that declare all of these capabilities.
     #[serde(default)]
     require: BTreeSet<String>,
-    /// Ask sources that can summarize for an answer, not only hits.
+    /// Ask for an answer, not only hits. Read by adapters that declare the
+    /// summary capability; none does yet.
+    #[allow(dead_code)]
     #[serde(default)]
     summarize: bool,
     limit: Option<usize>,
@@ -121,19 +123,28 @@ fn connect(service: &MeshService) -> Vec<Connected<'_>> {
 pub(super) fn list(service: &MeshService) -> Value {
     let sources: Vec<_> = connect(service)
         .iter()
-        .map(|(source, adapter)| describe(source, adapter.capabilities(), adapter.configured()))
+        .map(|(source, adapter)| {
+            let capabilities = adapter.capabilities();
+            let setup = if !plan::may_search(capabilities, service.native_full_access) {
+                Some("Needs the owner's own access.")
+            } else {
+                (!adapter.configured()).then_some(source.setup)
+            };
+            describe(source, capabilities, setup)
+        })
         .collect();
     json!({"sources":sources,"capabilities":Capabilities::catalog()})
 }
 
-fn describe(source: &Source, capabilities: Capabilities, configured: bool) -> Value {
+/// `setup` says what is missing; `None` means the source is ready.
+fn describe(source: &Source, capabilities: Capabilities, setup: Option<&str>) -> Value {
     let mut entry = json!({
         "id":source.id,"label":source.label,"description":source.description,
-        "capabilities":capabilities,"configured":configured,"default":source.default_on,
+        "capabilities":capabilities,"configured":setup.is_none(),"default":source.default_on,
         "budget_ms":source.budget_ms
     });
-    if !configured {
-        entry["setup"] = source.setup.into();
+    if let Some(setup) = setup {
+        entry["setup"] = setup.into();
     }
     entry
 }
@@ -172,7 +183,7 @@ pub(super) fn search_schema() -> Value {
 
 pub(super) async fn call(service: &MeshService, arguments: Value) -> Result<Value> {
     let request = serde_json::from_value(arguments)?;
-    search(&connect(service), &request).await
+    search(&connect(service), service.native_full_access, &request).await
 }
 
 /// A short single-line excerpt: whitespace collapsed, at most 240 characters.
@@ -217,7 +228,7 @@ async fn send(request: RequestBuilder, budget: Duration) -> Result<Response> {
     Ok(result.map_err(reqwest::Error::without_url)?)
 }
 
-async fn search(sources: &[Connected<'_>], request: &Search) -> Result<Value> {
+async fn search(sources: &[Connected<'_>], owner: bool, request: &Search) -> Result<Value> {
     anyhow::ensure!(!request.query.trim().is_empty(), "query must not be empty");
     let candidates: Vec<_> = sources
         .iter()
@@ -226,6 +237,7 @@ async fn search(sources: &[Connected<'_>], request: &Search) -> Result<Value> {
             default_on: source.default_on,
             budget_ms: source.budget_ms,
             configured: adapter.configured(),
+            owner,
             capabilities: adapter.capabilities(),
         })
         .collect();
@@ -398,7 +410,7 @@ mod tests {
             .into_iter()
             .map(|source| (source, Box::new(Stub(source.id)) as Box<dyn SourceAdapter>))
             .collect();
-        let result = search(&sources, &request).await.unwrap();
+        let result = search(&sources, true, &request).await.unwrap();
         assert_eq!(result["hits"][0]["source"], "ok");
         assert_eq!(result["summaries"], json!({"ok":"short answer"}));
         let status = &result["source_status"];
@@ -432,9 +444,9 @@ mod tests {
 
     #[test]
     fn unconfigured_source_says_how_to_switch_it_on() {
-        let off = describe(&OK, Capabilities::NONE, false);
+        let off = describe(&OK, Capabilities::NONE, Some(OK.setup));
         assert_eq!(off["setup"], "set STUB_URL");
-        assert!(describe(&OK, Capabilities::NONE, true)
+        assert!(describe(&OK, Capabilities::NONE, None)
             .get("setup")
             .is_none());
     }

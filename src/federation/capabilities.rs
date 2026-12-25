@@ -42,6 +42,7 @@ capabilities! {
     semantic: "Finds by meaning, not only by words.",
     summary: "Can write an answer with an LLM when summarize is set.",
     external: "The query leaves the owner's own servers.",
+    private: "Holds personal data, so only the owner's own access may search it.",
     hosts: "Can be narrowed to chosen hosts and folders.",
     preview: "The console can browse and preview its hits.",
 }

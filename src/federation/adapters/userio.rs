@@ -20,6 +20,7 @@ impl SourceAdapter for UserIo<'_> {
             indexed: true,
             semantic: true,
             read: true,
+            private: true,
             ..Capabilities::NONE
         }
     }
