@@ -1,4 +1,6 @@
 mod access;
+#[cfg(test)]
+mod archive_tests;
 pub mod backend;
 pub mod backup_catalog;
 pub mod body_refs;
