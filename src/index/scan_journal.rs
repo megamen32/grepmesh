@@ -96,6 +96,12 @@ pub(super) fn begin(c: &mut Connection, scope: &str, now: u64) -> rusqlite::Resu
     Ok(now)
 }
 
+pub(super) fn skipped(c: &Connection) -> rusqlite::Result<BTreeSet<PathBuf>> {
+    let mut stmt = c.prepare("SELECT DISTINCT path FROM grepmesh_scan_skipped")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?;
+    rows.collect()
+}
+
 pub(super) fn seeded(c: &Connection, root: &Path) -> rusqlite::Result<bool> {
     c.query_row(
         "SELECT EXISTS(SELECT 1 FROM grepmesh_scan_roots WHERE root=?1)",
