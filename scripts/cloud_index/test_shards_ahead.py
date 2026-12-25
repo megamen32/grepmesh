@@ -6,12 +6,26 @@ from unittest import mock
 
 from cloud_index import MIB, Publisher, SharedShardCache
 from multi_cloud import MultiReader
-from shards_ahead import FETCHES, prefetched_shards
+from shards_ahead import FETCHES, needs_download, prefetched_shards, time_left, width
 import test_multi_cloud_shared24 as fixture
 
 
 def parts(count):
     return [{'sha256': '%064x' % i, 'key': 'part-%d' % i, 'packed_bytes': 9} for i in range(count)]
+
+
+class Decisions(unittest.TestCase):
+    def test_time_left(self):
+        for now, deadline, left in ((1, 5, 4), (5, 5, 0), (9, 5, 0)):
+            self.assertEqual(time_left(now, deadline), left)
+
+    def test_width_is_never_zero_nor_more_than_the_shards(self):
+        for workers, count, expected in ((4, 9, 4), (4, 2, 2), (4, 0, 1), (0, 3, 1)):
+            self.assertEqual(width(workers, count), expected)
+
+    def test_only_a_shard_outside_the_cache_is_downloaded(self):
+        self.assertFalse(needs_download({'sha256': 'a'}, {'a': 'file'}))
+        self.assertTrue(needs_download({'sha256': 'b'}, {'a': 'file'}))
 
 
 class Store:

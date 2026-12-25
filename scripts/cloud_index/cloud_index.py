@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 import gram_filter
 import shard_scan
-from shards_ahead import FETCHES, SHARDS_AHEAD, prefetched_shards
+from shards_ahead import FETCHES, SHARDS_AHEAD, needs_download, prefetched_shards
 from shared_bodies import json_bytes, record_paths, snapshot_time
 
 P = pathlib.Path
@@ -918,7 +918,8 @@ class Reader:
                            started+deadline_seconds,limit,m['source_host'],m['generated_at'])
         searched=0;pending=collections.deque()
         def start(part,packed):
-            # The lock keeps the shard in the cache until its search has begun, if it runs here.
+            # Another section may have pushed the shard out of the cache: download it before the lock.
+            if packed is None and needs_download(part,self.cache):packed=ahead.fetch(part)
             with self.lock:return self.scans.submit(shard_scan.scan_shard,str(self.load(part,packed=packed)),ask,bool(part.get('expanding_casefold')))
         def finish():
             nonlocal searched
@@ -926,7 +927,8 @@ class Reader:
             try:
                 try:found,problem=result()
                 except FileNotFoundError:
-                    with self.lock:found,problem=shard_scan.scan_shard(str(self.load(part)),ask,bool(part.get('expanding_casefold')))
+                    packed=ahead.fetch(part)
+                    with self.lock:found,problem=shard_scan.scan_shard(str(self.load(part,packed=packed)),ask,bool(part.get('expanding_casefold')))
                 hits.extend(found[:limit+1-len(hits)])
                 if problem:incomplete.append(problem)
                 else:searched+=1
@@ -934,8 +936,8 @@ class Reader:
         # Sections share one lock: download before it, or they download one after another.
         with contextlib.closing(prefetched_shards(self.store,candidates,self.cache,started,deadline_seconds,
                 workers=SHARDS_AHEAD if self.shared_cache else 6,
-                limiter=self.shared_cache.fetch_slots if self.shared_cache else None)) as prefetched:
-            for part,downloaded in prefetched:
+                limiter=self.shared_cache.fetch_slots if self.shared_cache else None)) as ahead:
+            for part,downloaded in ahead:
                 if time.monotonic()-started>deadline_seconds:incomplete.append('query deadline reached; remaining shards not searched');break
                 try:
                     if isinstance(downloaded,Exception):raise downloaded

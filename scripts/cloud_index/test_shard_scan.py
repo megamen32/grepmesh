@@ -86,10 +86,19 @@ class SameAnswer(unittest.TestCase):
                 section.clear()
             return scan(*args)
 
-        with mock.patch.object(reader.scans, 'submit', drop):
+        get, waits = self.store.get, []
+
+        def get_and_look(key, limit):
+            waits.append(reader.shared_cache.lock._is_owned())
+            return get(key, limit)
+
+        with mock.patch.object(reader.scans, 'submit', drop), \
+                mock.patch.object(self.store, 'get', get_and_look):
+            reader.query('common needle', limit=500)
             found = reader.query('common needle', limit=500)
         self.assertFalse(found['partial'], found['warnings'])
         self.assertEqual(len(found['results']), 240)
+        self.assertNotIn(True, waits, 'a download held the lock all sections share')
 
 
 if __name__ == '__main__':
