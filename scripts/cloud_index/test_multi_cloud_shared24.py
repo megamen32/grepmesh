@@ -15,6 +15,7 @@ import unittest
 from cloud_index import (MemoryStore, Publisher, Reader, SharedShardCache,
                          MIB, document, ensure_tmpfs, json_bytes)
 from multi_cloud import MultiReader
+from shards_ahead import SHARDS_AHEAD
 
 
 def make_stream(host, paths):
@@ -155,13 +156,13 @@ class SharedCacheMixedSources(unittest.TestCase):
 
         def record_prefetch(*args, **kwargs):
             seen.append(kwargs.get('workers', 6))
-            yield from original(*args, **kwargs)
+            return original(*args, **kwargs)
 
         with patch.object(cloud_index, 'prefetched_shards', record_prefetch):
             result = reader.query('prefetch concurrency fixture',
                                   authorized_roots=['/private'])
         self.assertEqual(len(result['results']), 1)
-        self.assertEqual(seen, [2])
+        self.assertEqual(seen, [SHARDS_AHEAD])
         self.assertLessEqual(shared.used, 64 * MIB)
 
         standalone_root = self.root / 'standalone'
@@ -173,7 +174,7 @@ class SharedCacheMixedSources(unittest.TestCase):
             old_result = standalone.query('prefetch concurrency fixture',
                                           authorized_roots=['/private'])
         self.assertEqual(len(old_result['results']), 1)
-        self.assertEqual(seen, [2, 6])
+        self.assertEqual(seen, [SHARDS_AHEAD, 6])
         standalone.clear()
         reader.clear()
         self.assertEqual(shared.used, 0)
@@ -217,7 +218,7 @@ class SharedCacheMixedSources(unittest.TestCase):
         import time
         from unittest.mock import patch
         pub = Publisher(self.store, self.root, 64 * 1024)
-        shared = SharedShardCache(128 * MIB)
+        shared = SharedShardCache(128 * MIB, fetches=2)
         readers = []
         for i in range(3):
             scope = 'timeout-sequence-%d' % i
@@ -273,6 +274,7 @@ class SharedCacheMixedSources(unittest.TestCase):
 
     def test_cloud_prefetch_scheduler_does_not_submit_more_than_worker_limit(self):
         import cloud_index
+        import shards_ahead
         import time
         from unittest.mock import patch
 
@@ -306,7 +308,7 @@ class SharedCacheMixedSources(unittest.TestCase):
         # the former scheduler silently stopped after one fetched part.
         for workers in (1, 2, 3):
             with self.subTest(workers=workers):
-                with patch.object(cloud_index, 'ThreadPoolExecutor', TrackingExecutor):
+                with patch.object(shards_ahead, 'ThreadPoolExecutor', TrackingExecutor):
                     rows = list(cloud_index.prefetched_shards(
                         FakeStore(), parts, {}, time.monotonic(), 5, workers=workers))
                 self.assertEqual(len(rows), len(parts))

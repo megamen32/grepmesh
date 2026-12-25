@@ -10,6 +10,8 @@ import argparse, contextlib, fnmatch, hashlib, json, os, re, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from gram_filter import query_bits
+from shard_scan import Here, ScanPool
+from shards_ahead import SECTIONS_AHEAD
 from cloud_index import CloudStore, Reader, sre_literal_required, incomplete_note, SharedShardCache, ensure_tmpfs, safe_scope, serve, MIB, MAX_RESULTS, HOST, \
     compile_bounded_regex, regex_match_positions
 from oversize_support import OversizeIndex, oversize_pointer_key
@@ -69,7 +71,7 @@ def route_live_readers(readers, path):
     return [r for r in readers if id(r) not in skipped]
 
 class MultiReader:
-    def __init__(self, store, root, scopes, cache_mib=512):
+    def __init__(self, store, root, scopes, cache_mib=512, scan_processes=0):
         if not 1 <= len(scopes) <= 128:
             raise ValueError('An explicit list of 1..128 scopes is required')
         self.store=store
@@ -83,6 +85,7 @@ class MultiReader:
             quota=self.limit
         if quota < 4*MIB:
             raise ValueError('Give each scope at least 4 MiB of bounded cache')
+        self.scans=ScanPool(scan_processes) if scan_processes else Here()
         seen=set()
         self.oversize=[]
         for entry in scopes:
@@ -95,7 +98,7 @@ class MultiReader:
             seen.add(scope)
             self.readers.append(Reader(store,root,scope,quota,source_host,source_root,
                                        quadgram_overlay=entry.get('quadgram_overlay'), shared_cache=self.shared_cache,
-                                       gram_spec=entry.get('gram_filter')))
+                                       gram_spec=entry.get('gram_filter'), scans=self.scans))
             self.readers[-1].partition_count=entry.get('partition_count')
             spec=entry.get('oversize')
             if spec is not None:
@@ -324,6 +327,7 @@ class MultiReader:
             warnings.append(entry['scope']+': '+type(error).__name__+': '+str(error)[:160])
         return hits,warnings
 
+    def close(self):self.scans.close()
     def query(self,query,limit=20,glob=False,case_sensitive=False,roots=None,
               path_globs=None,deadline_seconds=55,authorized_roots=None,regex=False):
         if self.manifest is None:self.refresh()
@@ -376,7 +380,7 @@ class MultiReader:
                 return reader.scope,TimeoutError('Global cloud text deadline; scope not searched')
             return read_scope(reader,budget)
         if selected:
-            # Four independent scopes at most. Each queued scope receives the
+            # Sections download side by side and are searched one at a time. Each receives the
             # remaining global budget, never a fresh per-scope deadline.
             if glob:
                 # Path SQL uses Python casefold callbacks. Parallel SQLite scans
@@ -387,7 +391,7 @@ class MultiReader:
             else:
                 # Results keep scope order, so once there are enough of them the
                 # scopes still waiting cannot change the answer.
-                pool=ThreadPoolExecutor(max_workers=min(4,len(selected)))
+                pool=ThreadPoolExecutor(max_workers=min(SECTIONS_AHEAD,len(selected)))
                 try:
                     for name,out in pool.map(read_with_shared_deadline,selected):
                         add_result(name,out)
@@ -449,12 +453,13 @@ def main():
     ap.add_argument('--config',type=Path,required=True)
     ap.add_argument('--root',type=Path,default=Path('/run/user')/str(os.getuid())/'grepmesh-cloud-index')
     ap.add_argument('--cache-mib',type=int,default=512)
+    ap.add_argument('--scan-processes',type=int,default=8)
     ap.add_argument('--port',type=int,default=19435)
     args=ap.parse_args()
     ensure_tmpfs(args.root)
     scopes=json.loads(args.config.read_text())
     if not isinstance(scopes,list):raise ValueError('Cloud scope configuration must be a list')
-    reader=MultiReader(CloudStore(),args.root,scopes,args.cache_mib)
+    reader=MultiReader(CloudStore(),args.root,scopes,args.cache_mib,args.scan_processes)
     serve(reader,args.port)
 
 if __name__=='__main__':main()
