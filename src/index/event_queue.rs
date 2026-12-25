@@ -364,14 +364,34 @@ pub(super) fn transient_candidates(
     Ok((page, next))
 }
 
-// Filesystem latency must not pin the WAL during event processing.
-pub(super) fn missing_versions(page: BTreeMap<i64, PathBuf>, aliases: &[PathBuf]) -> Vec<i64> {
+pub(super) struct Missing {
+    version: i64,
+    covering_parent: Option<PathBuf>,
+}
+
+// Probe outside SQLite; the writer must still verify the covering event.
+pub(super) fn missing_versions(page: BTreeMap<i64, PathBuf>, aliases: &[PathBuf]) -> Vec<Missing> {
     page.into_iter()
-        .filter(|(_, path)| {
-            !aliases.iter().any(|root| path.starts_with(root))
-                && row_evidence(path) == RowEvidence::Missing
+        .filter_map(|(version, path)| {
+            if aliases.iter().any(|root| path.starts_with(root)) {
+                return None;
+            }
+            if fs::symlink_metadata(&path).err()?.kind() != ErrorKind::NotFound {
+                return None;
+            }
+            let parent = path.parent()?;
+            let covering_parent = if parent.is_dir() {
+                None
+            } else if row_evidence(parent) == RowEvidence::Missing {
+                Some(parent.to_owned())
+            } else {
+                return None;
+            };
+            Some(Missing {
+                version,
+                covering_parent,
+            })
         })
-        .map(|(version, _)| version)
         .collect()
 }
 
@@ -381,7 +401,7 @@ fn transient_missing(
     cutoff: u64,
     aliases: &[PathBuf],
     after: i64,
-) -> rusqlite::Result<(Vec<i64>, i64)> {
+) -> rusqlite::Result<(Vec<Missing>, i64)> {
     transient_candidates(c, cutoff, after)
         .map(|(page, next)| (missing_versions(page, aliases), next))
 }
@@ -389,7 +409,7 @@ fn transient_missing(
 pub(super) fn ack_batch(
     c: &mut Connection,
     outcomes: &[(PathBuf, i64, Outcome)],
-    missing: &[i64],
+    missing: &[Missing],
     now: u64,
 ) -> rusqlite::Result<()> {
     let tx = c.transaction()?;
@@ -408,6 +428,8 @@ pub(super) fn ack_batch(
     if !missing.is_empty() {
         // Check the version and all stored state under the same writer as the acknowledgement.
         let mut clear = tx.prepare("DELETE FROM grepmesh_events WHERE version=?1 AND attempts=0
+            AND (?2 IS NULL OR EXISTS(SELECT 1 FROM grepmesh_events AS parent WHERE parent.path=?2
+                AND parent.subtree=1 AND parent.version>?1 AND parent.attempts=0))
             AND NOT EXISTS(SELECT 1 FROM grepmesh_extraction_cache WHERE path=grepmesh_events.path)
             AND NOT EXISTS(SELECT 1 FROM grepmesh_document_rows WHERE path=grepmesh_events.path)
             AND NOT EXISTS(SELECT 1 FROM grepmesh_path_bodies WHERE path=grepmesh_events.path)
@@ -417,11 +439,19 @@ pub(super) fn ack_batch(
             AND NOT EXISTS(SELECT 1 FROM grepmesh_ocr_results WHERE path=grepmesh_events.path)
             AND NOT EXISTS(SELECT 1 FROM grepmesh_ocr_attempts WHERE path=grepmesh_events.path)
             AND NOT EXISTS(SELECT 1 FROM grepmesh_ocr_empty_results WHERE path=grepmesh_events.path)")?;
-        for version in missing
+        for item in missing
             .iter()
-            .filter(|v| !outcomes.iter().any(|(_, id, _)| id == *v))
+            .filter(|item| !outcomes.iter().any(|(_, id, _)| *id == item.version))
         {
-            clear.execute([version])?;
+            let parent = item
+                .covering_parent
+                .as_deref()
+                .map(|p| {
+                    p.to_str()
+                        .ok_or_else(|| rusqlite::Error::InvalidPath(p.to_owned()))
+                })
+                .transpose()?;
+            clear.execute(params![item.version, parent])?;
         }
     }
     tx.commit()
@@ -450,6 +480,43 @@ pub(super) fn finish(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_newer_queued_missing_subtree_covers_an_unindexed_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.db")).unwrap();
+        let mut c = index.connection().unwrap();
+        init(&c).unwrap();
+        let parent = dir.path().join("temporary");
+        let child = parent.join("child");
+        let saved = parent.join("saved");
+        let later = parent.join("later");
+        let put = |c: &mut Connection, path: &Path, new_subtree| {
+            enqueue(
+                c,
+                &BTreeMap::from([(
+                    path.to_owned(),
+                    PendingIndexEvent {
+                        new_subtree,
+                        ..Default::default()
+                    },
+                )]),
+                1,
+            )
+            .unwrap()
+        };
+        put(&mut c, &child, false);
+        put(&mut c, &saved, false);
+        index.replace_document(&saved, "retained").unwrap();
+        put(&mut c, &parent, true);
+        put(&mut c, &later, false);
+        let missing = transient_missing(&c, 2, &[], 0).unwrap().0;
+        ack_batch(&mut c, &[], &missing, 3).unwrap();
+        let left = due(&c, 4).unwrap();
+        assert!(!left.contains_key(&child));
+        assert!(
+            left.contains_key(&parent) && left.contains_key(&saved) && left.contains_key(&later)
+        );
+    }
     #[test]
     fn sweep_checks_recreated_paths_after_releasing_the_read_snapshot() {
         let dir = tempfile::tempdir().unwrap();
