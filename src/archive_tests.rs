@@ -1,0 +1,205 @@
+//! The archive as an ordinary host: real MCP dispatch, real signature, real reader.
+use crate::{
+    backend::LocalBackend, jobs::SearchJobs, mcp::MeshService, server::call_tool,
+    topology::Topology,
+};
+use serde_json::{json, Value};
+use std::{
+    io::Write,
+    process::{Child, Command, Stdio},
+    sync::Arc,
+    time::Duration,
+};
+
+const SECRET_ENV: &str = "GREPMESH_ARCHIVE_TEST_SECRET";
+const SECRET: &str = "archive-test-secret-0123456789-0123456789";
+
+struct Reader {
+    child: Child,
+    port: u16,
+    _work: tempfile::TempDir,
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn reader(documents: Value) -> Reader {
+    std::env::set_var(SECRET_ENV, SECRET);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let work = tempfile::tempdir().unwrap();
+    let mut child = Command::new("python3")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/scripts/cloud_index/serve_fixture.py"
+        ))
+        .args([
+            &port.to_string(),
+            work.path().to_str().unwrap(),
+            "server-88",
+        ])
+        .env("GREPMESH_CLOUD_HOST_ID", "archive")
+        .env("GREPMESH_CLOUD_ACL_SECRET", SECRET)
+        .env("GREPMESH_CLOUD_REQUIRE_VERIFIED_ACL", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(documents.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    for _ in 0..200 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            return Reader {
+                child,
+                port,
+                _work: work,
+            };
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("archive reader did not start");
+}
+
+fn service(root: &std::path::Path, port: u16, owner: bool) -> MeshService {
+    let local = LocalBackend::new("server-100", root, Default::default());
+    let mut service = MeshService::new(local, Topology::new("server-100", vec![]));
+    if owner {
+        service.native_full_access = true;
+        let route = json!({"url": format!("http://127.0.0.1:{port}/mcp"),
+            "secret_env": SECRET_ENV, "read_roots": ["/home/u"]});
+        service.archives = Arc::new(serde_json::from_value(json!({ "archive": route })).unwrap());
+    }
+    service
+}
+
+async fn call(service: &MeshService, tool: &str, arguments: Value) -> anyhow::Result<Value> {
+    let params = json!({"name": tool, "arguments": arguments});
+    let result = call_tool(service, &SearchJobs::default(), params).await?;
+    Ok(serde_json::from_str(
+        result["content"][0]["text"].as_str().unwrap(),
+    )?)
+}
+
+/// A search answers early and goes on; collect it the way an agent does.
+async fn search_to_the_end(service: &MeshService, query: &str) -> Value {
+    let jobs = SearchJobs::default();
+    let mut params = json!({"name":"search","arguments":{"query":query,"verbose":true}});
+    for _ in 0..200 {
+        let result = call_tool(service, &jobs, params).await.unwrap();
+        let data: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        if data["state"] != "running" {
+            return data;
+        }
+        params = json!({"name":"search_status","arguments":{"job_id":data["job_id"]}});
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("search did not finish");
+}
+
+fn status<'a>(data: &'a Value, host: &str) -> &'a Value {
+    data["host_status"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|status| status["host_id"] == host)
+        .unwrap_or_else(|| panic!("no status for {host}: {data}"))
+}
+
+fn found(data: &Value) -> Vec<(&str, &str, &str)> {
+    let mut hits: Vec<_> = data["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| {
+            (
+                hit["host_id"].as_str().unwrap(),
+                hit["source_host"].as_str().unwrap_or(""),
+                hit["path"].as_str().unwrap().rsplit('/').next().unwrap(),
+            )
+        })
+        .collect();
+    hits.sort();
+    hits.dedup();
+    hits
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ordinary_mcp_search_answers_from_live_files_and_the_archive() {
+    let live = tempfile::tempdir().unwrap();
+    std::fs::write(live.path().join("live.rs"), "let cedar_needle = 1;\n").unwrap();
+    let reader = reader(json!({
+        "/home/u/wt/old.rs": "first\nlet cedar_needle = 2;\n",
+        "/srv/hidden.rs": "let cedar_needle = 3;\n",
+    }))
+    .await;
+    let owner = service(live.path(), reader.port, true);
+
+    let data = search_to_the_end(&owner, "cedar_needle").await;
+    // The archive keeps the original host; folders outside read_roots stay closed.
+    assert_eq!(
+        found(&data),
+        [
+            ("archive", "server-88", "old.rs"),
+            ("server-100", "", "live.rs")
+        ],
+        "{data}"
+    );
+    assert_eq!(status(&data, "archive")["state"], "ok");
+
+    let text = call(
+        &owner,
+        "read_text",
+        json!({"host":"archive","source_host":"server-88","path":"/home/u/wt/old.rs",
+            "start_line":2,"end_line":2}),
+    )
+    .await
+    .unwrap();
+    assert!(text.to_string().contains("cedar_needle = 2"), "{text}");
+
+    let paths = call(&owner, "find_paths", json!({"query":"*old.rs"}))
+        .await
+        .unwrap();
+    assert_eq!(found(&paths), [("archive", "server-88", "old.rs")]);
+
+    // One short call over every host skips the slow archive unless it is named.
+    let short = json!({"query":"cedar_needle","verbose":true,"wait_ms":0});
+    assert_eq!(
+        found(&call(&owner, "search", short).await.unwrap()).len(),
+        1
+    );
+
+    // A connection that may not search other hosts does not see the archive.
+    let guest = service(live.path(), reader.port, false);
+    let error = call(
+        &guest,
+        "search",
+        json!({"query":"cedar_needle","hosts":["archive"]}),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("unknown host"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dead_archive_costs_only_its_own_status() {
+    std::env::set_var(SECRET_ENV, SECRET);
+    let live = tempfile::tempdir().unwrap();
+    std::fs::write(live.path().join("live.rs"), "let cedar_needle = 1;\n").unwrap();
+    let owner = service(live.path(), 1, true);
+    let data = search_to_the_end(&owner, "cedar_needle").await;
+    assert_eq!(found(&data), [("server-100", "", "live.rs")]);
+    assert_eq!(status(&data, "server-100")["state"], "ok");
+    assert_eq!(status(&data, "archive")["state"], "failed");
+}

@@ -437,6 +437,15 @@ fn with_search_paths_alias<T: Serialize>(
     Ok(value)
 }
 
+/// No host, or a lone "*": the caller did not choose hosts.
+fn means_every_host(hosts: &Option<HostsInput>) -> bool {
+    match hosts {
+        None => true,
+        Some(HostsInput::One(host)) => host == "*",
+        Some(HostsInput::Many(hosts)) => matches!(hosts.as_slice(), [host] if host == "*"),
+    }
+}
+
 /// Read roots for a search that carries no filesystem ACL. Only the
 /// authenticated owner connection gets a default; its search stays inside the
 /// owner's configured roots, falling back to "/" only when none are configured.
@@ -467,6 +476,8 @@ pub struct MeshService {
     pub(crate) native_full_access: bool,
     pub(crate) mesh: Option<crate::native_mesh::Mesh>,
     direct_keys: Arc<BTreeMap<String, String>>,
+    /// Archives of old copies, searched like hosts by whoever may search peers.
+    pub(crate) archives: Arc<crate::cloud_transport::Routes>,
     peer_auth_token: Option<String>,
     seen_requests: Arc<std::sync::Mutex<BTreeMap<String, Instant>>>,
 }
@@ -487,6 +498,7 @@ impl MeshService {
             native_full_access: false,
             mesh: None,
             direct_keys: Arc::default(),
+            archives: Arc::default(),
             peer_auth_token: None,
             seen_requests: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         }
@@ -511,6 +523,7 @@ impl MeshService {
     pub(crate) fn for_native_owner(&self, extra_roots: Vec<PathBuf>) -> Result<Self> {
         let mut service = self.clone();
         service.native_full_access = true;
+        service.archives = Arc::new(crate::cloud_transport::routes_from_env());
         if !extra_roots.is_empty() {
             anyhow::ensure!(
                 extra_roots.iter().all(|p| p.is_absolute() && p.is_dir()),
@@ -574,10 +587,30 @@ impl MeshService {
     }
 
     fn known_host_ids(&self) -> Vec<String> {
+        let mut hosts = self.live_host_ids();
+        hosts.extend(self.archives.keys().cloned());
+        hosts
+    }
+
+    /// Hosts with their own files. A call too short or too specific for an
+    /// archive of old copies reaches one only when the caller names it.
+    fn live_host_ids(&self) -> Vec<String> {
         self.topology
             .read()
             .map(|topology| topology.known_host_ids().collect())
             .unwrap_or_else(|_| vec![self.local.host_id.clone()])
+    }
+
+    fn hosts_for_short_call(&self, hosts: &Option<HostsInput>) -> Vec<String> {
+        if means_every_host(hosts) {
+            self.live_host_ids()
+        } else {
+            self.known_host_ids()
+        }
+    }
+
+    pub(crate) fn is_archive(&self, host: &str) -> bool {
+        self.archives.contains_key(host)
     }
 
     /// Resolve a user-facing search target once, before `SearchJobs` fans it
@@ -596,6 +629,9 @@ impl MeshService {
     }
 
     fn peer_config(&self, host_id: &str) -> Option<crate::topology::PeerConfig> {
+        if let Some(route) = self.archives.get(host_id) {
+            return Some(route.as_peer(host_id));
+        }
         self.topology
             .read()
             .ok()
@@ -690,9 +726,11 @@ impl MeshService {
                     self.local.root_paths.get("owner").map(Vec::as_slice),
                 )
             });
+        // Background jobs call each host on its own and wait for the archive;
+        // one short call over all hosts would only ever time out on it.
         let normalized = normalize_request(
             &self.local.host_id,
-            self.known_host_ids(),
+            self.hosts_for_short_call(&hosts),
             hosts,
             request_id,
             origin_host,
@@ -702,10 +740,7 @@ impl MeshService {
         // Explicit caller budgets and ordinary live searches stay bounded.
         let budget_ms = if !explicit_budget
             && normalized.hosts.len() == 1
-            && normalized
-                .hosts
-                .iter()
-                .all(|host| crate::cloud_transport::is_signed_route(host))
+            && normalized.hosts.iter().all(|host| self.is_archive(host))
         {
             self.local.limits.cloud_timeout_ms
         } else {
@@ -881,7 +916,7 @@ impl MeshService {
         anyhow::ensure!(!roots.is_empty(), "find_duplicates requires explicit roots");
         let normalized = normalize_request(
             &self.local.host_id,
-            self.known_host_ids(),
+            self.hosts_for_short_call(&hosts),
             hosts,
             request_id,
             origin_host,
@@ -1899,16 +1934,16 @@ impl MeshService {
             .call_remote_direct(&peer.routable_url, tool, arguments)
             .await;
         }
-        if let Some(value) = crate::cloud_transport::call(
-            &peer.host_id,
-            tool,
-            arguments.clone(),
-            self.local.limits.max_response_bytes,
-            self.local.limits.cloud_timeout_ms,
-        )
-        .await?
-        {
-            return Ok(value);
+        if let Some(route) = self.archives.get(&peer.host_id) {
+            return crate::cloud_transport::call(
+                &peer.host_id,
+                route,
+                tool,
+                arguments,
+                self.local.limits.max_response_bytes,
+                self.local.limits.cloud_timeout_ms,
+            )
+            .await;
         }
         self.call_remote_direct(&peer.routable_url, tool, arguments)
             .await
@@ -2168,6 +2203,26 @@ mod tests {
             "{:?}",
             result.host_status
         );
+    }
+
+    #[test]
+    fn only_a_missing_or_lone_star_means_every_host() {
+        use super::{means_every_host, HostsInput};
+        let many = |hosts: &[&str]| {
+            Some(HostsInput::Many(
+                hosts.iter().map(|host| host.to_string()).collect(),
+            ))
+        };
+        for (hosts, every) in [
+            (None, true),
+            (Some(HostsInput::One("*".into())), true),
+            (many(&["*"]), true),
+            (Some(HostsInput::One("local".into())), false),
+            (many(&["archive"]), false),
+            (many(&[]), false),
+        ] {
+            assert_eq!(means_every_host(&hosts), every, "{hosts:?}");
+        }
     }
 
     #[test]

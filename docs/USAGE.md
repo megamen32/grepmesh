@@ -120,3 +120,23 @@ Each host also controls hot-directory protection under `limits.index_activity`. 
 Audio/video indexing is opt-in and supports two backends. `backend: "remote"` sends the media file to an OpenAI-compatible `/v1/audio/transcriptions` endpoint using a bearer token read from `api_key_env`; `backend: "auto"` or `"parakeet"` keeps transcription fully local with Parakeet-TDT-0.6B-v3 int8 via sherpa-onnx.
 
 For local STT, GrepMesh downloads the model into `~/.cache/grepmesh/models/` on first media transcription when `auto_download` is enabled. For remote STT, the URL belongs in `remote_base_url` and the secret stays outside JSON/config in the environment variable named by `api_key_env` (default `GREPMESH_STT_API_KEY`). In either mode the resulting transcript is indexed into the local FTS.
+
+## The full archive as a host
+
+An archive reader (`scripts/cloud_index`) can be searched like any other host
+by the console, the CLI and MCP. Connect it on the server that runs the reader:
+
+```sh
+GREPMESH_CLOUD_SIGNED_ROUTES='{"archive":{"url":"http://127.0.0.1:19461/mcp",
+  "secret_env":"GREPMESH_CLOUD_ACL_SECRET","read_roots":["/home/me","/opt","/etc"]}}'
+```
+
+- The key is the host name. It must equal the reader's `GREPMESH_CLOUD_HOST_ID`.
+- `read_roots` are the archived folders that may be searched. GrepMesh signs
+  them itself; a policy sent by a caller is ignored. `/` and `/dev` are refused.
+- Only connections that may search other hosts see the archive.
+- A search answers from live hosts first; archive hits follow within about a
+  minute. They carry `host_id` of the archive and `source_host` of the original.
+- An archive that is down or late affects only its own `host_status`.
+- A single short call over all hosts (`wait_ms=0`, federated search,
+  `find_duplicates`) skips the archive unless `hosts` names it.
