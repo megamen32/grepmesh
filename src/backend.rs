@@ -1311,6 +1311,7 @@ impl LocalBackend {
                     path_globs,
                     live_excludes,
                     max_depth,
+                    self.limits.search_live_threads,
                     self.limits.max_file_bytes,
                     self.limits.search_live_output_bytes,
                     deadline.min(
@@ -1906,6 +1907,7 @@ async fn search_text_impl(
     path_globs: &[String],
     exclude_globs: &[String],
     max_depth: Option<usize>,
+    threads: usize,
     max_file_bytes: u64,
     max_output_bytes: usize,
     deadline: Instant,
@@ -1913,40 +1915,14 @@ async fn search_text_impl(
 ) -> Result<SearchOutcome> {
     ensure_search_root_listable(root, "start rg search")?;
     let mut command = rg_command().context("live rg unavailable: ripgrep missing")?;
-    command.args([
-        "-n",
-        "--with-filename",
-        // A file name may hold `:7:`; only NUL cannot be in it.
-        "--null",
-        "--line-buffered",
-        "--threads=2",
-        "--hidden",
-        "--no-ignore",
-        "--one-file-system",
-    ]);
-    match mode {
-        SearchMode::Ranked | SearchMode::Literal => {
-            command.arg("-F");
-        }
-        SearchMode::CaseInsensitiveLiteral => {
-            command.args(["-F", "-i"]);
-        }
-        SearchMode::Regex => {}
-    }
-    for glob in path_globs {
-        command.arg("--glob").arg(glob);
-    }
-    for glob in exclude_globs {
-        command.arg("--glob").arg(format!("!{glob}"));
-    }
-    if let Some(depth) = max_depth {
-        command.arg("--max-depth").arg(depth.to_string());
-    }
-    command
-        .arg("--max-filesize")
-        .arg(max_file_bytes.to_string())
-        // The typed text may be a password; arguments are visible to every local user.
-        .args(["-f", "-", "--", "."]);
+    command.args(crate::live_args::live_args(
+        mode,
+        path_globs,
+        exclude_globs,
+        max_depth,
+        threads,
+        max_file_bytes,
+    ));
     let mut child = command
         .current_dir(root)
         .stdin(Stdio::piped())
