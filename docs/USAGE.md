@@ -84,7 +84,7 @@ The built-in exclusions are operational rather than security policy: dependency/
 
 ### Finding where a password is written
 
-Type the password (or any other string) into the ordinary search. Credential files (`.env`, keys, `*secret*` and the like) stay out of the index, but the live scan reads them. There a hit gives only the place and the setting's name, for example `DB_PASS=[REDACTED]`, without neighbouring lines, and only when the whole value was typed: parts of a value and regular expressions find nothing in such files, so a value cannot be guessed piece by piece (a run of 8 or more letters and digits between punctuation counts as a value of its own). `limits.search_live_exclude_globs` still keeps a path out of the live scan too.
+Type the password (or any other string) into the ordinary search. Credential files (`.env`, keys, `*secret*` and the like) stay out of the index, but the live scan reads them. There a hit gives only the place and the setting's name, for example `DB_PASS=[REDACTED]`, without neighbouring lines, and only when the whole value was typed: parts of a value and regular expressions find nothing in such files, so a value cannot be guessed piece by piece (a run of 8 or more letters and digits between punctuation counts as a value of its own). `limits.search_live_exclude_globs` still keeps a path out of the live scan too. The live scan reads the disk with `limits.search_live_threads` threads (2; a home of millions of files on an SSD needs 16 or more to be read within one search).
 
 Every hit names its machine when several machines answered. `old_copy: true` marks a path that looks like a kept copy (`*.bak*`, `*.before-*`, dated folders); such rows come last on a page. `limit` may go up to 1000 when every place matters.
 
