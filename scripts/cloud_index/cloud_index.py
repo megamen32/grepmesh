@@ -22,6 +22,8 @@ HOST = os.environ.get('GREPMESH_CLOUD_HOST_ID', 'server-44-cloud-text')
 INDEX_LAYOUT = 'fts5-trigram-detail-none-v2'
 MIB = 1024 * 1024
 MAX_DOCUMENT = MIB
+MAX_RESULTS = 1000  # the most places GrepMesh lets a caller ask for
+MAX_HITS_BYTES = 3 * MIB  # GrepMesh refuses an answer over 4 MiB as a whole
 MAX_RAW_SHARD = 64 * MIB
 MAX_MANIFEST = 16 * MIB
 BLOOM_BYTES = 16384
@@ -174,6 +176,29 @@ def sre_literal_required(pattern):
         pass  # accumulated contiguous prefix stays; later elements break it
     literal = ''.join(chr(c) for c in chars[:64])
     return literal if len(literal) >= 2 else None
+
+
+def hits_budget(tool):
+    """`find_paths` sends every path a second time, in `paths`."""
+    return MAX_HITS_BYTES//2 if tool=='find_paths' else MAX_HITS_BYTES
+
+
+def fit_answer(hits,budget):
+    """Hits that fit `budget` bytes of JSON, and whether some were left out.
+
+    Many places matter more than long lines, so lines are cut to an even share first.
+    """
+    # The answer travels as JSON inside a JSON string, so quotes and backslashes count twice.
+    size=lambda hit:len(json_bytes(json.dumps(hit,ensure_ascii=False)))+2
+    if sum(map(size,hits))<=budget:return hits,False
+    share=max(200,budget//len(hits)//8)  # one character is up to 6 bytes of JSON
+    kept=[];used=0
+    for hit in hits:
+        short={**hit,'text':hit['text'][:share]}
+        used+=size(short)
+        if used>budget:return kept,True
+        kept.append(short)
+    return kept,False
 
 
 def compile_bounded_regex(pattern):
@@ -901,7 +926,7 @@ class Reader:
 
     def query(self,query,limit=20,glob=False,case_sensitive=False,roots=None,path_globs=None,deadline_seconds=25,authorized_roots=None,regex=False):
         if not query or len(query)>2048:raise ValueError('Query must be 1..2048 characters')
-        limit=max(1,min(limit,200));hits=[];incomplete=[];started=time.monotonic();reads0=self.store.gets
+        limit=max(1,min(limit,MAX_RESULTS));hits=[];incomplete=[];started=time.monotonic();reads0=self.store.gets
         hard=None
         if regex:
             compiled=compile_bounded_regex(query)
@@ -1212,6 +1237,7 @@ def serve(reader,port):
                         path_only=name=='find_paths' or (name in ('search','search_text') and query.startswith('path:') and args.get('mode')!='regex')
                         if name!='find_paths' and path_only:query=query[5:]
                         out=reader.query(query,int(args.get('limit',args.get('max_matches',20))),glob=path_only,case_sensitive=args.get('mode')=='literal',roots=args.get('roots'),path_globs=args.get('path_globs'),authorized_roots=allowed,regex=args.get('mode')=='regex')
+                        out['results'],cut=fit_answer(out['results'],hits_budget(name));out['truncated']=out['truncated'] or cut
                         env=envelope(args,out['partial'],short_error(out['warnings']));env['truncated']=out['truncated'];out.update(env)
                         if name=='find_paths':out['paths']=[{'host':HOST,'path':r['path'],'kind':'file'} for r in out['results']]
                     else:raise ValueError('Unsupported tool')

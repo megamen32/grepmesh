@@ -98,6 +98,10 @@ Optionally, `redaction.known_secrets_file` names a file with fingerprints of kno
 
 A client that accepts `text/event-stream` and sends `_meta.progressToken` with a `search` call gets one stream: a `notifications/progress` for each batch of new places (readable in `message`, complete in `_meta["grepmesh/partial"]`), then the normal response with everything found. It stays open until all machines are done, at most 45 seconds or a longer `wait_ms`. `wait_ms: 0` turns it off. Other clients keep the `job_id` and `search_status` polling, and clients with the MCP tasks extension get a task.
 
+Without `wait_ms` a search answers with the first indexed hit, or after 20 seconds if nothing is found yet. `state: running` means it is not finished, even when `results` is empty: call `search_status` with the `job_id` and `cursor` until the state changes. A page ends early when it would get too big, and the rest comes with the next `cursor`, also when the search is already finished: go on until no `cursor` is returned. Of a very long line only the part near the match is shown, with secrets masked; `read_text` has the rest.
+
+The beginning that all keys of one kind share (`gptk_`, `ghp_`, `sk-ant-`, `AKIA` and so on, listed in `src/secret_search.rs`) may be typed alone, also for credential files: the answer shows where such keys stand, not the keys.
+
 ## Finding what fills a disk
 
 The search index skips `node_modules`, build output and caches, and those are often the biggest folders. So disk usage has its own small snapshot: `grepmesh-mcp --config … --disk-usage-scan` measures each filesystem in `disk_usage.roots` and saves every folder and file from 1 MiB up. The `disk_usage` tool only reads that file.

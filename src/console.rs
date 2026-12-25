@@ -1012,7 +1012,10 @@ fn issue_entry_preview_handles_in_map(
                 line.line_number,
             )
         });
-        let mut match_truncated = match_lines.len() > MAX_PREVIEW_LINES;
+        let mut match_truncated = match_lines.len() > MAX_PREVIEW_LINES
+            || match_lines
+                .iter()
+                .any(|line| crate::long_lines::was_cut(&line.text));
         match_lines.truncate(MAX_PREVIEW_LINES);
         let mut remaining_bytes = MAX_PREVIEW_BYTES;
         let mut bounded_lines = Vec::with_capacity(match_lines.len());

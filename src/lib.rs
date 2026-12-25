@@ -18,6 +18,7 @@ mod hidden_spans;
 pub mod index;
 pub mod jobs;
 mod known_secrets;
+mod long_lines;
 pub mod mcp;
 mod media_limits;
 #[cfg(unix)]
@@ -43,6 +44,7 @@ pub mod rebuild_guard;
 mod redact;
 pub mod remote_index;
 mod search_stream;
+mod search_wait;
 mod secret_search;
 pub mod server;
 pub mod stt;

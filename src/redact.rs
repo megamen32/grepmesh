@@ -103,7 +103,7 @@ impl CompiledRedactionPolicy {
 static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
-        r"|\b(?:sk-(?:ant-|proj-)?|gh[pousr]_|github_pat_|glpat-|xox[abposr]-|AKIA|AIza|ya29\.)[A-Za-z0-9_\-.]{16,}",
+        r"|\b(?:sk-(?:ant-|proj-)?|gptk_|gh[pousr]_|github_pat_|glpat-|xox[abposr]-|AKIA|AIza|ya29\.)[A-Za-z0-9_\-.]{16,}",
         r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
     ))
     .expect("valid token regex")
