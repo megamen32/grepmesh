@@ -227,22 +227,28 @@ pub(super) fn has_backlog(page: &BTreeMap<PathBuf, Job>) -> bool {
 
 pub(super) type Candidates = Vec<(PathBuf, Job, bool)>;
 
-pub(super) fn candidates(c: &Connection, now: u64) -> rusqlite::Result<Candidates> {
+pub(super) fn candidates(
+    c: &Connection,
+    now: u64,
+    debounce_ms: u64,
+) -> rusqlite::Result<Candidates> {
     let mut stmt = c.prepare(
-        // Reserve half the batch for fresh and stable versions. A hot path retains its
-        // original creation time even when its current version is brand new.
+        // Two slots let recently expired debounce deadlines compete with fresh bursts.
         "WITH aged AS (SELECT version FROM (
                 SELECT version,priority,CASE WHEN attempts>0 THEN due ELSE created END AS waiting_since
                 FROM grepmesh_events WHERE due<=?1)
              ORDER BY max(0,priority-(?1-waiting_since)/60000),waiting_since,version LIMIT 8),
          stable AS (SELECT version FROM grepmesh_events WHERE due<=?1 AND version NOT IN aged
-             ORDER BY priority,due,version LIMIT 4)
-         SELECT path,version,count,subtree,renamed,version IN aged OR version IN stable AS reserved,created
+             ORDER BY priority,due,version LIMIT 4),
+         elapsed AS (SELECT version FROM grepmesh_events WHERE due<=?1 AND attempts=0
+             AND priority=0 AND ?2>0 AND due-created=?2
+             ORDER BY due DESC,version DESC LIMIT 2)
+         SELECT path,version,count,subtree,renamed,version IN aged OR version IN stable OR version IN elapsed AS reserved,created
          FROM grepmesh_events WHERE due<=?1
          ORDER BY reserved DESC,priority,(path GLOB '*.db' OR path GLOB '*.sqlite' OR path GLOB '*.sqlite3'
              OR path GLOB '*-wal' OR path GLOB '*-shm'),created DESC,version LIMIT 524",
     )?;
-    let rows = stmt.query_map([now], |r| {
+    let rows = stmt.query_map(params![now, debounce_ms], |r| {
         Ok((
             PathBuf::from(r.get::<_, String>(0)?),
             Job {
@@ -279,7 +285,7 @@ pub(super) fn select_page(rows: Candidates) -> BTreeMap<PathBuf, Job> {
 
 #[cfg(test)]
 fn due(c: &Connection, now: u64) -> rusqlite::Result<BTreeMap<PathBuf, Job>> {
-    candidates(c, now).map(select_page)
+    candidates(c, now, 15_000).map(select_page)
 }
 
 pub(super) enum Outcome {
@@ -410,6 +416,42 @@ mod tests {
             ack_batch(&mut c, &[], &missing, 4).unwrap();
         }
         assert_eq!(backlog(&c).unwrap().0, 639);
+    }
+
+    #[test]
+    fn elapsed_debounce_survives_newer_file_bursts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Connection::open_in_memory().unwrap();
+        init(&c).unwrap();
+        let burst = |prefix| {
+            (0..32)
+                .map(|i| {
+                    let path = dir.path().join(format!("{prefix}{i}.txt"));
+                    fs::write(&path, "body").unwrap();
+                    (path, PendingIndexEvent::default())
+                })
+                .collect()
+        };
+        enqueue(&mut c, &burst("old"), 1).unwrap();
+        let note = dir.path().join("note.txt");
+        fs::write(&note, "needle").unwrap();
+        enqueue(
+            &mut c,
+            &BTreeMap::from([(note.clone(), PendingIndexEvent::default())]),
+            2,
+        )
+        .unwrap();
+        let job = due(&c, 2).unwrap().remove(&note).unwrap();
+        ack_batch(
+            &mut c,
+            &[(note.clone(), job.version, Outcome::Deferred(15002))],
+            &[],
+            3,
+        )
+        .unwrap();
+        enqueue(&mut c, &burst("new"), 15001).unwrap();
+        assert!(!due(&c, 15001).unwrap().contains_key(&note));
+        assert!(due(&c, 15002).unwrap().contains_key(&note));
     }
 
     #[test]
@@ -661,7 +703,7 @@ mod tests {
             2,
         )
         .unwrap();
-        assert_eq!(candidates(&snapshot, 3).unwrap().len(), 1);
+        assert_eq!(candidates(&snapshot, 3, 15_000).unwrap().len(), 1);
         assert_eq!(backlog(slot.as_ref().unwrap()).unwrap().0, 2);
     }
 

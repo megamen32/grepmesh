@@ -3575,8 +3575,12 @@ impl IndexManager {
                                 } else {
                                     now
                                 };
-                                let batch = event_queue::candidates(&c, cutoff)
-                                    .map_err(|e| e.to_string())?;
+                                let batch = event_queue::candidates(
+                                    &c,
+                                    cutoff,
+                                    activity_config.hot_debounce_ms,
+                                )
+                                .map_err(|e| e.to_string())?;
                                 if continuing {
                                     let aliases = roots
                                         .values()
