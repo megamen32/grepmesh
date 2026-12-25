@@ -731,6 +731,17 @@ class Reader:
     def load(self,part,packed=None):
         with self.lock:
             return self._load_locked(part,packed)
+    def with_shard(self,part,packed,fetch,use):
+        """use(path of the shard) under the lock, which keeps the shard in the cache.
+
+        Another section may evict a cached shard until the lock is ours, so the
+        cache is checked under it and a missing shard is downloaded without it.
+        """
+        if packed is None:
+            with self.lock:
+                if not needs_download(part,self.cache):return use(self.load(part))
+            packed=fetch(part)
+        with self.lock:return use(self.load(part,packed=packed))
     def _load_locked(self,part,packed):
         ident=part['sha256']
         if ident in self.cache:
@@ -918,17 +929,16 @@ class Reader:
                            started+deadline_seconds,limit,m['source_host'],m['generated_at'])
         searched=0;pending=collections.deque()
         def start(part,packed):
-            # Another section may have pushed the shard out of the cache: download it before the lock.
-            if packed is None and needs_download(part,self.cache):packed=ahead.fetch(part)
-            with self.lock:return self.scans.submit(shard_scan.scan_shard,str(self.load(part,packed=packed)),ask,bool(part.get('expanding_casefold')))
+            return self.with_shard(part,packed,ahead.fetch,lambda path:
+                self.scans.submit(shard_scan.scan_shard,str(path),ask,bool(part.get('expanding_casefold'))))
         def finish():
             nonlocal searched
             part,result=pending.popleft()
             try:
                 try:found,problem=result()
                 except FileNotFoundError:
-                    packed=ahead.fetch(part)
-                    with self.lock:found,problem=shard_scan.scan_shard(str(self.load(part,packed=packed)),ask,bool(part.get('expanding_casefold')))
+                    found,problem=self.with_shard(part,None,ahead.fetch,lambda path:
+                        shard_scan.scan_shard(str(path),ask,bool(part.get('expanding_casefold'))))
                 hits.extend(found[:limit+1-len(hits)])
                 if problem:incomplete.append(problem)
                 else:searched+=1

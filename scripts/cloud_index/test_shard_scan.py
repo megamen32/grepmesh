@@ -100,6 +100,40 @@ class SameAnswer(unittest.TestCase):
         self.assertEqual(len(found['results']), 240)
         self.assertNotIn(True, waits, 'a download held the lock all sections share')
 
+    def test_a_shard_evicted_while_waiting_for_the_lock_is_downloaded_outside_it(self):
+        reader = self.reader('evicted', 2)
+        reader.query('common needle', limit=500)
+        lock = reader.shared_cache.lock
+
+        class EvictedWhileWaiting:
+            def __init__(self, section):
+                self.section = section
+
+            def __enter__(self):
+                with lock:
+                    for path in self.section.cache.values():
+                        path.unlink(missing_ok=True)
+                    reader.shared_cache.forget(self.section)
+                    self.section.cache.clear()
+                lock.acquire()
+
+            def __exit__(self, *_):
+                lock.release()
+
+        for section in reader.readers:
+            section.lock = EvictedWhileWaiting(section)
+        get, held = self.store.get, []
+
+        def get_and_look(key, limit):
+            held.append(lock._is_owned())
+            return get(key, limit)
+
+        with mock.patch.object(self.store, 'get', get_and_look):
+            found = reader.query('common needle', limit=500)
+        self.assertEqual(len(found['results']), 240)
+        self.assertTrue(held)
+        self.assertNotIn(True, held, 'a download held the lock all sections share')
+
 
 if __name__ == '__main__':
     unittest.main()
