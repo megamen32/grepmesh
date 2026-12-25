@@ -104,13 +104,39 @@ pub(super) fn seeded(c: &Connection, root: &Path) -> rusqlite::Result<bool> {
     )
 }
 
+const PAGE_BYTES: usize = 64 * 1024;
+
+fn page_full(count: usize, bytes: usize, elapsed: Duration) -> bool {
+    count >= 128 || bytes >= PAGE_BYTES || elapsed >= Duration::from_millis(100)
+}
+
 fn pages(
     entries: impl Iterator<Item = Result<PathBuf, String>>,
     mut commit: impl FnMut(&[PathBuf]) -> Result<(), String>,
+    mut now: impl FnMut() -> Duration,
 ) -> Result<(), String> {
-    let mut entries = entries.peekable();
-    while entries.peek().is_some() {
-        let page = entries.by_ref().take(128).collect::<Result<Vec<_>, _>>()?;
+    let mut started = now();
+    let mut page = Vec::with_capacity(128);
+    let mut bytes = 0;
+    for entry in entries {
+        let path = entry?;
+        let len = path.as_os_str().len();
+        if !page.is_empty() && bytes + len > PAGE_BYTES {
+            commit(&page)?;
+            page.clear();
+            bytes = 0;
+            started = now();
+        }
+        bytes += len;
+        page.push(path);
+        if page_full(page.len(), bytes, now().saturating_sub(started)) {
+            commit(&page)?;
+            page.clear();
+            bytes = 0;
+            started = now();
+        }
+    }
+    if !page.is_empty() {
         commit(&page)?;
     }
     Ok(())
@@ -136,6 +162,7 @@ pub(super) fn enqueue_directory(
         Err(e) => return Err(format!("{}: {e}", dir.display())),
     };
     // Keep the parent queued until EOF. Restart replays only names, deduplicated by (root,path).
+    let clock = Instant::now();
     pages(
         entries.map(|item| item.map(|e| e.path()).map_err(|e| e.to_string())),
         |page| {
@@ -147,6 +174,7 @@ pub(super) fn enqueue_directory(
             append(&tx, root, page).map_err(|e| e.to_string())?;
             tx.commit().map_err(|e| e.to_string())
         },
+        || clock.elapsed(),
     )
 }
 
@@ -204,6 +232,25 @@ pub(super) fn finish_page(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scan_pages_flush_slow_and_large_names_without_losing_entries() {
+        let names = ["a".repeat(33000), "b".repeat(33000), "c".into(), "d".into()];
+        let mut sizes = Vec::new();
+        let mut seen = Vec::new();
+        let mut ticks = [0, 0, 0, 0, 100, 100, 100].into_iter();
+        pages(
+            names.iter().map(|name| Ok(PathBuf::from(name))),
+            |page| {
+                sizes.push(page.len());
+                seen.extend_from_slice(page);
+                Ok(())
+            },
+            || Duration::from_millis(ticks.next().unwrap_or(100)),
+        )
+        .unwrap();
+        assert_eq!(sizes, [1, 2, 1]);
+        assert_eq!(seen, names.map(PathBuf::from));
+    }
     use super::*;
 
     #[cfg(unix)]
@@ -240,19 +287,25 @@ mod tests {
         seed(&mut c, root, &[root.to_owned()]).unwrap();
         let files = (0..301).map(|i| Ok(root.join(i.to_string())));
         let mut sizes = Vec::new();
-        let result = pages(files.clone(), |page| {
-            sizes.push(page.len());
-            if sizes.len() == 2 {
-                return Err("interrupted".into());
-            }
-            append(&c, root, page).map_err(|e| e.to_string())
-        });
+        let result = pages(
+            files.clone(),
+            |page| {
+                sizes.push(page.len());
+                if sizes.len() == 2 {
+                    return Err("interrupted".into());
+                }
+                append(&c, root, page).map_err(|e| e.to_string())
+            },
+            || Duration::ZERO,
+        );
         assert!(result.is_err());
         assert_eq!(sizes, vec![128, 128]);
         assert_eq!(next(&c, root).unwrap()[0], root);
-        pages(files, |page| {
-            append(&c, root, page).map_err(|e| e.to_string())
-        })
+        pages(
+            files,
+            |page| append(&c, root, page).map_err(|e| e.to_string()),
+            || Duration::ZERO,
+        )
         .unwrap();
         finish_page(&mut c, root, &[root.to_owned()], &[], 2).unwrap();
         assert_eq!(
