@@ -13,8 +13,10 @@ mod compute_ratings;
 pub mod config;
 pub mod console;
 mod federation;
+mod hidden_spans;
 pub mod index;
 pub mod jobs;
+mod known_secrets;
 pub mod mcp;
 mod media_limits;
 #[cfg(unix)]
@@ -31,11 +33,16 @@ pub mod ocr;
 pub mod ocr;
 #[cfg(feature = "ocr")]
 mod ocr_png;
+mod old_copy;
 pub(crate) mod placement_client;
+#[cfg(unix)]
+pub mod places;
 pub mod ranked;
 pub mod rebuild_guard;
 mod redact;
 pub mod remote_index;
+mod search_stream;
+mod secret_search;
 pub mod server;
 pub mod stt;
 pub mod tasks;

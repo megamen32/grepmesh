@@ -286,6 +286,9 @@ struct CompactSearchResult {
     path: String,
     data: String,
     loc: String,
+    /// The path looks like a kept old copy, not the file in use.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    old_copy: bool,
 }
 
 #[derive(Debug)]
@@ -300,7 +303,13 @@ struct CompactSearchRange {
     lines: BTreeMap<usize, String>,
 }
 
-fn compact_search_results(mut hits: Vec<SearchHit>) -> Vec<CompactSearchResult> {
+/// `several_hosts`: more than one machine was searched, so each place names its own,
+/// also when only one of them found something.
+fn compact_search_results(
+    mut hits: Vec<SearchHit>,
+    several_hosts: bool,
+) -> Vec<CompactSearchResult> {
+    let show_host = several_hosts || hits.iter().any(|hit| hit.host_id != hits[0].host_id);
     hits.sort_by(|a, b| {
         a.live_rg
             .cmp(&b.live_rg)
@@ -374,30 +383,21 @@ fn compact_search_results(mut hits: Vec<SearchHit>) -> Vec<CompactSearchResult> 
                 .then(a.start_line.cmp(&b.start_line))
         });
     }
-    let mut hosts_by_path = BTreeMap::<String, BTreeSet<String>>::new();
-    for range in &ranges {
-        hosts_by_path
-            .entry(range.path.clone())
-            .or_default()
-            .insert(range.host_id.clone());
-    }
+    // Files in use first; the sort is stable, so the order above stays within each part.
+    ranges.sort_by_key(|range| crate::old_copy::is_old_copy(&range.path));
     ranges
         .into_iter()
-        .map(|range| {
-            let show_host = hosts_by_path
-                .get(&range.path)
-                .is_some_and(|hosts| hosts.len() > 1);
-            CompactSearchResult {
-                host: show_host.then_some(range.host_id),
-                source_host: range.source_host,
-                path: range.path,
-                data: range.lines.into_values().collect::<Vec<_>>().join("\n"),
-                loc: if range.start_line == range.end_line {
-                    range.start_line.to_string()
-                } else {
-                    format!("{}-{}", range.start_line, range.end_line)
-                },
-            }
+        .map(|range| CompactSearchResult {
+            old_copy: crate::old_copy::is_old_copy(&range.path),
+            host: (show_host || range.source_host.is_some()).then_some(range.host_id),
+            source_host: range.source_host,
+            path: range.path,
+            data: range.lines.into_values().collect::<Vec<_>>().join("\n"),
+            loc: if range.start_line == range.end_line {
+                range.start_line.to_string()
+            } else {
+                format!("{}-{}", range.start_line, range.end_line)
+            },
         })
         .collect()
 }
@@ -423,7 +423,7 @@ fn render_search_response(response: SearchResponse<SearchHit>, verbose: bool) ->
         host_id,
         partial,
         truncated,
-        results: compact_search_results(results),
+        results: compact_search_results(results, host_status.len() > 1),
         host_status,
     })?)
 }
@@ -752,9 +752,7 @@ impl MeshService {
         };
         let overall_timeout = overall_timeout.min(Duration::from_millis(budget_ms));
         self.claim_request(&normalized.request_id)?;
-        let limit = limit
-            .unwrap_or(self.local.limits.max_results)
-            .min(self.local.limits.max_results);
+        let limit = self.local.limits.result_limit(limit);
         let context_lines = context_lines.unwrap_or(self.local.limits.context_lines);
         // Rank a bounded candidate pool before taking the requested top-k.
         // Exhausted source/deadline budgets remain explicitly truncated/partial.
@@ -764,7 +762,7 @@ impl MeshService {
             mode
         };
         let candidate_limit = if rank && limit > 0 {
-            self.local.limits.max_results
+            self.local.limits.max_results.max(limit)
         } else {
             limit
         };
@@ -857,9 +855,7 @@ impl MeshService {
             hop_count,
         )?;
         self.claim_request(&normalized.request_id)?;
-        let limit = limit
-            .unwrap_or(self.local.limits.max_results)
-            .min(self.local.limits.max_results);
+        let limit = self.local.limits.result_limit(limit);
         let (mut results, host_status, partial, mut truncated) = self
             .find_paths_across(&normalized, &query, limit, roots, filesystem_acl)
             .await?;
@@ -2516,7 +2512,7 @@ mod tests {
         assert_eq!(
             rendered["results"],
             serde_json::json!([
-                {"path": "/other.rs", "data": "only line", "loc": "9"},
+                {"host": "A", "path": "/other.rs", "data": "only line", "loc": "9"},
                 {"host": "A", "path": "/same.rs", "data": "line 16\nline 17", "loc": "16-17"},
                 {"host": "B", "path": "/same.rs", "data": "line 204\nline 205\nline 206\nline 207", "loc": "204-207"}
             ])
@@ -2606,7 +2602,7 @@ mod rank_optout_tests {
             let mut path = fixture("/deleted.txt", score);
             path.line_number = 0;
             path.text = "[path match]".into();
-            let rows = compact_search_results(vec![fixture("/deleted.txt", score), path]);
+            let rows = compact_search_results(vec![fixture("/deleted.txt", score), path], false);
             assert_eq!(rows.len(), 2);
             assert_eq!((&*rows[0].loc, &*rows[0].data), ("0", "[path match]"));
             assert_eq!(rows[1].loc, "1");
@@ -2628,9 +2624,11 @@ mod rank_optout_tests {
             text: "second".into(),
             ..first.clone()
         };
-        let result = serde_json::to_value(compact_search_results(vec![first, second])).unwrap();
+        let result =
+            serde_json::to_value(compact_search_results(vec![first, second], false)).unwrap();
         assert_eq!(result.as_array().unwrap().len(), 2);
         assert_eq!(result[0]["source_host"], "server-100");
+        assert_eq!(result[0]["host"], "cloud");
         assert_eq!(result[1]["source_host"], "server-88");
         assert_eq!(result[0]["data"], "first");
         assert_eq!(result[1]["data"], "second");
@@ -2639,19 +2637,51 @@ mod rank_optout_tests {
     fn compact_results_keep_index_before_high_scoring_live_hit() {
         let mut live = fixture("/a-fresh", Some(99.0));
         live.live_rg = true;
-        let rows = compact_search_results(vec![live, fixture("/z-indexed", Some(1.0))]);
+        let rows = compact_search_results(vec![live, fixture("/z-indexed", Some(1.0))], false);
         assert_eq!(rows[0].path, "/z-indexed");
         assert_eq!(rows[1].path, "/a-fresh");
     }
 
     #[test]
+    fn compact_results_of_several_machines_name_each_and_put_old_copies_last() {
+        let other = SearchHit {
+            host_id: "other".into(),
+            ..fixture("/etc/b.env", None)
+        };
+        let hits = vec![
+            fixture("/etc/a.env.bak-1", None),
+            other,
+            fixture("/etc/c", None),
+        ];
+        let rows = serde_json::to_value(compact_search_results(hits, true)).unwrap();
+        let shown: Vec<_> = (0..3)
+            .map(|at| (rows[at]["host"].as_str(), rows[at]["path"].as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (Some("other"), Some("/etc/b.env")),
+                (Some("test"), Some("/etc/c")),
+                (Some("test"), Some("/etc/a.env.bak-1")),
+            ]
+        );
+        assert_eq!(rows[2]["old_copy"], true);
+        assert!(rows[0].get("old_copy").is_none());
+        let one = compact_search_results(vec![fixture("/etc/c", None)], false);
+        assert_eq!(one[0].host, None);
+    }
+
+    #[test]
     fn compact_output_preserves_rank_and_opt_out() {
-        let ranked = compact_search_results(vec![
-            fixture("/a.txt", Some(1.0)),
-            fixture("/z.txt", Some(9.0)),
-        ]);
+        let ranked = compact_search_results(
+            vec![fixture("/a.txt", Some(1.0)), fixture("/z.txt", Some(9.0))],
+            false,
+        );
         assert_eq!(ranked[0].path, "/z.txt");
-        let exact = compact_search_results(vec![fixture("/z.txt", None), fixture("/a.txt", None)]);
+        let exact = compact_search_results(
+            vec![fixture("/z.txt", None), fixture("/a.txt", None)],
+            false,
+        );
         assert_eq!(exact[0].path, "/a.txt");
         assert!(serde_json::to_value(&exact[0])
             .unwrap()

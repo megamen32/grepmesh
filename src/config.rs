@@ -197,6 +197,10 @@ pub struct LimitsConfig {
     /// Additional exclusions for live ripgrep only; the index remains searchable.
     #[serde(default)]
     pub search_live_exclude_globs: Vec<String>,
+    /// Socket of the root service that finds a typed value in files this user cannot read
+    /// (see `grepmesh-mcp --places`). Without it such files stay unsearched.
+    #[serde(default)]
+    pub search_places_socket: Option<PathBuf>,
     /// Skip nested live scan roots when an ancestor covers the same filesystem.
     #[serde(default)]
     pub search_live_deduplicate_roots: bool,
@@ -301,6 +305,17 @@ impl Default for IndexActivityConfig {
     }
 }
 
+/// A caller may ask for this many results; `max_results` is what it gets without asking.
+const MOST_RESULTS: usize = 1000;
+
+impl LimitsConfig {
+    pub(crate) fn result_limit(&self, asked: Option<usize>) -> usize {
+        asked.map_or(self.max_results, |asked| {
+            asked.min(self.max_results.max(MOST_RESULTS))
+        })
+    }
+}
+
 fn default_max_results() -> usize {
     64
 }
@@ -370,6 +385,7 @@ impl Default for LimitsConfig {
             search_index_lane_timeout_ms: default_search_index_lane_timeout_ms(),
             search_live_lane_timeout_ms: default_search_live_lane_timeout_ms(),
             search_live_exclude_globs: Vec::new(),
+            search_places_socket: None,
             search_live_deduplicate_roots: false,
             hot_index_path: None,
             hot_index_roots: Vec::new(),
@@ -906,6 +922,20 @@ pub struct RedactionConfig {
     pub extra_patterns: Vec<String>,
     #[serde(default)]
     pub index_secret_files: bool,
+    /// Fingerprints of known secrets (no values): results show a secret's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_secrets_file: Option<PathBuf>,
+}
+
+impl RedactionConfig {
+    /// Apply a settings form: a field the form does not have keeps its value.
+    pub(crate) fn updated(&self, form: &serde_json::Value) -> serde_json::Result<Self> {
+        let mut merged = serde_json::to_value(self)?;
+        if let (Some(merged), Some(form)) = (merged.as_object_mut(), form.as_object()) {
+            merged.extend(form.clone());
+        }
+        serde_json::from_value(merged)
+    }
 }
 
 impl AppConfig {
@@ -995,6 +1025,29 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::{default_exclude_globs, default_exclude_globs_for, AppConfig};
+
+    #[test]
+    fn a_caller_may_ask_for_more_results_than_the_default() {
+        let limits = super::LimitsConfig::default();
+        let given = [None, Some(5), Some(400), Some(5000)].map(|asked| limits.result_limit(asked));
+        assert_eq!(given, [limits.max_results, 5, 400, 1000]);
+    }
+
+    #[test]
+    fn a_settings_form_keeps_fields_it_does_not_have() {
+        let current = super::RedactionConfig {
+            known_secrets_file: Some("/var/lib/known.json".into()),
+            index_secret_files: true,
+            ..Default::default()
+        };
+        let saved = current
+            .updated(&serde_json::json!({"mcp": "off", "index_secret_files": false}))
+            .unwrap();
+        assert_eq!(saved.known_secrets_file, current.known_secrets_file);
+        assert_eq!(saved.mcp, super::McpRedactionMode::Off);
+        assert!(!saved.index_secret_files);
+        assert!(current.updated(&serde_json::json!({"mcp": "?"})).is_err());
+    }
 
     #[test]
     fn index_secret_files_omits_only_the_builtin_secret_globs() {
