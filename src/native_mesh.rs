@@ -191,3 +191,114 @@ async fn dispatch(
         _ => anyhow::bail!("not a peer read operation"),
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{
+        backend::LocalBackend,
+        topology::{PeerConfig, Topology},
+    };
+    use std::{
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{UnixListener, UnixStream},
+    };
+
+    /// The part of meshd that carries a request to the other machine's GrepMesh.
+    async fn carry(mut caller: UnixStream, target: PathBuf) {
+        let (mut seen, mut chunk) = (Vec::new(), [0u8; 8192]);
+        // The body is one JSON object, so it is whole as soon as it parses.
+        let mut request: Value = loop {
+            let read = caller.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "request cut short");
+            seen.extend_from_slice(&chunk[..read]);
+            let text = String::from_utf8_lossy(&seen);
+            if let Some((_, body)) = text.split_once("\r\n\r\n") {
+                if let Ok(body) = serde_json::from_str(body) {
+                    break body;
+                }
+            }
+        };
+        request["peer"] = json!("id-a");
+        let mut peer = UnixStream::connect(target).await.unwrap();
+        peer.write_all(request.to_string().as_bytes())
+            .await
+            .unwrap();
+        peer.shutdown().await.unwrap();
+        let mut answer = Vec::new();
+        peer.read_to_end(&mut answer).await.unwrap();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            answer.len()
+        );
+        caller.write_all(head.as_bytes()).await.unwrap();
+        caller.write_all(&answer).await.unwrap();
+    }
+
+    fn service(host: &str, root: &Path, peers: Vec<PeerConfig>) -> MeshService {
+        let local = LocalBackend::new(host, root, Default::default());
+        MeshService::new(local, Topology::new(host, peers))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_of_long_lines_from_another_machine_arrives_whole() {
+        let (files_a, files_b, wire) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        for number in 0..60 {
+            let long = "x".repeat(3_000);
+            let text = format!("{long}\n{long} cedar_needle\n{long}\n");
+            std::fs::write(files_b.path().join(format!("{number}.txt")), text).unwrap();
+        }
+        std::fs::set_permissions(wire.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let meshd = wire.path().join("meshd.sock");
+        let target = wire.path().join("grepmesh.sock");
+        let listener = UnixListener::bind(&meshd).unwrap();
+        tokio::spawn(async move {
+            while let Ok((caller, _)) = listener.accept().await {
+                tokio::spawn(carry(caller, target.clone()));
+            }
+        });
+
+        std::env::set_var("GREPMESH_MESHD_SOCKET", &meshd);
+        std::env::set_var("GREPMESH_TRUSTED_READERS", r#"{"id-a":"A"}"#);
+        let mut b = service("B", files_b.path(), vec![]);
+        attach(&mut b, SearchJobs::default()).await.unwrap();
+
+        let url = "meshd://id-b".to_owned();
+        let mut a = service(
+            "A",
+            files_a.path(),
+            vec![PeerConfig {
+                host_id: "B".into(),
+                local_url: url.clone(),
+                routable_url: url,
+                gptadmin_proxy_url: None,
+                gptadmin_relay_url: None,
+            }],
+        );
+        a.native_full_access = true;
+        a.mesh = b.mesh.clone();
+        let jobs = SearchJobs::default();
+        let query = json!({"query":"cedar_needle","hosts":["B"],"mode":"literal","limit":1000});
+        let job = jobs
+            .start(a, serde_json::from_value(query).unwrap())
+            .unwrap();
+        for _ in 0..200 {
+            if !jobs.is_running(&job) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let data = jobs.snapshot(&job).unwrap();
+        let found = data["results"].as_array().unwrap().len();
+        assert_eq!(found, 60, "{}", data["host_status"]);
+        assert_eq!(data["state"], "complete");
+    }
+}

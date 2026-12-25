@@ -1,6 +1,6 @@
 {
   "socket": "/run/grepmesh-places/socket",
   "client_uid": 1000,
-  "roots": ["/etc", "/root", "/usr/local/etc", "/opt"],
+  "roots": ["/etc", "/root", "/usr/local/etc"],
   "kubernetes": ["k3s", "kubectl", "get", "secrets,configmaps,deployments,statefulsets,daemonsets,cronjobs", "-A", "-o", "json"]
 }

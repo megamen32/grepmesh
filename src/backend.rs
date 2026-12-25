@@ -159,6 +159,32 @@ impl SearchHit {
             self.line_number,
         )
     }
+
+    /// Where the typed text starts in the line, from 1.
+    fn with_column(self, query: &str, mode: &SearchMode) -> Self {
+        let found = match mode {
+            // ripgrep uses the same engine; a pattern only it accepts points at the line.
+            SearchMode::Regex => regex::Regex::new(query)
+                .ok()
+                .and_then(|pattern| pattern.find(&self.text).map(|found| found.start())),
+            SearchMode::Ranked | SearchMode::Literal => self.text.find(query),
+            SearchMode::CaseInsensitiveLiteral => self
+                .text
+                .to_ascii_lowercase()
+                .find(&query.to_ascii_lowercase()),
+        };
+        Self {
+            column: found.unwrap_or(0) + 1,
+            ..self
+        }
+    }
+
+    /// About how many bytes this hit takes in an answer.
+    pub(crate) fn weight(&self) -> usize {
+        let lines = self.context.iter().map(|line| 40 + line.text.len());
+        let copies = self.copy_paths.iter().map(String::len);
+        300 + self.path.len() + self.text.len() + lines.sum::<usize>() + copies.sum::<usize>()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -1159,6 +1185,7 @@ impl LocalBackend {
                     let query = query.to_owned();
                     let globs = path_globs.clone();
                     let case_sensitive = !matches!(mode, SearchMode::CaseInsensitiveLiteral);
+                    let column_mode = mode.clone();
                     literal_pages.push(
                         async move {
                             tokio::task::spawn_blocking(move || {
@@ -1201,6 +1228,7 @@ impl LocalBackend {
                                             .collect(),
                                         ..Default::default()
                                     })
+                                    .map(|hit| hit.with_column(&query, &column_mode))
                                     .collect();
                                 Ok(SearchOutcome {
                                     hits,
@@ -1266,7 +1294,7 @@ impl LocalBackend {
             let scan = self.root_only_places(socket, question, places_roots, sender.clone());
             pending_scans.push(scan.boxed());
         }
-        for root in scan_roots {
+        for (root, max_depth) in scan_order(&scan_roots) {
             // A slow root must not consume the whole mesh search budget while
             // other configured roots still have useful indexed/live results.
             let sender = sender.clone();
@@ -1282,8 +1310,9 @@ impl LocalBackend {
                     mode,
                     path_globs,
                     live_excludes,
+                    max_depth,
                     self.limits.max_file_bytes,
-                    self.limits.max_response_bytes,
+                    self.limits.search_live_output_bytes,
                     deadline.min(
                         Instant::now()
                             + Duration::from_millis(self.limits.search_live_lane_timeout_ms),
@@ -1855,6 +1884,18 @@ impl LocalBackend {
     }
 }
 
+/// Settings and the files people name lie near the top of a tree; a home folder has millions of
+/// files below. Start with the tops of all roots, then go through everything.
+/// This is an order, not a barrier: one slow root must not hold up the others.
+const TOP_LEVELS: usize = 3;
+
+fn scan_order<'a>(roots: &[&'a PathBuf]) -> Vec<(&'a PathBuf, Option<usize>)> {
+    [Some(TOP_LEVELS), None]
+        .into_iter()
+        .flat_map(|depth| roots.iter().map(move |root| (*root, depth)))
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn search_text_impl(
     host_id: &str,
@@ -1864,8 +1905,9 @@ async fn search_text_impl(
     mode: &SearchMode,
     path_globs: &[String],
     exclude_globs: &[String],
+    max_depth: Option<usize>,
     max_file_bytes: u64,
-    max_response_bytes: usize,
+    max_output_bytes: usize,
     deadline: Instant,
     sender: tokio::sync::mpsc::Sender<SearchHit>,
 ) -> Result<SearchOutcome> {
@@ -1896,6 +1938,9 @@ async fn search_text_impl(
     }
     for glob in exclude_globs {
         command.arg("--glob").arg(format!("!{glob}"));
+    }
+    if let Some(depth) = max_depth {
+        command.arg("--max-depth").arg(depth.to_string());
     }
     command
         .arg("--max-filesize")
@@ -1949,10 +1994,9 @@ async fn search_text_impl(
     });
     let mut pending = Vec::new();
     let mut stdout_bytes = 0usize;
-    // A zero response limit is the existing configuration convention for an
-    // unbounded response. Otherwise, cap the total bytes consumed from this
+    // A zero limit means no bound. Otherwise, cap the total bytes consumed from this
     // rg invocation and stop as soon as the global match/byte bound is met.
-    let byte_limit = (max_response_bytes != 0).then_some(max_response_bytes);
+    let byte_limit = (max_output_bytes != 0).then_some(max_output_bytes);
     let mut stopped_early = false;
     let mut sent_hits = false;
     let mut buffer = [0u8; 8192];
@@ -1989,9 +2033,16 @@ async fn search_text_impl(
             break;
         }
         stdout_bytes = stdout_bytes.saturating_add(read);
+        // Only the new bytes can hold a line end: a line may be megabytes long.
+        let mut unread = pending.len();
         pending.extend_from_slice(&buffer[..read]);
 
-        while let Some(line_end) = pending.iter().position(|byte| *byte == b'\n') {
+        while let Some(line_end) = pending[unread..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|found| unread + found)
+        {
+            unread = 0;
             let line = pending.drain(..=line_end).collect::<Vec<_>>();
             let hit = match search_hit_from_rg_line(
                 host_id,
@@ -2164,16 +2215,21 @@ async fn search_hit_from_rg_line(
     };
     let abs = root.join(strip_current_dir_prefix(rel_path));
     let remaining = deadline.saturating_duration_since(Instant::now());
+    let own_line = || {
+        vec![MatchLine {
+            line_number: line_no,
+            text: text.to_owned(),
+        }]
+    };
     let context =
         if context_lines == 0 || crate::secret_search::is_secret_file(&abs.display().to_string()) {
-            vec![MatchLine {
-                line_number: line_no,
-                text: text.to_owned(),
-            }]
+            own_line()
         } else {
+            // A file that is not UTF-8 or has just gone must not end the search of the rest.
             timeout(remaining, read_context(&abs, line_no, context_lines))
                 .await
-                .map_err(|_| anyhow!("rg search timed out"))??
+                .map_err(|_| anyhow!("rg search timed out"))?
+                .unwrap_or_else(|_| own_line())
         };
     let hit = SearchHit {
         live_rg: true,
@@ -2183,19 +2239,9 @@ async fn search_hit_from_rg_line(
         line_number: line_no,
         context,
         text: text.to_string(),
-        column: match mode {
-            SearchMode::Regex => 1,
-            SearchMode::Ranked | SearchMode::Literal => {
-                text.find(query).map(|index| index + 1).unwrap_or(1)
-            }
-            SearchMode::CaseInsensitiveLiteral => text
-                .to_ascii_lowercase()
-                .find(&query.to_ascii_lowercase())
-                .map(|index| index + 1)
-                .unwrap_or(1),
-        },
         ..Default::default()
     };
+    let hit = hit.with_column(query, mode);
     Ok(crate::secret_search::visible_hit(hit, query, mode))
 }
 
@@ -2532,6 +2578,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tops_of_all_roots_are_scanned_before_any_depth() {
+        let (home, etc) = (PathBuf::from("/home"), PathBuf::from("/etc"));
+        assert_eq!(
+            scan_order(&[&home, &etc]),
+            [
+                (&home, Some(TOP_LEVELS)),
+                (&etc, Some(TOP_LEVELS)),
+                (&home, None),
+                (&etc, None)
+            ]
+        );
+    }
 
     #[test]
     fn nested_build_directory_itself_is_excluded() {

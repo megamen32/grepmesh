@@ -160,6 +160,7 @@ async fn file_places(settings: &Settings, question: &Question) -> Answer {
             search_live_lane_timeout_ms: settings.timeout_ms,
             overall_timeout_ms: settings.timeout_ms,
             max_response_bytes: 0,
+            search_live_output_bytes: 0,
             ..Default::default()
         },
         exclude_globs: crate::config::default_exclude_globs(),

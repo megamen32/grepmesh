@@ -10,7 +10,9 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin
 Restart=on-failure
 RestartSec=5
 Nice=15
-IOSchedulingClass=idle
+# Idle would starve it on a busy disk: a search would end before the files are read.
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
 MemoryMax=1G
 ProtectSystem=strict
 PrivateTmp=no

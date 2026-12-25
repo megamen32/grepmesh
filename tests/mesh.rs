@@ -1314,7 +1314,10 @@ async fn async_search_status_returns_a_bounded_final_page() {
         .iter()
         .any(|host| host == "A"));
     assert_eq!(running["next_poll_after_ms"], 100);
-    assert!(running["message"].as_str().unwrap().contains("shortly"));
+    assert!(running["message"]
+        .as_str()
+        .unwrap()
+        .contains("search_status"));
     let delivered_cursor = running["cursor"].as_str().unwrap().to_string();
 
     tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -1534,7 +1537,7 @@ async fn search_tool_defaults_to_compact_ranges_with_search_text_compat_alias() 
     );
     assert_eq!(
         search_schema["inputSchema"]["properties"]["wait_ms"]["default"],
-        500
+        20_000
     );
 
     let compact = rpc(

@@ -10,7 +10,7 @@ import argparse, contextlib, fnmatch, hashlib, json, os, re, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from gram_filter import query_bits
-from cloud_index import CloudStore, Reader, sre_literal_required, incomplete_note, SharedShardCache, ensure_tmpfs, safe_scope, serve, MIB, HOST, \
+from cloud_index import CloudStore, Reader, sre_literal_required, incomplete_note, SharedShardCache, ensure_tmpfs, safe_scope, serve, MIB, MAX_RESULTS, HOST, \
     compile_bounded_regex, regex_match_positions
 from oversize_support import OversizeIndex, oversize_pointer_key
 
@@ -329,7 +329,7 @@ class MultiReader:
         if self.manifest is None:self.refresh()
         if regex and compile_bounded_regex(query) is None:
             raise ValueError('Invalid regular expression: not an empty result')
-        limit=max(1,min(int(limit),200))
+        limit=max(1,min(int(limit),MAX_RESULTS))
         selected=[]
         for r in self.readers:
             source=r.manifest['source_root']

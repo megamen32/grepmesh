@@ -227,3 +227,31 @@ async fn a_dead_archive_costs_only_its_own_status() {
     assert_eq!(status(&data, "server-100")["state"], "ok");
     assert_eq!(status(&data, "archive")["state"], "failed");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_that_finishes_at_once_still_hands_out_every_page() {
+    let live = tempfile::tempdir().unwrap();
+    for number in 0..50 {
+        let file = live.path().join(format!("{number}.txt"));
+        std::fs::write(file, "cedar_needle\n").unwrap();
+    }
+    let service = service(live.path(), 0, false);
+    let jobs = SearchJobs::default();
+    let query = json!({"query":"cedar_needle","mode":"literal","wait_ms":20_000});
+    let mut params = json!({"name":"search","arguments":query});
+    let mut places = std::collections::BTreeSet::new();
+    for _ in 0..200 {
+        let result = call_tool(&service, &jobs, params).await.unwrap();
+        let data: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        for hit in data["results"].as_array().unwrap() {
+            places.insert(hit["path"].as_str().unwrap().to_owned());
+        }
+        if data["cursor"].is_null() {
+            break;
+        }
+        params = json!({"name":"search_status",
+            "arguments":{"job_id":data["job_id"],"cursor":data["cursor"]}});
+    }
+    assert_eq!(places.len(), 50);
+}
