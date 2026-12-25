@@ -1505,7 +1505,7 @@ impl LocalBackend {
             })
             .await?;
             let (files, next) = page.map_err(|e| anyhow!("changed files were not read: {e}"))?;
-            if !files.is_empty() {
+            for files in files.chunks(NAMED_FILES) {
                 search_text_impl(
                     &self.host_id,
                     Path::new("/"),
@@ -1514,7 +1514,7 @@ impl LocalBackend {
                     mode,
                     &[],
                     &[],
-                    Target::Files(files),
+                    Target::Files(files.to_vec()),
                     self.limits.search_live_threads,
                     self.limits.max_file_bytes,
                     self.limits.search_live_output_bytes,
@@ -1965,6 +1965,9 @@ impl LocalBackend {
 /// files below. Start with the tops of all roots, then go through everything.
 /// This is an order, not a barrier: one slow root must not hold up the others.
 const TOP_LEVELS: usize = 3;
+
+/// How many files one ripgrep process gets by name: a command line has a size limit.
+const NAMED_FILES: usize = 2_000;
 
 fn scan_order<'a>(roots: &[&'a PathBuf]) -> Vec<(&'a PathBuf, Target)> {
     let tops = roots.iter().map(|root| (*root, Target::Tops(TOP_LEVELS)));
@@ -2864,8 +2867,10 @@ mod tests {
             let mut backend = super::LocalBackend::new("test", &root, limits);
             let database = root.join("index.sqlite3");
             backend.index = crate::index::IndexManager::cached_test_index(&root, database, &[]);
-            backend.index.queue_change(&root.join("a/gone.txt"));
-            backend.index.queue_change(&root.join("a/b/c/d/e/new.txt"));
+            backend.index.queue_change(&root.join("a/gone.txt"), false);
+            backend
+                .index
+                .queue_change(&root.join("a/b/c/d/e/new.txt"), false);
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let found = runtime
                 .block_on(backend.search_text_parallel(
