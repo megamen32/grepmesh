@@ -396,3 +396,10 @@ fn a_known_secret_is_shown_by_name_and_stays_so() {
         serde_json::json!({"text": "[REDACTED:db]", "path": "/a"})
     );
 }
+
+#[test]
+fn a_hub_key_is_hidden_wherever_it_stands() {
+    let shown = redact_text("run it with gptk_Ab3dE6gH9jK2mN5pQ8 on the server");
+    assert!(shown.starts_with("run it with [REDACTED") && shown.ends_with("on the server"));
+    assert!(!shown.contains("gptk_Ab3"), "{shown}");
+}

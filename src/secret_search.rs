@@ -18,6 +18,26 @@ const SHORTEST_VALUE: usize = 4;
 /// So many letters and digits typed in one run are not found by trying in a reasonable time.
 const LONG_RUN: usize = 8;
 
+/// What a kind of key starts with. It tells which service a key is for and nothing about the
+/// key itself, so it may be typed alone. Only these exact texts: one more letter would be guessing.
+const KEY_KINDS: &[&str] = &[
+    "gptk_",
+    "sk-ant-",
+    "sk-proj-",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "AKIA",
+    "AIza",
+    "ya29.",
+];
+
 static SECRET_FILES: LazyLock<GlobSet> = LazyLock::new(|| {
     SECRET_EXCLUDE_GLOBS
         .iter()
@@ -95,6 +115,15 @@ fn whole_value(line: &str, value: &str, ignore_case: bool) -> Option<Range<usize
         })
 }
 
+/// Where a key of the typed kind starts in `line`.
+fn key_of_kind(line: &str, kind: &str) -> Option<Range<usize>> {
+    let kind = kind.trim();
+    KEY_KINDS.contains(&kind).then_some(())?;
+    line.match_indices(kind)
+        .map(|(at, _)| at..at + kind.len())
+        .find(|found| !line[..found.start].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+}
+
 /// Keep the setting's name, hide the rest of the line. A "name" that is a part of the found
 /// value is no name.
 fn mask_line(line: &str, found: &Range<usize>) -> String {
@@ -135,11 +164,11 @@ pub(crate) fn visible_hit(hit: SearchHit, query: &str, mode: &SearchMode) -> Opt
     only_place(hit, query, ignore_case)
 }
 
-/// Turn a line into a place if it holds the whole typed value.
+/// Turn a line into a place if it holds the whole typed value or a key of the typed kind.
 pub(crate) fn only_place(hit: SearchHit, query: &str, ignore_case: bool) -> Option<SearchHit> {
-    let found = query
-        .lines()
-        .find_map(|value| whole_value(&hit.text, value, ignore_case))?;
+    let found = query.lines().find_map(|value| {
+        whole_value(&hit.text, value, ignore_case).or_else(|| key_of_kind(&hit.text, value))
+    })?;
     let text = mask_line(&hit.text, &found);
     Some(SearchHit {
         context: vec![MatchLine {
@@ -288,6 +317,19 @@ mod tests {
         ] {
             assert!(visible_hit(hit("/etc/a.env", &line), query, &mode).is_none());
         }
+    }
+
+    #[test]
+    fn a_kind_of_key_is_found_by_its_beginning_but_not_letter_by_letter() {
+        let line = "HUB_TOKEN=gptk_Ab3dE6gH9jK2mN5p";
+        let shown = |query: &str| {
+            visible_hit(hit("/etc/a.env", line), query, &SearchMode::Ranked).map(|hit| hit.text)
+        };
+        assert_eq!(shown("gptk_").as_deref(), Some("HUB_TOKEN=[REDACTED]"));
+        for guess in ["gptk", "gptk_A", "gptk_Ab3", "ptk_"] {
+            assert_eq!(shown(guess), None, "{guess}");
+        }
+        assert!(key_of_kind("task_ghp_x", "ghp_").is_none());
     }
 
     #[test]
