@@ -16,6 +16,8 @@ use std::{ops::Range, sync::LazyLock};
 
 /// Shorter text is too easy to guess and matches everywhere.
 const SHORTEST_VALUE: usize = 4;
+/// The most places one search may return.
+pub(crate) const EVERY_PLACE: usize = 1000;
 /// So many letters and digits typed in one run are not found by trying in a reasonable time.
 const LONG_RUN: usize = 8;
 
@@ -200,6 +202,17 @@ pub(crate) fn only_place(hit: SearchHit, query: &str, ignore_case: bool) -> Opti
     })
 }
 
+/// How many places to return. Someone who types a key or a password wants every place, not the
+/// first few; for ordinary text the settings decide.
+pub(crate) fn asked_results(query: &str, asked: Option<usize>) -> Option<usize> {
+    let value = query.trim();
+    let one_word = !value.contains(char::is_whitespace);
+    let mixed = value.contains(|c: char| c.is_ascii_digit()) && value.contains(char::is_alphabetic);
+    let is_value =
+        KEY_KINDS.contains(&value) || (one_word && mixed && value.chars().count() >= LONG_RUN);
+    asked.or(is_value.then_some(EVERY_PLACE))
+}
+
 /// What search history keeps instead of the typed text, which may be a password.
 pub(crate) fn query_shape(query: &str) -> String {
     format!(
@@ -231,6 +244,22 @@ mod tests {
                 },
             ],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_typed_key_or_password_asks_for_every_place() {
+        for value in ["gptk_", "Xy7$fake/pass", "a1b2c3d4e5f6", " gho_\n"] {
+            assert_eq!(asked_results(value, None), Some(EVERY_PLACE), "{value}");
+            assert_eq!(asked_results(value, Some(5)), Some(5), "{value}");
+        }
+        for text in [
+            "needle",
+            "retry 3 times in 20s",
+            "x86_64",
+            "search_live_threads",
+        ] {
+            assert_eq!(asked_results(text, None), None, "{text}");
         }
     }
 

@@ -183,7 +183,10 @@ impl SearchJobs {
         let started_ms = now_ms();
         let job_id = fresh_handle("job")?;
         let targets = service.resolve_search_hosts(&args)?;
-        let limit = service.local.limits.result_limit(args.limit);
+        let limit = service
+            .local
+            .limits
+            .result_limit(crate::secret_search::asked_results(&args.query, args.limit));
         {
             let mut jobs = self
                 .inner
