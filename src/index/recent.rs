@@ -7,7 +7,7 @@ use super::{compile_excludes, excluded, IndexManager};
 use globset::GlobSet;
 use rusqlite::params;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
 };
 use tokio::time::Instant;
@@ -65,8 +65,21 @@ impl Wanted {
         })
     }
 
+    fn root_of(&self, path: &Path) -> Option<&PathBuf> {
+        self.roots.iter().find(|root| path.starts_with(root))
+    }
+
+    /// Whether a scan of the tree would enter this directory or come to this file.
+    fn enters(&self, path: &Path) -> bool {
+        self.root_of(path).is_some_and(|root| {
+            path.ancestors()
+                .take_while(|part| part != root)
+                .all(|part| !excluded(part, root, &self.excludes))
+        })
+    }
+
     fn wants(&self, path: &Path) -> bool {
-        let Some(root) = self.roots.iter().find(|root| path.starts_with(root)) else {
+        let Some(root) = self.root_of(path) else {
             return false;
         };
         let relative = path.strip_prefix(root).unwrap_or(path);
@@ -77,12 +90,44 @@ impl Wanted {
                     .file_name()
                     .is_some_and(|name| globs.is_match(name))
         };
-        // A scan of the tree never enters an excluded directory.
-        let mut way = path.ancestors().take_while(|part| part != root);
         !is_database(path)
             && self.includes.as_ref().is_none_or(matches)
             && !matches(&self.rejects)
-            && !way.any(|part| excluded(part, root, &self.excludes))
+            && self.enters(path)
+    }
+}
+
+/// Files of a directory that appeared as a whole, the upper ones first, at most `limit`.
+/// Like the scan of the tree, this does not follow links.
+fn files_below(top: &Path, limit: usize, wanted: &Wanted, deadline: Instant) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut waiting = VecDeque::from([top.to_path_buf()]);
+    let goes_on = |found: &Vec<String>| found.len() < limit && Instant::now() < deadline;
+    while let Some(dir) = waiting.pop_front().filter(|_| goes_on(&found)) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() && wanted.enters(&path) => waiting.push_back(path),
+                Ok(kind) if kind.is_file() && wanted.wants(&path) => {
+                    found.extend(path.into_os_string().into_string())
+                }
+                _ => {}
+            }
+        }
+    }
+    found.truncate(limit);
+    found
+}
+
+/// What the queue row stands for: one file, or all files of a new directory.
+fn files_of(path: String, whole: bool, wanted: &Wanted, deadline: Instant) -> Vec<String> {
+    let place = Path::new(&path);
+    match std::fs::symlink_metadata(place) {
+        Ok(found) if found.is_file() && wanted.wants(place) => vec![path],
+        Ok(found) if found.is_dir() && whole && wanted.enters(place) => {
+            files_below(place, FILES_PER_PLACE, wanted, deadline)
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -134,41 +179,39 @@ impl IndexManager {
         }
         let rows = connection
             .prepare_cached(
-                "SELECT path,version FROM grepmesh_events
+                "SELECT path,subtree,version FROM grepmesh_events
                  WHERE version<?1 ORDER BY version DESC LIMIT ?2",
             )
             .and_then(|mut statement| {
                 statement
                     .query_map(params![progress.before, PAGE_ROWS as i64], |row| {
-                        Ok((row.get(0)?, row.get(1)?))
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                     })?
-                    .collect::<Result<Vec<(String, i64)>, _>>()
+                    .collect::<Result<Vec<(String, bool, i64)>, _>>()
             })
             .map_err(|error| error.to_string())?;
-        let before = (rows.len() == PAGE_ROWS).then(|| rows[PAGE_ROWS - 1].1);
-        // Like the scan of the tree, this one does not follow links.
-        let is_file =
-            |path: &String| std::fs::symlink_metadata(path).is_ok_and(|found| found.is_file());
+        let before = (rows.len() == PAGE_ROWS).then(|| rows[PAGE_ROWS - 1].2);
+        let mut seen = HashSet::new();
         let files = rows
             .into_iter()
-            .map(|(path, _)| path)
-            .filter(|path| wanted.wants(Path::new(path)))
-            .filter(is_file)
+            .take_while(|_| Instant::now() < deadline)
+            .flat_map(|(path, whole, _)| files_of(path, whole, wanted, deadline))
+            .filter(|file| seen.insert(file.clone()))
             .collect();
         let (files, shares) = share(files, progress.shares);
         Ok((files, before.map(|before| Progress { before, shares })))
     }
 
     #[cfg(test)]
-    pub(crate) fn queue_change(&self, path: &Path) {
+    pub(crate) fn queue_change(&self, path: &Path, whole: bool) {
         let connection = self.persistent.as_ref().unwrap().connection().unwrap();
         super::event_queue::init(&connection).unwrap();
         connection
             .execute(
                 "INSERT INTO grepmesh_events(path,count,subtree,renamed,priority,created,attempts,due)
-                 VALUES(?1,1,0,0,0,0,0,0)
+                 VALUES(?1,1,?2,0,0,0,0,0)
                  ON CONFLICT(path) DO UPDATE SET version=excluded.version",
-                params![path.to_str().unwrap()],
+                params![path.to_str().unwrap(), whole],
             )
             .unwrap();
     }
@@ -222,10 +265,10 @@ mod tests {
         let name = |file: &str| root.join(file).display().to_string();
         for file in ["again.txt", "once.txt"] {
             std::fs::write(root.join(file), "x").unwrap();
-            index.queue_change(&root.join(file));
+            index.queue_change(&root.join(file), false);
         }
-        index.queue_change(&root.join("gone.txt"));
-        index.queue_change(&root.join("again.txt"));
+        index.queue_change(&root.join("gone.txt"), false);
+        index.queue_change(&root.join("again.txt"), false);
         let wanted = Wanted::new(&[&root], &[], &[]).unwrap();
         let full = Shares::from([(
             root.components().take(PLACE_DEPTH).collect(),
@@ -239,5 +282,26 @@ mod tests {
         let (files, next) = index.recent_changes(&wanted, progress, deadline).unwrap();
         assert_eq!(files, [name("again.txt"), name("once.txt")]);
         assert!(next.is_none());
+    }
+
+    /// The watcher writes one row for a directory that appeared with everything in it.
+    #[test]
+    fn files_of_a_new_directory_are_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        for dir in ["new/a/b", "new/target", "old"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(root.join(dir).join("note.txt"), "x").unwrap();
+        }
+        let index = IndexManager::cached_test_index(&root, root.join("index.sqlite3"), &[]);
+        index.queue_change(&root.join("old"), false);
+        index.queue_change(&root.join("new/a/b/note.txt"), false);
+        index.queue_change(&root.join("new"), true);
+        let wanted = Wanted::new(&[&root], &[], &["**/target/**".into()]).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let (files, _) = index
+            .recent_changes(&wanted, Progress::default(), deadline)
+            .unwrap();
+        assert_eq!(files, [root.join("new/a/b/note.txt").display().to_string()]);
     }
 }
