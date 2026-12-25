@@ -3512,6 +3512,7 @@ impl IndexManager {
             let mut pending = persistent_state.is_none();
             let mut draining = false;
             let mut sweep_cursor = 0;
+            let mut cursors = DirectoryCursors::new();
             let mut hot_batches = HotBatches::new();
             let mut generation = 0;
             loop {
@@ -3653,11 +3654,11 @@ impl IndexManager {
                     if event_batch.is_empty() && hot_batches.is_empty() {
                         continue;
                     }
-                    let new_subtrees = event_batch
+                    let new_subtrees = jobs
                         .iter()
-                        .filter(|(_, event)| event.new_subtree)
-                        .map(|(path, _)| path.clone())
-                        .collect::<BTreeSet<_>>();
+                        .filter(|(path, job)| job.event.new_subtree && path.is_dir())
+                        .map(|(path, job)| (path.clone(), job.version))
+                        .collect::<BTreeMap<_, _>>();
                     let now_ms = unix_time_ms();
                     let immediate = event_batch
                         .iter()
@@ -3697,15 +3698,14 @@ impl IndexManager {
                                 jobs: &jobs,
                             }),
                         );
-                        let subtree_ok = new_subtrees.is_empty() || {
-                            reconcile_new_subtrees(
-                                &new_subtrees,
-                                &roots,
-                                &excludes,
-                                &activity_config,
-                                index,
-                            )
-                        };
+                        let expanded = reconcile_new_subtrees(
+                            &new_subtrees,
+                            &roots,
+                            &excludes,
+                            &activity_config,
+                            index,
+                            &mut cursors,
+                        );
                         // Only the durable queue may release a delayed version for extraction.
                         let delayed = std::mem::take(&mut hot_batches)
                             .into_values()
@@ -3716,8 +3716,15 @@ impl IndexManager {
                             .into_iter()
                             .map(|(path, job)| {
                                 use event_queue::Outcome;
-                                let outcome = if completed.contains(&path)
-                                    || (path.is_dir() && subtree_ok)
+                                if !new_subtrees.contains_key(&path) {
+                                    cursors.remove(&job.version);
+                                }
+                                let outcome = if cursors.contains_key(&job.version) {
+                                    Outcome::Deferred(job.created)
+                                } else if expanded.contains(&path)
+                                    || (!new_subtrees.contains_key(&path)
+                                        && (completed.contains(&path)
+                                            || (!job.event.new_subtree && path.is_dir())))
                                 {
                                     Outcome::Done
                                 } else if delayed.contains(&path) {
@@ -3738,7 +3745,8 @@ impl IndexManager {
                             }) {
                                 tracing::error!(%error,"event queue completion failed");
                             } else {
-                                draining = full_page;
+                                draining = full_page
+                                    || new_subtrees.values().any(|v| cursors.contains_key(v));
                             }
                         }
                     }
@@ -4207,21 +4215,87 @@ fn is_index_storage_path(path: &Path, index_path: &Path) -> bool {
         })
 }
 
-// Keep the parent durable until all child pages commit. Replay preserves newer notifications.
+// Only the cursor is volatile. Until EOF, the parent stays durable and restart replays names.
+type DirectoryCursors = BTreeMap<i64, fs::ReadDir>;
+
+fn expand_directory(
+    raw: &Path,
+    roots: &[(PathBuf, PathBuf)],
+    matcher: &GlobSet,
+    persistent: &PersistentIndex,
+    c: &mut Connection,
+    cursor: Option<fs::ReadDir>,
+) -> Result<Option<fs::ReadDir>, String> {
+    let Some((root, canonical)) = roots
+        .iter()
+        .filter(|(_, base)| raw.starts_with(base))
+        .max_by_key(|(_, base)| base.components().count())
+    else {
+        return Ok(None);
+    };
+    let dir = root.join(raw.strip_prefix(canonical).map_err(|e| e.to_string())?);
+    if !persistent.source_allows_unit(&dir) || excluded(&dir, root, matcher) {
+        return Ok(None);
+    }
+    let meta = fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
+    if !meta.is_dir()
+        || device_id(&meta) != device_id(&fs::symlink_metadata(root).map_err(|e| e.to_string())?)
+    {
+        return Ok(None);
+    }
+    let mut entries = match cursor {
+        Some(entries) => entries,
+        None => fs::read_dir(&dir).map_err(|e| e.to_string())?,
+    };
+    let start = Instant::now();
+    let mut children = Vec::new();
+    let mut eof = false;
+    for _ in 0..128 {
+        let Some(entry) = entries.next() else {
+            eof = true;
+            break;
+        };
+        let entry = entry.map_err(|e| e.to_string())?;
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if (kind.is_dir() || kind.is_file())
+            && persistent.source_allows_unit(&entry.path())
+            && !excluded(&entry.path(), root, matcher)
+        {
+            children.push((raw.join(entry.file_name()), kind.is_dir()));
+        }
+        if start.elapsed() >= Duration::from_millis(100) {
+            break;
+        }
+    }
+    if !children.is_empty() {
+        if let Some(reason) = crate::rebuild_guard::disk_block(&persistent.path) {
+            return Err(reason);
+        }
+        let _lease = persistent.write_lease()?;
+        event_queue::recover_children(c, &children, unix_time_ms()).map_err(|e| e.to_string())?;
+    }
+    Ok((!eof).then_some(entries))
+}
+
 fn reconcile_new_subtrees(
-    paths: &BTreeSet<PathBuf>,
+    paths: &BTreeMap<PathBuf, i64>,
     roots: &BTreeMap<String, Vec<PathBuf>>,
     excludes: &[String],
     activity_config: &IndexActivityConfig,
     persistent: &PersistentIndex,
-) -> bool {
+    cursors: &mut DirectoryCursors,
+) -> BTreeSet<PathBuf> {
+    let mut done = BTreeSet::new();
+    if paths.is_empty() {
+        return done;
+    }
     let combined = excludes
         .iter()
         .chain(&activity_config.exclude_globs)
         .cloned()
         .collect::<Vec<_>>();
     let Ok(matcher) = compile_excludes(&combined) else {
-        return false;
+        return done;
     };
     let configured = ordered_roots(roots)
         .into_iter()
@@ -4231,70 +4305,30 @@ fn reconcile_new_subtrees(
         })
         .collect::<Vec<_>>();
     let Ok(mut c) = persistent.connection() else {
-        return false;
+        return done;
     };
-    let result = paths.iter().try_for_each(|raw| -> Result<(), String> {
-        let Some((root, canonical)) = configured
-            .iter()
-            .filter(|(_, base)| raw.starts_with(base))
-            .max_by_key(|(_, base)| base.components().count())
-        else {
-            return Ok(());
-        };
-        let dir = root.join(raw.strip_prefix(canonical).map_err(|e| e.to_string())?);
-        if !persistent.source_allows_unit(&dir) || excluded(&dir, root, &matcher) {
-            return Ok(());
-        }
-        let meta = match fs::symlink_metadata(&dir) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.to_string()),
-        };
-        if !meta.is_dir()
-            || device_id(&meta)
-                != device_id(&fs::symlink_metadata(root).map_err(|e| e.to_string())?)
-        {
-            return Ok(());
-        }
-        let mut entries = fs::read_dir(&dir).map_err(|e| e.to_string())?;
-        loop {
-            let page = entries
-                .by_ref()
-                .take(128)
-                .map(|entry| {
-                    let entry = entry?;
-                    Ok((entry.path(), entry.file_type()?))
-                })
-                .collect::<std::io::Result<Vec<_>>>()
-                .map_err(|e| e.to_string())?;
-            if page.is_empty() {
-                return Ok(());
+    for (path, version) in paths {
+        match expand_directory(
+            path,
+            &configured,
+            &matcher,
+            persistent,
+            &mut c,
+            cursors.remove(version),
+        ) {
+            Ok(None) => {
+                done.insert(path.clone());
             }
-            let children = page
-                .into_iter()
-                .filter(|(p, kind)| {
-                    (kind.is_dir() || kind.is_file())
-                        && persistent.source_allows_unit(p)
-                        && !excluded(p, root, &matcher)
-                })
-                .map(|(p, kind)| (raw.join(p.file_name().unwrap()), kind.is_dir()))
-                .collect::<Vec<_>>();
-            if children.is_empty() {
-                continue;
+            Ok(Some(entries)) => {
+                if cursors.len() >= 64 {
+                    cursors.pop_first();
+                }
+                cursors.insert(*version, entries);
             }
-            if let Some(reason) = crate::rebuild_guard::disk_block(&persistent.path) {
-                return Err(reason);
-            }
-            let _lease = persistent.write_lease()?;
-            event_queue::recover_children(&mut c, &children, unix_time_ms())
-                .map_err(|e| e.to_string())?;
+            Err(error) => tracing::warn!(%error,"new subtree enqueue failed"),
         }
-    });
-    if let Err(error) = result {
-        tracing::warn!(%error,"new subtree enqueue failed");
-        return false;
     }
-    true
+    done
 }
 
 fn reconcile_event_paths(
@@ -5944,6 +5978,36 @@ fn excluded(path: &Path, root: &Path, excludes: &GlobSet) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // Fast integration (<2s, max 20s): a wide directory yields before the next page.
+    #[test]
+    fn wide_directory_yields_and_replays_committed_names() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let dir = root.join("wide");
+        fs::create_dir(&dir).unwrap();
+        for i in 0..257 {
+            fs::write(dir.join(format!("{i}.txt")), "body").unwrap();
+        }
+        let index = PersistentIndex::open(root.join("index.sqlite")).unwrap();
+        let c = index.connection().unwrap();
+        event_queue::init(&c).unwrap();
+        let paths = BTreeMap::from([(dir.clone(), 1)]);
+        let roots = BTreeMap::from([("home".into(), vec![root])]);
+        let count = || event_queue::backlog(&c).unwrap().0;
+        let step = |cursors: &mut DirectoryCursors| {
+            reconcile_new_subtrees(&paths, &roots, &[], &Default::default(), &index, cursors)
+        };
+        assert!(step(&mut DirectoryCursors::new()).is_empty());
+        assert!((1..=128).contains(&count()));
+        let mut cursors = DirectoryCursors::new();
+        for _ in 0..258 {
+            if step(&mut cursors).contains(&dir) {
+                break;
+            }
+        }
+        assert!(cursors.is_empty());
+        assert_eq!(count(), 257);
+    }
     // Fast unit (<1s, max 5s): slow FTS writes must leave a turn for intake.
     #[test]
     fn slow_merge_yields_writer_time_without_stopping_maintenance() {
@@ -7311,12 +7375,14 @@ mod tests {
         event_queue::init(&c).unwrap();
         let expand = |dir: PathBuf| {
             reconcile_new_subtrees(
-                &BTreeSet::from([dir]),
+                &BTreeMap::from([(dir.clone(), 1)]),
                 &roots,
                 &[],
                 &activity_config,
                 &index,
+                &mut DirectoryCursors::new(),
             )
+            .contains(&dir)
         };
         assert!(expand(new_directory.clone()));
         assert!(index
