@@ -291,10 +291,10 @@
   }
   async function searchFiles(query,version){
     setSearchState("running","Идёт поиск…");dom.count.textContent="Идёт поиск…";state.results=[];state.selected=null;resetPreview();renderSearchProgress();renderHostFailures([]);
-    try{const body={query};if(state.reveal)body.reveal=true;if(state.selectedHost){const host=state.catalog?.hosts.find((item)=>item.id===state.selectedHost);const searchHosts=host?.searchHosts || [state.selectedHost];body.hosts=searchHosts.length===1 ? searchHosts[0] : searchHosts;}else if(state.catalog?.hosts?.length){body.hosts=[...new Set(state.catalog.hosts.flatMap((host)=>host.searchHosts || [host.id]))];}if(state.browseTarget){body.hosts=state.browseTarget.host;body.roots=[state.browseTarget.path];}await streamSearch(await request(api.search,{method:"POST",body:JSON.stringify(body)}),version);}
+    try{const view={reveal:state.reveal,hosts:state.catalog?.hosts,selectedHost:state.selectedHost,browseTarget:state.browseTarget},body=sourceModel?sourceModel.fileRequest(query,view):{query};await streamSearch(await request(api.search,{method:"POST",body:JSON.stringify(body)}),version);}
     catch(error){if(version===state.viewVersion){dom.count.textContent="Unavailable";setSearchState("error",`Search failed: ${errorMessage(error)}`);clear(dom.results).append(element("div","empty-results","Search unavailable."));}}
 }
-  function fetchRemote(query,id){return request(api.federated,{method:"POST",body:JSON.stringify({query,sources:[id],limit:20,...(state.reveal?{reveal:true}:{}),...(state.sourceChips.includes("summary")?{summarize:true}:{})})});}
+  function fetchRemote(query,id){return request(api.federated,{method:"POST",body:JSON.stringify(sourceModel.remoteRequest(query,id,{reveal:state.reveal,chips:state.sourceChips}))});}
   async function searchRemote(query,chosen,version,ownsFooter){
     const container=clear(dom.sourceResults);container.hidden=false;
     const groups=chosen.map(source=>{const group=element("section","source-group"),heading=element("h3","source-group-heading",`${source.label||source.id} · ищу…`),body=element("div","source-group-body");group.append(heading,body);container.append(group);return{source,heading,body};});
