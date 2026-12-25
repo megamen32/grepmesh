@@ -280,8 +280,17 @@ pub async fn serve(settings: Settings) -> Result<()> {
 
 /// Whether the ordinary scan comes to this file: it opens the file, and lists every directory
 /// on the way (a directory may let a user open a known name, yet not list the names).
-fn scan_reaches(path: &Path, opens: impl Fn(&Path) -> bool, lists: impl Fn(&Path) -> bool) -> bool {
-    opens(path) && path.ancestors().skip(1).all(lists)
+fn scan_reaches(opens: bool, listed: &[bool]) -> bool {
+    opens && listed.iter().all(|listed| *listed)
+}
+
+/// What this process may do with the file and with each directory above it.
+fn look(path: &Path) -> (bool, Vec<bool>) {
+    let listed = path.ancestors().skip(1);
+    (
+        std::fs::File::open(path).is_ok(),
+        listed.map(|dir| std::fs::read_dir(dir).is_ok()).collect(),
+    )
 }
 
 /// Ask the root service. Files the ordinary scan reaches are left to it: it shows whole lines.
@@ -298,12 +307,8 @@ pub(crate) async fn ask(socket: &Path, question: &Question) -> Result<Answer> {
             .places
             .into_iter()
             .filter(|hit| {
-                !hit.path.starts_with('/')
-                    || !scan_reaches(
-                        Path::new(&hit.path),
-                        |file| std::fs::File::open(file).is_ok(),
-                        |dir| std::fs::read_dir(dir).is_ok(),
-                    )
+                let (opens, listed) = look(Path::new(&hit.path));
+                !hit.path.starts_with('/') || !scan_reaches(opens, &listed)
             })
             .collect(),
         ..answer
@@ -336,17 +341,10 @@ mod tests {
 
     #[test]
     fn a_file_in_a_directory_that_cannot_be_listed_is_not_left_to_the_scan() {
-        let reaches = |opens: bool, hidden: &str| {
-            scan_reaches(
-                Path::new("/etc/panel/secure.json"),
-                |_| opens,
-                |dir| dir != Path::new(hidden),
-            )
-        };
-        assert!(reaches(true, "/other"));
-        assert!(!reaches(true, "/etc/panel"));
-        assert!(!reaches(true, "/etc"));
-        assert!(!reaches(false, "/other"));
+        assert!(scan_reaches(true, &[true, true, true]));
+        assert!(!scan_reaches(true, &[false, true, true]));
+        assert!(!scan_reaches(true, &[true, false, true]));
+        assert!(!scan_reaches(false, &[true, true, true]));
     }
 
     #[test]
