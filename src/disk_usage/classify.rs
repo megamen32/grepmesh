@@ -153,6 +153,11 @@ pub fn candidates(entries: &[Entry]) -> Vec<(&Entry, Kind)> {
     found
 }
 
+/// Is this path one of `folders`, or anywhere inside one?
+pub fn is_covered(path: &str, folders: &HashSet<&str>) -> bool {
+    folders.contains(path) || parents(path).any(|parent| folders.contains(parent))
+}
+
 fn parents(path: &str) -> impl Iterator<Item = &str> {
     path.char_indices()
         .filter(|(index, letter)| *index > 0 && *letter == '/')

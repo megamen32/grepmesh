@@ -138,6 +138,7 @@ mod tests {
             &Totals {
                 seen: 9,
                 unreadable: 1,
+                ..Default::default()
             },
             vec![],
         );

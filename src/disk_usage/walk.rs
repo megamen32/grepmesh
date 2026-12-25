@@ -45,6 +45,9 @@ impl Walk<'_> {
         if self.totals.seen.is_multiple_of(CHECK_EVERY) && !(self.may_continue)() {
             bail!("stopped: the host is busy");
         }
+        if is_git(path, meta.is_dir()) {
+            self.totals.git.push(path.to_owned());
+        }
         let shared = !meta.is_dir() && meta.nlink() > 1;
         let counted = !shared || self.hard_links.insert(meta.ino());
         let mut blocks = if counted { meta.blocks() } else { 0 };
@@ -81,6 +84,11 @@ impl Walk<'_> {
     }
 }
 
+fn is_git(path: &Path, dir: bool) -> bool {
+    let name = path.file_name().unwrap_or_default();
+    name == ".git" || (dir && name.to_string_lossy().ends_with(".git"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,6 +121,19 @@ mod tests {
         assert_eq!(kib("private"), None);
         assert_eq!(kib("small"), None);
         assert_eq!(totals.unreadable, 0);
+    }
+
+    #[test]
+    fn git_is_a_folder_a_file_or_a_bare_repository() {
+        for (path, dir, expected) in [
+            ("/a/.git", true, true),
+            ("/a/.git", false, true),
+            ("/a/bare.git", true, true),
+            ("/a/notes.git", false, false),
+            ("/a/.github", true, false),
+        ] {
+            assert_eq!(is_git(Path::new(path), dir), expected, "{path} {dir}");
+        }
     }
 
     #[test]

@@ -32,6 +32,8 @@ pub struct Entry {
 pub struct Totals {
     pub seen: u64,
     pub unreadable: u64,
+    /// Every `.git` (folder or file) and bare repository, however small.
+    pub git: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

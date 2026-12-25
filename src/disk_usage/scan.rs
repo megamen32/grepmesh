@@ -31,7 +31,7 @@ pub fn run(config: &DiskUsageConfig) -> Result<()> {
         ensure!(turn(), "stopped: the host is busy");
         let started = now();
         let (entries, totals) = walk::walk(root, &exclude, config.min_kib, &mut turn)?;
-        let candidates = find(&entries, &paths_in_use());
+        let candidates = find(&entries, &totals.git, &paths_in_use());
         let header = Header::new(root, started, now(), &totals, candidates);
         let file = snapshot::file_for(&config.snapshot_dir, root);
         snapshot::write(&file, &header, &entries)?;
@@ -61,28 +61,88 @@ fn globs(patterns: &[String]) -> Result<GlobSet> {
     Ok(set.build()?)
 }
 
-fn find(entries: &[Entry], in_use: &BTreeSet<String>) -> Vec<Candidate> {
+/// Effects only: list, inspect. What to ask and what the answers mean is decided in
+/// `worktrees::plan`, `settle` and `combine`.
+fn find(entries: &[Entry], git: &[PathBuf], in_use: &BTreeSet<String>) -> Vec<Candidate> {
     let by_name = classify::candidates(entries);
-    let mut states = BTreeMap::new();
-    for repository in entries.iter().filter(|e| e.dir && e.path.ends_with(".git")) {
-        for listed in worktrees::list(Path::new(&repository.path)) {
-            let hidden = by_name
-                .iter()
-                .any(|(entry, _)| classify::is_inside(&listed.path, &entry.path));
-            // A main checkout matters only when a bigger candidate would take it along.
-            if states.contains_key(&listed.path) || (listed.main && !hidden) {
-                continue;
-            }
+    let names: Vec<&str> = by_name
+        .iter()
+        .map(|(entry, _)| entry.path.as_str())
+        .collect();
+    let plan = worktrees::plan(&listings(git), &names);
+    let mut states: BTreeMap<String, WorktreeState> = plan
+        .inspect
+        .into_iter()
+        .map(|listed| {
             let facts = worktrees::inspect(Path::new(&listed.path));
             let state = WorktreeState {
                 branch: listed.branch,
                 verdict: worktrees::verdict(&facts),
                 facts,
             };
-            states.insert(listed.path, state);
+            (listed.path, state)
+        })
+        .collect();
+    states.extend(plan.unknown.into_iter().map(|path| {
+        let state = WorktreeState {
+            branch: None,
+            facts: Default::default(),
+            verdict: Verdict::Unknown,
+        };
+        (path, state)
+    }));
+    combine(entries, by_name, &settle(states), in_use)
+}
+
+/// Asks git once per repository, not once per worktree of it.
+fn listings(git: &[PathBuf]) -> Vec<(Option<String>, Vec<worktrees::Listed>)> {
+    let mut known = BTreeSet::new();
+    let mut found = Vec::new();
+    for path in git {
+        let checkout = path
+            .ends_with(".git")
+            .then(|| path.parent())
+            .flatten()
+            .map(|parent| parent.to_string_lossy().into_owned());
+        let submodule = path.is_file()
+            && fs::read_to_string(path).is_ok_and(|text| worktrees::is_submodule(&text));
+        if submodule || checkout.as_ref().is_some_and(|path| known.contains(path)) {
+            continue;
         }
+        let listed = worktrees::list(checkout.as_ref().map_or(path, Path::new));
+        known.extend(listed.iter().map(|one| one.path.clone()));
+        found.push((checkout, listed));
     }
-    combine(entries, by_name, &states, in_use)
+    found
+}
+
+fn can_go(state: &WorktreeState) -> bool {
+    matches!(state.verdict, Verdict::Merged | Verdict::Pushed)
+}
+
+fn inside(path: &str, folder: &str) -> bool {
+    path != folder && classify::is_inside(path, folder)
+}
+
+/// A checkout can't go while another one inside it has unsaved work.
+fn settle(states: BTreeMap<String, WorktreeState>) -> BTreeMap<String, WorktreeState> {
+    let held: Vec<(String, Verdict)> = states
+        .iter()
+        .filter(|(_, state)| !can_go(state))
+        .map(|(path, state)| (path.clone(), state.verdict))
+        .collect();
+    states
+        .into_iter()
+        .map(|(path, mut state)| {
+            if can_go(&state) {
+                let nested = held.iter().filter(|(other, _)| inside(other, &path));
+                if let Some(verdict) = nested.map(|(_, verdict)| *verdict).min() {
+                    state.verdict = verdict;
+                }
+            }
+            (path, state)
+        })
+        .collect()
 }
 
 /// One list without overlaps:
@@ -95,8 +155,6 @@ pub fn combine(
     states: &BTreeMap<String, WorktreeState>,
     in_use: &BTreeSet<String>,
 ) -> Vec<Candidate> {
-    let can_go = |state: &WorktreeState| matches!(state.verdict, Verdict::Merged | Verdict::Pushed);
-    let inside = |path: &str, folder: &str| path != folder && classify::is_inside(path, folder);
     let mut found: Vec<Candidate> = by_name
         .iter()
         .filter(|(entry, _)| {
@@ -114,13 +172,14 @@ pub fn combine(
                 .map(|(_, state)| state.clone()),
         })
         .collect();
+    let kept: Vec<String> = found.iter().map(|c| c.entry.path.clone()).collect();
     for entry in entries.iter().filter(|entry| entry.dir) {
         let Some(state) = states.get(&entry.path) else {
             continue;
         };
-        let taken = by_name
+        let taken = kept
             .iter()
-            .any(|(outer, _)| classify::is_inside(&entry.path, &outer.path))
+            .any(|outer| classify::is_inside(&entry.path, outer))
             || states
                 .iter()
                 .any(|(outer, state)| can_go(state) && inside(&entry.path, outer));
@@ -260,6 +319,73 @@ mod tests {
                 ("/w/work/target", Kind::BuildOutput, None),
             ]
         );
+    }
+
+    #[test]
+    fn a_merged_worktree_stays_while_a_clone_inside_has_unsaved_work() {
+        let settled = settle(BTreeMap::from([
+            ("/w/a".to_string(), state(Verdict::Merged)),
+            ("/w/a/x".to_string(), state(Verdict::Unknown)),
+            ("/w/a/y".to_string(), state(Verdict::HasUnsavedWork)),
+            ("/w/ab".to_string(), state(Verdict::Pushed)),
+        ]));
+        let verdicts: Vec<_> = settled.values().map(|state| state.verdict).collect();
+        assert_eq!(
+            verdicts,
+            [
+                Verdict::HasUnsavedWork,
+                Verdict::Unknown,
+                Verdict::HasUnsavedWork,
+                Verdict::Pushed
+            ]
+        );
+    }
+
+    #[test]
+    fn a_worktree_with_a_candidate_name_replaces_that_candidate() {
+        let entries = [entry("/work/old"), entry("/work/old/target")];
+        let states = BTreeMap::from([("/work/old".to_string(), state(Verdict::Merged))]);
+        let found = combine(
+            &entries,
+            classify::candidates(&entries),
+            &states,
+            &BTreeSet::new(),
+        );
+        let seen: Vec<_> = found
+            .iter()
+            .map(|c| (c.entry.path.as_str(), c.kind))
+            .collect();
+        assert_eq!(seen, [("/work/old", Kind::Worktree)]);
+    }
+
+    #[test]
+    fn a_small_repository_with_unsaved_work_is_seen_inside_trash() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("disk");
+        let repository = root.join("trash/project");
+        fs::create_dir_all(&repository).unwrap();
+        let made = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repository)
+            .status();
+        assert!(made.unwrap().success());
+        fs::write(repository.join("unsaved"), vec![1u8; 2 << 20]).unwrap();
+        let config = DiskUsageConfig {
+            roots: vec![root.clone()],
+            snapshot_dir: temp.path().join("out"),
+            pause_io_pressure: 101,
+            stop_io_pressure: 102,
+            ..Default::default()
+        };
+        run(&config).unwrap();
+        let header =
+            snapshot::read_header(&snapshot::file_for(&config.snapshot_dir, &root)).unwrap();
+        let verdicts: Vec<_> = header
+            .candidates
+            .iter()
+            .map(|c| (c.kind, c.worktree.as_ref().map(|state| state.verdict)))
+            .collect();
+        assert_eq!(verdicts, [(Kind::OldCopy, Some(Verdict::HasUnsavedWork))]);
     }
 
     #[test]

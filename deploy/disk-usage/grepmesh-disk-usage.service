@@ -16,8 +16,10 @@ Environment=TMPDIR=/var/lib/grepmesh-mcp
 ExecStart=/usr/local/bin/grepmesh-mcp --config /etc/grepmesh-mcp/native.json --disk-usage-scan
 Nice=19
 IOSchedulingClass=idle
+IOWeight=20
 CPUQuota=100%
 MemoryHigh=2G
 MemoryMax=3G
+MemorySwapMax=1G
 TasksMax=64
 TimeoutStartSec=8h

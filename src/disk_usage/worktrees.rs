@@ -1,6 +1,11 @@
 //! What would be lost with a git worktree: uncommitted files, commits nobody else has.
+use super::classify::is_covered;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path, process::Command};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::Path,
+    process::Command,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listed {
@@ -67,6 +72,52 @@ pub fn parse_list(text: &str) -> Vec<Listed> {
         .collect()
 }
 
+/// Which checkouts git has to be asked about.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Plan {
+    pub inspect: Vec<Listed>,
+    /// A checkout git does not list, inside a folder that may be offered.
+    pub unknown: Vec<String>,
+}
+
+/// `found`: each checkout on the disk (None for a bare repository) and what git lists there.
+/// A main checkout matters only when a candidate or a worktree would take it along.
+pub fn plan(found: &[(Option<String>, Vec<Listed>)], candidates: &[&str]) -> Plan {
+    let listed: BTreeMap<&str, &Listed> = found
+        .iter()
+        .flat_map(|(_, listed)| listed)
+        .map(|one| (one.path.as_str(), one))
+        .collect();
+    let takers: HashSet<&str> = candidates
+        .iter()
+        .copied()
+        .chain(
+            listed
+                .values()
+                .filter(|one| !one.main)
+                .map(|one| one.path.as_str()),
+        )
+        .collect();
+    Plan {
+        inspect: listed
+            .values()
+            .filter(|one| !one.main || is_covered(&one.path, &takers))
+            .map(|one| (*one).clone())
+            .collect(),
+        unknown: found
+            .iter()
+            .filter_map(|(checkout, _)| checkout.as_ref())
+            .filter(|path| !listed.contains_key(path.as_str()) && is_covered(path, &takers))
+            .cloned()
+            .collect(),
+    }
+}
+
+/// The text of a `.git` file. The status of the outer checkout already covers a submodule.
+pub fn is_submodule(git_file: &str) -> bool {
+    git_file.contains("/modules/")
+}
+
 /// Read-only git: no hooks, no fsmonitor, no index refresh. Merge results go to `scratch`.
 fn git(folder: &Path, scratch: Option<(&Path, &Path)>, args: &[&str]) -> Option<String> {
     let mut command = Command::new("git");
@@ -105,7 +156,7 @@ pub fn inspect(worktree: &Path) -> Facts {
     let uncommitted = git(
         worktree,
         None,
-        &["status", "--porcelain", "--ignore-submodules"],
+        &["status", "--porcelain", "--ignore-submodules=none"],
     )
     .map(|text| text.lines().count());
     let default = ["origin/HEAD", "origin/main", "origin/master"]
@@ -187,6 +238,50 @@ mod tests {
             (found[2].path.as_str(), &found[2].branch),
             ("/w/two", &None)
         );
+    }
+
+    #[test]
+    fn main_checkouts_are_asked_about_only_inside_something_that_may_go() {
+        let one = |path: &str, main: bool| Listed {
+            path: path.into(),
+            head: "aa".into(),
+            branch: None,
+            main,
+        };
+        let found = [
+            (Some("/r".into()), vec![one("/r", true), one("/w/a", false)]),
+            (Some("/w/a/clone".into()), vec![one("/w/a/clone", true)]),
+            (Some("/trash/b".into()), vec![one("/trash/b", true)]),
+            (Some("/trash/lost".into()), vec![]),
+            (Some("/lost".into()), vec![]),
+            (None, vec![]),
+        ];
+        let plan = plan(&found, &["/trash"]);
+        let paths: Vec<_> = plan.inspect.iter().map(|one| one.path.as_str()).collect();
+        assert_eq!(paths, ["/trash/b", "/w/a", "/w/a/clone"]);
+        assert_eq!(plan.unknown, ["/trash/lost"]);
+        assert!(is_submodule("gitdir: ../.git/modules/part"));
+        assert!(!is_submodule("gitdir: /r/.git/worktrees/a"));
+    }
+
+    #[test]
+    fn changes_inside_a_submodule_are_unsaved_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = r#"
+            set -e
+            export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+            git init -q -b main part && (cd part; echo one > a; git add a; git commit -qm one)
+            git init -q -b main whole && cd whole
+            git -c protocol.file.allow=always submodule --quiet add ../part part
+            git commit -qm whole; echo new > part/unsaved
+        "#;
+        let ran = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .current_dir(temp.path())
+            .status();
+        assert!(ran.unwrap().success());
+        assert_eq!(inspect(&temp.path().join("whole")).uncommitted, Some(1));
     }
 
     #[test]
