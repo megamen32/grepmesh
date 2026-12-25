@@ -289,6 +289,11 @@ struct CompactSearchResult {
     /// The path looks like a kept old copy, not the file in use.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     old_copy: bool,
+    /// How many other files hold the same text, and some of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    copies: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    copy_paths: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -301,6 +306,8 @@ struct CompactSearchRange {
     start_line: usize,
     end_line: usize,
     lines: BTreeMap<usize, String>,
+    copies: Option<u64>,
+    copy_paths: Vec<String>,
 }
 
 /// `several_hosts`: more than one machine was searched, so each place names its own,
@@ -367,6 +374,8 @@ fn compact_search_results(
                 start_line,
                 end_line,
                 lines: range_lines,
+                copies: hit.copies.filter(|copies| *copies > 0),
+                copy_paths: hit.copy_paths,
             });
         }
     }
@@ -392,6 +401,8 @@ fn compact_search_results(
             host: (show_host || range.source_host.is_some()).then_some(range.host_id),
             source_host: range.source_host,
             path: range.path,
+            copies: range.copies,
+            copy_paths: range.copy_paths,
             data: range.lines.into_values().collect::<Vec<_>>().join("\n"),
             loc: if range.start_line == range.end_line {
                 range.start_line.to_string()
@@ -442,6 +453,16 @@ fn with_search_paths_alias<T: Serialize>(
 }
 
 /// No host, or a lone "*": the caller did not choose hosts.
+/// How long a path search waits: a named archive may first load its lists from
+/// the cloud, live hosts answer from memory.
+fn paths_deadline(limits: &crate::config::LimitsConfig, archive: bool) -> Duration {
+    Duration::from_millis(if archive {
+        limits.overall_timeout_ms.max(limits.cloud_timeout_ms)
+    } else {
+        limits.overall_timeout_ms
+    })
+}
+
 fn means_every_host(hosts: &Option<HostsInput>) -> bool {
     match hosts {
         None => true,
@@ -848,7 +869,7 @@ impl MeshService {
         } = args;
         let normalized = normalize_request(
             &self.local.host_id,
-            self.known_host_ids(),
+            self.hosts_for_short_call(&hosts),
             hosts,
             request_id,
             origin_host,
@@ -866,7 +887,12 @@ impl MeshService {
                 .then(a.line_number.cmp(&b.line_number))
         });
         results = dedup_hits(results, |item| {
-            (item.host_id.clone(), item.path.clone(), item.line_number)
+            (
+                item.host_id.clone(),
+                item.source_host.clone(),
+                item.path.clone(),
+                item.line_number,
+            )
         });
         truncated |= results.len() > limit;
         results.truncate(limit);
@@ -876,11 +902,15 @@ impl MeshService {
         let paths = results
             .iter()
             .map(|item| {
-                json!({
+                let mut path = json!({
                     "host": item.host_id,
                     "path": item.path,
                     "kind": "file",
-                })
+                });
+                if let Some(source) = &item.source_host {
+                    path["source_host"] = json!(source);
+                }
+                path
             })
             .collect::<Vec<_>>();
         let data = with_search_paths_alias(
@@ -1791,7 +1821,9 @@ impl MeshService {
                 }
             }));
         }
-        self.join_hosts(futures).await
+        let archive = normalized.hosts.iter().any(|host| self.is_archive(host));
+        self.join_hosts_with_timeout(futures, paths_deadline(&self.local.limits, archive))
+            .await
     }
 
     async fn remote_status(
@@ -1817,21 +1849,6 @@ impl MeshService {
         let mut response = decode_tool_result::<StatusResponse>(value)?;
         normalize_host_statuses(&mut response.host_status, response.partial);
         Ok(response)
-    }
-
-    async fn join_hosts<F>(
-        &self,
-        futures: Vec<(String, F)>,
-    ) -> Result<(Vec<SearchHit>, Vec<PerHostStatus>, bool, bool)>
-    where
-        F: std::future::Future<Output = Result<(Vec<SearchHit>, Vec<PerHostStatus>, bool, bool)>>
-            + Send,
-    {
-        self.join_hosts_with_timeout(
-            futures,
-            Duration::from_millis(self.local.limits.overall_timeout_ms),
-        )
-        .await
     }
 
     async fn join_hosts_with_timeout<F>(
@@ -2488,6 +2505,20 @@ mod tests {
     }
 
     #[test]
+    fn compact_results_tell_about_identical_files_only_when_there_are_some() {
+        let mut shared = hit("archive", "/main/a.rs", &[(3, "needle")]);
+        shared.copies = Some(29);
+        shared.copy_paths = vec!["/wt/a.rs".into()];
+        let mut single = hit("archive", "/main/b.rs", &[(1, "needle")]);
+        single.copies = Some(0);
+        let shown = serde_json::to_value(compact_search_results(vec![shared, single], false));
+        let shown = shown.unwrap();
+        assert_eq!(shown[0]["copies"], 29);
+        assert_eq!(shown[0]["copy_paths"], serde_json::json!(["/wt/a.rs"]));
+        assert!(shown[1].get("copies").is_none() && shown[1].get("copy_paths").is_none());
+    }
+
+    #[test]
     fn search_text_defaults_to_compact_host_path_ranges() {
         let rendered = render_search_response(
             response(vec![
@@ -2607,6 +2638,19 @@ mod rank_optout_tests {
             assert_eq!((&*rows[0].loc, &*rows[0].data), ("0", "[path match]"));
             assert_eq!(rows[1].loc, "1");
         }
+    }
+
+    #[test]
+    fn a_path_search_waits_longer_only_for_a_named_archive() {
+        let mut limits = crate::config::LimitsConfig {
+            overall_timeout_ms: 5_000,
+            cloud_timeout_ms: 75_000,
+            ..Default::default()
+        };
+        assert_eq!(paths_deadline(&limits, false).as_millis(), 5_000);
+        assert_eq!(paths_deadline(&limits, true).as_millis(), 75_000);
+        limits.overall_timeout_ms = 90_000;
+        assert_eq!(paths_deadline(&limits, true).as_millis(), 90_000);
     }
 
     #[test]

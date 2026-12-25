@@ -108,10 +108,23 @@ pub(crate) async fn call(
     host: &str,
     route: &Route,
     tool: &str,
-    mut arguments: Value,
+    arguments: Value,
     limit: usize,
     timeout_ms: u64,
 ) -> Result<Value> {
+    let (arguments, limit) = prepare(host, route, tool, arguments, limit);
+    call_route(route, tool, arguments, limit, timeout_ms).await
+}
+
+/// The arguments and response bound to send: content gets a read policy unless
+/// the caller already carries one, and a page of hits may be larger than a file.
+fn prepare(
+    host: &str,
+    route: &Route,
+    tool: &str,
+    mut arguments: Value,
+    limit: usize,
+) -> (Value, usize) {
     let reads_content = !matches!(tool, "list_locations" | "search_status");
     if reads_content && arguments["filesystem_acl"].is_null() {
         arguments["filesystem_acl"] = read_policy(host, route, &arguments);
@@ -120,7 +133,7 @@ pub(crate) async fn call(
         "search" | "search_text" | "find_paths" => limit.max(MAX_SEARCH_RESPONSE),
         _ => limit,
     };
-    call_route(route, tool, arguments, limit, timeout_ms).await
+    (arguments, limit)
 }
 
 async fn call_route(
@@ -349,6 +362,45 @@ mod tests {
             "next_byte_offset":bytes.len(), "part_sha256":format!("{:x}", Sha256::digest(bytes)),
             "data_base64":base64::engine::general_purpose::STANDARD.encode(bytes), "eof":false});
         json!({"content":[{"type":"text","text":data.to_string()}],"isError":false})
+    }
+
+    #[test]
+    fn requests_carry_a_read_policy_and_a_fitting_response_bound() {
+        let route = Route {
+            url: "http://127.0.0.1:1/mcp".into(),
+            secret_env: "X".into(),
+            read_roots: vec!["/home/u".into()],
+        };
+        let big = MAX_SEARCH_RESPONSE;
+        // (tool, policy added, response bound for a caller limit of 100)
+        for (tool, policy, bound) in [
+            ("search", true, big),
+            ("search_text", true, big),
+            ("find_paths", true, big),
+            ("read_text", true, 100),
+            ("list_locations", false, 100),
+            ("search_status", false, 100),
+        ] {
+            let (sent, limit) = prepare("archive", &route, tool, json!({"request_id":"r1"}), 100);
+            assert_eq!(
+                (!sent["filesystem_acl"].is_null(), limit),
+                (policy, bound),
+                "{tool}"
+            );
+            if policy {
+                let acl = &sent["filesystem_acl"];
+                assert_eq!(acl["read_roots"], json!(["/home/u"]));
+                assert_eq!(
+                    (&acl["job_id"], &acl["target"]),
+                    (&json!("r1"), &json!("archive"))
+                );
+                assert_eq!(acl["version"], 1);
+            }
+        }
+        // A policy the server already set is kept, and a larger limit stays.
+        let given = json!({"filesystem_acl":{"read_roots":["/home/u/a"]}});
+        let (sent, limit) = prepare("archive", &route, "search", given.clone(), big + 1);
+        assert_eq!((sent, limit), (given, big + 1));
     }
 
     #[test]

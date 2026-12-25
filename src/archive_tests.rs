@@ -141,7 +141,9 @@ async fn an_ordinary_mcp_search_answers_from_live_files_and_the_archive() {
     std::fs::write(live.path().join("live.rs"), "let cedar_needle = 1;\n").unwrap();
     let reader = reader(json!({
         "/home/u/wt/old.rs": "first\nlet cedar_needle = 2;\n",
+        "/home/u/wt/fix/old.rs": "first\nlet cedar_needle = 2;\n",
         "/srv/hidden.rs": "let cedar_needle = 3;\n",
+        "/srv/old.rs": "first\nlet cedar_needle = 2;\n",
     }))
     .await;
     let owner = service(live.path(), reader.port, true);
@@ -157,6 +159,16 @@ async fn an_ordinary_mcp_search_answers_from_live_files_and_the_archive() {
         "{data}"
     );
     assert_eq!(status(&data, "archive")["state"], "ok");
+    // Identical text is one hit that names its other permitted places.
+    let archived: Vec<_> = data["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|hit| hit["host_id"] == "archive")
+        .collect();
+    assert_eq!(archived.len(), 1, "{data}");
+    assert_eq!(archived[0]["copies"], 1);
+    assert_eq!(archived[0]["copy_paths"], json!(["/home/u/wt/fix/old.rs"]));
 
     let text = call(
         &owner,
@@ -168,10 +180,22 @@ async fn an_ordinary_mcp_search_answers_from_live_files_and_the_archive() {
     .unwrap();
     assert!(text.to_string().contains("cedar_needle = 2"), "{text}");
 
+    // A named archive gets its own time, however little the live hosts get.
+    let mut hurried = owner.clone();
+    hurried.local.limits.overall_timeout_ms = 1;
+    let paths = call(
+        &hurried,
+        "find_paths",
+        json!({"query":"*old.rs","hosts":["archive"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(found(&paths), [("archive", "server-88", "old.rs")]);
+    // Without a name it is not asked, so ordinary path searches stay quick.
     let paths = call(&owner, "find_paths", json!({"query":"*old.rs"}))
         .await
         .unwrap();
-    assert_eq!(found(&paths), [("archive", "server-88", "old.rs")]);
+    assert_eq!(found(&paths), []);
 
     // One short call over every host skips the slow archive unless it is named.
     let short = json!({"query":"cedar_needle","verbose":true,"wait_ms":0});

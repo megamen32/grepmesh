@@ -142,4 +142,4 @@ GREPMESH_CLOUD_SIGNED_ROUTES='{"archive":{"url":"http://127.0.0.1:19461/mcp",
   hold it and `copy_paths` names up to five. Path searches still list every path.
 - An archive that is down or late affects only its own `host_status`.
 - A single short call over all hosts (`wait_ms=0`, federated search,
-  `find_duplicates`) skips the archive unless `hosts` names it.
+  `find_paths`, `find_duplicates`) skips the archive unless `hosts` names it.

@@ -143,6 +143,12 @@ pub struct SearchHit {
     pub text: String,
     #[serde(default)]
     pub column: usize,
+    /// How many other files hold the same text, when the source stores it once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copies: Option<u64>,
+    /// Some of those files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copy_paths: Vec<String>,
 }
 
 impl SearchHit {
