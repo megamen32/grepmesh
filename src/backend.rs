@@ -1,5 +1,6 @@
 use crate::config::{default_exclude_globs, default_exclude_globs_for, LimitsConfig};
-use crate::index::{digest_source, DigestSource, IndexManager};
+use crate::index::{digest_source, recent::Wanted, DigestSource, IndexManager};
+use crate::live_args::Target;
 use crate::rebuild_guard::RebuildGuardConfig;
 use anyhow::{anyhow, Context, Result};
 use futures::{stream, FutureExt, StreamExt};
@@ -1294,7 +1295,25 @@ impl LocalBackend {
             let scan = self.root_only_places(socket, question, places_roots, sender.clone());
             pending_scans.push(scan.boxed());
         }
-        for (root, max_depth) in scan_order(&scan_roots) {
+        let lane_end = || {
+            deadline.min(
+                Instant::now() + Duration::from_millis(self.limits.search_live_lane_timeout_ms),
+            )
+        };
+        pending_scans.push(
+            self.scan_recent_changes(
+                query,
+                context_lines,
+                &mode,
+                &scan_roots,
+                &path_globs,
+                &live_excludes,
+                lane_end(),
+                sender.clone(),
+            )
+            .boxed(),
+        );
+        for (root, target) in scan_order(&scan_roots) {
             // A slow root must not consume the whole mesh search budget while
             // other configured roots still have useful indexed/live results.
             let sender = sender.clone();
@@ -1310,7 +1329,7 @@ impl LocalBackend {
                     mode,
                     path_globs,
                     live_excludes,
-                    max_depth,
+                    target,
                     self.limits.search_live_threads,
                     self.limits.max_file_bytes,
                     self.limits.search_live_output_bytes,
@@ -1452,6 +1471,55 @@ impl LocalBackend {
         }
         self.enrich_search_metadata(&mut result.hits);
         Ok(result)
+    }
+
+    /// Files that changed and are not in the index yet, newest first.
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_recent_changes(
+        &self,
+        query: &str,
+        context_lines: usize,
+        mode: &SearchMode,
+        roots: &[&PathBuf],
+        path_globs: &[String],
+        exclude_globs: &[String],
+        deadline: Instant,
+        sender: tokio::sync::mpsc::Sender<SearchHit>,
+    ) -> Result<SearchOutcome> {
+        let mut wanted = Wanted::new(roots, path_globs, exclude_globs).map_err(|e| anyhow!(e))?;
+        let mut after = None;
+        loop {
+            let index = self.index.clone();
+            let (page, back) = tokio::task::spawn_blocking(move || {
+                let page = index.recent_changes(&mut wanted, after, deadline);
+                (page, wanted)
+            })
+            .await?;
+            wanted = back;
+            let (files, next) = page.map_err(|e| anyhow!("changed files were not read: {e}"))?;
+            if !files.is_empty() {
+                search_text_impl(
+                    &self.host_id,
+                    Path::new("/"),
+                    query,
+                    context_lines,
+                    mode,
+                    &[],
+                    &[],
+                    Target::Files(files),
+                    self.limits.search_live_threads,
+                    self.limits.max_file_bytes,
+                    self.limits.search_live_output_bytes,
+                    deadline,
+                    sender.clone(),
+                )
+                .await?;
+            }
+            if next.is_none() {
+                return Ok(SearchOutcome::default());
+            }
+            after = next;
+        }
     }
 
     /// Places in files this process cannot read, from the root service. If it does not
@@ -1890,11 +1958,10 @@ impl LocalBackend {
 /// This is an order, not a barrier: one slow root must not hold up the others.
 const TOP_LEVELS: usize = 3;
 
-fn scan_order<'a>(roots: &[&'a PathBuf]) -> Vec<(&'a PathBuf, Option<usize>)> {
-    [Some(TOP_LEVELS), None]
-        .into_iter()
-        .flat_map(|depth| roots.iter().map(move |root| (*root, depth)))
-        .collect()
+fn scan_order<'a>(roots: &[&'a PathBuf]) -> Vec<(&'a PathBuf, Target)> {
+    let tops = roots.iter().map(|root| (*root, Target::Tops(TOP_LEVELS)));
+    let trees = roots.iter().map(|root| (*root, Target::Tree));
+    tops.chain(trees).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1906,7 +1973,7 @@ async fn search_text_impl(
     mode: &SearchMode,
     path_globs: &[String],
     exclude_globs: &[String],
-    max_depth: Option<usize>,
+    target: Target,
     threads: usize,
     max_file_bytes: u64,
     max_output_bytes: usize,
@@ -1919,7 +1986,7 @@ async fn search_text_impl(
         mode,
         path_globs,
         exclude_globs,
-        max_depth,
+        &target,
         threads,
         max_file_bytes,
     ));
@@ -2094,7 +2161,9 @@ async fn search_text_impl(
             return Err(anyhow!("rg search diagnostics exceeded 65536 bytes"));
         }
         if status.code() == Some(2) {
-            if !(all_diagnostics_benign || permission_only_traversal_diagnostic(&stderr)) {
+            // A named file that is gone leaves no message.
+            let quiet = matches!(target, Target::Files(_)) && stderr.is_empty();
+            if !(quiet || all_diagnostics_benign || permission_only_traversal_diagnostic(&stderr)) {
                 let diagnostic = non_readable_traversal_diagnostic(&stderr).ok_or_else(|| {
                     anyhow!(
                         "rg search failed with {}: {}",
@@ -2558,14 +2627,13 @@ mod tests {
     #[test]
     fn the_tops_of_all_roots_are_scanned_before_any_depth() {
         let (home, etc) = (PathBuf::from("/home"), PathBuf::from("/etc"));
+        let order: Vec<_> = scan_order(&[&home, &etc])
+            .into_iter()
+            .map(|(root, target)| (root, matches!(target, Target::Tops(TOP_LEVELS))))
+            .collect();
         assert_eq!(
-            scan_order(&[&home, &etc]),
-            [
-                (&home, Some(TOP_LEVELS)),
-                (&etc, Some(TOP_LEVELS)),
-                (&home, None),
-                (&etc, None)
-            ]
+            order,
+            [(&home, true), (&etc, true), (&home, false), (&etc, false)]
         );
     }
 
@@ -2767,6 +2835,68 @@ mod tests {
                 "--nocapture",
             ])
             .env("GREPMESH_TEST_BLOCKED_INDEX", temp.path())
+            .env("GREPMESH_TEST_RG_PATH", rg)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// On a home of millions of files the scan of the tree does not end within one search.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_changed_a_moment_ago_is_found_before_the_tree_is_read() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command, time::Duration};
+        if let Some(dir) = std::env::var_os("GREPMESH_TEST_RECENT") {
+            let root = std::path::PathBuf::from(dir);
+            let limits = Default::default();
+            let mut backend = super::LocalBackend::new("test", &root, limits);
+            let database = root.join("index.sqlite3");
+            backend.index = crate::index::IndexManager::cached_test_index(&root, database, &[]);
+            backend.index.queue_change(&root.join("a/gone.txt"), 3);
+            backend
+                .index
+                .queue_change(&root.join("a/b/c/d/e/new.txt"), 2);
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let found = runtime
+                .block_on(backend.search_text_parallel(
+                    "marker",
+                    10,
+                    10,
+                    0,
+                    super::SearchMode::Literal,
+                    vec![],
+                    vec![],
+                    Duration::from_secs(2),
+                    None,
+                ))
+                .unwrap();
+            let paths: Vec<_> = found.hits.iter().map(|hit| hit.path.clone()).collect();
+            let new = root.join("a/b/c/d/e/new.txt").display().to_string();
+            assert_eq!(paths, [new], "{found:?}");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let deep = temp.path().join("a/b/c/d/e");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("new.txt"), "marker\n").unwrap();
+        let rg = temp.path().join("rg");
+        fs::write(
+            &rg,
+            "#!/bin/sh\ncase \"$*\" in *' -- .') exec /bin/sleep 5;; esac\nexec rg \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&rg, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backend::tests::a_file_changed_a_moment_ago_is_found_before_the_tree_is_read",
+                "--nocapture",
+            ])
+            .env("GREPMESH_TEST_RECENT", temp.path())
             .env("GREPMESH_TEST_RG_PATH", rg)
             .output()
             .unwrap();

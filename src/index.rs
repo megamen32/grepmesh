@@ -352,6 +352,7 @@ fn register_watch_pages(
 }
 
 mod event_queue;
+pub(crate) mod recent;
 mod rename;
 mod scan_journal;
 
