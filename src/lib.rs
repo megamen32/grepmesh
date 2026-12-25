@@ -18,6 +18,7 @@ mod hidden_spans;
 pub mod index;
 pub mod jobs;
 mod known_secrets;
+mod live_args;
 mod long_lines;
 pub mod mcp;
 mod media_limits;

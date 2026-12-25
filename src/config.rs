@@ -198,6 +198,10 @@ pub struct LimitsConfig {
     /// answer: that is paged.
     #[serde(default = "default_search_live_output_bytes")]
     pub search_live_output_bytes: usize,
+    /// Threads of one live scan (0: ripgrep chooses). A large home on a fast disk needs more than
+    /// the default, which spares slow disks and small machines.
+    #[serde(default = "default_search_live_threads")]
+    pub search_live_threads: usize,
     /// Additional exclusions for live ripgrep only; the index remains searchable.
     #[serde(default)]
     pub search_live_exclude_globs: Vec<String>,
@@ -340,6 +344,9 @@ fn default_search_index_lane_timeout_ms() -> u64 {
     // not by a synchronous-call budget.
     10 * 60 * 1_000
 }
+fn default_search_live_threads() -> usize {
+    2
+}
 fn default_search_live_output_bytes() -> usize {
     64 * 1024 * 1024
 }
@@ -392,6 +399,7 @@ impl Default for LimitsConfig {
             search_index_lane_timeout_ms: default_search_index_lane_timeout_ms(),
             search_live_lane_timeout_ms: default_search_live_lane_timeout_ms(),
             search_live_output_bytes: default_search_live_output_bytes(),
+            search_live_threads: default_search_live_threads(),
             search_live_exclude_globs: Vec::new(),
             search_places_socket: None,
             search_live_deduplicate_roots: false,
