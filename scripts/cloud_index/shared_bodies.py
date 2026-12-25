@@ -65,3 +65,8 @@ def copies_of(shown, paths):
     """Hit fields that tell about the other places of the same text."""
     others = sorted(path for path in paths if path != shown)
     return {'copies': len(others), 'copy_paths': others[:NAMED_COPIES]}
+
+
+def snapshot_time(head, now):
+    """When the text was read: a repacked archive keeps its time, a fresh stream has none."""
+    return head.get('generated_at') or now
