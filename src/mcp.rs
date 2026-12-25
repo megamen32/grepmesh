@@ -385,7 +385,7 @@ fn compact_search_results(mut hits: Vec<SearchHit>) -> Vec<CompactSearchResult> 
         .into_iter()
         .map(|range| CompactSearchResult {
             old_copy: crate::old_copy::is_old_copy(&range.path),
-            host: show_host.then_some(range.host_id),
+            host: (show_host || range.source_host.is_some()).then_some(range.host_id),
             source_host: range.source_host,
             path: range.path,
             data: range.lines.into_values().collect::<Vec<_>>().join("\n"),
@@ -2568,6 +2568,7 @@ mod rank_optout_tests {
         let result = serde_json::to_value(compact_search_results(vec![first, second])).unwrap();
         assert_eq!(result.as_array().unwrap().len(), 2);
         assert_eq!(result[0]["source_host"], "server-100");
+        assert_eq!(result[0]["host"], "cloud");
         assert_eq!(result[1]["source_host"], "server-88");
         assert_eq!(result[0]["data"], "first");
         assert_eq!(result[1]["data"], "second");

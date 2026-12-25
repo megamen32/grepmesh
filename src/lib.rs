@@ -38,6 +38,7 @@ pub mod ranked;
 pub mod rebuild_guard;
 mod redact;
 pub mod remote_index;
+mod search_stream;
 mod secret_search;
 pub mod server;
 pub mod stt;

@@ -94,6 +94,10 @@ The typed text is not written to telemetry or search history (only its length is
 
 Optionally, `redaction.known_secrets_file` names a file with fingerprints of known secrets, as written by `leakwatch fingerprint` (it holds no values). A known secret in any output is then shown by name: `[REDACTED:name]`. Copy the file over whenever it suits; it is read again within half a minute of a change. Without the file, or with a broken one, search works as usual.
 
+### Partial answers while a search runs
+
+A client that accepts `text/event-stream` and sends `_meta.progressToken` with a `search` call gets one stream: a `notifications/progress` for each batch of new places (readable in `message`, complete in `_meta["grepmesh/partial"]`), then the normal response with everything found. It stays open until all machines are done, at most 45 seconds or a longer `wait_ms`. `wait_ms: 0` turns it off. Other clients keep the `job_id` and `search_status` polling, and clients with the MCP tasks extension get a task.
+
 ## Image OCR
 
 Image OCR is enabled by default because the bilingual model set is small. GrepMesh uses OAR-OCR with automatic model download and caches models under OAR-OCR's normal cache (`~/.oar` unless `OAR_HOME` is set). The default pipeline is `pp-ocrv6_tiny_det.onnx` + `eslav_pp-ocrv5_mobile_rec.onnx` + `ppocrv5_eslav_dict.txt`; the Eastern-Slavic dictionary contains both Latin and Cyrillic characters.

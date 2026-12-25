@@ -11,7 +11,10 @@ use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, Request, State},
     http::{header, HeaderMap, StatusCode, Uri},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     routing::{get, post},
     Json, Router,
 };
@@ -628,6 +631,13 @@ async fn handle_rpc(
         )
             .into_response();
     }
+    if let (true, Some(token), Some(wait)) = (
+        accepts_events,
+        &progress_token,
+        crate::search_stream::stream_wait(&payload),
+    ) {
+        return stream_search(state, payload, token.clone(), wait);
+    }
     let is_notification = payload.get("id").is_none();
     let response = match handle_rpc_inner(state, payload).await {
         Ok(v) => v,
@@ -835,7 +845,7 @@ fn tool_meta(name: &str, description: &str) -> Value {
                 "mode": {"type": "string", "default": "ranked", "enum": ["ranked", "literal", "regex", "case_insensitive_literal"]},
                 "path_globs": {"type": "array", "items": {"type": "string"}},
                 "context_lines": {"type": "integer", "minimum": 0},
-                "max_matches": {"type": "integer", "minimum": 1},
+                "max_matches": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Ask for up to 1000 when every place matters."},
                 "wait_ms": {"type": "integer", "minimum": 0, "default": DEFAULT_FOREGROUND_SEARCH_WAIT_MS,
                     "description": "Foreground wait budget; defaults to 500 ms to return quickly. A running search returns an opaque job_id and can be polled."}
             }
@@ -1063,16 +1073,81 @@ fn tool_content(data: Value, service: &MeshService) -> Result<Value> {
     }))
 }
 
-/// Start the search job and, if it is still running, hand back a task handle.
-/// A search that already finished answers inline: the server decides per request.
-async fn start_search_task(state: &AppState, params: Value) -> Result<Value> {
-    let mut arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+/// Answer one search call as an event stream: news while it runs, then the full response.
+fn stream_search(state: AppState, payload: Value, token: Value, wait: Duration) -> Response {
+    enum Step {
+        Start(Value),
+        Run(String, crate::search_stream::Told),
+        End,
+    }
+    type News = std::result::Result<Event, std::convert::Infallible>;
+    let id = payload.get("id").cloned().unwrap_or(Value::Null);
+    let deadline = tokio::time::Instant::now() + wait;
+    let receiver = state.jobs.subscribe();
+    let start = Step::Start(payload["params"]["arguments"].clone());
+    let stream = futures::stream::unfold((start, receiver), move |(step, mut receiver)| {
+        let (state, token, id) = (state.clone(), token.clone(), id.clone());
+        async move {
+            let answer = |result: Result<Value>| {
+                let body = match result {
+                    Ok(result) => json!({"jsonrpc":"2.0","result":result,"id":id}),
+                    Err(error) => {
+                        json!({"jsonrpc":"2.0","error":{"code":-32000,"message":error.to_string()},"id":id})
+                    }
+                };
+                News::Ok(Event::default().event("message").data(body.to_string()))
+            };
+            let (job_id, mut told) = match step {
+                Step::End => return None,
+                Step::Run(job_id, told) => (job_id, told),
+                Step::Start(arguments) => match start_search(&state, arguments) {
+                    Ok(job_id) => (job_id, Default::default()),
+                    Err(error) => return Some((answer(Err(error)), (Step::End, receiver))),
+                },
+            };
+            loop {
+                let _ = receiver.borrow_and_update();
+                let snapshot = match state.jobs.snapshot(&job_id) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => return Some((answer(Err(error)), (Step::End, receiver))),
+                };
+                let over = tokio::time::Instant::now() >= deadline;
+                if over || snapshot["state"] != "running" {
+                    let result = finished_task_content(&state, &job_id, snapshot);
+                    return Some((answer(result), (Step::End, receiver)));
+                }
+                let policy = state.service.redaction_policy_snapshot();
+                let shown = crate::redact::redact_mcp_value(snapshot, &policy);
+                let (news, now_told) = crate::search_stream::news(&token, &shown, told);
+                told = now_told;
+                if let Some(news) = news {
+                    // Hits come in bursts; one notification for a burst is enough.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let event = Event::default().event("message").data(news.to_string());
+                    return Some((News::Ok(event), (Step::Run(job_id, told), receiver)));
+                }
+                let _ = tokio::time::timeout_at(deadline, receiver.changed()).await;
+            }
+        }
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+fn start_search(state: &AppState, mut arguments: Value) -> Result<String> {
     if let Some(object) = arguments.as_object_mut() {
         object.remove("filesystem_acl");
         object.remove("wait_ms");
     }
     let args: SearchArgs = serde_json::from_value(arguments)?;
-    let job_id = state.jobs.start(state.service.as_ref().clone(), args)?;
+    state.jobs.start(state.service.as_ref().clone(), args)
+}
+
+/// Start the search job and, if it is still running, hand back a task handle.
+/// A search that already finished answers inline: the server decides per request.
+async fn start_search_task(state: &AppState, params: Value) -> Result<Value> {
+    let job_id = start_search(state, params["arguments"].clone())?;
     state.jobs.wait(&job_id, Duration::from_millis(1)).await;
     let snapshot = state.jobs.snapshot(&job_id)?;
     if !state.jobs.is_running(&job_id) {
