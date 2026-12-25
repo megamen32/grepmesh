@@ -446,7 +446,12 @@ pub struct IndexTextHit {
 pub struct IndexedSearch {
     pub hits: Vec<IndexTextHit>,
     pub truncated: bool,
+    /// Why the index was not read to the end.
+    pub problem: Option<String>,
 }
+
+/// The largest indexed text one search reads.
+const BODY_BUDGET: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
 
 /// Shared bodies: one FTS row per content hash, referenced by path through
 /// grepmesh_path_bodies. Legacy rows (grepmesh_document_rows) stay as they are.
@@ -2525,8 +2530,7 @@ impl PersistentIndex {
                 .replace('_', r"\_")
         );
         let mut seen = BTreeSet::new();
-        let mut body_bytes = 0usize;
-        const BODY_BUDGET: usize = 64 * 1024 * 1024;
+        let mut too_large = false;
         // Paths/row IDs first; never materialize global document bodies or rank-sort them.
         let names = exact_glob_basenames(path_globs);
         let mut queries: Vec<(&str, String)> = if let Some(names) = names {
@@ -2603,26 +2607,26 @@ impl PersistentIndex {
                     return Err("indexed search candidate budget".into());
                 }
                 let recent = position < recent_count;
-                let remaining = BODY_BUDGET.saturating_sub(body_bytes);
-                let remaining = if recent {
-                    remaining.min(65536)
-                } else {
-                    remaining
-                };
+                let largest = if recent { 65536 } else { BODY_BUDGET };
                 let text: Option<String> = body
-                    .query_row(params![id, remaining as i64], |r| r.get(0))
+                    .query_row(params![id, largest as i64], |r| r.get(0))
                     .optional()
                     .map_err(|e| e.to_string())?;
                 if recent && !text.as_ref().is_some_and(|s| s.contains(query)) {
                     continue;
                 }
-                let text = text.ok_or_else(|| "indexed search body budget".to_string())?;
                 seen.insert(id);
-                body_bytes += text.len();
+                let Some(text) = text else {
+                    too_large = true;
+                    continue;
+                };
                 if !visit(path, text) {
                     return Ok(false);
                 }
             }
+        }
+        if too_large {
+            return Err("indexed search body budget".into());
         }
         Ok(true)
     }
@@ -4219,6 +4223,7 @@ impl IndexManager {
             return Ok(Some(IndexedSearch {
                 hits: Vec::new(),
                 truncated: false,
+                problem: None,
             }));
         }
         let excludes = compile_excludes(exclude_globs).map_err(|e| e.to_string())?;
@@ -4240,7 +4245,7 @@ impl IndexManager {
         };
         let mut hits = Vec::new();
         let mut parse_deadline = false;
-        let exhausted = persistent.visit_matching_documents_with_paths(
+        let visited = persistent.visit_matching_documents_with_paths(
             &connection,
             query,
             root,
@@ -4304,14 +4309,20 @@ impl IndexManager {
                 }
                 true
             },
-        )?;
-        if parse_deadline {
-            return Err("indexed search deadline".into());
+        );
+        let visited = if parse_deadline {
+            Err("indexed search deadline".to_owned())
+        } else {
+            visited
+        };
+        match visited {
+            Err(problem) if hits.is_empty() => Err(problem),
+            visited => Ok(Some(IndexedSearch {
+                hits,
+                truncated: visited == Ok(false),
+                problem: visited.err(),
+            })),
         }
-        Ok(Some(IndexedSearch {
-            hits,
-            truncated: !exhausted,
-        }))
     }
 
     pub fn candidate_paths(&self, query: &str, root: &Path) -> Option<Vec<PathBuf>> {
@@ -8628,6 +8639,57 @@ mod tests {
             .unwrap();
         assert_eq!(only_pdf.len(), 1);
         assert_eq!(only_pdf[0].path, pdf);
+    }
+
+    /// Deadline, damaged row, oversized text: whatever ends the reading, found places stay.
+    #[test]
+    fn places_found_before_an_index_problem_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let search = |files: &[(&str, String)], broken: Option<&str>| {
+            let paths: Vec<_> = files.iter().map(|(name, _)| root.join(name)).collect();
+            let documents: Vec<_> = paths
+                .iter()
+                .zip(files)
+                .map(|(path, (_, body))| (path.as_path(), body.as_str()))
+                .collect();
+            let database = root.join(format!("index-{}.sqlite", broken.is_some()));
+            let index = IndexManager::cached_test_index(root, database, &documents);
+            let store = index.persistent.as_ref().unwrap();
+            store.recent.lock().unwrap().clear();
+            if let Some(name) = broken {
+                store
+                    .connection()
+                    .unwrap()
+                    .execute(
+                        "UPDATE grepmesh_documents SET body=CAST(body AS BLOB) WHERE path=?1",
+                        params![root.join(name).display().to_string()],
+                    )
+                    .unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let page = index
+                .search_text_hits_filtered_until("needle", root, 9, 0, true, &[], &[], deadline)
+                .unwrap()
+                .unwrap();
+            let mut names: Vec<_> = page
+                .hits
+                .iter()
+                .map(|hit| hit.path.file_name().unwrap().to_str().unwrap().to_owned())
+                .collect();
+            names.sort();
+            (names, page.problem.is_some())
+        };
+        let small = |name| (name, format!("needle in {name}"));
+        let big = ("big.log", format!("needle{}", " x".repeat(BODY_BUDGET / 2)));
+        assert_eq!(
+            search(&[small("a.txt"), small("b.txt")], Some("b.txt")),
+            (vec!["a.txt".into()], true)
+        );
+        assert_eq!(
+            search(&[small("a.txt"), big, small("z.txt")], None),
+            (vec!["a.txt".into(), "z.txt".into()], true)
+        );
     }
 
     #[test]
