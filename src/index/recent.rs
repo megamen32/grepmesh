@@ -97,36 +97,75 @@ impl Wanted {
     }
 }
 
-/// Files of a directory that appeared as a whole, the upper ones first, at most `limit`.
-/// Like the scan of the tree, this does not follow links.
-fn files_below(top: &Path, limit: usize, wanted: &Wanted, deadline: Instant) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut waiting = VecDeque::from([top.to_path_buf()]);
-    let goes_on = |found: &Vec<String>| found.len() < limit && Instant::now() < deadline;
-    while let Some(dir) = waiting.pop_front().filter(|_| goes_on(&found)) {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            match entry.file_type() {
-                Ok(kind) if kind.is_dir() && wanted.enters(&path) => waiting.push_back(path),
-                Ok(kind) if kind.is_file() && wanted.wants(&path) => {
-                    found.extend(path.into_os_string().into_string())
-                }
-                _ => {}
-            }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    File,
+    Dir,
+    Other,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Read,
+    Enter,
+    Pass,
+}
+
+impl Wanted {
+    /// Like the scan of the tree, this does not follow links.
+    fn step(&self, path: &Path, kind: Kind) -> Step {
+        match kind {
+            Kind::File if self.wants(path) => Step::Read,
+            Kind::Dir if self.enters(path) => Step::Enter,
+            _ => Step::Pass,
         }
     }
-    found.truncate(limit);
-    found
+}
+
+fn kind_of(found: std::io::Result<std::fs::FileType>) -> Kind {
+    match found {
+        Ok(kind) if kind.is_file() => Kind::File,
+        Ok(kind) if kind.is_dir() => Kind::Dir,
+        _ => Kind::Other,
+    }
+}
+
+/// Reads a directory that appeared as a whole, the upper levels first. One step for each
+/// entry, so that the caller can stop at any of them; `Some` is a file to read.
+fn walk<'a>(top: PathBuf, wanted: &'a Wanted) -> impl Iterator<Item = Option<String>> + 'a {
+    let mut waiting = VecDeque::from([top]);
+    let mut open: Option<std::fs::ReadDir> = None;
+    std::iter::from_fn(move || {
+        let Some(entry) = open.as_mut().and_then(Iterator::next) else {
+            open = std::fs::read_dir(waiting.pop_front()?).ok();
+            return Some(None);
+        };
+        let Ok(entry) = entry else {
+            return Some(None);
+        };
+        let path = entry.path();
+        match wanted.step(&path, kind_of(entry.file_type())) {
+            Step::Read => Some(path.into_os_string().into_string().ok()),
+            Step::Enter => {
+                waiting.push_back(path);
+                Some(None)
+            }
+            Step::Pass => Some(None),
+        }
+    })
 }
 
 /// What the queue row stands for: one file, or all files of a new directory.
 fn files_of(path: String, whole: bool, wanted: &Wanted, deadline: Instant) -> Vec<String> {
     let place = Path::new(&path);
-    match std::fs::symlink_metadata(place) {
-        Ok(found) if found.is_file() && wanted.wants(place) => vec![path],
-        Ok(found) if found.is_dir() && whole && wanted.enters(place) => {
-            files_below(place, FILES_PER_PLACE, wanted, deadline)
-        }
+    let kind = kind_of(std::fs::symlink_metadata(place).map(|found| found.file_type()));
+    match wanted.step(place, kind) {
+        Step::Read => vec![path],
+        Step::Enter if whole => walk(place.to_path_buf(), wanted)
+            .take_while(|_| Instant::now() < deadline)
+            .flatten()
+            .take(FILES_PER_PLACE)
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -255,6 +294,18 @@ mod tests {
         assert!(wants(&globs, &[], "/home/me/a/b/c.md"));
         assert!(!wants(&globs, &[], "/home/me/a/b/c.txt"));
         assert!(!wants(&globs, &[], "/home/me/a/old/c.md"));
+    }
+
+    #[test]
+    fn a_walk_enters_reads_and_passes() {
+        let home = PathBuf::from("/home/me");
+        let wanted = Wanted::new(&[&home], &["*.md".into()], &["**/target/**".into()]).unwrap();
+        let step = |path: &str, kind| wanted.step(Path::new(path), kind);
+        assert_eq!(step("/home/me/a/b.md", Kind::File), Step::Read);
+        assert_eq!(step("/home/me/a/b.txt", Kind::File), Step::Pass);
+        assert_eq!(step("/home/me/a", Kind::Dir), Step::Enter);
+        assert_eq!(step("/home/me/a/target", Kind::Dir), Step::Pass);
+        assert_eq!(step("/home/me/a/b.md", Kind::Other), Step::Pass);
     }
 
     #[test]
