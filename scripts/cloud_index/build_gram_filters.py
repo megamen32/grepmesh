@@ -33,11 +33,12 @@ def shard_filter(store, part, scratch):
         file.flush()
         connection = sqlite3.connect('file:' + file.name + '?mode=ro&immutable=1', uri=True)
         try:
-            rows = connection.execute('SELECT d.path,b.compressed FROM docs d JOIN bodies b ON b.sha=d.sha')
-            texts = [zlib.decompress(body).decode() + '\n' + path for path, body in rows]
+            rows = connection.execute("SELECT count(*),group_concat(d.path,char(10)),b.compressed "
+                                      'FROM docs d JOIN bodies b ON b.sha=d.sha GROUP BY d.sha').fetchall()
+            texts = [zlib.decompress(body).decode() + '\n' + paths for _, paths, body in rows]
         finally:
             connection.close()
-    if len(texts) != part['documents']:
+    if sum(count for count, _, _ in rows) != part['documents']:
         raise ValueError('Shard row accounting mismatch')
     return gram_filter.build(['\n'.join(texts)])
 
