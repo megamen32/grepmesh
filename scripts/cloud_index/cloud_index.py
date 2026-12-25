@@ -183,7 +183,8 @@ def fit_answer(hits,budget):
 
     Many places matter more than long lines, so lines are cut to an even share first.
     """
-    size=lambda hit:len(json.dumps(hit,ensure_ascii=False).encode())+2
+    # The answer travels as JSON inside a JSON string, so quotes and backslashes count twice.
+    size=lambda hit:len(json_bytes(json.dumps(hit,ensure_ascii=False)))+2
     if sum(map(size,hits))<=budget:return hits,False
     share=max(200,budget//len(hits)//8)  # one character is up to 6 bytes of JSON
     kept=[];used=0

@@ -60,10 +60,11 @@ class StopAtLimit(unittest.TestCase):
         def answer(count, letters, budget):
             hits = [{'path': f'/{n}', 'text': letters} for n in range(count)]
             kept, cut = ci.fit_answer(hits, budget)
-            self.assertLessEqual(len(json.dumps(kept, ensure_ascii=False).encode()), budget)
+            self.assertLessEqual(len(ci.json_bytes(json.dumps(kept, ensure_ascii=False))), budget)
             return len(kept), cut
         self.assertEqual(answer(1000, 'я' * 3000, 3 << 20), (1000, False))
         self.assertEqual(answer(1000, '\x01' * 3000, 3 << 20), (1000, False))
+        self.assertEqual(answer(1000, '\\' * 1500, 3 << 20), (1000, False))
         self.assertEqual(answer(3, 'short', 1000), (3, False))
         kept, cut = answer(1000, 'x' * 3000, 50_000)
         self.assertTrue(cut and 100 < kept < 1000)
