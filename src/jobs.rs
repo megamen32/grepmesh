@@ -1,7 +1,9 @@
 use crate::{
     backend::{HostSearchState, PerHostStatus, SearchHit},
     config::LimitsConfig,
+    long_lines::page_length,
     mcp::{HostsInput, MeshService, SearchArgs},
+    search_wait::{any_host_answered, expired_stragglers, running_message},
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -439,7 +441,9 @@ impl SearchJobs {
                 if job.pending_hosts.is_empty() {
                     return;
                 }
-                if first_done_ms.is_none() && job.pending_hosts.len() < total_hosts {
+                if first_done_ms.is_none()
+                    && any_host_answered(&job.host_status, &job.pending_hosts)
+                {
                     first_done_ms = Some(now_ms());
                 }
                 let hurried = &job.pending_hosts - &patient;
@@ -626,13 +630,16 @@ impl SearchJobs {
         } else {
             job.results.len()
         };
-        let mut end = start.min(visible);
-        let mut page = Vec::new();
-        while end < visible && page.len() < page_size {
-            let hit = &job.results[end];
-            end += 1;
-            page.push(hit.clone());
-        }
+        let start = start.min(visible);
+        let ready = &job.results[start..visible];
+        let count = if all {
+            ready.len()
+        } else {
+            // What does not fit an answer waits for the next page instead of being dropped.
+            page_length(ready.iter().map(SearchHit::weight), page_size)
+        };
+        let end = start + count;
+        let page = ready[..count].to_vec();
         if page.iter().any(|hit| hit.live_rg) {
             job.index_window_closed = true;
         }
@@ -700,9 +707,7 @@ impl SearchJobs {
         }
         if running && !all {
             data["next_poll_after_ms"] = Value::from(NEXT_POLL_AFTER_MS);
-            data["message"] = Value::String(
-                "Search continues; poll again shortly. Поиск продолжается; повторите запрос немного позже.".into(),
-            );
+            data["message"] = Value::String(running_message(job_id, job.results.len()));
         }
         if let Some(next_cursor) = next_cursor {
             data["cursor"] = Value::String(next_cursor);
@@ -989,21 +994,6 @@ fn is_job_artifact(path: &std::path::Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.starts_with("job-") && name.ends_with(".json"))
-}
-
-/// Hosts still pending once the grace period after the first finished host is over.
-pub(crate) fn expired_stragglers(
-    pending: &BTreeSet<String>,
-    first_done_ms: Option<u64>,
-    now_ms: u64,
-    grace_ms: u64,
-) -> Vec<String> {
-    match first_done_ms {
-        Some(first) if grace_ms > 0 && now_ms >= first.saturating_add(grace_ms) => {
-            pending.iter().cloned().collect()
-        }
-        _ => Vec::new(),
-    }
 }
 
 fn now_ms() -> u64 {
@@ -1539,34 +1529,4 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod straggler_tests {
-    use super::*;
-
-    fn pending(hosts: &[&str]) -> BTreeSet<String> {
-        hosts.iter().map(|h| h.to_string()).collect()
-    }
-
-    #[test]
-    fn no_straggler_before_any_host_finishes_or_within_grace() {
-        let p = pending(&["mac"]);
-        assert!(expired_stragglers(&p, None, 99_000, 20_000).is_empty());
-        assert!(expired_stragglers(&p, Some(1_000), 20_999, 20_000).is_empty());
-    }
-
-    #[test]
-    fn pending_hosts_become_stragglers_after_grace() {
-        let p = pending(&["mac", "x"]);
-        assert_eq!(
-            expired_stragglers(&p, Some(1_000), 21_000, 20_000),
-            vec!["mac", "x"]
-        );
-    }
-
-    #[test]
-    fn zero_grace_disables_the_policy() {
-        assert!(expired_stragglers(&pending(&["mac"]), Some(0), u64::MAX, 0).is_empty());
-    }
 }

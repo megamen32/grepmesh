@@ -98,6 +98,10 @@ Optionally, `redaction.known_secrets_file` names a file with fingerprints of kno
 
 A client that accepts `text/event-stream` and sends `_meta.progressToken` with a `search` call gets one stream: a `notifications/progress` for each batch of new places (readable in `message`, complete in `_meta["grepmesh/partial"]`), then the normal response with everything found. It stays open until all machines are done, at most 45 seconds or a longer `wait_ms`. `wait_ms: 0` turns it off. Other clients keep the `job_id` and `search_status` polling, and clients with the MCP tasks extension get a task.
 
+Without `wait_ms` a search answers with the first indexed hit, or after 20 seconds if nothing is found yet. `state: running` means it is not finished, even when `results` is empty: call `search_status` with the `job_id` and `cursor` until the state changes. A page ends early when it would get too big, and the rest comes with the next `cursor`. Of a very long line only the part near the match is shown; `read_text` has the rest.
+
+The beginning that all keys of one kind share (`gptk_`, `ghp_`, `sk-ant-`, `AKIA` and so on, listed in `src/secret_search.rs`) may be typed alone, also for credential files: the answer shows where such keys stand, not the keys.
+
 ## Image OCR
 
 Image OCR is enabled by default because the bilingual model set is small. GrepMesh uses OAR-OCR with automatic model download and caches models under OAR-OCR's normal cache (`~/.oar` unless `OAR_HOME` is set). The default pipeline is `pp-ocrv6_tiny_det.onnx` + `eslav_pp-ocrv5_mobile_rec.onnx` + `ppocrv5_eslav_dict.txt`; the Eastern-Slavic dictionary contains both Latin and Cyrillic characters.

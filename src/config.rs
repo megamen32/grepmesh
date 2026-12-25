@@ -194,6 +194,10 @@ pub struct LimitsConfig {
     /// Maximum time for the background live ripgrep lane.
     #[serde(default = "default_search_live_lane_timeout_ms")]
     pub search_live_lane_timeout_ms: u64,
+    /// Stop one live scan after this much raw ripgrep output (0: no bound). Not the size of the
+    /// answer: that is paged.
+    #[serde(default = "default_search_live_output_bytes")]
+    pub search_live_output_bytes: usize,
     /// Additional exclusions for live ripgrep only; the index remains searchable.
     #[serde(default)]
     pub search_live_exclude_globs: Vec<String>,
@@ -336,6 +340,9 @@ fn default_search_index_lane_timeout_ms() -> u64 {
     // not by a synchronous-call budget.
     10 * 60 * 1_000
 }
+fn default_search_live_output_bytes() -> usize {
+    64 * 1024 * 1024
+}
 fn default_search_live_lane_timeout_ms() -> u64 {
     10 * 60 * 1_000
 }
@@ -384,6 +391,7 @@ impl Default for LimitsConfig {
             search_budget_ms: default_search_budget_ms(),
             search_index_lane_timeout_ms: default_search_index_lane_timeout_ms(),
             search_live_lane_timeout_ms: default_search_live_lane_timeout_ms(),
+            search_live_output_bytes: default_search_live_output_bytes(),
             search_live_exclude_globs: Vec::new(),
             search_places_socket: None,
             search_live_deduplicate_roots: false,

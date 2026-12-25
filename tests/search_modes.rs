@@ -597,7 +597,7 @@ async fn rg_byte_bound_is_reported_as_truncated() {
     fs::write(root.path().join("many-matches.txt"), content).unwrap();
 
     let limits = LimitsConfig {
-        max_response_bytes: 64,
+        search_live_output_bytes: 64,
         ..Default::default()
     };
     let backend = LocalBackend::new("A", root.path(), limits);

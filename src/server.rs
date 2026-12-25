@@ -4,6 +4,7 @@ use crate::{
     config::AppConfig,
     jobs::SearchJobs,
     mcp::{compact_search_response_data, MeshService, SearchArgs},
+    search_wait::DEFAULT_SEARCH_WAIT_MS,
     topology::{PeerConfig, Topology},
 };
 use anyhow::{anyhow, Result};
@@ -23,7 +24,6 @@ use std::{env, fs, sync::Arc, time::Duration};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 const CURRENT_PROTOCOL_VERSION: &str = "2026-07-28";
-const DEFAULT_FOREGROUND_SEARCH_WAIT_MS: u64 = 500;
 
 #[derive(Clone)]
 struct AppState {
@@ -723,7 +723,7 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
                 "protocolVersion": protocol_version,
                 "serverInfo": {"name": "grepmesh", "version": env!("CARGO_PKG_VERSION")},
                 "capabilities": {"tools": {"listChanged": false}},
-                "instructions": "Use GrepMesh when the location is unknown, the search may span multiple mesh hosts, or its configured cross-host scopes are needed. For a known local checkout or explicitly named local path, prefer bounded shell rg/find; it is faster and avoids unnecessary mesh fan-out. Search returns indexed passages first and scans authorized roots with live ripgrep in parallel. Set mode=literal or mode=regex for exact matching. Set rank=false for host/path/line order within the indexed and live groups. For multi-host search, set a small wait_ms and use read_text only for an exact result path and host. If a search returns state=running, call search_status with its job_id. Hits from a host named archive are older copies from the full cloud index and arrive after the live ones. Surface partial host_status failures rather than treating partial results as complete.",
+                "instructions": "Use GrepMesh when the location is unknown, the search may span multiple mesh hosts, or its configured cross-host scopes are needed. For a known local checkout or explicitly named local path, prefer bounded shell rg/find; it is faster and avoids unnecessary mesh fan-out. Search returns indexed passages first and scans authorized roots with live ripgrep in parallel. Set mode=literal or mode=regex for exact matching. Set rank=false for host/path/line order within the indexed and live groups. For multi-host search, set a small wait_ms and use read_text only for an exact result path and host. If a search returns state=running, it is not finished, even with empty results: call search_status with its job_id until state changes. Hits from a host named archive are older copies from the full cloud index and arrive after the live ones. Surface partial host_status failures rather than treating partial results as complete.",
             })
         }
         "tools/list" => {
@@ -846,8 +846,8 @@ fn tool_meta(name: &str, description: &str) -> Value {
                 "path_globs": {"type": "array", "items": {"type": "string"}},
                 "context_lines": {"type": "integer", "minimum": 0},
                 "max_matches": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Ask for up to 1000 when every place matters."},
-                "wait_ms": {"type": "integer", "minimum": 0, "default": DEFAULT_FOREGROUND_SEARCH_WAIT_MS,
-                    "description": "Foreground wait budget; defaults to 500 ms to return quickly. A running search returns an opaque job_id and can be polled."}
+                "wait_ms": {"type": "integer", "minimum": 0, "default": DEFAULT_SEARCH_WAIT_MS,
+                    "description": "How long to wait when nothing is found yet; the first indexed hit returns at once. While state=running, call search_status with the returned job_id."}
             }
         }),
         "find_paths" => json!({
@@ -947,7 +947,7 @@ pub(crate) async fn call_tool(
         "search" | "search_text" => {
             let mut arguments = arguments;
             let explicit_wait_ms = arguments.get("wait_ms").and_then(Value::as_u64);
-            let wait_ms = explicit_wait_ms.unwrap_or(DEFAULT_FOREGROUND_SEARCH_WAIT_MS);
+            let wait_ms = explicit_wait_ms.unwrap_or(DEFAULT_SEARCH_WAIT_MS);
             if let Some(object) = arguments.as_object_mut() {
                 object.remove("wait_ms");
             }
@@ -976,6 +976,7 @@ pub(crate) async fn call_tool(
                             .remove(field);
                     }
                 }
+                data = short_lines(data, service);
                 if !verbose {
                     data = compact_job_search_data(data)?;
                 }
@@ -1019,7 +1020,7 @@ pub(crate) async fn call_tool(
                     .get("page_size")
                     .and_then(Value::as_u64)
                     .map(|value| value as usize);
-                let data = jobs.status(job_id, cursor, page_size)?;
+                let data = short_lines(jobs.status(job_id, cursor, page_size)?, service);
                 let data = if data.get("state").and_then(Value::as_str) == Some("expired")
                     || jobs.is_verbose(job_id)?
                 {
@@ -1059,6 +1060,14 @@ fn compact_job_search_data(data: Value) -> Result<Value> {
         }
     }
     Ok(compact)
+}
+
+/// Show only the part of long lines near the match, with secrets already masked.
+fn short_lines(data: Value, service: &MeshService) -> Value {
+    let policy = service.redaction_policy_snapshot();
+    crate::long_lines::show(data, |value| {
+        crate::redact::redact_mcp_value(value, &policy)
+    })
 }
 
 fn tool_content(data: Value, service: &MeshService) -> Result<Value> {
@@ -1161,6 +1170,7 @@ async fn start_search_task(state: &AppState, params: Value) -> Result<Value> {
 }
 
 fn finished_task_content(state: &AppState, job_id: &str, snapshot: Value) -> Result<Value> {
+    let snapshot = short_lines(snapshot, &state.service);
     let data = if state.jobs.is_verbose(job_id)? {
         snapshot
     } else {
