@@ -188,6 +188,30 @@ where
     unreachable!("SQLite write retry sequence always returns")
 }
 
+fn watch_with_capacity_retry(
+    path: &Path,
+    mut watch: impl FnMut(&Path) -> notify::Result<()>,
+    mut pause: impl FnMut(Duration),
+) -> notify::Result<()> {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match watch(path) {
+            Err(error) if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) => {
+                let before = fs::symlink_metadata(path).map_err(notify::Error::io)?;
+                pause(delay);
+                delay = (delay * 2).min(Duration::from_secs(30));
+                let after = fs::symlink_metadata(path).map_err(notify::Error::io)?;
+                if !after.is_dir() || device_id(&before) != device_id(&after) {
+                    return Err(notify::Error::generic(
+                        "watch directory changed during retry",
+                    ));
+                }
+            }
+            result => return result,
+        }
+    }
+}
+
 fn register_root_backend(
     root: &Path,
     excludes: &GlobSet,
@@ -3197,6 +3221,39 @@ impl IndexManager {
                         return;
                     }
                 };
+                let mut register = |path: &Path, mode| {
+                    let mut previous = None;
+                    let result = watch_with_capacity_retry(
+                        path,
+                        |p| watcher.watch(p, mode),
+                        |delay| {
+                            if previous.is_none() {
+                                tracing::warn!(path = %path.display(), "watch capacity exhausted; retrying");
+                                if let Ok(mut state) = watch_state.write() {
+                                    previous = Some(
+                                        state.maintenance.watch_coverage.replace("partial".into()),
+                                    );
+                                }
+                            }
+                            thread::sleep(delay);
+                        },
+                    );
+                    if let Some(coverage) = previous {
+                        if let Some(index) = &recovery_index {
+                            if let Err(error) =
+                                retry_sqlite_write(|| index.request_watch_recovery())
+                            {
+                                tracing::error!(%error, "failed to request reconciliation after watch exhaustion");
+                            }
+                        }
+                        if let Ok(mut state) = watch_state.write() {
+                            if state.maintenance.inaccessible_paths == 0 {
+                                state.maintenance.watch_coverage = coverage;
+                            }
+                        }
+                    }
+                    result
+                };
                 let mut recursive_roots = BTreeSet::new();
                 for root in &watch_roots {
                     for (path, error) in register_root_backend(
@@ -3204,7 +3261,7 @@ impl IndexManager {
                         &watch_excludes,
                         cfg!(target_os = "macos"),
                         |path, mode| {
-                            watcher.watch(path, mode)?;
+                            register(path, mode)?;
                             if mode == RecursiveMode::Recursive {
                                 recursive_roots.insert(root.clone());
                             }
@@ -3241,7 +3298,7 @@ impl IndexManager {
                     {
                         for (path, error) in
                             register_watch_subtree(&path, root, &watch_excludes, &mut |path| {
-                                watcher.watch(path, RecursiveMode::NonRecursive)
+                                register(path, RecursiveMode::NonRecursive)
                             })
                         {
                             tracing::error!(root = %root.display(), path = %path.display(), error = ?error, "watch new GrepMesh subtree failed");
@@ -5866,6 +5923,41 @@ fn excluded(path: &Path, root: &Path, excludes: &GlobSet) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exhausted_watch_retries_same_directory_and_keeps_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["a", "b"] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        let mut attempts = Vec::new();
+        let mut pauses = 0;
+        let failures = register_watch_pages(
+            root,
+            root,
+            &compile_excludes(&[]).unwrap(),
+            &mut |path| {
+                watch_with_capacity_retry(
+                    path,
+                    |path| {
+                        attempts.push(path.to_owned());
+                        if attempts.len() == 2 {
+                            Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    |_| pauses += 1,
+                )
+            },
+            2,
+        );
+        assert!(failures.is_empty());
+        assert_eq!(attempts.len(), 4);
+        assert_eq!(attempts[1], attempts[2]);
+        assert_ne!(attempts[2], attempts[3]);
+        assert_eq!(pauses, 1);
+    }
     #[test]
     fn watch_pages_keep_pending_siblings_after_yield() {
         let dir = tempfile::tempdir().unwrap();
