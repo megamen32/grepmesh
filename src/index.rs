@@ -136,6 +136,13 @@ fn written_bytes() -> Option<u64> {
     None
 }
 
+// Leave time for intake after expensive merges without starving maintenance.
+fn merge_delay(elapsed: Duration) -> Duration {
+    elapsed
+        .saturating_mul(4)
+        .clamp(Duration::from_millis(100), Duration::from_secs(5))
+}
+
 fn write_delay(before: u64, after: u64, elapsed: Duration) -> Duration {
     // One microsecond per byte = 1 MB/s, amortized after each commit.
     Duration::from_micros(after.saturating_sub(before)).saturating_sub(elapsed)
@@ -948,8 +955,9 @@ impl PersistentIndex {
                 let Ok(_lease) = writer.lock() else {
                     break;
                 };
+                let started = Instant::now();
                 delay = match Self::merge_step(&c) {
-                    Ok(true) => Duration::from_millis(100),
+                    Ok(true) => merge_delay(started.elapsed()),
                     Ok(false) => Duration::from_secs(1),
                     Err(error) => {
                         tracing::warn!(%error, "incremental FTS merge failed");
@@ -5969,6 +5977,14 @@ fn excluded(path: &Path, root: &Path, excludes: &GlobSet) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // Fast unit (<1s, max 5s): slow FTS writes must leave a turn for intake.
+    #[test]
+    fn slow_merge_yields_writer_time_without_stopping_maintenance() {
+        let ms = Duration::from_millis;
+        assert_eq!(merge_delay(ms(2)), ms(100));
+        assert_eq!(merge_delay(ms(800)), ms(3200));
+        assert_eq!(merge_delay(ms(8000)), ms(5000));
+    }
     #[test]
     fn ready_document_commits_before_cold_deletion() {
         let dir = tempfile::tempdir().unwrap();
