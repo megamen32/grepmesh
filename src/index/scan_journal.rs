@@ -73,6 +73,8 @@ pub(super) fn begin(c: &mut Connection, scope: &str, now: u64) -> rusqlite::Resu
         CREATE TABLE IF NOT EXISTS grepmesh_scan(id INTEGER PRIMARY KEY,scope TEXT,generation INTEGER,checked INTEGER,last_check INTEGER);
         CREATE TABLE IF NOT EXISTS grepmesh_scan_roots(root TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS grepmesh_scan_mounts(root TEXT PRIMARY KEY,device TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS grepmesh_mount_approvals(root TEXT PRIMARY KEY,previous TEXT NOT NULL,replacement TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS grepmesh_consume_mount AFTER UPDATE OF device ON grepmesh_scan_mounts BEGIN DELETE FROM grepmesh_mount_approvals WHERE root=NEW.root; END;
         CREATE TABLE IF NOT EXISTS grepmesh_scan_skipped(root TEXT,path TEXT,reason TEXT,PRIMARY KEY(root,path));
         CREATE TABLE IF NOT EXISTS grepmesh_scan_queue(root TEXT,path TEXT, UNIQUE(root,path));")?;
     let active: Option<u64> = tx
@@ -110,6 +112,10 @@ pub(super) fn same_mount(
         "INSERT OR IGNORE INTO grepmesh_scan_mounts VALUES(?1,?2)",
         params![root, device.to_string()],
     )?;
+    // A replacement needs explicit approval and a fresh root traversal.
+    c.execute("UPDATE grepmesh_scan_mounts SET device=?2 WHERE root=?1 AND device<>?2
+        AND NOT EXISTS(SELECT 1 FROM grepmesh_scan_roots WHERE root=?1)
+        AND EXISTS(SELECT 1 FROM grepmesh_mount_approvals WHERE root=?1 AND previous=grepmesh_scan_mounts.device AND replacement=?2)",params![root,device.to_string()])?;
     c.query_row(
         "SELECT device=?2 FROM grepmesh_scan_mounts WHERE root=?1",
         params![root, device.to_string()],
@@ -329,6 +335,21 @@ mod tests {
         begin(&mut c, "scope", 2).unwrap();
         assert!(!same_mount(&c, root, Some(12)).unwrap());
         assert!(same_mount(&c, root, Some(11)).unwrap());
+        c.execute(
+            "INSERT INTO grepmesh_mount_approvals VALUES('/docs','11','12')",
+            [],
+        )
+        .unwrap();
+        assert!(!same_mount(&c, root, Some(13)).unwrap());
+        assert!(same_mount(&c, root, Some(12)).unwrap());
+        assert!(!same_mount(&c, root, Some(11)).unwrap());
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM grepmesh_mount_approvals", [], |r| {
+                r.get::<_, usize>(0)
+            })
+            .unwrap(),
+            0
+        );
     }
 
     #[cfg(unix)]

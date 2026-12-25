@@ -249,6 +249,9 @@ pub(super) fn init(c: &Connection) -> rusqlite::Result<()> {
         priority INTEGER NOT NULL, created INTEGER NOT NULL, attempts INTEGER NOT NULL, due INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS grepmesh_events_due ON grepmesh_events(due);
         CREATE TABLE IF NOT EXISTS grepmesh_renames(target TEXT PRIMARY KEY,source TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS grepmesh_rename_cursor(target TEXT PRIMARY KEY,after TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS grepmesh_rename_reset AFTER INSERT ON grepmesh_renames BEGIN DELETE FROM grepmesh_rename_cursor WHERE target=NEW.target; END;
+        CREATE TRIGGER IF NOT EXISTS grepmesh_rename_clear AFTER DELETE ON grepmesh_renames BEGIN DELETE FROM grepmesh_rename_cursor WHERE target=OLD.target; END;
         CREATE INDEX IF NOT EXISTS grepmesh_rename_source ON grepmesh_renames(source);
         CREATE TRIGGER IF NOT EXISTS grepmesh_rename_done AFTER DELETE ON grepmesh_events WHEN OLD.renamed=1 BEGIN DELETE FROM grepmesh_renames WHERE target=OLD.path; END;
         CREATE INDEX IF NOT EXISTS grepmesh_events_created ON grepmesh_events(created);
@@ -339,20 +342,23 @@ pub(super) fn candidates(
     debounce_ms: u64,
 ) -> rusqlite::Result<Candidates> {
     let mut stmt = c.prepare(
-        // Within each priority aging is monotone. Only its four oldest rows can win.
-        "WITH tiers(p) AS (VALUES(0),(1),(2),(3)), aged AS MATERIALIZED (
-            SELECT version FROM tiers CROSS JOIN grepmesh_events AS e WHERE e.version IN (
-              SELECT version FROM grepmesh_events INDEXED BY grepmesh_events_age WHERE priority=p AND due<=?1
-              ORDER BY CASE WHEN attempts>0 THEN due ELSE created END,version LIMIT 4)
+        // Seek by due time within each tier, even when most jobs are deferred.
+        "WITH tiers(p) AS (VALUES(0),(1),(2),(3)), oldest AS MATERIALIZED (
+            SELECT e.* FROM tiers CROSS JOIN grepmesh_events AS e WHERE e.version IN (
+              SELECT version FROM grepmesh_events INDEXED BY grepmesh_events_stable WHERE priority=p AND due<=?1
+              ORDER BY due,version LIMIT 8)),
+         aged AS MATERIALIZED (SELECT version FROM oldest
             ORDER BY max(0,priority-(?1-CASE WHEN attempts>0 THEN due ELSE created END)/60000),
               CASE WHEN attempts>0 THEN due ELSE created END,version LIMIT 4),
-         stable AS MATERIALIZED (SELECT version FROM grepmesh_events INDEXED BY grepmesh_events_stable
+         stable AS MATERIALIZED (SELECT version FROM oldest
              WHERE due<=?1 AND version NOT IN aged ORDER BY priority,due,version LIMIT 4),
          elapsed AS MATERIALIZED (SELECT version FROM grepmesh_events INDEXED BY grepmesh_events_elapsed
              WHERE due<=?1 AND attempts=0 AND priority=0 AND due>created AND due-created=?2
              ORDER BY due DESC,version DESC LIMIT 2),
-         fresh AS (SELECT version FROM grepmesh_events INDEXED BY grepmesh_events_fresh WHERE due<=?1
-             ORDER BY priority,(path GLOB '*.db' OR path GLOB '*.sqlite' OR path GLOB '*.sqlite3' OR path GLOB '*-wal' OR path GLOB '*-shm'),created DESC,version LIMIT 524)
+         recent AS MATERIALIZED (SELECT version,due FROM grepmesh_events INDEXED BY grepmesh_events_fresh
+             ORDER BY priority,(path GLOB '*.db' OR path GLOB '*.sqlite' OR path GLOB '*.sqlite3' OR path GLOB '*-wal' OR path GLOB '*-shm'),created DESC,version LIMIT 524),
+         fresh AS (SELECT version FROM recent WHERE due<=?1 UNION ALL SELECT version FROM
+             (SELECT version FROM grepmesh_events INDEXED BY grepmesh_events_due WHERE due<=?1 ORDER BY due DESC LIMIT 524))
          SELECT path,version,count,subtree,renamed,version IN aged OR version IN stable OR version IN elapsed AS reserved,created,priority,(path GLOB '*.db' OR path GLOB '*.sqlite' OR path GLOB '*.sqlite3'
              OR path GLOB '*-wal' OR path GLOB '*-shm') AS churn
          FROM grepmesh_events WHERE version IN (SELECT * FROM aged UNION ALL SELECT * FROM stable UNION ALL SELECT * FROM elapsed UNION ALL SELECT * FROM fresh)
@@ -688,6 +694,19 @@ mod tests {
         let page = candidates(&c, 50000, 15000)?;
         assert_eq!(page.len(), 524);
         assert!(page.iter().any(|(_, j, _)| j.version == 30000));
+        c.progress_handler(0, None::<fn() -> bool>);
+        c.execute(
+            "UPDATE grepmesh_events SET due=60000 WHERE version<>15000",
+            [],
+        )?;
+        steps.store(0, std::sync::atomic::Ordering::Relaxed);
+        c.progress_handler(
+            1000,
+            Some(move || steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 250),
+        );
+        let page = candidates(&c, 50000, 15000)?;
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].1.version, 15000);
         Ok(())
     }
 

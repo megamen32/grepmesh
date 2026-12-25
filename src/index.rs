@@ -209,6 +209,23 @@ fn watch_with_capacity_retry(
     }
 }
 
+fn restore_watch(
+    start: &Path,
+    root: &Path,
+    excludes: &GlobSet,
+    watch: &mut impl FnMut(&Path) -> notify::Result<()>,
+) -> bool {
+    watch(start).is_ok()
+        && register_watch_subtree(start, root, excludes, &mut |path| {
+            if path == start {
+                Ok(())
+            } else {
+                watch(path)
+            }
+        })
+        .is_empty()
+}
+
 fn retry_watch_page(
     missing: &mut VecDeque<(PathBuf, bool)>,
     limit: usize,
@@ -1157,8 +1174,14 @@ impl PersistentIndex {
         Self::enable_persistent_wal(connection)?;
         // SQLite applies this per connection when it can safely recycle the WAL.
         // Keep a finite fallback for standalone writers and stalled maintenance.
+        let page_size: u64 = connection
+            .pragma_query_value(None, "page_size", |r| r.get(0))
+            .map_err(|e| e.to_string())?;
         connection
-            .execute_batch("PRAGMA journal_size_limit=67108864; PRAGMA wal_autocheckpoint=16384;")
+            .execute_batch(&format!(
+                "PRAGMA journal_size_limit=67108864; PRAGMA wal_autocheckpoint={};",
+                512_000_000 / page_size
+            ))
             .map_err(|error| error.to_string())
     }
 
@@ -3362,6 +3385,15 @@ impl IndexManager {
                                 RecursiveMode::NonRecursive
                             };
                             match fs::symlink_metadata(path) {
+                                Ok(m) if m.is_dir() && !recursive => watch_roots
+                                    .iter()
+                                    .filter(|root| path.starts_with(root))
+                                    .max_by_key(|root| root.components().count())
+                                    .is_some_and(|root| {
+                                        restore_watch(path, root, &watch_excludes, &mut |p| {
+                                            watcher.watch(p, mode)
+                                        })
+                                    }),
                                 Ok(m) if m.is_dir() => watcher.watch(path, mode).is_ok(),
                                 Err(e) => e.kind() == ErrorKind::NotFound,
                                 _ => true,
@@ -3740,6 +3772,18 @@ impl IndexManager {
                             Ok(batch) => {
                                 // Probe candidate paths only after releasing the queue lock.
                                 jobs = event_queue::select_page(batch);
+                                if jobs.values().any(|j| j.event.renamed) {
+                                    if let Err(error) = rename::apply(
+                                        index,
+                                        &mut jobs,
+                                        &roots,
+                                        &excludes,
+                                        &activity_config,
+                                    ) {
+                                        tracing::warn!(%error,"rename transaction failed; retaining events");
+                                        continue;
+                                    }
+                                }
                                 event_batch = jobs
                                     .iter()
                                     .map(|(p, j)| (p.clone(), j.event.clone()))
@@ -3789,14 +3833,6 @@ impl IndexManager {
                     let changed_paths = event_counts.keys().cloned().collect::<BTreeSet<_>>();
                     if let Some(index) = persistent_state.as_ref() {
                         let guard_path = index.activity_guard_path();
-                        if jobs.values().any(|j| j.event.renamed) {
-                            if let Err(error) =
-                                rename::apply(index, &jobs, &roots, &excludes, &activity_config)
-                            {
-                                tracing::warn!(%error,"rename transaction failed; retaining events");
-                                continue;
-                            }
-                        }
                         let completed = reconcile_event_paths(
                             &changed_paths,
                             &event_counts,
@@ -5492,15 +5528,13 @@ fn rebuild_pass(
             };
             let (unit_count, next, documents, children) = match result {
                 Ok(result) => result,
-                Err(error) if journal.is_some() && error.starts_with("file read: ") => {
-                    if let Err(e) = scan_journal::skip(
-                        journal.unwrap(),
-                        writer.as_ref().unwrap(),
-                        &root,
-                        &unit,
-                        &error,
-                    ) {
-                        return fail(e);
+                Err(error) if error.starts_with("file read: ") => {
+                    if let (Some(index), Some(c)) = (journal, writer.as_ref()) {
+                        if let Err(e) = scan_journal::skip(index, c, &root, &unit, &error) {
+                            return fail(e);
+                        }
+                    } else {
+                        tracing::warn!(%error, "skipping unreadable file during initial scan");
                     }
                     (0, BTreeMap::new(), Vec::new(), Vec::new())
                 }
@@ -6236,6 +6270,20 @@ mod tests {
         }
     }
     #[test]
+    fn restored_watch_covers_gap_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let child = root.join("gap/child");
+        fs::create_dir_all(&child).unwrap();
+        let mut watched = Vec::new();
+        assert!(restore_watch(root, root, &Default::default(), &mut |p| {
+            watched.push(p.to_owned());
+            Ok(())
+        }));
+        assert!(watched.contains(&child));
+    }
+
+    #[test]
     fn watch_retry_page_rotates_persistent_gaps() {
         let mut missing = VecDeque::from([
             (PathBuf::from("busy"), false),
@@ -6721,6 +6769,13 @@ mod tests {
             .query_row("PRAGMA journal_size_limit", [], |row| row.get(0))
             .unwrap();
         assert!((0..1_000_000_000).contains(&limit));
+        let pages: u64 = connection
+            .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+            .unwrap();
+        let size: u64 = connection
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .unwrap();
+        assert!((500_000_000..=512_000_000).contains(&(pages * size)));
     }
 
     #[test]
@@ -9041,6 +9096,39 @@ mod tests {
         fs::remove_file(&path).unwrap();
         apply(&path);
         assert!(index.candidates("searchneedle").unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn initial_persistent_build_continues_after_unreadable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files");
+        fs::create_dir(&root).unwrap();
+        let denied = root.join("denied.txt");
+        let readable = root.join("readable.txt");
+        fs::write(&denied, "unreadable").unwrap();
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(&readable, "survivingtoken").unwrap();
+        let index = PersistentIndex::open(dir.path().join("db")).unwrap();
+        assert!(rebuild_index(
+            &BTreeMap::from([("docs".into(), vec![root])]),
+            &[],
+            0,
+            None,
+            None,
+            &Default::default(),
+            RebuildState {
+                snapshot: &Arc::default(),
+                candidates: &Arc::default(),
+                ready_roots: &Arc::default(),
+                persistent: Some(&index),
+                serving_existing: false
+            },
+            None,
+            &mut 0
+        ));
+        assert_eq!(index.candidates("survivingtoken").unwrap(), vec![readable]);
     }
 
     #[test]
