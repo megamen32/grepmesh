@@ -1,5 +1,9 @@
 use crate::config::{default_exclude_globs, default_exclude_globs_for, LimitsConfig};
-use crate::index::{digest_source, recent::Wanted, DigestSource, IndexManager};
+use crate::index::{
+    digest_source,
+    recent::{Progress, Wanted},
+    DigestSource, IndexManager,
+};
 use crate::live_args::Target;
 use crate::rebuild_guard::RebuildGuardConfig;
 use anyhow::{anyhow, Context, Result};
@@ -1486,16 +1490,16 @@ impl LocalBackend {
         deadline: Instant,
         sender: tokio::sync::mpsc::Sender<SearchHit>,
     ) -> Result<SearchOutcome> {
-        let mut wanted = Wanted::new(roots, path_globs, exclude_globs).map_err(|e| anyhow!(e))?;
-        let mut after = None;
+        let wanted = Wanted::new(roots, path_globs, exclude_globs).map_err(|e| anyhow!(e))?;
+        let wanted = std::sync::Arc::new(wanted);
+        let mut progress = Progress::default();
         loop {
             let index = self.index.clone();
-            let (page, back) = tokio::task::spawn_blocking(move || {
-                let page = index.recent_changes(&mut wanted, after, deadline);
-                (page, wanted)
+            let wanted = wanted.clone();
+            let page = tokio::task::spawn_blocking(move || {
+                index.recent_changes(&wanted, progress, deadline)
             })
             .await?;
-            wanted = back;
             let (files, next) = page.map_err(|e| anyhow!("changed files were not read: {e}"))?;
             if !files.is_empty() {
                 search_text_impl(
@@ -1515,10 +1519,10 @@ impl LocalBackend {
                 )
                 .await?;
             }
-            if next.is_none() {
+            let Some(next) = next else {
                 return Ok(SearchOutcome::default());
-            }
-            after = next;
+            };
+            progress = next;
         }
     }
 
@@ -2856,10 +2860,8 @@ mod tests {
             let mut backend = super::LocalBackend::new("test", &root, limits);
             let database = root.join("index.sqlite3");
             backend.index = crate::index::IndexManager::cached_test_index(&root, database, &[]);
-            backend.index.queue_change(&root.join("a/gone.txt"), 3);
-            backend
-                .index
-                .queue_change(&root.join("a/b/c/d/e/new.txt"), 2);
+            backend.index.queue_change(&root.join("a/gone.txt"));
+            backend.index.queue_change(&root.join("a/b/c/d/e/new.txt"));
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let found = runtime
                 .block_on(backend.search_text_parallel(

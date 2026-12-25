@@ -18,8 +18,23 @@ const FILES_PER_PLACE: usize = 2_000;
 /// `/home/user/projects/name`.
 const PLACE_DEPTH: usize = 5;
 
-/// Newest changes first; continue with the position of the last row.
-type Position = (i64, i64);
+/// Files already chosen, by place.
+type Shares = HashMap<PathBuf, usize>;
+
+/// How far one search has come in the queue. A repeated change gets a new, higher version.
+pub(crate) struct Progress {
+    before: i64,
+    shares: Shares,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            before: i64::MAX,
+            shares: Shares::new(),
+        }
+    }
+}
 
 /// Which changed files one search reads.
 pub(crate) struct Wanted {
@@ -27,7 +42,6 @@ pub(crate) struct Wanted {
     excludes: GlobSet,
     includes: Option<GlobSet>,
     rejects: GlobSet,
-    taken: HashMap<PathBuf, usize>,
 }
 
 impl Wanted {
@@ -48,12 +62,10 @@ impl Wanted {
                 .then(|| compile_excludes(&positive))
                 .transpose()?,
             rejects: compile_excludes(&negative)?,
-            taken: HashMap::new(),
         })
     }
 
-    /// Whether to read this file. Counts it for its place.
-    fn takes(&mut self, path: &Path) -> bool {
+    fn wants(&self, path: &Path) -> bool {
         let Some(root) = self.roots.iter().find(|root| path.starts_with(root)) else {
             return false;
         };
@@ -65,18 +77,28 @@ impl Wanted {
                     .file_name()
                     .is_some_and(|name| globs.is_match(name))
         };
-        let taken = self
-            .taken
-            .entry(path.components().take(PLACE_DEPTH).collect())
-            .or_default();
-        let takes = *taken < FILES_PER_PLACE
-            && !is_database(path)
+        // A scan of the tree never enters an excluded directory.
+        let mut way = path.ancestors().take_while(|part| part != root);
+        !is_database(path)
             && self.includes.as_ref().is_none_or(matches)
             && !matches(&self.rejects)
-            && !excluded(path, root, &self.excludes);
-        *taken += usize::from(takes);
-        takes
+            && !way.any(|part| excluded(part, root, &self.excludes))
     }
+}
+
+/// Give every place its share of the files.
+fn share(files: Vec<String>, shares: Shares) -> (Vec<String>, Shares) {
+    files
+        .into_iter()
+        .fold((Vec::new(), shares), |(mut chosen, mut shares), file| {
+            let place = Path::new(&file).components().take(PLACE_DEPTH).collect();
+            let taken = shares.entry(place).or_default();
+            if *taken < FILES_PER_PLACE {
+                *taken += 1;
+                chosen.push(file);
+            }
+            (chosen, shares)
+        })
 }
 
 fn is_database(path: &Path) -> bool {
@@ -88,13 +110,13 @@ fn is_database(path: &Path) -> bool {
 }
 
 impl IndexManager {
-    /// One page of changed files, and where the next page starts.
+    /// One page of changed files, newest first, and the progress for the next page.
     pub(crate) fn recent_changes(
         &self,
-        wanted: &mut Wanted,
-        after: Option<Position>,
+        wanted: &Wanted,
+        progress: Progress,
         deadline: Instant,
-    ) -> Result<(Vec<String>, Option<Position>), String> {
+    ) -> Result<(Vec<String>, Option<Progress>), String> {
         let Some(persistent) = self.persistent.as_ref() else {
             return Ok((Vec::new(), None));
         };
@@ -110,42 +132,43 @@ impl IndexManager {
         if !queue {
             return Ok((Vec::new(), None));
         }
-        let (created, version) = after.unwrap_or((i64::MAX, i64::MAX));
         let rows = connection
             .prepare_cached(
-                "SELECT path,created,version FROM grepmesh_events
-                 WHERE (created,version)<(?1,?2) ORDER BY created DESC,version DESC LIMIT ?3",
+                "SELECT path,version FROM grepmesh_events
+                 WHERE version<?1 ORDER BY version DESC LIMIT ?2",
             )
             .and_then(|mut statement| {
                 statement
-                    .query_map(params![created, version, PAGE_ROWS as i64], |row| {
-                        Ok((row.get::<_, String>(0)?, (row.get(1)?, row.get(2)?)))
+                    .query_map(params![progress.before, PAGE_ROWS as i64], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
                     })?
-                    .collect::<Result<Vec<(String, Position)>, _>>()
+                    .collect::<Result<Vec<(String, i64)>, _>>()
             })
             .map_err(|error| error.to_string())?;
-        let next = (rows.len() == PAGE_ROWS).then(|| rows[PAGE_ROWS - 1].1);
+        let before = (rows.len() == PAGE_ROWS).then(|| rows[PAGE_ROWS - 1].1);
+        // Like the scan of the tree, this one does not follow links.
+        let is_file =
+            |path: &String| std::fs::symlink_metadata(path).is_ok_and(|found| found.is_file());
         let files = rows
             .into_iter()
             .map(|(path, _)| path)
-            // Like the scan of the tree, this one does not follow links.
-            .filter(|path| {
-                wanted.takes(Path::new(path))
-                    && std::fs::symlink_metadata(path).is_ok_and(|found| found.is_file())
-            })
+            .filter(|path| wanted.wants(Path::new(path)))
+            .filter(is_file)
             .collect();
-        Ok((files, next))
+        let (files, shares) = share(files, progress.shares);
+        Ok((files, before.map(|before| Progress { before, shares })))
     }
 
     #[cfg(test)]
-    pub(crate) fn queue_change(&self, path: &Path, created: i64) {
+    pub(crate) fn queue_change(&self, path: &Path) {
         let connection = self.persistent.as_ref().unwrap().connection().unwrap();
         super::event_queue::init(&connection).unwrap();
         connection
             .execute(
                 "INSERT INTO grepmesh_events(path,count,subtree,renamed,priority,created,attempts,due)
-                 VALUES(?1,1,0,0,0,?2,0,?2)",
-                params![path.to_str().unwrap(), created],
+                 VALUES(?1,1,0,0,0,0,0,0)
+                 ON CONFLICT(path) DO UPDATE SET version=excluded.version",
+                params![path.to_str().unwrap()],
             )
             .unwrap();
     }
@@ -157,29 +180,64 @@ mod tests {
 
     #[test]
     fn a_new_checkout_leaves_room_for_other_changes() {
-        let home = PathBuf::from("/home/me");
-        let mut wanted = Wanted::new(&[&home], &[], &["**/target/**".into()]).unwrap();
-        let checkout = (0..FILES_PER_PLACE + 5)
-            .filter(|n| wanted.takes(&home.join(format!("work/new/src/{n}.rs"))))
-            .count();
-        assert_eq!(checkout, FILES_PER_PLACE);
-        assert!(wanted.takes(Path::new("/home/me/notes/today/a.md")));
-        for other in [
-            "/home/me/app/target/debug/a.txt",
-            "/home/me/app/state.sqlite3-wal",
-            "/home/you/a.md",
-        ] {
-            assert!(!wanted.takes(Path::new(other)), "{other}");
-        }
+        let checkout = (0..FILES_PER_PLACE + 5).map(|n| format!("/home/me/work/new/src/{n}.rs"));
+        let note = "/home/me/notes/today/a.md".to_owned();
+        let (chosen, shares) = share(checkout.chain([note.clone()]).collect(), Shares::new());
+        assert_eq!(chosen.len(), FILES_PER_PLACE + 1);
+        assert_eq!(chosen.last(), Some(&note));
+        let next = vec!["/home/me/work/new/src/z.rs".to_owned(), note.clone()];
+        assert_eq!(share(next, shares).0, [note]);
     }
 
     #[test]
-    fn path_filters_hold_for_changed_files() {
+    fn filters_of_the_scan_hold_for_changed_files() {
         let home = PathBuf::from("/home/me");
-        let globs = ["*.md".to_owned(), "!**/old/**".to_owned()];
-        let mut wanted = Wanted::new(&[&home], &globs, &[]).unwrap();
-        assert!(wanted.takes(Path::new("/home/me/a/b/c.md")));
-        assert!(!wanted.takes(Path::new("/home/me/a/b/c.txt")));
-        assert!(!wanted.takes(Path::new("/home/me/a/old/c.md")));
+        let wants = |paths: &[&str], excludes: &[&str], file: &str| {
+            let own = |globs: &[&str]| {
+                globs
+                    .iter()
+                    .map(|glob| glob.to_string())
+                    .collect::<Vec<_>>()
+            };
+            Wanted::new(&[&home], &own(paths), &own(excludes))
+                .unwrap()
+                .wants(Path::new(file))
+        };
+        assert!(wants(&[], &["**/target/**"], "/home/me/a/b.txt"));
+        assert!(!wants(&[], &["**/target/**"], "/home/me/a/target/x/b.txt"));
+        assert!(!wants(&[], &["**/private"], "/home/me/a/private/b.txt"));
+        assert!(!wants(&[], &[], "/home/me/a/state.sqlite3-wal"));
+        assert!(!wants(&[], &[], "/home/you/b.txt"));
+        let globs = ["*.md", "!**/old/**"];
+        assert!(wants(&globs, &[], "/home/me/a/b/c.md"));
+        assert!(!wants(&globs, &[], "/home/me/a/b/c.txt"));
+        assert!(!wants(&globs, &[], "/home/me/a/old/c.md"));
+    }
+
+    #[test]
+    fn a_file_changed_again_comes_first_and_missing_files_take_no_share() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let index = IndexManager::cached_test_index(&root, root.join("index.sqlite3"), &[]);
+        let name = |file: &str| root.join(file).display().to_string();
+        for file in ["again.txt", "once.txt"] {
+            std::fs::write(root.join(file), "x").unwrap();
+            index.queue_change(&root.join(file));
+        }
+        index.queue_change(&root.join("gone.txt"));
+        index.queue_change(&root.join("again.txt"));
+        let wanted = Wanted::new(&[&root], &[], &[]).unwrap();
+        let full = Shares::from([(
+            root.components().take(PLACE_DEPTH).collect(),
+            FILES_PER_PLACE - 2,
+        )]);
+        let progress = Progress {
+            shares: full,
+            ..Default::default()
+        };
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let (files, next) = index.recent_changes(&wanted, progress, deadline).unwrap();
+        assert_eq!(files, [name("again.txt"), name("once.txt")]);
+        assert!(next.is_none());
     }
 }
