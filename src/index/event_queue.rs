@@ -186,6 +186,25 @@ pub(super) fn init(c: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS grepmesh_events_due ON grepmesh_events(due);")
 }
 
+pub(super) fn recover_children(
+    c: &mut Connection,
+    children: &[(PathBuf, bool)],
+    now: u64,
+) -> rusqlite::Result<()> {
+    let tx = c.transaction()?;
+    {
+        let mut stmt = tx.prepare_cached("INSERT INTO grepmesh_events(path,count,subtree,renamed,priority,created,attempts,due)
+            VALUES(?1,1,?2,0,?3,?4,0,?4) ON CONFLICT(path) DO UPDATE SET version=excluded.version,subtree=1 WHERE excluded.subtree=1 AND grepmesh_events.subtree=0")?;
+        for (path, dir) in children {
+            let name = path
+                .to_str()
+                .ok_or_else(|| rusqlite::Error::InvalidPath(path.clone()))?;
+            stmt.execute(params![name, dir, priority(path, true), now])?;
+        }
+    }
+    tx.commit()
+}
+
 pub(super) fn enqueue(
     c: &mut Connection,
     events: &BTreeMap<PathBuf, PendingIndexEvent>,

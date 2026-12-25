@@ -3703,10 +3703,6 @@ impl IndexManager {
                                 &roots,
                                 &excludes,
                                 &activity_config,
-                                &directory_activity,
-                                max_file_bytes,
-                                stt.as_ref(),
-                                ocr.as_deref(),
                                 index,
                             )
                         };
@@ -4211,123 +4207,94 @@ fn is_index_storage_path(path: &Path, index_path: &Path) -> bool {
         })
 }
 
-/// Create/rename-target events can precede recursive watch attachment. Walk
-/// only those new subtrees on the existing index worker to recover child events
-/// missed in that interval; ordinary directory metadata never reaches here.
+// Keep the parent durable until all child pages commit. Replay preserves newer notifications.
 fn reconcile_new_subtrees(
     paths: &BTreeSet<PathBuf>,
     roots: &BTreeMap<String, Vec<PathBuf>>,
     excludes: &[String],
     activity_config: &IndexActivityConfig,
-    activity: &BTreeMap<PathBuf, DirectoryActivityState>,
-    max_file_bytes: u64,
-    stt: Option<&SttEngine>,
-    ocr: Option<&OcrEngine>,
     persistent: &PersistentIndex,
 ) -> bool {
-    let mut success = true;
-    let combined_excludes = excludes
+    let combined = excludes
         .iter()
         .chain(&activity_config.exclude_globs)
         .cloned()
         .collect::<Vec<_>>();
-    let Ok(matcher) = compile_excludes(&combined_excludes) else {
+    let Ok(matcher) = compile_excludes(&combined) else {
         return false;
     };
-    let configured_roots = ordered_roots(roots)
+    let configured = ordered_roots(roots)
         .into_iter()
         .map(|root| {
             let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
             (root, canonical)
         })
         .collect::<Vec<_>>();
-    let activity_bucket_roots = activity_config
-        .activity_bucket_roots
-        .iter()
-        .map(|root| fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
-        .collect::<Vec<_>>();
-    let mut batch_connection = match persistent.connection() {
-        Ok(connection) => connection,
-        Err(error) => {
-            tracing::warn!(error = %error, "new subtree index connection failed");
-            return false;
-        }
+    let Ok(mut c) = persistent.connection() else {
+        return false;
     };
-    for raw_path in paths {
-        if raw_path
-            .ancestors()
-            .skip(1)
-            .any(|parent| paths.contains(parent))
-        {
-            continue;
-        }
-        let Some((root, canonical_root)) = configured_roots
+    let result = paths.iter().try_for_each(|raw| -> Result<(), String> {
+        let Some((root, canonical)) = configured
             .iter()
-            .filter(|(_, canonical)| raw_path.starts_with(canonical))
-            .max_by_key(|(_, canonical)| canonical.components().count())
+            .filter(|(_, base)| raw.starts_with(base))
+            .max_by_key(|(_, base)| base.components().count())
         else {
-            continue;
+            return Ok(());
         };
-        let path = raw_path
-            .strip_prefix(canonical_root)
-            .map(|relative| root.join(relative))
-            .unwrap_or_else(|_| raw_path.clone());
-        if !path.is_dir() || excluded(&path, root, &matcher) {
-            continue;
+        let dir = root.join(raw.strip_prefix(canonical).map_err(|e| e.to_string())?);
+        if !persistent.source_allows_unit(&dir) || excluded(&dir, root, &matcher) {
+            return Ok(());
         }
-        let bucket = activity_bucket(&path, root, &activity_bucket_roots);
-        let mut metadata_globs = activity_config.metadata_only_globs.clone();
-        if activity_bucket_is_hot(activity, &bucket, unix_time_ms(), &activity_bucket_roots) {
-            metadata_globs.push("**".into());
+        let meta = match fs::symlink_metadata(&dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        };
+        if !meta.is_dir()
+            || device_id(&meta)
+                != device_id(&fs::symlink_metadata(root).map_err(|e| e.to_string())?)
+        {
+            return Ok(());
         }
-        let metadata_only = compile_excludes(&metadata_globs).ok();
-        // Reuse the full walk's serial directory-unit traversal. Commit each
-        // file immediately rather than buffering all subtree document bodies.
-        let mut units = VecDeque::from([path]);
-        while let Some(unit) = units.pop_front() {
-            match scan_directory_unit(
-                &unit,
-                root,
-                &matcher,
-                max_file_bytes,
-                false,
-                stt,
-                ocr,
-                Some(persistent),
-                metadata_only.as_ref(),
-                false,
-                Some(&batch_connection),
-            ) {
-                Ok((_, _, documents, children)) => {
-                    units.extend(children);
-                    for document in documents {
-                        match persistent.replace_scanned_document_with_connection(
-                            &mut batch_connection,
-                            &document,
-                            root,
-                            metadata_only.as_ref(),
-                            None,
-                        ) {
-                            Ok(_) => {
-                                if let Some(ocr) = ocr {
-                                    ocr.forget_deferred(&document.path);
-                                }
-                            }
-                            Err(error) => {
-                                success = false;
-                                tracing::warn!(path = %document.path.display(), error = %error, "new subtree index update failed");
-                            }
-                        }
-                    }
-                }
-                Err(error) => {
-                    success = false;
-                    tracing::warn!(path = %unit.display(), error = %error, "new subtree index update failed")
-                }
+        let mut entries = fs::read_dir(&dir).map_err(|e| e.to_string())?;
+        loop {
+            let page = entries
+                .by_ref()
+                .take(128)
+                .map(|entry| {
+                    let entry = entry?;
+                    Ok((entry.path(), entry.file_type()?))
+                })
+                .collect::<std::io::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?;
+            if page.is_empty() {
+                return Ok(());
             }
+            let children = page
+                .into_iter()
+                .filter(|(p, kind)| {
+                    (kind.is_dir() || kind.is_file())
+                        && persistent.source_allows_unit(p)
+                        && !excluded(p, root, &matcher)
+                })
+                .map(|(p, kind)| (raw.join(p.file_name().unwrap()), kind.is_dir()))
+                .collect::<Vec<_>>();
+            if children.is_empty() {
+                continue;
+            }
+            if let Some(reason) = crate::rebuild_guard::disk_block(&persistent.path) {
+                return Err(reason);
+            }
+            let _lease = persistent.write_lease()?;
+            event_queue::recover_children(&mut c, &children, unix_time_ms())
+                .map_err(|e| e.to_string())?;
         }
+    });
+    if let Err(error) = result {
+        tracing::warn!(%error,"new subtree enqueue failed");
+        return false;
     }
-    success
+    true
 }
 
 fn reconcile_event_paths(
@@ -7340,16 +7307,56 @@ mod tests {
         assert!(new_subtree_event(EventKind::Modify(ModifyKind::Name(
             RenameMode::To
         ))));
-        reconcile_new_subtrees(
-            &BTreeSet::from([new_directory.clone()]),
+        let mut c = index.connection().unwrap();
+        event_queue::init(&c).unwrap();
+        let expand = |dir: PathBuf| {
+            reconcile_new_subtrees(
+                &BTreeSet::from([dir]),
+                &roots,
+                &[],
+                &activity_config,
+                &index,
+            )
+        };
+        assert!(expand(new_directory.clone()));
+        assert!(index
+            .candidates("CREATED_SUBTREE_TOKEN")
+            .unwrap()
+            .is_empty());
+        let queued =
+            || event_queue::select_page(event_queue::candidates(&c, u64::MAX >> 1, 0).unwrap());
+        let child = nested.canonicalize().unwrap();
+        assert!(queued()[&child].event.new_subtree);
+        assert!(expand(child));
+        let key = file.canonicalize().unwrap();
+        assert!(!queued()[&key].event.new_subtree);
+        let batch = BTreeMap::from([(key.clone(), PendingIndexEvent::default())]);
+        event_queue::enqueue(&mut c, &batch, 1).unwrap();
+        let version = || {
+            c.query_row(
+                "SELECT version,priority FROM grepmesh_events WHERE path=?1",
+                [key.to_str().unwrap()],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+        };
+        let latest = version();
+        assert!(expand(nested.canonicalize().unwrap()));
+        assert_eq!(version(), latest);
+        reconcile_event_paths(
+            &BTreeSet::from([key]),
+            &BTreeMap::new(),
             &roots,
             &[],
             &activity_config,
-            &activity,
+            &mut activity,
+            &Arc::new(RwLock::new(IndexSnapshot::default())),
             0,
             None,
             None,
             &index,
+            None,
+            None,
         );
         assert!(index
             .candidates("CREATED_SUBTREE_TOKEN")
