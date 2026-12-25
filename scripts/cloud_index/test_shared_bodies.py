@@ -10,7 +10,7 @@ import cloud_index as ci
 from multi_cloud import MultiReader
 from serve_fixture import stream as fixture_stream
 from refresh_source import StagingStore, build, partition
-from shared_bodies import MAX_COPIES, bucket_of, record_paths, shown_path, with_copies
+from shared_bodies import MAX_COPIES, bucket_of, record_paths, shown_path, snapshot_time, with_copies
 from test_refresh_source import stream
 
 BUCKETS = 4
@@ -23,6 +23,12 @@ class PureTests(unittest.TestCase):
     def test_same_text_always_lands_in_the_same_bucket(self):
         shas = [ci.digest(str(i).encode()) for i in range(200)]
         self.assertEqual({bucket_of(s, 8) for s in shas}, set(range(8)))
+
+    def test_a_repacked_archive_keeps_its_time(self):
+        self.assertEqual(snapshot_time({'generated_at': 5.0}, 9.0), 5.0)
+
+    def test_a_fresh_stream_is_as_old_as_now(self):
+        self.assertEqual(snapshot_time({}, 9.0), 9.0)
 
     def test_copies_travel_with_their_text(self):
         doc = {'kind': 'document', 'path': '/a', 'size': 1, 'mtime_ns': 5, 'sha256': 's', 'body': 'x'}
