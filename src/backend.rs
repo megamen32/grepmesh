@@ -1962,7 +1962,8 @@ impl LocalBackend {
 }
 
 /// Settings and the files people name lie near the top of a tree; a home folder has millions of
-/// files below. Start with the tops of all roots, then go through everything.
+/// files below. Start with the settings of all roots, which are few and small, then take the
+/// tops, then go through everything.
 /// This is an order, not a barrier: one slow root must not hold up the others.
 const TOP_LEVELS: usize = 3;
 
@@ -1970,9 +1971,14 @@ const TOP_LEVELS: usize = 3;
 const NAMED_FILES: usize = 2_000;
 
 fn scan_order<'a>(roots: &[&'a PathBuf]) -> Vec<(&'a PathBuf, Target)> {
-    let tops = roots.iter().map(|root| (*root, Target::Tops(TOP_LEVELS)));
-    let trees = roots.iter().map(|root| (*root, Target::Tree));
-    tops.chain(trees).collect()
+    [
+        Target::Settings(TOP_LEVELS),
+        Target::Tops(TOP_LEVELS),
+        Target::Tree,
+    ]
+    .into_iter()
+    .flat_map(|target| roots.iter().map(move |root| (*root, target.clone())))
+    .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2636,15 +2642,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_tops_of_all_roots_are_scanned_before_any_depth() {
+    fn settings_then_tops_of_all_roots_are_scanned_before_any_depth() {
         let (home, etc) = (PathBuf::from("/home"), PathBuf::from("/etc"));
-        let order: Vec<_> = scan_order(&[&home, &etc])
-            .into_iter()
-            .map(|(root, target)| (root, matches!(target, Target::Tops(TOP_LEVELS))))
-            .collect();
         assert_eq!(
-            order,
-            [(&home, true), (&etc, true), (&home, false), (&etc, false)]
+            scan_order(&[&home, &etc]),
+            [
+                (&home, Target::Settings(TOP_LEVELS)),
+                (&etc, Target::Settings(TOP_LEVELS)),
+                (&home, Target::Tops(TOP_LEVELS)),
+                (&etc, Target::Tops(TOP_LEVELS)),
+                (&home, Target::Tree),
+                (&etc, Target::Tree),
+            ]
         );
     }
 
@@ -2859,7 +2868,7 @@ mod tests {
     /// On a home of millions of files the scan of the tree does not end within one search.
     #[cfg(unix)]
     #[test]
-    fn a_file_changed_a_moment_ago_is_found_before_the_tree_is_read() {
+    fn recent_changes_and_settings_are_found_before_the_tree_is_read() {
         use std::{fs, os::unix::fs::PermissionsExt, process::Command, time::Duration};
         if let Some(dir) = std::env::var_os("GREPMESH_TEST_RECENT") {
             let root = std::path::PathBuf::from(dir);
@@ -2886,25 +2895,30 @@ mod tests {
                 ))
                 .unwrap();
             let paths: Vec<_> = found.hits.iter().map(|hit| hit.path.clone()).collect();
-            let new = root.join("a/b/c/d/e/new.txt").display().to_string();
-            assert_eq!(paths, [new], "{found:?}");
+            let wanted = ["a/b/c/d/e/new.txt", "app/.token", "app/settings.json"]
+                .map(|name| root.join(name).display().to_string());
+            assert_eq!(paths, wanted, "{found:?}");
             return;
         }
         let temp = tempfile::tempdir().unwrap();
         let deep = temp.path().join("a/b/c/d/e");
         fs::create_dir_all(&deep).unwrap();
         fs::write(deep.join("new.txt"), "marker\n").unwrap();
+        fs::create_dir(temp.path().join("app")).unwrap();
+        for name in ["settings.json", ".token", "other.log"] {
+            fs::write(temp.path().join("app").join(name), "marker\n").unwrap();
+        }
         let rg = temp.path().join("rg");
         fs::write(
             &rg,
-            "#!/bin/sh\ncase \"$*\" in *' -- .') exec /bin/sleep 5;; esac\nexec rg \"$@\"\n",
+            "#!/bin/sh\ncase \"$*\" in *' --type settings '*) ;; *' -- .') exec /bin/sleep 5;; esac\nexec rg \"$@\"\n",
         )
         .unwrap();
         fs::set_permissions(&rg, fs::Permissions::from_mode(0o700)).unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "backend::tests::a_file_changed_a_moment_ago_is_found_before_the_tree_is_read",
+                "backend::tests::recent_changes_and_settings_are_found_before_the_tree_is_read",
                 "--nocapture",
             ])
             .env("GREPMESH_TEST_RECENT", temp.path())
