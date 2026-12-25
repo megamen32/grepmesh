@@ -1017,6 +1017,8 @@ impl LocalBackend {
         }
         .min(budget);
         let index_deadline = Instant::now() + index_budget;
+        // Reading stops a little earlier, so that the places found so far still arrive.
+        let index_reading = index_deadline - (index_budget / 10).min(Duration::from_secs(2));
         let explicitly_scoped = !root_names.is_empty();
         let snapshot_mode = match mode {
             SearchMode::Ranked => SearchMode::Literal,
@@ -1204,7 +1206,7 @@ impl LocalBackend {
                                         case_sensitive,
                                         &globs,
                                         &backend.exclude_globs,
-                                        index_deadline.into_std(),
+                                        index_reading.into_std(),
                                     )
                                     .map_err(|e| anyhow!("indexed search unavailable: {e}"))?;
                                 let Some(page) = page else {
@@ -1238,6 +1240,8 @@ impl LocalBackend {
                                 Ok(SearchOutcome {
                                     hits,
                                     truncated: page.truncated,
+                                    partial: page.problem.is_some(),
+                                    partial_error: page.problem,
                                     ..Default::default()
                                 })
                             })
