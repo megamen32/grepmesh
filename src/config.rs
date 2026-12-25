@@ -314,7 +314,7 @@ impl Default for IndexActivityConfig {
 }
 
 /// A caller may ask for this many results; `max_results` is what it gets without asking.
-const MOST_RESULTS: usize = 1000;
+const MOST_RESULTS: usize = crate::secret_search::EVERY_PLACE;
 
 impl LimitsConfig {
     pub(crate) fn result_limit(&self, asked: Option<usize>) -> usize {

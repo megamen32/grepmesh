@@ -779,7 +779,10 @@ impl MeshService {
         };
         let overall_timeout = overall_timeout.min(Duration::from_millis(budget_ms));
         self.claim_request(&normalized.request_id)?;
-        let limit = self.local.limits.result_limit(limit);
+        let limit = self
+            .local
+            .limits
+            .result_limit(crate::secret_search::asked_results(&query, limit));
         let context_lines = context_lines.unwrap_or(self.local.limits.context_lines);
         // Rank a bounded candidate pool before taking the requested top-k.
         // Exhausted source/deadline budgets remain explicitly truncated/partial.

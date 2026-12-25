@@ -847,7 +847,7 @@ fn tool_meta(name: &str, description: &str) -> Value {
                 "mode": {"type": "string", "default": "ranked", "enum": ["ranked", "literal", "regex", "case_insensitive_literal"]},
                 "path_globs": {"type": "array", "items": {"type": "string"}},
                 "context_lines": {"type": "integer", "minimum": 0},
-                "max_matches": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Ask for up to 1000 when every place matters."},
+                "max_matches": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Ask for up to 1000 when every place matters. Without it a typed key or password gets 1000, other text 64."},
                 "wait_ms": {"type": "integer", "minimum": 0, "default": DEFAULT_SEARCH_WAIT_MS,
                     "description": "How long to wait when nothing is found yet; the first indexed hit returns at once. While state=running, call search_status with the returned job_id."}
             }
