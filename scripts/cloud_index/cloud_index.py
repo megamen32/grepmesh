@@ -22,6 +22,7 @@ HOST = os.environ.get('GREPMESH_CLOUD_HOST_ID', 'server-44-cloud-text')
 INDEX_LAYOUT = 'fts5-trigram-detail-none-v2'
 MIB = 1024 * 1024
 MAX_DOCUMENT = MIB
+MAX_RESULTS = 1000  # the most places GrepMesh lets a caller ask for
 MAX_RAW_SHARD = 64 * MIB
 MAX_MANIFEST = 16 * MIB
 BLOOM_BYTES = 16384
@@ -901,7 +902,7 @@ class Reader:
 
     def query(self,query,limit=20,glob=False,case_sensitive=False,roots=None,path_globs=None,deadline_seconds=25,authorized_roots=None,regex=False):
         if not query or len(query)>2048:raise ValueError('Query must be 1..2048 characters')
-        limit=max(1,min(limit,200));hits=[];incomplete=[];started=time.monotonic();reads0=self.store.gets
+        limit=max(1,min(limit,MAX_RESULTS));hits=[];incomplete=[];started=time.monotonic();reads0=self.store.gets
         hard=None
         if regex:
             compiled=compile_bounded_regex(query)

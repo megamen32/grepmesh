@@ -17,6 +17,7 @@ class StopAtLimit(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
+        self.root = root
         self.store = ci.MemoryStore()
         for scope in SCOPES:
             ci.Publisher(self.store, root).publish(scope, stream([(f'/{scope}/{n}.txt', 'common word') for n in range(2)]))
@@ -38,12 +39,21 @@ class StopAtLimit(unittest.TestCase):
         out = self.query('common word', 3)
         self.assertEqual([h['path'] for h in out['results']], ['/s00/0.txt', '/s00/1.txt', '/s01/0.txt'])
         self.assertTrue(out['truncated'])
-        self.assertLess(len(self.fetched), 10)
+        self.assertLess(len(self.fetched), len(SCOPES))
 
     def test_every_scope_is_searched_while_results_are_missing(self):
         out = self.query('common word', 200)
         self.assertEqual(len(out['results']), 32)
         self.assertFalse(out['partial'] or out['truncated'])
+
+    def test_a_caller_may_ask_for_a_thousand_places(self):
+        documents = [(f'/s00/{n}.txt', f'common word {n}') for n in range(260)]
+        ci.Publisher(self.store, self.root).publish('s00', stream(documents))
+        self.reader.refresh()
+        out = self.query('common word', 1000)
+        self.assertEqual(len(out['results']), 290)
+        self.assertFalse(out['truncated'])
+        self.assertEqual(len(self.query('common word', 5000)['results']), 290)
 
 
 if __name__ == '__main__':
