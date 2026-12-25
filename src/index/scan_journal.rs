@@ -57,13 +57,20 @@ pub(super) fn cycle_start(c: &Connection) -> rusqlite::Result<Option<u64>> {
 
 pub(super) fn finish_cycle(c: &Connection) -> rusqlite::Result<()> {
     c.execute("INSERT OR REPLACE INTO grepmesh_metadata(key,value) SELECT 'last_scan_start_ms',generation FROM grepmesh_scan WHERE id=1",[])?;
+    // A resumed pass cannot cover notifications lost after it started.
+    c.execute("DELETE FROM grepmesh_metadata WHERE key='watch_recovery' AND value=(SELECT value FROM grepmesh_metadata WHERE key='scan_watch_recovery')", [])?;
+    c.execute(
+        "DELETE FROM grepmesh_metadata WHERE key='scan_watch_recovery'",
+        [],
+    )?;
     c.execute("DELETE FROM grepmesh_scan WHERE id=1", [])?;
     Ok(())
 }
 
 pub(super) fn begin(c: &mut Connection, scope: &str, now: u64) -> rusqlite::Result<u64> {
     let tx = c.transaction()?;
-    tx.execute_batch("CREATE TABLE IF NOT EXISTS grepmesh_scan(id INTEGER PRIMARY KEY,scope TEXT,generation INTEGER,checked INTEGER,last_check INTEGER);
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS grepmesh_metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS grepmesh_scan(id INTEGER PRIMARY KEY,scope TEXT,generation INTEGER,checked INTEGER,last_check INTEGER);
         CREATE TABLE IF NOT EXISTS grepmesh_scan_roots(root TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS grepmesh_scan_skipped(root TEXT,path TEXT,reason TEXT,PRIMARY KEY(root,path));
         CREATE TABLE IF NOT EXISTS grepmesh_scan_queue(root TEXT,path TEXT, UNIQUE(root,path));")?;
@@ -78,7 +85,9 @@ pub(super) fn begin(c: &mut Connection, scope: &str, now: u64) -> rusqlite::Resu
         tx.commit()?;
         return Ok(generation);
     }
-    tx.execute_batch("DELETE FROM grepmesh_scan_queue; DELETE FROM grepmesh_scan_roots; DELETE FROM grepmesh_scan_skipped;")?;
+    tx.execute_batch("DELETE FROM grepmesh_scan_queue; DELETE FROM grepmesh_scan_roots; DELETE FROM grepmesh_scan_skipped;
+        DELETE FROM grepmesh_metadata WHERE key='scan_watch_recovery';
+        INSERT INTO grepmesh_metadata(key,value) SELECT 'scan_watch_recovery',value FROM grepmesh_metadata WHERE key='watch_recovery';")?;
     tx.execute(
         "INSERT OR REPLACE INTO grepmesh_scan VALUES(1,?1,?2,0,NULL)",
         params![scope, now],

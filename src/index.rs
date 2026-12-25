@@ -1347,14 +1347,6 @@ impl PersistentIndex {
             .map_err(|e| e.to_string())
     }
 
-    fn finish_watch_recovery(&self, version: Option<i64>) -> Result<(), String> {
-        let Some(version) = version else {
-            return Ok(());
-        };
-        let _writer = self.write_lease()?;
-        self.connection()?.execute("DELETE FROM grepmesh_metadata WHERE key='watch_recovery' AND CAST(value AS INTEGER)=?1",[version]).map(|_|()).map_err(|e|e.to_string())
-    }
-
     fn last_full_rebuild_ms(&self) -> Result<Option<u64>, String> {
         let connection = self.connection()?;
         match connection.query_row(
@@ -5026,9 +5018,6 @@ fn reconcile_loop(
                 }
                 return;
             }
-            if let Err(error) = index.finish_watch_recovery(watch_recovery.ok().flatten()) {
-                tracing::warn!(%error,"watch recovery remains pending");
-            }
             last = Some(completed_ms);
             restart_gap = restart_gap.filter(|started| generation < *started);
             cycle_start = serving_existing.then_some(generation);
@@ -5978,6 +5967,28 @@ fn excluded(path: &Path, root: &Path, excludes: &GlobSet) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // Fast integration (<2s, max 20s): resuming an old pass cannot clear a later overflow.
+    #[test]
+    fn resumed_scan_only_clears_overflow_seen_at_generation_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("resume.db");
+        let index = PersistentIndex::open(db.clone()).unwrap();
+        let mut c = index.connection().unwrap();
+        assert_eq!(scan_journal::begin(&mut c, "docs", 1).unwrap(), 1);
+        index.request_watch_recovery().unwrap();
+        drop(c);
+        drop(index);
+        let index = PersistentIndex::open(db).unwrap();
+        let mut c = index.connection().unwrap();
+        let pending = index.watch_recovery().unwrap();
+        assert_eq!(scan_journal::begin(&mut c, "docs", 2).unwrap(), 1);
+        index.mark_full_rebuild_ms(3).unwrap();
+        assert!(pending.is_some());
+        assert_eq!(index.watch_recovery().unwrap(), pending);
+        assert_eq!(scan_journal::begin(&mut c, "docs", 4).unwrap(), 4);
+        index.mark_full_rebuild_ms(5).unwrap();
+        assert_eq!(index.watch_recovery().unwrap(), None);
+    }
     // Fast integration (<2s, max 20s): a wide directory yields before the next page.
     #[test]
     fn wide_directory_yields_and_replays_committed_names() {
@@ -6213,14 +6224,16 @@ mod tests {
         index.request_watch_recovery().unwrap();
         let first = index.watch_recovery().unwrap();
         assert!(first.is_some());
+        scan_journal::begin(&mut index.connection().unwrap(), "docs", 1).unwrap();
         index.request_watch_recovery().unwrap();
-        index.finish_watch_recovery(first).unwrap();
+        index.mark_full_rebuild_ms(2).unwrap();
         drop(index);
         let index = PersistentIndex::open(db).unwrap();
         let second = index.watch_recovery().unwrap();
         assert!(second.is_some());
         assert_ne!(first, second);
-        index.finish_watch_recovery(second).unwrap();
+        scan_journal::begin(&mut index.connection().unwrap(), "docs", 3).unwrap();
+        index.mark_full_rebuild_ms(4).unwrap();
         assert_eq!(index.watch_recovery().unwrap(), None);
     }
 
