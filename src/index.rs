@@ -337,6 +337,12 @@ struct PendingIndexEvent {
 }
 
 type HotBatches = BTreeMap<PathBuf, (Instant, BTreeSet<PathBuf>)>;
+struct EventSchedule<'a> {
+    batches: &'a mut HotBatches,
+    started: Instant,
+    immediate: &'a BTreeSet<PathBuf>,
+    jobs: &'a BTreeMap<PathBuf, event_queue::Job>,
+}
 
 fn next_hot_deadline(batches: &HotBatches) -> Option<Instant> {
     batches.values().map(|(deadline, _)| *deadline).min()
@@ -1601,9 +1607,12 @@ impl PersistentIndex {
         &self,
         connection: &mut Connection,
         document: &IndexedDocument,
+        version: Option<i64>,
     ) -> Result<(), String> {
         retry_sqlite_write(|| {
-            paced_write(|| self.replace_indexed_document_with_mode_on(connection, document, false))
+            paced_write(|| {
+                self.replace_indexed_document_with_mode_on(connection, document, false, version)
+            })
         })?;
         self.remember_commit(&document.path);
         Ok(())
@@ -1615,7 +1624,9 @@ impl PersistentIndex {
         document: &IndexedDocument,
     ) -> Result<(), String> {
         retry_sqlite_write(|| {
-            paced_write(|| self.replace_indexed_document_with_mode_on(connection, document, true))
+            paced_write(|| {
+                self.replace_indexed_document_with_mode_on(connection, document, true, None)
+            })
         })
     }
 
@@ -1631,6 +1642,7 @@ impl PersistentIndex {
             document,
             root,
             metadata_only,
+            None,
         )
     }
 
@@ -1640,6 +1652,7 @@ impl PersistentIndex {
         document: &IndexedDocument,
         root: &Path,
         metadata_only: Option<&GlobSet>,
+        version: Option<i64>,
     ) -> Result<bool, String> {
         let metadata_only =
             metadata_only.is_some_and(|matcher| excluded(&document.path, root, matcher));
@@ -1653,7 +1666,7 @@ impl PersistentIndex {
             {
                 return Err("file changed during extraction".into());
             }
-            self.replace_indexed_document_with_connection(connection, document)?;
+            self.replace_indexed_document_with_connection(connection, document, version)?;
         }
         Ok(metadata_only)
     }
@@ -1668,6 +1681,7 @@ impl PersistentIndex {
             &mut connection,
             document,
             preserve_existing_body,
+            None,
         )
     }
 
@@ -1676,6 +1690,7 @@ impl PersistentIndex {
         connection: &mut Connection,
         document: &IndexedDocument,
         preserve_existing_body: bool,
+        version: Option<i64>,
     ) -> Result<(), String> {
         if !self.source_allows_file(&document.path) {
             return Err("source-only manifest denies document ingestion".into());
@@ -1695,6 +1710,10 @@ impl PersistentIndex {
                     return Err("file changed during extraction".into());
                 }
                 scan_journal::remember(&tx, &document.path, stamp).map_err(|e| e.to_string())?;
+                if let Some(version) = version {
+                    event_queue::finish(&tx, &document.path, version, true, 0)
+                        .map_err(|e| e.to_string())?;
+                }
             }
             tx.commit().map_err(|e| e.to_string())
         };
@@ -3663,7 +3682,12 @@ impl IndexManager {
                             ocr.as_deref(),
                             index,
                             Some(&guard_path),
-                            Some((&mut hot_batches, batch_start, &immediate)),
+                            Some(EventSchedule {
+                                batches: &mut hot_batches,
+                                started: batch_start,
+                                immediate: &immediate,
+                                jobs: &jobs,
+                            }),
                         );
                         let subtree_ok = new_subtrees.is_empty() || {
                             reconcile_new_subtrees(
@@ -4274,6 +4298,7 @@ fn reconcile_new_subtrees(
                             &document,
                             root,
                             metadata_only.as_ref(),
+                            None,
                         ) {
                             Ok(_) => {
                                 if let Some(ocr) = ocr {
@@ -4310,14 +4335,14 @@ fn reconcile_event_paths(
     ocr: Option<&OcrEngine>,
     persistent: &PersistentIndex,
     activity_guard_path: Option<&Path>,
-    scheduling: Option<(&mut HotBatches, Instant, &BTreeSet<PathBuf>)>,
+    scheduling: Option<EventSchedule<'_>>,
 ) -> BTreeSet<PathBuf> {
     let mut completed = BTreeSet::new();
     // New directories are scanned by reconcile_new_subtrees. Missing paths
     // must still reach deletion handling, including rename sources.
     if scheduling
         .as_ref()
-        .is_none_or(|(batches, ..)| batches.is_empty())
+        .is_none_or(|schedule| schedule.batches.is_empty())
         && paths.iter().all(|path| path.is_dir())
     {
         return completed;
@@ -4400,7 +4425,14 @@ fn reconcile_event_paths(
         };
     }
     let activity_changed = !buckets.is_empty();
-    let ready = if let Some((batches, started, renamed)) = scheduling {
+    let jobs = scheduling.as_ref().map(|schedule| schedule.jobs);
+    let ready = if let Some(EventSchedule {
+        batches,
+        started,
+        immediate: renamed,
+        ..
+    }) = scheduling
+    {
         let changes = buckets.into_iter().map(|(path, bucket)| {
             let delay = if renamed.contains(path) || !path.is_file() {
                 0
@@ -4589,12 +4621,18 @@ fn reconcile_event_paths(
                 }
             }
             Ok((_, _, documents, _)) => {
+                // Multi-document and subtree events still need the whole page to succeed.
+                let version = jobs
+                    .and_then(|jobs| jobs.get(&key))
+                    .filter(|job| documents.len() == 1 && !job.event.new_subtree)
+                    .map(|job| job.version);
                 for document in documents {
                     match persistent.replace_scanned_document_with_connection(
                         &mut batch_connection,
                         &document,
                         root,
                         metadata_only.as_ref(),
+                        version,
                     ) {
                         Ok(_) => {
                             completed.insert(key.clone());
@@ -5255,8 +5293,9 @@ fn rebuild_pass(
                         .as_ref()
                         .is_some_and(|m| excluded(&document.path, &root, m));
                     match retry_sqlite_write(|| {
-                        persistent
-                            .replace_indexed_document_with_mode_on(connection, &document, preserve)
+                        persistent.replace_indexed_document_with_mode_on(
+                            connection, &document, preserve, None,
+                        )
                     }) {
                         Ok(_) => {
                             if let Some(ocr) = ocr {
@@ -5942,8 +5981,17 @@ mod tests {
         fs::remove_file(&removed).unwrap();
         fs::write(&present, "first").unwrap();
         let ready = BTreeSet::from([removed.clone(), present.clone()]);
-        let c = index.connection().unwrap();
+        let mut c = index.connection().unwrap();
+        event_queue::init(&c).unwrap();
+        event_queue::enqueue(
+            &mut c,
+            &BTreeMap::from([(present.clone(), PendingIndexEvent::default())]),
+            1,
+        )
+        .unwrap();
+        let jobs = event_queue::select_page(event_queue::candidates(&c, 2, 0).unwrap());
         c.execute_batch("CREATE TABLE changes(seq INTEGER PRIMARY KEY, path TEXT);
+            CREATE TRIGGER record_ack AFTER DELETE ON grepmesh_events BEGIN INSERT INTO changes(path) VALUES('ack'); END;
             CREATE TRIGGER record_delete AFTER DELETE ON grepmesh_extraction_cache BEGIN INSERT INTO changes(path) VALUES(old.path); END;
             CREATE TRIGGER record_write AFTER INSERT ON grepmesh_extraction_cache BEGIN INSERT INTO changes(path) VALUES(new.path); END;").unwrap();
         let done = reconcile_event_paths(
@@ -5959,9 +6007,24 @@ mod tests {
             None,
             &index,
             None,
-            None,
+            Some(EventSchedule {
+                batches: &mut HotBatches::new(),
+                started: Instant::now(),
+                immediate: &ready,
+                jobs: &jobs,
+            }),
         );
         assert_eq!(done, ready);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            c.query_row(
+                "SELECT path FROM changes ORDER BY seq LIMIT 1 OFFSET 1",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "ack"
+        );
         let first: String = c
             .query_row("SELECT path FROM changes ORDER BY seq LIMIT 1", [], |r| {
                 r.get(0)
@@ -6272,7 +6335,7 @@ mod tests {
         let store = PersistentIndex::open(temp.path().join("index.sqlite")).unwrap();
         let mut connection = store.connection().unwrap();
         assert!(!store
-            .replace_scanned_document_with_connection(&mut connection, &document, &root, None,)
+            .replace_scanned_document_with_connection(&mut connection, &document, &root, None, None)
             .unwrap());
         assert!(scan_journal::unchanged(&connection, &path, &metadata).unwrap());
         let stale = IndexedDocument {
@@ -6281,7 +6344,7 @@ mod tests {
             ..document.clone()
         };
         assert!(store
-            .replace_scanned_document_with_connection(&mut connection, &stale, &root, None)
+            .replace_scanned_document_with_connection(&mut connection, &stale, &root, None, None)
             .is_err());
         assert!(store.candidates("staleidentitytoken").unwrap().is_empty());
         assert_eq!(
@@ -9778,7 +9841,7 @@ mod body_dedup_tests {
         };
         let rewrite = thousands_of_steps(&mut connection, |connection| {
             index
-                .replace_indexed_document_with_connection(connection, &rewritten)
+                .replace_indexed_document_with_connection(connection, &rewritten, None)
                 .unwrap()
         });
         assert!(rewrite < 4, "rewrite took {rewrite} thousand steps");

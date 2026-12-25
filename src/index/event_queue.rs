@@ -368,7 +368,7 @@ pub(super) fn ack_batch(
     tx.commit()
 }
 
-fn finish(
+pub(super) fn finish(
     c: &Connection,
     path: &Path,
     version: i64,
