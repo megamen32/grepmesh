@@ -57,6 +57,7 @@ jobs:
         if: matrix.check == 'unit'
         run: |
           python3 tests/test_paired_resource_guard.py
+          (cd scripts/cloud_index && python3 -m unittest test_shared_bodies test_refresh_source test_refresh_build)
           # These four tests instantiate the native OCR engine. The Linux
           # release matrix runs the complete library suite with OCR enabled.
           cargo test --locked --no-default-features --lib --bins -- \

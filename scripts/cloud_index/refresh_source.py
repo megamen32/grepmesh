@@ -23,6 +23,7 @@ import tempfile
 from cloud_index import (CloudStore, Publisher, MAX_DOCUMENT, digest,
                          ensure_tmpfs, json_bytes, safe_scope, valid_key)
 from oversize_support import MAX_OVERSIZE_DOCUMENT, publish_oversize
+from shared_bodies import bucket_of, with_copies
 from cloud_outbox import Outbox, OutboxFull
 
 
@@ -82,7 +83,11 @@ def staging_headroom_ok(root, need_bytes, reserve_bytes):
 
 
 def partition(stream, root, host, source_root, buckets, reserve):
-    """Keep compressed streams only; a failed/incomplete scan cannot be published."""
+    """Keep compressed streams only; a failed/incomplete scan cannot be published.
+
+    Partitions are chosen by text, not by path: `N.gz` holds every text once,
+    `N.copies.gz` the further paths of the same texts.
+    """
     if not 1 <= buckets <= 64:
         raise ValueError('Expected 1..64 partitions')
     header = json.loads(next(stream))
@@ -91,12 +96,14 @@ def partition(stream, root, host, source_root, buckets, reserve):
             or header.get('source_root') != source_root):
         raise ValueError('Source identity does not match admitted source')
     counts = [0] * buckets
-    hashes = [hashlib.sha256() for _ in counts]
+    seen = set()
     source_hash = hashlib.sha256()
     total = oversized = 0
     footer = None
     with contextlib.ExitStack() as stack:
         outputs = [stack.enter_context(gzip.open(root / f'{i}.gz', 'wt',
+                    encoding='utf-8', compresslevel=1)) for i in range(buckets)]
+        copies = [stack.enter_context(gzip.open(root / f'{i}.copies.gz', 'wt',
                     encoding='utf-8', compresslevel=1)) for i in range(buckets)]
         large = stack.enter_context(gzip.open(root / 'oversize.gz', 'wt',
                                     encoding='utf-8', compresslevel=1))
@@ -125,12 +132,17 @@ def partition(stream, root, host, source_root, buckets, reserve):
                 large.write(line)
                 oversized += 1
             else:
-                bucket = int.from_bytes(hashlib.sha256(path.encode()).digest()[:8], 'big') % buckets
-                outputs[bucket].write(line)
+                sha = item['sha256']
+                bucket = bucket_of(sha, buckets)
                 counts[bucket] += 1
-                hashes[bucket].update(pair)
+                if sha in seen:
+                    copies[bucket].write(json.dumps([sha, path, item['size'], item['mtime_ns']],
+                                                    ensure_ascii=False) + '\n')
+                else:
+                    seen.add(sha)
+                    outputs[bucket].write(line)
             if total % 1000 == 0:
-                for out in outputs:
+                for out in outputs + copies:
                     out.flush()
                 large.flush()
                 if not staging_headroom_ok(root, 0, reserve):
@@ -140,23 +152,28 @@ def partition(stream, root, host, source_root, buckets, reserve):
                 or footer.get('logical_sha256') != source_hash.hexdigest()
                 or any(line.strip() for line in stream)):
             raise ValueError('Incomplete source scan; current scopes preserved')
-        for i, out in enumerate(outputs):
-            out.write(json.dumps({'kind': 'end', 'count': counts[i],
-                      'logical_sha256': hashes[i].hexdigest(),
-                      'complete_for_policy': True, 'skipped': footer.get('skipped', {})}) + '\n')
+        for out in outputs:
+            out.write(json.dumps({'kind': 'end', 'complete_for_policy': True, 'skipped': footer.get('skipped', {})}) + '\n')
     # Include policy and per-document metadata in publication identity: body-only
     # equality must not make a changed source policy reuse an old manifest.
     identity = hashlib.sha256(json_bytes({'header': header,
-                                         'layout': 'source-refresh-v2-oversize-4m'}))
-    for i in range(buckets):
-        with gzip.open(root / f'{i}.gz', 'rb') as f:
+                                         'layout': 'source-refresh-v3-shared-bodies'}))
+    names = [name for i in range(buckets) for name in (f'{i}.gz', f'{i}.copies.gz')]
+    for name in names + ['oversize.gz']:
+        with gzip.open(root / name, 'rb') as f:
             for block in iter(lambda: f.read(1024 * 1024), b''):
                 identity.update(block)
-    with gzip.open(root / 'oversize.gz', 'rb') as f:
-        for block in iter(lambda: f.read(1024 * 1024), b''):
-            identity.update(block)
     return {'generation': identity.hexdigest()[:24], 'documents': total,
-            'oversized': oversized, 'counts': counts, 'skipped': footer.get('skipped', {})}
+            'oversized': oversized, 'texts': len(seen), 'counts': counts, 'skipped': footer.get('skipped', {})}
+
+
+def read_copies(file):
+    copies = {}
+    with gzip.open(file, 'rt', encoding='utf-8') as lines:
+        for line in lines:
+            sha, *place = json.loads(line)
+            copies.setdefault(sha, []).append(place)
+    return copies
 
 
 def build(staging, scratch, receipt, host, source_root, buckets):
@@ -166,11 +183,15 @@ def build(staging, scratch, receipt, host, source_root, buckets):
         scope = safe_scope(stem + f'-b{i:02}')
         with gzip.open(scratch / f'{i}.gz', 'rt', encoding='utf-8') as stream:
             publisher = Publisher(staging, scratch, 16 * 1024 * 1024, 8192, gram_filter=True)
-            publisher.publish(scope, stream)
+            publisher.publish(scope, with_copies(stream, read_copies(scratch / f'{i}.copies.gz'),
+                                                 receipt['counts'][i]))
         # Staging lives in RAM: release each partition once it is indexed.
         (scratch / f'{i}.gz').unlink()
+        (scratch / f'{i}.copies.gz').unlink()
+        # No partition_count: it tells the reader that paths were split by hash,
+        # while these partitions are split by text and a read asks each of them.
         entries.append({'scope': scope, 'source_host': host, 'source_root': source_root,
-                        'partition_count': buckets, 'gram_filter': publisher.gram_spec})
+                        'gram_filter': publisher.gram_spec})
     if receipt['oversized']:
         snapshot = receipt['generation']
         with gzip.open(scratch / 'oversize.gz', 'rt', encoding='utf-8') as stream:

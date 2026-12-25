@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote
 
 import gram_filter
+from shared_bodies import copies_of, json_bytes, record_paths, shown_path
 
 P = pathlib.Path
 DEFAULT_ROOT = P('/run/user') / str(os.getuid()) / 'grepmesh-cloud-index'
@@ -31,10 +32,6 @@ SECRET_NAMES = {'auth.json','credentials.json','client_secrets.json','id_rsa','i
 
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def json_bytes(obj) -> bytes:
-    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(',',':')).encode('utf-8')
 
 
 def ensure_tmpfs(root: P):
@@ -397,15 +394,19 @@ class Publisher:
         scratch=self.root/('build-'+os.urandom(8).hex()+'.sqlite')
         c=sqlite3.connect(scratch)
         try:
-            c.executescript("PRAGMA journal_mode=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-4096; CREATE TABLE bodies(sha TEXT PRIMARY KEY,compressed BLOB NOT NULL); CREATE TABLE docs(id INTEGER PRIMARY KEY,path TEXT UNIQUE NOT NULL,size INTEGER,mtime_ns INTEGER,sha TEXT NOT NULL); CREATE VIRTUAL TABLE terms USING fts5(path,body,content='',tokenize='trigram',detail=none,columnsize=0);")
-            expanding=False
-            for i,d in enumerate(docs,1):
+            c.executescript("PRAGMA journal_mode=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-4096; CREATE TABLE bodies(sha TEXT PRIMARY KEY,compressed BLOB NOT NULL); CREATE TABLE docs(id INTEGER PRIMARY KEY,path TEXT UNIQUE NOT NULL,size INTEGER,mtime_ns INTEGER,sha TEXT NOT NULL,first INTEGER NOT NULL); CREATE INDEX copies ON docs(first); CREATE VIRTUAL TABLE terms USING fts5(path,body,content='',tokenize='trigram',detail=none,columnsize=0);")
+            expanding=False;documents=0;texts=[]
+            for d in docs:
                 raw=d['body'].encode();sha=digest(raw)
                 if sha!=d['sha256']:raise ValueError('Input document digest mismatch')
                 c.execute('INSERT OR IGNORE INTO bodies VALUES(?,?)',(sha,zlib.compress(raw,3)))
-                c.execute('INSERT INTO docs VALUES(?,?,?,?,?)',(i,d['path'],d['size'],d['mtime_ns'],sha))
-                c.execute('INSERT INTO terms(rowid,path,body) VALUES(?,?,?)',(i,d['path'],d['body']))
-                expanding|=(d['body'].casefold()!=d['body'].lower() or d['path'].casefold()!=d['path'].lower())
+                # One index row per text: its number is the docs.id of the first path.
+                places=record_paths(d);first=documents+1;documents+=len(places)
+                c.executemany('INSERT INTO docs VALUES(?,?,?,?,?,?)',
+                              ((i,path,size,mtime,sha,first) for i,(path,size,mtime) in enumerate(places,first)))
+                names='\n'.join(path for path,_,_ in places);texts.append(d['body']+'\n'+names)
+                c.execute('INSERT INTO terms(rowid,path,body) VALUES(?,?,?)',(first,names,d['body']))
+                expanding|=(d['body'].casefold()!=d['body'].lower() or names.casefold()!=names.lower())
             c.commit();c.execute("INSERT INTO terms(terms) VALUES('optimize')");c.commit()
             if c.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise RuntimeError('Shard integrity failed')
             c.close()
@@ -417,8 +418,8 @@ class Publisher:
             key='objects/'+sha+'.sqlite.gz'
             self.store.put(key,packed)
             if self.gram_filters is not None:
-                self.gram_filters[sha]=gram_filter.build(['\n'.join(d['body']+'\n'+d['path'] for d in docs)])
-            return [{'key':key,'sha256':sha,'packed_sha256':digest(packed),'raw_bytes':len(raw),'packed_bytes':len(packed),'documents':len(docs),'bloom':bloom_for([d['body']+'\n'+d['path'] for d in docs]),'expanding_casefold':expanding}]
+                self.gram_filters[sha]=gram_filter.build(['\n'.join(texts)])
+            return [{'key':key,'sha256':sha,'packed_sha256':digest(packed),'raw_bytes':len(raw),'packed_bytes':len(packed),'documents':documents,'bloom':bloom_for(texts),'expanding_casefold':expanding}]
         finally:
             with contextlib.suppress(Exception):c.close()
             scratch.unlink(missing_ok=True)
@@ -461,13 +462,15 @@ class Publisher:
             d=json.loads(line)
             if d.get('kind')=='end':end=d;break
             if d.get('kind')!='document':raise ValueError('Malformed input')
-            p=P(d['path'])
-            if not p.is_absolute() or '..' in p.parts or not p.is_relative_to(source):raise ValueError('Document outside admitted source')
-            if d['path'] in seen:raise ValueError('Duplicate path in source stream')
             if len(d['body'].encode())>MAX_DOCUMENT:raise ValueError('Oversized document')
             if digest(d['body'].encode())!=d['sha256']:raise ValueError('Input digest mismatch')
-            seen.add(d['path']);h.update(json_bytes([d['path'],d['sha256']]));paths.append((d['path'],d['size'],d['mtime_ns'],d['sha256']))
-            docs.append(d);size+=len(d['body'].encode());count+=1
+            for path,length,mtime in record_paths(d):
+                p=P(path)
+                if not p.is_absolute() or '..' in p.parts or not p.is_relative_to(source):raise ValueError('Document outside admitted source')
+                if path in seen:raise ValueError('Duplicate path in source stream')
+                seen.add(path);h.update(json_bytes([path,d['sha256']]));paths.append((path,length,mtime,d['sha256']));count+=1
+                size+=len(path)
+            docs.append(d);size+=len(d['body'].encode())
             if size>=self.target or len(docs)>=self.max_shard_documents:
                 parts.extend(self.shard(docs));docs=[];size=0
                 if len(parts)>500:raise ValueError('Scope needs further partitioning; manifest not published')
@@ -505,7 +508,7 @@ def put_gram_filters(store,scope,manifest_sha,shards,filters):
 
 def get_gram_filters(store,spec,scope,manifest_sha,shards):
     """{shard: filter}; a part that cannot be used is left out with a message."""
-    if spec is None:return {}
+    if spec is None or not shards:return {}
     found={};start=0
     for part in spec.get('parts') or [{**spec,'filters':len(shards)}]:
         group=shards[start:start+part['filters']];start+=part['filters']
@@ -965,46 +968,55 @@ class Reader:
                             rows=sql_path_rows(c,'docs',query,permitted,authorized_roots,path_globs,started+deadline_seconds,limit+1-len(hits))
                         elif (gram_query and not part.get('expanding_casefold')
                             and gram_source.casefold()==gram_source.lower()):
-                            sql='SELECT d.* FROM terms t JOIN docs d ON d.id=t.rowid WHERE terms MATCH ?'
-                            rows=c.execute(sql,(gram_query,))
-                        else:rows=c.execute('SELECT * FROM docs')
-                        for r in rows:
+                            found=c.execute('SELECT rowid FROM terms WHERE terms MATCH ?',(gram_query,))
+                        else:found=None
+                        def in_view(r):
+                            def under(tops):return any(r['path']==v or r['path'].startswith(v.rstrip('/')+'/') for v in tops)
+                            return (under(permitted) and (authorized_roots is None or under(authorized_roots))
+                                    and (not path_globs or any(fnmatch.fnmatchcase(r['path'],g) for g in path_globs)))
+                        def hit(r,line=0,column=0,text='',**extra):
+                            return {'host_id':HOST,'source_host':m['source_host'],'path':r['path'],'line_number':line,'column':column,
+                                    'context':[],'text':text[:3000],'size':r['size'],'modified_ms':r['mtime_ns']//1000000,
+                                    'created_ms':None,'body_sha256':r['sha'],'snapshot_at':m['generated_at'],**extra}
+                        # Archives written before shared bodies have one index row per path.
+                        shared='first' in {x[1] for x in c.execute('PRAGMA table_info(docs)')}
+                        if glob:groups=([r] for r in rows)
+                        else:
+                            if found is None:found=c.execute('SELECT id FROM docs'+(' WHERE id=first' if shared else ''))
+                            places='SELECT * FROM docs WHERE '+('first' if shared else 'id')+'=? ORDER BY id'
+                            groups=(c.execute(places,(row[0],)).fetchall() for row in found)
+                        for group in groups:
                             if time.monotonic()-started>deadline_seconds:raise TimeoutError('query deadline')
-                            if not any(r['path']==v or r['path'].startswith(v.rstrip('/')+'/') for v in permitted):continue
-                            if authorized_roots is not None and not any(r['path']==v or r['path'].startswith(v.rstrip('/')+'/') for v in authorized_roots):continue
-                            if path_globs and not any(fnmatch.fnmatchcase(r['path'],g) for g in path_globs):continue
+                            group=[r for r in group if in_view(r)]
+                            if not group:continue
                             if glob:
-                                pattern=query.casefold()
+                                r=group[0];pattern=query.casefold()
                                 if not (fnmatch.fnmatchcase(r['path'].casefold(),pattern) or fnmatch.fnmatchcase(P(r['path']).name.casefold(),pattern)):continue
-                                hits.append({'host_id':HOST,'source_host':m['source_host'],
-                                    'path':r['path'],'line_number':0,'column':0,'context':[],'text':'',
-                                    'size':r['size'],'modified_ms':r['mtime_ns']//1000000,
-                                    'created_ms':None,'body_sha256':r['sha'],'snapshot_at':m['generated_at']})
+                                hits.append(hit(r))
                             else:
-                                blob=c.execute('SELECT compressed FROM bodies WHERE sha=?',(r['sha'],)).fetchone()[0]
+                                sha=group[0]['sha']
+                                blob=c.execute('SELECT compressed FROM bodies WHERE sha=?',(sha,)).fetchone()[0]
                                 dec=zlib.decompressobj();raw=dec.decompress(blob,MAX_DOCUMENT+1)
-                                if not dec.eof or len(raw)>MAX_DOCUMENT or digest(raw)!=r['sha']:raise ValueError('Document checksum mismatch')
-                                body=raw.decode('utf-8');line=0;column=0;text=''
+                                if not dec.eof or len(raw)>MAX_DOCUMENT or digest(raw)!=sha:raise ValueError('Document checksum mismatch')
+                                body=raw.decode('utf-8');match=None
                                 if regex:
-                                    found=regex_match_positions(std_compiled,hard,body,started+deadline_seconds)
-                                    if found is None:
-                                        remaining_path=started+deadline_seconds-time.monotonic()
-                                        path_match=(hard.search(r['path'],timeout=remaining_path) if hard is not None and remaining_path>0
-                                                    else std_compiled.search(r['path']) if remaining_path>0 else None)
-                                        if path_match is None:continue
-                                        line,column,text=0,0,'[path match] '+r['path']
-                                    else:
-                                        line,column,text=found
+                                    match=regex_match_positions(std_compiled,hard,body,started+deadline_seconds)
+                                    def named(path):
+                                        remaining=started+deadline_seconds-time.monotonic()
+                                        if remaining<=0:raise TimeoutError('query deadline')
+                                        return hard.search(path,timeout=remaining) if hard is not None else std_compiled.search(path)
                                 else:
                                     needle=query if case_sensitive else query.casefold()
-                                    lines=body.splitlines();matched=None
-                                    for number,value in enumerate(lines,1):
-                                        if needle in (value if case_sensitive else value.casefold()):matched=(number,value);break
-                                    if matched:line,column,text=matched[0],0,matched[1]
-                                    elif needle in (r['path'] if case_sensitive else r['path'].casefold()):line,text=0,'[path match] '+r['path']
-                                    elif needle in (body if case_sensitive else body.casefold()):line,text=1,body[:1000]
-                                    else:continue
-                                hits.append({'host_id':HOST,'source_host':m['source_host'],'path':r['path'],'line_number':line,'column':column,'context':[],'text':text[:3000],'size':r['size'],'modified_ms':r['mtime_ns']//1000000,'created_ms':None,'body_sha256':r['sha'],'snapshot_at':m['generated_at']})
+                                    for number,value in enumerate(body.splitlines(),1):
+                                        if needle in (value if case_sensitive else value.casefold()):match=(number,0,value);break
+                                    def named(path):return needle in (path if case_sensitive else path.casefold())
+                                by_name=[r for r in group if named(r['path'])] if match is None else []
+                                if match is None and not by_name and not regex and needle in (body if case_sensitive else body.casefold()):
+                                    match=(1,0,body[:1000])
+                                if match:
+                                    names=[r['path'] for r in group];shown=shown_path(names)
+                                    hits.append(hit(group[names.index(shown)],*match,**(copies_of(shown,names) if shared else {})))
+                                else:hits.extend(hit(r,text='[path match] '+r['path']) for r in by_name[:limit+1-len(hits)])
                             if len(hits)>=limit+1:break
                     finally:c.close()
                     searched+=1

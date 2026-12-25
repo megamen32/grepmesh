@@ -121,6 +121,9 @@ GREPMESH_CLOUD_SIGNED_ROUTES='{"archive":{"url":"http://127.0.0.1:19461/mcp",
 - Only connections that may search other hosts see the archive.
 - A search answers from live hosts first; archive hits follow within about a
   minute. They carry `host_id` of the archive and `source_host` of the original.
+- Identical text is stored once per source host with the list of its paths. A
+  search gives one hit per text; `copies` says how many other permitted paths
+  hold it and `copy_paths` names up to five. Path searches still list every path.
 - An archive that is down or late affects only its own `host_status`.
 - A single short call over all hosts (`wait_ms=0`, federated search,
   `find_duplicates`) skips the archive unless `hosts` names it.
