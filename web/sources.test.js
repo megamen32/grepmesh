@@ -184,3 +184,21 @@ test("timestampText formats ISO strings and millisecond numbers, and hides inval
   ];
   for (const [value, expected] of cases) assert.equal(S.timestampText(value), expected, String(value));
 });
+
+const mesh = [{ id: "a", searchHosts: ["a", "a2"] }, { id: "b" }, { id: "c", searchHosts: ["a2", "c"] }];
+const target = { host: "b", path: "/srv" };
+[
+  ["no hosts known", {}, { query: "q" }],
+  ["all hosts are expanded once", { hosts: mesh }, { query: "q", hosts: ["a", "a2", "b", "c"] }],
+  ["a host with several search hosts", { hosts: mesh, selectedHost: "a" }, { query: "q", hosts: ["a", "a2"] }],
+  ["a host with none searches itself", { hosts: mesh, selectedHost: "b" }, { query: "q", hosts: "b" }],
+  ["a host missing from the catalog", { hosts: mesh, selectedHost: "z" }, { query: "q", hosts: "z" }],
+  ["an open folder wins over the host", { hosts: mesh, selectedHost: "a", browseTarget: target }, { query: "q", hosts: "b", roots: ["/srv"] }],
+  ["reveal is sent only when on", { reveal: true }, { query: "q", reveal: true }],
+].forEach(([name, view, expected]) => test(`file request: ${name}`, () => assert.deepEqual(S.fileRequest("q", view), expected)));
+
+test("remote request names one source and carries only the options that are on", () => {
+  assert.deepEqual(S.remoteRequest("q", "herder"), { query: "q", sources: ["herder"], limit: 20 });
+  assert.deepEqual(S.remoteRequest("q", "herder", { reveal: true, chips: ["summary"] }), { query: "q", sources: ["herder"], limit: 20, reveal: true, summarize: true });
+  assert.deepEqual(S.remoteRequest("q", "herder", { reveal: false, chips: ["semantic"] }), { query: "q", sources: ["herder"], limit: 20 });
+});

@@ -74,10 +74,25 @@
     const date = typeof value === "number" || typeof value === "string" ? new Date(value) : null;
     return date && !Number.isNaN(date.getTime()) ? date.toISOString().slice(0, 16).replace("T", " ") : "";
   };
+  // Which hosts and folder a file search covers: an open folder, else the chosen host, else every host.
+  const hostsOf = (host, id) => host?.searchHosts || [id];
+  const fileScope = ({ hosts, selectedHost, browseTarget }) => {
+    if (browseTarget) return { hosts: browseTarget.host, roots: [browseTarget.path] };
+    if (selectedHost) {
+      const chosen = hostsOf(hosts?.find((host) => host.id === selectedHost), selectedHost);
+      return { hosts: chosen.length === 1 ? chosen[0] : chosen };
+    }
+    return hosts?.length ? { hosts: unique(hosts.flatMap((host) => hostsOf(host, host.id))) } : {};
+  };
+  const fileRequest = (query, view = {}) => ({ query, ...(view.reveal ? { reveal: true } : {}), ...fileScope(view) });
+  const remoteRequest = (query, id, { reveal = false, chips: active = [] } = {}) => ({
+    query, sources: [id], limit: 20, ...(reveal ? { reveal: true } : {}), ...(active.includes("summary") ? { summarize: true } : {}),
+  });
 
   const api = Object.freeze({
     sourceList, initialSelection, toggle, matching, searchPlan, badges, chips, activeChips,
     statusText, sourceOutcome, failedOutcome, remoteFooter, httpUrl, timestampText,
+    fileRequest, remoteRequest,
   });
   globalThis.GrepMeshSources = api;
 })();
