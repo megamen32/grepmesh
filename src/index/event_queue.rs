@@ -7,10 +7,12 @@ type Pending = Arc<Mutex<BTreeMap<PathBuf, PendingIndexEvent>>>;
 pub(super) struct Intake {
     paths: mpsc::SyncSender<PathBuf>,
     pending: Pending,
+    recovery: Option<mpsc::SyncSender<()>>,
 }
 
 fn accumulated(event: &PendingIndexEvent, subtree: bool, renamed: bool) -> PendingIndexEvent {
     PendingIndexEvent {
+        source: event.source.clone(),
         count: event.count.saturating_add(1),
         new_subtree: event.new_subtree || subtree,
         renamed: event.renamed || renamed,
@@ -24,30 +26,54 @@ impl Intake {
             Self {
                 paths,
                 pending: Pending::default(),
+                recovery: None,
             },
             rx,
         )
     }
 
-    pub(super) fn send(
+    #[cfg(test)]
+    fn send(&self, change: Change) -> Result<(), mpsc::SendError<PathBuf>> {
+        self.send_from(change, None)
+    }
+
+    pub(super) fn recover(&self) {
+        if let Some(tx) = &self.recovery {
+            let _ = tx.try_send(());
+        }
+    }
+
+    pub(super) fn send_from(
         &self,
         (path, subtree, renamed): Change,
+        source: Option<PathBuf>,
     ) -> Result<(), mpsc::SendError<PathBuf>> {
         {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             let event = pending.entry(path.clone()).or_default();
             *event = accumulated(event, subtree, renamed);
+            if source.is_some() {
+                event.source = source;
+            }
             if event.count > 1 {
                 return Ok(());
             }
         }
-        // Never hold the map while waiting for capacity: the consumer needs it to drain.
-        self.paths.send(path).inspect_err(|err| {
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&err.0);
-        })
+        // Return overflow to the fallback batch instead of stalling the inotify reader.
+        self.paths
+            .try_send(path)
+            .map_err(|e| match e {
+                mpsc::TrySendError::Disconnected(p) | mpsc::TrySendError::Full(p) => {
+                    mpsc::SendError(p)
+                }
+            })
+            .inspect_err(|err| {
+                self.recover();
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&err.0);
+            })
     }
 }
 
@@ -114,7 +140,18 @@ pub(super) fn intake(
     queue: Arc<Mutex<Option<Connection>>>,
     wake: mpsc::SyncSender<()>,
 ) -> Intake {
-    let (tx, rx) = Intake::channel();
+    let (mut tx, rx) = Intake::channel();
+    let (signal, recover) = mpsc::sync_channel(1);
+    tx.recovery = Some(signal);
+    let recovery_index = index.clone();
+    thread::spawn(move || {
+        while recover.recv().is_ok() {
+            while let Err(error) = retry_sqlite_write(|| recovery_index.request_watch_recovery()) {
+                tracing::error!(%error,"retaining failed watch recovery request");
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+    });
     let waiting = tx.pending.clone();
     thread::spawn(move || {
         while let Ok(first) = rx.recv() {
@@ -210,7 +247,16 @@ pub(super) fn init(c: &Connection) -> rusqlite::Result<()> {
         version INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE NOT NULL,
         count INTEGER NOT NULL, subtree INTEGER NOT NULL, renamed INTEGER NOT NULL,
         priority INTEGER NOT NULL, created INTEGER NOT NULL, attempts INTEGER NOT NULL, due INTEGER NOT NULL);
-        CREATE INDEX IF NOT EXISTS grepmesh_events_due ON grepmesh_events(due);")
+        CREATE INDEX IF NOT EXISTS grepmesh_events_due ON grepmesh_events(due);
+        CREATE TABLE IF NOT EXISTS grepmesh_renames(target TEXT PRIMARY KEY,source TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS grepmesh_rename_source ON grepmesh_renames(source);
+        CREATE TRIGGER IF NOT EXISTS grepmesh_rename_done AFTER DELETE ON grepmesh_events WHEN OLD.renamed=1 BEGIN DELETE FROM grepmesh_renames WHERE target=OLD.path; END;
+        CREATE INDEX IF NOT EXISTS grepmesh_events_created ON grepmesh_events(created);
+        CREATE INDEX IF NOT EXISTS grepmesh_events_age ON grepmesh_events(priority,CASE WHEN attempts>0 THEN due ELSE created END);
+        CREATE INDEX IF NOT EXISTS grepmesh_events_stable ON grepmesh_events(priority,due);
+        CREATE INDEX IF NOT EXISTS grepmesh_events_elapsed ON grepmesh_events(due-created,due) WHERE attempts=0 AND priority=0 AND due>created;
+        CREATE INDEX IF NOT EXISTS grepmesh_events_fresh ON grepmesh_events(priority,
+          (path GLOB '*.db' OR path GLOB '*.sqlite' OR path GLOB '*.sqlite3' OR path GLOB '*-wal' OR path GLOB '*-shm'),created DESC);")
 }
 
 pub(super) fn recover_children(
@@ -223,13 +269,19 @@ pub(super) fn recover_children(
         let mut stmt = tx.prepare_cached("INSERT INTO grepmesh_events(path,count,subtree,renamed,priority,created,attempts,due)
             VALUES(?1,1,?2,0,?3,?4,0,?4) ON CONFLICT(path) DO UPDATE SET version=excluded.version,subtree=1 WHERE excluded.subtree=1 AND grepmesh_events.subtree=0")?;
         for (path, dir) in children {
-            let name = path
-                .to_str()
-                .ok_or_else(|| rusqlite::Error::InvalidPath(path.clone()))?;
+            let Some(name) = path.to_str() else {
+                request_recovery(&tx)?;
+                continue;
+            };
             stmt.execute(params![name, dir, priority(path, true), now])?;
         }
     }
     tx.commit()
+}
+
+pub(super) fn request_recovery(c: &Connection) -> rusqlite::Result<()> {
+    c.execute("INSERT INTO grepmesh_metadata(key,value) VALUES('watch_recovery',1) ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1",[])?;
+    Ok(())
 }
 
 pub(super) fn enqueue(
@@ -244,9 +296,10 @@ pub(super) fn enqueue(
             version=excluded.version,count=count+excluded.count,subtree=max(subtree,excluded.subtree),
             renamed=max(renamed,excluded.renamed),priority=min(priority,excluded.priority),attempts=0,due=excluded.due")?;
         for (path, event) in events {
-            let name = path
-                .to_str()
-                .ok_or(rusqlite::Error::InvalidPath(path.clone()))?;
+            let Some(name) = path.to_str() else {
+                request_recovery(&tx)?;
+                continue;
+            };
             stmt.execute(params![
                 name,
                 event.count,
@@ -255,6 +308,12 @@ pub(super) fn enqueue(
                 priority(path, event.new_subtree),
                 now
             ])?;
+            if let Some(source) = event.source.as_deref().and_then(Path::to_str) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO grepmesh_renames VALUES(?1,?2)",
+                    params![name, source],
+                )?;
+            }
         }
     }
     tx.commit()
@@ -262,7 +321,7 @@ pub(super) fn enqueue(
 
 pub(super) fn backlog(c: &Connection) -> rusqlite::Result<(usize, Option<u64>)> {
     c.query_row(
-        "SELECT count(*),min(created) FROM grepmesh_events",
+        "SELECT (SELECT count(*) FROM grepmesh_events),min(created) FROM grepmesh_events",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
@@ -280,19 +339,23 @@ pub(super) fn candidates(
     debounce_ms: u64,
 ) -> rusqlite::Result<Candidates> {
     let mut stmt = c.prepare(
-        // Two slots let recently expired debounce deadlines compete with fresh bursts.
-        "WITH aged AS (SELECT version FROM (
-                SELECT version,priority,CASE WHEN attempts>0 THEN due ELSE created END AS waiting_since
-                FROM grepmesh_events WHERE due<=?1)
-             ORDER BY max(0,priority-(?1-waiting_since)/60000),waiting_since,version LIMIT 4),
-         stable AS (SELECT version FROM grepmesh_events WHERE due<=?1 AND version NOT IN aged
-             ORDER BY priority,due,version LIMIT 4),
-         elapsed AS (SELECT version FROM grepmesh_events WHERE due<=?1 AND attempts=0
-             AND priority=0 AND ?2>0 AND due-created=?2
-             ORDER BY due DESC,version DESC LIMIT 2)
+        // Within each priority aging is monotone. Only its four oldest rows can win.
+        "WITH tiers(p) AS (VALUES(0),(1),(2),(3)), aged AS MATERIALIZED (
+            SELECT version FROM tiers CROSS JOIN grepmesh_events AS e WHERE e.version IN (
+              SELECT version FROM grepmesh_events INDEXED BY grepmesh_events_age WHERE priority=p AND due<=?1
+              ORDER BY CASE WHEN attempts>0 THEN due ELSE created END,version LIMIT 4)
+            ORDER BY max(0,priority-(?1-CASE WHEN attempts>0 THEN due ELSE created END)/60000),
+              CASE WHEN attempts>0 THEN due ELSE created END,version LIMIT 4),
+         stable AS MATERIALIZED (SELECT version FROM grepmesh_events INDEXED BY grepmesh_events_stable
+             WHERE due<=?1 AND version NOT IN aged ORDER BY priority,due,version LIMIT 4),
+         elapsed AS MATERIALIZED (SELECT version FROM grepmesh_events INDEXED BY grepmesh_events_elapsed
+             WHERE due<=?1 AND attempts=0 AND priority=0 AND due>created AND due-created=?2
+             ORDER BY due DESC,version DESC LIMIT 2),
+         fresh AS (SELECT version FROM grepmesh_events INDEXED BY grepmesh_events_fresh WHERE due<=?1
+             ORDER BY priority,(path GLOB '*.db' OR path GLOB '*.sqlite' OR path GLOB '*.sqlite3' OR path GLOB '*-wal' OR path GLOB '*-shm'),created DESC,version LIMIT 524)
          SELECT path,version,count,subtree,renamed,version IN aged OR version IN stable OR version IN elapsed AS reserved,created,priority,(path GLOB '*.db' OR path GLOB '*.sqlite' OR path GLOB '*.sqlite3'
              OR path GLOB '*-wal' OR path GLOB '*-shm') AS churn
-         FROM grepmesh_events WHERE due<=?1
+         FROM grepmesh_events WHERE version IN (SELECT * FROM aged UNION ALL SELECT * FROM stable UNION ALL SELECT * FROM elapsed UNION ALL SELECT * FROM fresh)
          ORDER BY reserved DESC,priority,churn,created DESC,version LIMIT 524",
     )?;
     let rows = stmt.query_map(params![now, debounce_ms], |r| {
@@ -303,6 +366,7 @@ pub(super) fn candidates(
                 tier: (r.get(7)?, r.get(8)?),
                 version: r.get(1)?,
                 event: PendingIndexEvent {
+                    source: None,
                     count: r.get(2)?,
                     new_subtree: r.get(3)?,
                     renamed: r.get(4)?,
@@ -391,6 +455,7 @@ pub(super) fn transient_candidates(
     Ok((page, next))
 }
 
+#[derive(Clone)]
 pub(super) struct Missing {
     version: i64,
     covering_parent: Option<PathBuf>,
@@ -431,6 +496,36 @@ fn transient_missing(
 ) -> rusqlite::Result<(Vec<Missing>, i64)> {
     transient_candidates(c, cutoff, after)
         .map(|(page, next)| (missing_versions(page, aliases), next))
+}
+
+pub(super) fn complete(
+    index: &PersistentIndex,
+    queue: &Mutex<Option<Connection>>,
+    outcomes: &[(PathBuf, i64, Outcome)],
+    missing: &[Missing],
+    now: u64,
+) -> Result<(), String> {
+    let commit = |finished: &[(PathBuf, i64, Outcome)], sweep: &[Missing]| {
+        retry_sqlite_write(|| {
+            let mut slot = queue.lock().unwrap_or_else(|e| e.into_inner());
+            let c = slot.as_mut().ok_or("event writer unavailable")?;
+            let _lease = index.write_lease()?;
+            ack_batch(c, finished, sweep, now).map_err(|e| e.to_string())
+        })
+    };
+    commit(outcomes, &[])?;
+    // Cold OCR and cache probes yield the writer and intake handle between pages.
+    for page in missing.chunks(32) {
+        let eligible = page
+            .iter()
+            .filter(|item| !outcomes.iter().any(|(_, id, _)| *id == item.version))
+            .cloned()
+            .collect::<Vec<_>>();
+        if !eligible.is_empty() {
+            commit(&[], &eligible)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn ack_batch(
@@ -507,6 +602,113 @@ pub(super) fn finish(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overflow_persists_recovery_even_without_another_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("db")).unwrap();
+        let (wake, _) = mpsc::sync_channel(1);
+        let queue = Arc::new(Mutex::new(None));
+        let tx = intake(index.clone(), queue.clone(), wake);
+        let lease = index.write_lease().unwrap();
+        for i in 0..10000 {
+            let _ = tx.send((PathBuf::from(i.to_string()), false, false));
+        }
+        drop(lease);
+        drop(tx);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&queue) > 1 || index.watch_recovery().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    #[test]
+    fn slow_sweep_does_not_roll_back_completed_foreground_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("db")).unwrap();
+        let mut c = index.connection().unwrap();
+        init(&c).unwrap();
+        enqueue(
+            &mut c,
+            &BTreeMap::from([
+                (PathBuf::from("a"), PendingIndexEvent::default()),
+                (PathBuf::from("b"), PendingIndexEvent::default()),
+            ]),
+            1,
+        )
+        .unwrap();
+        c.execute_batch("CREATE TRIGGER stop_sweep BEFORE DELETE ON grepmesh_events WHEN OLD.path='b' BEGIN SELECT RAISE(ABORT,'sweep failed'); END;").unwrap();
+        let queue = Mutex::new(Some(c));
+        assert!(complete(
+            &index,
+            &queue,
+            &[(PathBuf::from("a"), 1, Outcome::Done)],
+            &[Missing {
+                version: 2,
+                covering_parent: None
+            }],
+            2
+        )
+        .is_err());
+        assert_eq!(
+            backlog(queue.lock().unwrap().as_ref().unwrap()).unwrap().0,
+            1
+        );
+    }
+    #[test]
+    fn distinct_burst_returns_overflow_for_durable_fallback() {
+        let (tx, rx) = Intake::channel();
+        let (sent, done) = mpsc::channel();
+        let producer = thread::spawn(move || {
+            for i in 0..4096 {
+                tx.send((PathBuf::from(i.to_string()), false, false))
+                    .unwrap();
+            }
+            sent.send(tx.send((PathBuf::from("overflow"), true, true)).is_err())
+                .unwrap();
+        });
+        let result = done.recv_timeout(Duration::from_secs(2));
+        drop(rx);
+        producer.join().unwrap();
+        assert_eq!(result, Ok(true));
+    }
+    #[test]
+    fn ready_page_cost_is_bounded_on_large_backlogs() -> rusqlite::Result<()> {
+        let c = Connection::open_in_memory()?;
+        init(&c)?;
+        c.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<30000)
+            INSERT INTO grepmesh_events SELECT i, 'file'||i,1,0,0,i%3,i,0,i FROM n",
+        )?;
+        let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = steps.clone();
+        c.progress_handler(
+            1000,
+            Some(move || counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 250),
+        );
+        let page = candidates(&c, 50000, 15000)?;
+        assert_eq!(page.len(), 524);
+        assert!(page.iter().any(|(_, j, _)| j.version == 30000));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_name_does_not_poison_adjacent_notifications() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("queue.db")).unwrap();
+        let mut batch = BTreeMap::from([
+            (
+                PathBuf::from(std::ffi::OsStr::from_bytes(b"bad\xff")),
+                PendingIndexEvent::default(),
+            ),
+            (PathBuf::from("note"), PendingIndexEvent::default()),
+        ]);
+        let mut slot = None;
+        persist(&index, &mut slot, &mut batch, 1).unwrap();
+        assert_eq!(backlog(slot.as_ref().unwrap()).unwrap().0, 1);
+        assert!(index.watch_recovery().unwrap().is_some());
+    }
     #[test]
     fn isolated_notification_reaches_first_commit_during_directory_burst() {
         let (tx, rx) = Intake::channel();
@@ -918,6 +1120,7 @@ mod tests {
                 path(name),
                 PendingIndexEvent {
                     renamed: name != "gone",
+                    source: None,
                     new_subtree: name == "subtree",
                     count: 1,
                 },

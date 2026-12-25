@@ -72,6 +72,7 @@ pub(super) fn begin(c: &mut Connection, scope: &str, now: u64) -> rusqlite::Resu
     tx.execute_batch("CREATE TABLE IF NOT EXISTS grepmesh_metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS grepmesh_scan(id INTEGER PRIMARY KEY,scope TEXT,generation INTEGER,checked INTEGER,last_check INTEGER);
         CREATE TABLE IF NOT EXISTS grepmesh_scan_roots(root TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS grepmesh_scan_mounts(root TEXT PRIMARY KEY,device TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS grepmesh_scan_skipped(root TEXT,path TEXT,reason TEXT,PRIMARY KEY(root,path));
         CREATE TABLE IF NOT EXISTS grepmesh_scan_queue(root TEXT,path TEXT, UNIQUE(root,path));")?;
     let active: Option<u64> = tx
@@ -94,6 +95,26 @@ pub(super) fn begin(c: &mut Connection, scope: &str, now: u64) -> rusqlite::Resu
     )?;
     tx.commit()?;
     Ok(now)
+}
+
+pub(super) fn same_mount(
+    c: &Connection,
+    root: &Path,
+    device: Option<u64>,
+) -> rusqlite::Result<bool> {
+    let Some(device) = device else {
+        return Ok(true);
+    };
+    let root = name(root)?;
+    c.execute(
+        "INSERT OR IGNORE INTO grepmesh_scan_mounts VALUES(?1,?2)",
+        params![root, device.to_string()],
+    )?;
+    c.query_row(
+        "SELECT device=?2 FROM grepmesh_scan_mounts WHERE root=?1",
+        params![root, device.to_string()],
+        |r| r.get(0),
+    )
 }
 
 pub(super) fn skipped(c: &Connection) -> rusqlite::Result<BTreeSet<PathBuf>> {
@@ -148,30 +169,86 @@ fn pages(
     Ok(())
 }
 
+pub(super) fn skip(
+    index: &PersistentIndex,
+    c: &Connection,
+    root: &Path,
+    path: &Path,
+    reason: &str,
+) -> Result<(), String> {
+    let _lease = index.write_lease()?;
+    c.execute(
+        "INSERT OR REPLACE INTO grepmesh_scan_skipped VALUES(?1,?2,?3)",
+        params![root.to_string_lossy(), path.to_string_lossy(), reason],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
 pub(super) fn enqueue_directory(
     index: &PersistentIndex,
     c: &mut Connection,
     root: &Path,
     dir: &Path,
 ) -> Result<(), String> {
-    let entries = match fs::read_dir(dir) {
+    let mut cursor = None;
+    while !directory_step(index, c, root, dir, &mut cursor)? {}
+    Ok(())
+}
+
+pub(super) fn directory_step(
+    index: &PersistentIndex,
+    c: &mut Connection,
+    root: &Path,
+    dir: &Path,
+    cursor: &mut Option<fs::ReadDir>,
+) -> Result<bool, String> {
+    let mut entries = match cursor.take().map_or_else(|| fs::read_dir(dir), Ok) {
         Ok(entries) => entries,
-        Err(e) if matches!(e.kind(), ErrorKind::PermissionDenied | ErrorKind::NotFound) => {
-            let _lease = index.write_lease()?;
-            c.execute(
-                "INSERT OR REPLACE INTO grepmesh_scan_skipped VALUES(?1,?2,?3)",
-                params![root.to_string_lossy(), dir.to_string_lossy(), e.to_string()],
-            )
-            .map_err(|e| e.to_string())?;
-            return Ok(());
+        Err(e) => {
+            skip(index, c, root, dir, &e.to_string())?;
+            return Ok(true);
         }
-        Err(e) => return Err(format!("{}: {e}", dir.display())),
     };
     // Keep the parent queued until EOF. Restart replays only names, deduplicated by (root,path).
     let clock = Instant::now();
+    let mut bytes = 0;
+    let mut batch = Vec::new();
+    let mut eof = false;
+    let mut skipped = None;
+    for i in 0..128 {
+        if i > 0 && page_full(i, bytes, clock.elapsed()) {
+            break;
+        }
+        match entries.next() {
+            Some(Ok(entry)) if entry.path().to_str().is_some() => {
+                let path = entry.path();
+                bytes += path.as_os_str().len();
+                batch.push(Ok(path));
+            }
+            Some(Ok(_)) => {
+                skipped = Some("unsupported non-UTF8 name");
+            }
+            Some(Err(error)) => {
+                let reason = error.to_string();
+                skip(index, c, root, dir, &reason)?;
+                eof = true;
+                break;
+            }
+            None => {
+                eof = true;
+                break;
+            }
+        }
+    }
+    if let Some(reason) = skipped {
+        skip(index, c, root, dir, reason)?;
+    }
     pages(
-        entries.map(|item| item.map(|e| e.path()).map_err(|e| e.to_string())),
+        batch.into_iter(),
         |page| {
+            crate::rebuild_guard::yield_scan();
             if let Some(reason) = crate::rebuild_guard::disk_block(&index.path) {
                 return Err(reason);
             }
@@ -181,7 +258,11 @@ pub(super) fn enqueue_directory(
             tx.commit().map_err(|e| e.to_string())
         },
         || clock.elapsed(),
-    )
+    )?;
+    if !eof {
+        *cursor = Some(entries);
+    }
+    Ok(eof)
 }
 
 fn append(c: &Connection, root: &Path, paths: &[PathBuf]) -> rusqlite::Result<()> {
@@ -238,6 +319,67 @@ pub(super) fn finish_page(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn replaced_mount_cannot_authorize_cleanup() {
+        let mut c = Connection::open_in_memory().unwrap();
+        begin(&mut c, "scope", 1).unwrap();
+        let root = Path::new("/docs");
+        assert!(same_mount(&c, root, Some(11)).unwrap());
+        finish_cycle(&c).unwrap();
+        begin(&mut c, "scope", 2).unwrap();
+        assert!(!same_mount(&c, root, Some(12)).unwrap());
+        assert!(same_mount(&c, root, Some(11)).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsupported_names_preserve_valid_siblings() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files");
+        fs::create_dir(&root).unwrap();
+        for i in 0..10u8 {
+            fs::write(root.join(std::ffi::OsStr::from_bytes(&[255, 65 + i])), "x").unwrap();
+            fs::write(root.join(i.to_string()), "y").unwrap();
+        }
+        let index = PersistentIndex::open(dir.path().join("index.db")).unwrap();
+        let mut c = index.connection().unwrap();
+        begin(&mut c, "scope", 1).unwrap();
+        enqueue_directory(&index, &mut c, &root, &root).unwrap();
+        assert_eq!(next(&c, &root).unwrap().len(), 10);
+        assert!(skipped(&c).unwrap().contains(&root));
+    }
+    #[test]
+    fn scheduled_directory_returns_before_eof_and_replays_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("docs");
+        fs::create_dir(&root).unwrap();
+        for i in 0..300 {
+            fs::write(root.join(i.to_string()), "x").unwrap();
+        }
+        let index = PersistentIndex::open(dir.path().join("index.db")).unwrap();
+        let mut c = index.connection().unwrap();
+        begin(&mut c, "scope", 1).unwrap();
+        seed(&mut c, &root, std::slice::from_ref(&root)).unwrap();
+        let count = |c: &Connection| {
+            c.query_row("SELECT count(*) FROM grepmesh_scan_queue", [], |r| {
+                r.get::<_, usize>(0)
+            })
+            .unwrap()
+        };
+        assert!(!directory_step(&index, &mut c, &root, &root, &mut None).unwrap());
+        assert!((2..=129).contains(&count(&c)));
+        drop(c);
+        let mut c = index.connection().unwrap();
+        let mut cursor = None;
+        for _ in 0..301 {
+            if directory_step(&index, &mut c, &root, &root, &mut cursor).unwrap() {
+                break;
+            }
+        }
+        assert_eq!(count(&c), 301);
+        assert!(cursor.is_none());
+    }
     #[test]
     fn scan_pages_flush_slow_and_large_names_without_losing_entries() {
         let names = ["a".repeat(33000), "b".repeat(33000), "c".into(), "d".into()];
