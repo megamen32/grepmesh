@@ -1,0 +1,418 @@
+//! The scan itself: measure, ask git about worktrees, save. Reads only; writes one snapshot.
+use super::{
+    classify::{self, Kind},
+    pace,
+    snapshot::{self, Candidate, Header, WorktreeState},
+    walk,
+    worktrees::{self, Verdict},
+    DiskUsageConfig, Entry,
+};
+use anyhow::{ensure, Result};
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const UNIT_FOLDERS: &[&str] = &[
+    "/etc/systemd",
+    "/run/systemd/transient",
+    "/etc/cron.d",
+    "/etc/nginx",
+];
+
+pub fn run(config: &DiskUsageConfig) -> Result<()> {
+    ensure!(!config.roots.is_empty(), "disk_usage.roots is empty");
+    let exclude = globs(&config.exclude_globs)?;
+    let mut turn = || pace::wait_for_turn(config.pause_io_pressure, config.stop_io_pressure);
+    for root in &config.roots {
+        ensure!(turn(), "stopped: the host is busy");
+        let started = now();
+        let (entries, totals) = walk::walk(root, &exclude, config.min_kib, &mut turn)?;
+        let candidates = find(&entries, &totals.git, &paths_in_use());
+        let header = Header::new(root, started, now(), &totals, candidates);
+        let file = snapshot::file_for(&config.snapshot_dir, root);
+        snapshot::write(&file, &header, &entries)?;
+        eprintln!(
+            "disk usage of {}: {} files and folders in {} s, {} candidates, {} unreadable folders",
+            root.display(),
+            totals.seen,
+            header.finished - started,
+            header.candidates.len(),
+            totals.unreadable
+        );
+    }
+    Ok(())
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+fn globs(patterns: &[String]) -> Result<GlobSet> {
+    let mut set = GlobSetBuilder::new();
+    for pattern in patterns {
+        set.add(Glob::new(pattern)?);
+    }
+    Ok(set.build()?)
+}
+
+/// Effects only: list, inspect. What to ask and what the answers mean is decided in
+/// `worktrees::plan`, `settle` and `combine`.
+fn find(entries: &[Entry], git: &[PathBuf], in_use: &BTreeSet<String>) -> Vec<Candidate> {
+    let by_name = classify::candidates(entries);
+    let names: Vec<&str> = by_name
+        .iter()
+        .map(|(entry, _)| entry.path.as_str())
+        .collect();
+    let plan = worktrees::plan(&listings(git), &names);
+    let mut states: BTreeMap<String, WorktreeState> = plan
+        .inspect
+        .into_iter()
+        .map(|listed| {
+            let facts = worktrees::inspect(Path::new(&listed.path));
+            let state = WorktreeState {
+                branch: listed.branch,
+                verdict: worktrees::verdict(&facts),
+                facts,
+            };
+            (listed.path, state)
+        })
+        .collect();
+    states.extend(plan.unknown.into_iter().map(|path| {
+        let state = WorktreeState {
+            branch: None,
+            facts: Default::default(),
+            verdict: Verdict::Unknown,
+        };
+        (path, state)
+    }));
+    combine(entries, by_name, &settle(states), in_use)
+}
+
+/// Asks git once per repository, not once per worktree of it.
+fn listings(git: &[PathBuf]) -> Vec<(Option<String>, Vec<worktrees::Listed>)> {
+    let mut known = BTreeSet::new();
+    let mut found = Vec::new();
+    for path in git {
+        let checkout = path
+            .ends_with(".git")
+            .then(|| path.parent())
+            .flatten()
+            .map(|parent| parent.to_string_lossy().into_owned());
+        let submodule = path.is_file()
+            && fs::read_to_string(path).is_ok_and(|text| worktrees::is_submodule(&text));
+        if submodule || checkout.as_ref().is_some_and(|path| known.contains(path)) {
+            continue;
+        }
+        let listed = worktrees::list(checkout.as_ref().map_or(path, Path::new));
+        known.extend(listed.iter().map(|one| one.path.clone()));
+        found.push((checkout, listed));
+    }
+    found
+}
+
+fn can_go(state: &WorktreeState) -> bool {
+    matches!(state.verdict, Verdict::Merged | Verdict::Pushed)
+}
+
+fn inside(path: &str, folder: &str) -> bool {
+    path != folder && classify::is_inside(path, folder)
+}
+
+/// A checkout can't go while another one inside it has unsaved work.
+fn settle(states: BTreeMap<String, WorktreeState>) -> BTreeMap<String, WorktreeState> {
+    let held: Vec<(String, Verdict)> = states
+        .iter()
+        .filter(|(_, state)| !can_go(state))
+        .map(|(path, state)| (path.clone(), state.verdict))
+        .collect();
+    states
+        .into_iter()
+        .map(|(path, mut state)| {
+            if can_go(&state) {
+                let nested = held.iter().filter(|(other, _)| inside(other, &path));
+                if let Some(verdict) = nested.map(|(_, verdict)| *verdict).min() {
+                    state.verdict = verdict;
+                }
+            }
+            (path, state)
+        })
+        .collect()
+}
+
+/// One list without overlaps:
+/// a worktree that can go replaces the build folders inside it;
+/// a worktree with unsaved work is only a warning, its build folders stay candidates;
+/// a folder such as `trash` that holds unsaved work carries that warning itself.
+pub fn combine(
+    entries: &[Entry],
+    by_name: Vec<(&Entry, Kind)>,
+    states: &BTreeMap<String, WorktreeState>,
+    in_use: &BTreeSet<String>,
+) -> Vec<Candidate> {
+    let mut found: Vec<Candidate> = by_name
+        .iter()
+        .filter(|(entry, _)| {
+            !states
+                .iter()
+                .any(|(path, state)| can_go(state) && classify::is_inside(&entry.path, path))
+        })
+        .map(|(entry, kind)| Candidate {
+            entry: (*entry).clone(),
+            kind: *kind,
+            in_use: classify::in_use(&entry.path, in_use),
+            worktree: states
+                .iter()
+                .find(|(path, state)| !can_go(state) && classify::is_inside(path, &entry.path))
+                .map(|(_, state)| state.clone()),
+        })
+        .collect();
+    let kept: Vec<String> = found.iter().map(|c| c.entry.path.clone()).collect();
+    for entry in entries.iter().filter(|entry| entry.dir) {
+        let Some(state) = states.get(&entry.path) else {
+            continue;
+        };
+        let taken = kept
+            .iter()
+            .any(|outer| classify::is_inside(&entry.path, outer))
+            || states
+                .iter()
+                .any(|(outer, state)| can_go(state) && inside(&entry.path, outer));
+        if !taken {
+            found.push(Candidate {
+                entry: entry.clone(),
+                kind: Kind::Worktree,
+                in_use: classify::in_use(&entry.path, in_use),
+                worktree: Some(state.clone()),
+            });
+        }
+    }
+    found
+}
+
+/// Paths that running programs, mounts, units and cron jobs mention. What this user may not
+/// read is missed, so an unlisted folder is "not known to be used", never "proven unused".
+fn paths_in_use() -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for process in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let folder = process.path();
+        if !process
+            .file_name()
+            .to_string_lossy()
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        let links = ["exe", "cwd"].map(|name| folder.join(name));
+        let files = fs::read_dir(folder.join("fd"))
+            .into_iter()
+            .flatten()
+            .flatten();
+        for link in links.into_iter().chain(files.map(|file| file.path())) {
+            if let Ok(target) = fs::read_link(link) {
+                found.insert(
+                    target
+                        .to_string_lossy()
+                        .trim_end_matches(" (deleted)")
+                        .to_owned(),
+                );
+            }
+        }
+        for name in ["cmdline", "maps"] {
+            found.extend(mentioned(&fs::read(folder.join(name)).unwrap_or_default()));
+        }
+    }
+    found.extend(mentioned(&fs::read("/proc/mounts").unwrap_or_default()));
+    let mut folders: Vec<PathBuf> = UNIT_FOLDERS.iter().map(PathBuf::from).collect();
+    if let Some(home) = std::env::var_os("HOME") {
+        folders.push(Path::new(&home).join(".config/systemd/user"));
+    }
+    while let Some(folder) = folders.pop() {
+        for file in fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = file.path();
+            if file.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(path);
+            } else if file.metadata().is_ok_and(|meta| meta.len() < 300_000) {
+                found.extend(mentioned(&fs::read(&path).unwrap_or_default()));
+            }
+        }
+    }
+    found.remove("/");
+    found
+}
+
+/// Absolute paths in a command line, a unit file or a memory map.
+fn mentioned(bytes: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(bytes)
+        .split(|c: char| c.is_whitespace() || "\0:\"'=,;".contains(c))
+        .filter(|word| word.starts_with('/') && word.len() > 1)
+        .map(|word| word.trim_end_matches('/').to_owned())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(path: &str) -> Entry {
+        Entry {
+            path: path.into(),
+            kib: 2048,
+            changed: 0,
+            dir: true,
+        }
+    }
+
+    fn state(verdict: Verdict) -> WorktreeState {
+        WorktreeState {
+            branch: None,
+            facts: Default::default(),
+            verdict,
+        }
+    }
+
+    #[test]
+    fn overlaps_resolve_towards_what_is_safe_to_offer() {
+        let entries = [
+            entry("/w/done"),
+            entry("/w/done/target"),
+            entry("/w/work"),
+            entry("/w/work/target"),
+            entry("/trash"),
+            entry("/trash/kept"),
+            entry("/trash/kept/target"),
+        ];
+        let states = BTreeMap::from([
+            ("/w/done".to_string(), state(Verdict::Merged)),
+            ("/w/work".to_string(), state(Verdict::HasUnsavedWork)),
+            ("/trash/kept".to_string(), state(Verdict::HasUnsavedWork)),
+        ]);
+        let found = combine(
+            &entries,
+            classify::candidates(&entries),
+            &states,
+            &BTreeSet::new(),
+        );
+        let mut seen: Vec<_> = found
+            .iter()
+            .map(|c| {
+                (
+                    c.entry.path.as_str(),
+                    c.kind,
+                    c.worktree.as_ref().map(|s| s.verdict),
+                )
+            })
+            .collect();
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                ("/trash", Kind::OldCopy, Some(Verdict::HasUnsavedWork)),
+                ("/w/done", Kind::Worktree, Some(Verdict::Merged)),
+                ("/w/work", Kind::Worktree, Some(Verdict::HasUnsavedWork)),
+                ("/w/work/target", Kind::BuildOutput, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_merged_worktree_stays_while_a_clone_inside_has_unsaved_work() {
+        let settled = settle(BTreeMap::from([
+            ("/w/a".to_string(), state(Verdict::Merged)),
+            ("/w/a/x".to_string(), state(Verdict::Unknown)),
+            ("/w/a/y".to_string(), state(Verdict::HasUnsavedWork)),
+            ("/w/ab".to_string(), state(Verdict::Pushed)),
+        ]));
+        let verdicts: Vec<_> = settled.values().map(|state| state.verdict).collect();
+        assert_eq!(
+            verdicts,
+            [
+                Verdict::HasUnsavedWork,
+                Verdict::Unknown,
+                Verdict::HasUnsavedWork,
+                Verdict::Pushed
+            ]
+        );
+    }
+
+    #[test]
+    fn a_worktree_with_a_candidate_name_replaces_that_candidate() {
+        let entries = [entry("/work/old"), entry("/work/old/target")];
+        let states = BTreeMap::from([("/work/old".to_string(), state(Verdict::Merged))]);
+        let found = combine(
+            &entries,
+            classify::candidates(&entries),
+            &states,
+            &BTreeSet::new(),
+        );
+        let seen: Vec<_> = found
+            .iter()
+            .map(|c| (c.entry.path.as_str(), c.kind))
+            .collect();
+        assert_eq!(seen, [("/work/old", Kind::Worktree)]);
+    }
+
+    #[test]
+    fn a_small_repository_with_unsaved_work_is_seen_inside_trash() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("disk");
+        let repository = root.join("trash/project");
+        fs::create_dir_all(&repository).unwrap();
+        let made = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repository)
+            .status();
+        assert!(made.unwrap().success());
+        fs::write(repository.join("unsaved"), vec![1u8; 2 << 20]).unwrap();
+        let config = DiskUsageConfig {
+            roots: vec![root.clone()],
+            snapshot_dir: temp.path().join("out"),
+            pause_io_pressure: 101,
+            stop_io_pressure: 102,
+            ..Default::default()
+        };
+        run(&config).unwrap();
+        let header =
+            snapshot::read_header(&snapshot::file_for(&config.snapshot_dir, &root)).unwrap();
+        let verdicts: Vec<_> = header
+            .candidates
+            .iter()
+            .map(|c| (c.kind, c.worktree.as_ref().map(|state| state.verdict)))
+            .collect();
+        assert_eq!(verdicts, [(Kind::OldCopy, Some(Verdict::HasUnsavedWork))]);
+    }
+
+    #[test]
+    fn paths_are_found_in_units_and_command_lines() {
+        assert_eq!(
+            mentioned(b"ExecStart=/opt/a/bin/x --dir=/srv/b/ word\0/c"),
+            ["/opt/a/bin/x", "/srv/b", "/c"]
+        );
+    }
+
+    #[test]
+    fn a_scan_publishes_a_snapshot_that_the_reader_understands() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("disk");
+        fs::create_dir_all(root.join("app/node_modules")).unwrap();
+        fs::write(root.join("app/node_modules/x"), vec![1u8; 2 << 20]).unwrap();
+        let config = DiskUsageConfig {
+            roots: vec![root.clone()],
+            snapshot_dir: temp.path().join("out"),
+            pause_io_pressure: 101,
+            stop_io_pressure: 102,
+            ..Default::default()
+        };
+        run(&config).unwrap();
+        let header =
+            snapshot::read_header(&snapshot::file_for(&config.snapshot_dir, &root)).unwrap();
+        assert_eq!(header.candidates.len(), 1);
+        assert_eq!(header.candidates[0].kind, Kind::Dependencies);
+    }
+}

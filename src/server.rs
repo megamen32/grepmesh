@@ -160,6 +160,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
     let service = Arc::new(
         MeshService::new(local, topology)
             .with_redaction_policy(Arc::clone(&redaction_policy))
+            .with_disk_usage(config.disk_usage.clone())
             .with_peer_auth_token(peer_auth_token.clone()),
     );
     let jobs = SearchJobs::persistent(config.job_store_root(), &service.local.limits)?;
@@ -734,6 +735,7 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
                 tool_meta("read_text", "Read a text file from a specific host."),
                 tool_meta("list_locations", "List configured browse locations across hosts."),
                 tool_meta("list_directory", "List immediate safe directory entries for one host."),
+                tool_meta("disk_usage", "Find what fills a disk: biggest children of a folder, or rubbish candidates grouped by kind (build output, installed packages, caches, old copies, archives, logs, git worktrees with merge state). Reads a saved scan that also covers folders the search index skips. Deletes nothing."),
                 tool_meta("search_status", "Report search/status metadata for one or more hosts."),
                 tool_meta("compute_status", "Report OCR performance, fresh host/GPU load and bounded worker admission without inference."),
                 tool_meta("ocr_extract", "Extract bounded image/PDF bytes with this host's explicit CPU, CUDA or Apple CoreML worker."),
@@ -890,6 +892,7 @@ fn tool_meta(name: &str, description: &str) -> Value {
                 "host": {"type": "string"}, "path": {"type": "string"}
             }
         }),
+        "disk_usage" => crate::disk_usage::tool::schema(),
         "search_status" => json!({
             "type": "object",
             "properties": {
@@ -1012,6 +1015,10 @@ pub(crate) async fn call_tool(
             service
                 .call_list_directory(serde_json::from_value(arguments)?)
                 .await?
+        }
+        "disk_usage" => {
+            let args = serde_json::from_value(arguments.clone())?;
+            service.call_disk_usage(args, arguments).await?
         }
         "search_status" => {
             if let Some(job_id) = arguments.get("job_id").and_then(Value::as_str) {
