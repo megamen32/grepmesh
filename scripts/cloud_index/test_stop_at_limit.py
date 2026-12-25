@@ -69,6 +69,15 @@ class StopAtLimit(unittest.TestCase):
         kept, cut = answer(1000, 'x' * 3000, 50_000)
         self.assertTrue(cut and 100 < kept < 1000)
 
+    def test_a_list_of_long_paths_fits_although_each_path_travels_twice(self):
+        hits = [{'path': '/' + 'd' * 2400 + str(n), 'text': ''} for n in range(1000)]
+        def whole(tool):
+            kept, _ = ci.fit_answer(hits, ci.hits_budget(tool))
+            answer = {'results': kept, 'paths': [{'host': 'h', 'path': h['path'], 'kind': 'file'} for h in kept]}
+            return len(ci.json_bytes(json.dumps(answer, ensure_ascii=False)))
+        self.assertLess(whole('find_paths'), 4 * ci.MIB)
+        self.assertGreater(whole('search_text'), 4 * ci.MIB)  # why the budget differs
+
 
 if __name__ == '__main__':
     unittest.main()

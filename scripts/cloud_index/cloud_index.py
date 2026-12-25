@@ -178,6 +178,11 @@ def sre_literal_required(pattern):
     return literal if len(literal) >= 2 else None
 
 
+def hits_budget(tool):
+    """`find_paths` sends every path a second time, in `paths`."""
+    return MAX_HITS_BYTES//2 if tool=='find_paths' else MAX_HITS_BYTES
+
+
 def fit_answer(hits,budget):
     """Hits that fit `budget` bytes of JSON, and whether some were left out.
 
@@ -1232,7 +1237,7 @@ def serve(reader,port):
                         path_only=name=='find_paths' or (name in ('search','search_text') and query.startswith('path:') and args.get('mode')!='regex')
                         if name!='find_paths' and path_only:query=query[5:]
                         out=reader.query(query,int(args.get('limit',args.get('max_matches',20))),glob=path_only,case_sensitive=args.get('mode')=='literal',roots=args.get('roots'),path_globs=args.get('path_globs'),authorized_roots=allowed,regex=args.get('mode')=='regex')
-                        out['results'],cut=fit_answer(out['results'],MAX_HITS_BYTES);out['truncated']=out['truncated'] or cut
+                        out['results'],cut=fit_answer(out['results'],hits_budget(name));out['truncated']=out['truncated'] or cut
                         env=envelope(args,out['partial'],short_error(out['warnings']));env['truncated']=out['truncated'];out.update(env)
                         if name=='find_paths':out['paths']=[{'host':HOST,'path':r['path'],'kind':'file'} for r in out['results']]
                     else:raise ValueError('Unsupported tool')
