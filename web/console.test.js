@@ -25,7 +25,7 @@ function fixture(options={}){
   const fetch=async(url,opts={})=>{requests.push({url,options:opts});const body=typeof responses[url]==="function"?await responses[url](opts):responses[url] || {};if(url==="/api/search/events"){let sent=false;return{ok:true,status:200,body:{getReader:()=>({read:async()=>{if(sent)return{done:true};sent=true;await new Promise(resolve=>setTimeout(resolve,110));return{done:false,value:new TextEncoder().encode(`data: ${JSON.stringify(body)}\n\n`)};},cancel:async()=>{}})}};}return{ok:true,status:200,text:async()=>JSON.stringify(body)};};
   let interval;
   const markdownit=options=>({options,render:source=>`<h1>${source.replace(/^#\s*/gm,"").replace(/</g,"&lt;").replace(/>/g,"&gt;")}</h1>`});
-  vm.runInNewContext(fs.readFileSync("web/console.js","utf8"),{document,fetch,Error,console,markdownit,TextDecoder,setTimeout,setInterval:callback=>{interval=callback;},localStorage:{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value)}});
+  vm.runInNewContext(fs.readFileSync("web/sources.js","utf8")+"\n"+fs.readFileSync("web/console.js","utf8"),{document,fetch,Error,console,markdownit,TextDecoder,setTimeout,setInterval:callback=>{interval=callback;},localStorage:{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value)}});
   return{nodes,sorts,requests,storage,pollStatus:()=>interval()};
 }
 const settle=async()=>{await new Promise(resolve=>setImmediate(resolve));await new Promise(resolve=>setImmediate(resolve));};
@@ -247,4 +247,39 @@ test("an unfinished search says that it is incomplete, with and without matches"
   for(const extra of [{},{truncated:true}]){const f=await run([hit],extra);assert.match(content(f.nodes["search-state"]),/Поиск неполный.*server-100-cloud-full/);assert.match(content(f.nodes["host-failures"]),/20 из 30/);}
   const empty=await run([]);
   assert.match(content(empty.nodes.results),/поиск неполный/i);assert.doesNotMatch(content(empty.nodes.results),/No matching files/);
+});
+test("a search with one preview source and one other calls both endpoints",async()=>{
+  const sources=[
+    {id:"files",label:"Файлы",description:"Local files",configured:true,default:true,capabilities:{search:true,indexed:true,preview:true}},
+    {id:"web",label:"Веб",description:"Web search",configured:true,default:true,capabilities:{search:true,semantic:true,preview:false}}
+  ];
+  const f=fixture({responses:{
+    "/api/sources":{sources,capabilities:{semantic:"Finds by meaning."}},
+    "/api/search":{state:"complete",results:[]},
+    "/api/federated/search":{hits:[{source:"web",title:"Example page",snippet:"needle appears here",score:1,locator:{url:"https://example.com/a"}}],source_status:{web:{state:"ok",hits:1}}}
+  }});
+  await settle();
+  assert.equal(f.nodes["sources-section"].hidden,false);
+  f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();
+  assert.equal(f.requests.filter(request=>request.url==="/api/search").length,1);
+  const federated=f.requests.filter(request=>request.url==="/api/federated/search");
+  assert.equal(federated.length,1);
+  assert.deepEqual(JSON.parse(federated[0].options.body),{query:"needle",sources:["web"],limit:20});
+  assert.equal(f.nodes["source-results"].hidden,false);
+  assert.match(content(f.nodes["source-results"]),/Веб · 1 найдено/);
+  assert.match(content(f.nodes["source-results"]),/needle appears here/);
+  const link=descendants(f.nodes["source-results"]).find(node=>node.textContent==="Example page");
+  assert.equal(link.href,"https://example.com/a");assert.equal(link.target,"_blank");assert.equal(link.rel,"noopener noreferrer");
+});
+test("a failed /api/sources leaves file search working",async()=>{
+  const f=fixture({responses:{
+    "/api/sources":()=>{throw new Error("sources down");},
+    "/api/search":{state:"complete",results:[{path:"/etc/needle.txt",preview_id:"needle",host_id:"server-100",line_number:1,snippet:"needle"}]}
+  }});
+  await settle();
+  assert.equal(f.nodes["sources-section"].hidden,true);
+  f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();
+  assert.deepEqual(names(f),["needle.txt"]);
+  assert.equal(f.nodes["source-results"].hidden,true);
+  assert.equal(f.requests.filter(request=>request.url==="/api/federated/search").length,0);
 });

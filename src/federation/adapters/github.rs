@@ -1,10 +1,20 @@
 use super::*;
-use reqwest::{header::HeaderMap, Client, StatusCode};
+use reqwest::{header::HeaderMap, StatusCode};
 use std::{
     sync::OnceLock,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Mutex;
+
+pub(super) const SOURCE: Source = Source {
+    id: "github",
+    label: "GitHub",
+    description: "Repositories, issues and pull requests.",
+    default_on: true,
+    budget_ms: 4000,
+    setup: "",
+    connect: |service| Box::new(Github(&service.client)),
+};
 
 pub(super) struct Github<'a>(pub &'a Client);
 
@@ -19,11 +29,14 @@ static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static TOKEN: OnceLock<Option<String>> = OnceLock::new();
 
 impl SourceAdapter for Github<'_> {
-    fn id(&self) -> &'static str {
-        "github"
-    }
     fn capabilities(&self) -> Capabilities {
-        Capabilities::SEARCH_READ
+        Capabilities {
+            search: true,
+            indexed: true,
+            external: true,
+            read: true,
+            ..Capabilities::NONE
+        }
     }
 
     fn search<'a>(&'a self, request: &'a Search, budget: Duration) -> BoxFuture<'a, Result<Page>> {
@@ -65,6 +78,7 @@ impl SourceAdapter for Github<'_> {
                     .take(request.limit())
                     .map(|(_, hit)| hit)
                     .collect(),
+                ..Page::default()
             })
         })
     }
@@ -211,6 +225,7 @@ fn github_page(value: Value) -> Result<Page> {
         partial: value["incomplete_results"] == true,
         timed_out: false,
         truncated: value["total_count"].as_u64().unwrap_or(0) > items.len() as u64,
+        ..Page::default()
     })
 }
 

@@ -1,8 +1,9 @@
 (() => {
   "use strict";
 
-  const api = Object.freeze({ catalog: "/api/catalog", browse: "/api/browse", search: "/api/search", searchEvents: "/api/search/events", preview: "/api/preview", settings: "/api/settings", backup: "/api/backup/availability" });
+  const api = Object.freeze({ catalog: "/api/catalog", browse: "/api/browse", search: "/api/search", searchEvents: "/api/search/events", preview: "/api/preview", settings: "/api/settings", backup: "/api/backup/availability", sources: "/api/sources", federated: "/api/federated/search" });
   const $ = (id) => document.getElementById(id);
+  const sourceModel = globalThis.GrepMeshSources || null;
   const markdownRenderer = typeof markdownit === "function" ? markdownit({ html: false, linkify: false, typographer: false }) : null;
   const dom = {
     connection: $("connection"), form: $("search-form"), query: $("query"), refresh: $("refresh-catalog"),
@@ -10,8 +11,9 @@
     count: $("results-count"), preview: $("preview"), failures: $("host-failures"), backupBadge: $("backup-badge"), backup: $("backup-body"),
     matchNavigation: $("match-navigation"), matchPosition: $("match-position"), previousMatch: $("previous-match"), nextMatch: $("next-match"),
     fileEditor: $("file-editor-dialog"), fileEditorTitle: $("file-editor-title"), fileEditorClose: $("file-editor-close"), fileEditorSidebar: $("file-editor-sidebar"), fileEditorMain: $("file-editor-main"),
+    fileTable: $("file-table"), sourceResults: $("source-results"), sourcesSection: $("sources-section"), sourcesList: $("sources-sidebar"), sourceChipList: $("source-chips"),
   };
-  const state = { catalog: null, selected: null, selectedHost: "", selectedRoot: null, browseTarget: null, hostRootView: false, results: [], matches: [], matchIndex: -1, mode: "browse", sort: "name", direction: 1, history: [], historyIndex: -1, statuses: [], telemetry: [], bookmarks: readBookmarks(), viewVersion: 0, previewBody: null, previewEntry: null, previewPayload: null, previewPayloads: {}, previewMode: "source", fileEditorReturnParent: null, redaction: { console: "reveal_on_request" }, reveal: false };
+  const state = { catalog: null, selected: null, selectedHost: "", selectedRoot: null, browseTarget: null, hostRootView: false, results: [], matches: [], matchIndex: -1, mode: "browse", sort: "name", direction: 1, history: [], historyIndex: -1, statuses: [], telemetry: [], bookmarks: readBookmarks(), viewVersion: 0, previewBody: null, previewEntry: null, previewPayload: null, previewPayloads: {}, previewMode: "source", fileEditorReturnParent: null, redaction: { console: "reveal_on_request" }, reveal: false, sources: null, sourceCatalog: {}, sourceSelection: [], sourceChips: [] };
 
   function text(value) { return value == null ? "" : String(value); }
   function pick(object, keys, fallback = undefined) { for (const key of keys) if (object && object[key] !== undefined && object[key] !== null) return object[key]; return fallback; }
@@ -128,7 +130,7 @@
     if (!entries.length) { clear(dom.results).append(element("div","empty-results",state.selectedHost ? "No configured folders are available for this Device." : "No configured folders are available.")); dom.count.textContent = "0 folders"; setSearchState("complete","No folders configured."); return; }
     renderBrowseEntries(entries); dom.count.textContent = `${entries.length} ${entries.length === 1 ? "folder" : "folders"}`; setSearchState("complete","Locations ready.");
   }
-  function selectHost(hostId) { state.viewVersion++; state.selectedHost = hostId; state.selectedRoot = null; state.browseTarget = null; state.hostRootView = true; state.selected = null; state.results = []; state.mode = "browse"; renderHosts(); renderLocations(); renderHostRootEntries(); resetPreview(); renderPath(); renderHostDetail(); renderHostFailures([]); showFiles(); }
+  function selectHost(hostId) { state.viewVersion++; hideSourceResults(); state.selectedHost = hostId; state.selectedRoot = null; state.browseTarget = null; state.hostRootView = true; state.selected = null; state.results = []; state.mode = "browse"; renderHosts(); renderLocations(); renderHostRootEntries(); resetPreview(); renderPath(); renderHostDetail(); renderHostFailures([]); showFiles(); }
   function selectRoot(root) { state.selectedRoot = root; state.browseTarget = root; state.hostRootView = false; state.selected = null; state.mode = "browse"; renderLocations(); resetPreview(); browseDirectory(root); }
   function selectLocation(event) { const button = event.target?.closest?.(".location-item"); if (!button || !dom.locations.contains(button)) return; const root = visibleRoots().find((candidate) => candidate.host === button.dataset.host && candidate.path === button.dataset.root); if (root) selectRoot(root); }
   function renderLocations() {
@@ -193,7 +195,7 @@
   function renderSearchProgress() { const progress=element("div","search-progress"); progress.setAttribute("role","status"); progress.append(element("span","search-progress-spinner"),element("span","","Идёт поиск…")); clear(dom.results).append(progress); }
   async function browseDirectory(target, remember = true) {
     if (!target?.host || !target?.path) return;
-    const version = ++state.viewVersion; state.mode = "browse"; state.browseTarget = target; state.selectedHost = target.host; state.selected = null; showFiles();
+    const version = ++state.viewVersion; hideSourceResults(); state.mode = "browse"; state.browseTarget = target; state.selectedHost = target.host; state.selected = null; showFiles();
     state.selectedRoot = (state.catalog?.roots || []).filter(root=>root.host === target.host && pathContains(root.path,target.path)).sort((a,b)=>b.path.length-a.path.length)[0] || target;
     if(remember && (state.history[state.historyIndex]?.path !== target.path || state.history[state.historyIndex]?.host !== target.host)) { state.history = state.history.slice(0,state.historyIndex+1); state.history.push({host:target.host,path:target.path}); state.historyIndex = state.history.length-1; }
     renderPath(); renderHosts(); renderLocations(); renderHostDetail(); resetPreview();
@@ -231,13 +233,96 @@
     } } finally { await reader.cancel(); }
     throw new Error("Search event stream ended before completion.");
   }
+  function currentSearchPlan() {
+    if (!state.sources || !sourceModel) return { files: true, remote: [] };
+    const plan = sourceModel.searchPlan(state.sources, state.sourceSelection, state.sourceChips);
+    return { files: plan.files, remote: plan.remote.map((id) => state.sources.find((source) => source.id === id)).filter(Boolean) };
+  }
+  function hideSourceResults() { clear(dom.sourceResults).hidden = true; }
+  function readSavedSources() { try { const value = JSON.parse(localStorage.getItem("grepmesh.sources") || "null"); return Array.isArray(value) ? value.filter((item) => typeof item === "string") : null; } catch { return null; } }
+  function saveSources() { try { localStorage.setItem("grepmesh.sources", JSON.stringify(state.sourceSelection)); } catch { /* the selection still applies to this page */ } }
+  function setSources(payload) {
+    const list = sourceModel ? sourceModel.sourceList(payload) : null;
+    state.sources = list;
+    state.sourceCatalog = payload?.capabilities && typeof payload.capabilities === "object" ? payload.capabilities : {};
+    state.sourceSelection = list ? sourceModel.initialSelection(list, readSavedSources()) : [];
+    state.sourceChips = list ? sourceModel.activeChips(list, state.sourceChips) : [];
+    renderSources();
+  }
+  async function loadSources() { try { setSources(await request(api.sources)); } catch { setSources(null); } }
+  function renderSources() {
+    dom.sourcesSection.hidden = !state.sources;
+    const list = clear(dom.sourcesList);
+    if (!state.sources) { clear(dom.sourceChipList).hidden = true; return; }
+    const matchIds = sourceModel.matching(state.sources, state.sourceChips).map((source) => source.id);
+    state.sources.forEach((source) => list.append(sourceRow(source, matchIds.includes(source.id))));
+    renderSourceChips();
+  }
+  function sourceRow(source, matches) {
+    const row = element("label", `source-row${matches ? "" : " dimmed"}`);
+    row.title = source.configured === true ? text(source.description) : text(source.setup);
+    const box = element("input"); box.type = "checkbox"; box.checked = state.sourceSelection.includes(source.id); box.disabled = source.configured !== true;
+    box.addEventListener("change", () => { state.sourceSelection = sourceModel.toggle(state.sourceSelection, source.id); saveSources(); renderSources(); });
+    const badgeList = element("span", "source-badges");
+    sourceModel.badges(source, state.sourceCatalog).forEach((badge) => { const item = element("small", "source-badge", badge.name); item.title = badge.meaning; badgeList.append(item); });
+    row.append(box, element("span", "source-name", source.label || source.id), badgeList);
+    if (source.configured !== true) row.append(element("small", "source-note", "не подключён"));
+    return row;
+  }
+  function renderSourceChips() {
+    const row = clear(dom.sourceChipList);
+    const available = sourceModel.chips(state.sources, state.sourceCatalog);
+    row.hidden = !available.length;
+    available.forEach((chip) => {
+      const button = element("button", "source-chip", chip.name); button.type = "button"; button.title = chip.meaning;
+      button.setAttribute("aria-pressed", String(state.sourceChips.includes(chip.capability)));
+      button.addEventListener("click", () => { state.sourceChips = sourceModel.toggle(state.sourceChips, chip.capability); renderSources(); });
+      row.append(button);
+    });
+  }
   async function performSearch(event) {
     event.preventDefault();const query=dom.query.value.trim();if(!query){dom.query.focus();setSearchState("error","Enter text or a pattern before searching.");return;}
-    const version=++state.viewVersion;showFiles();dom.button.disabled=true;dom.button.firstElementChild.textContent="Searching";setSearchState("running","Идёт поиск…");dom.count.textContent="Идёт поиск…";state.results=[];state.selected=null;resetPreview();renderSearchProgress();renderHostFailures([]);
-    try{const body={query};if(state.reveal)body.reveal=true;if(state.selectedHost){const host=state.catalog?.hosts.find((item)=>item.id===state.selectedHost);const searchHosts=host?.searchHosts || [state.selectedHost];body.hosts=searchHosts.length===1 ? searchHosts[0] : searchHosts;}else if(state.catalog?.hosts?.length){body.hosts=[...new Set(state.catalog.hosts.flatMap((host)=>host.searchHosts || [host.id]))];}if(state.browseTarget){body.hosts=state.browseTarget.host;body.roots=[state.browseTarget.path];}await streamSearch(await request(api.search,{method:"POST",body:JSON.stringify(body)}),version);}
-    catch(error){if(version===state.viewVersion){dom.count.textContent="Unavailable";setSearchState("error",`Search failed: ${errorMessage(error)}`);clear(dom.results).append(element("div","empty-results","Search unavailable."));}}
+    const plan=currentSearchPlan();if(!plan.files&&!plan.remote.length){setSearchState("error","Выберите, где искать.");return;}
+    const version=++state.viewVersion;showFiles();hideSourceResults();dom.fileTable.hidden=!plan.files;
+    dom.button.disabled=true;dom.button.firstElementChild.textContent="Searching";
+    const work=[];if(plan.files)work.push(searchFiles(query,version));if(plan.remote.length)work.push(searchRemote(query,plan.remote,version,!plan.files));
+    try{await Promise.all(work);}
     finally{dom.button.disabled=false;dom.button.firstElementChild.textContent="Search";loadTelemetry();}
   }
+  async function searchFiles(query,version){
+    setSearchState("running","Идёт поиск…");dom.count.textContent="Идёт поиск…";state.results=[];state.selected=null;resetPreview();renderSearchProgress();renderHostFailures([]);
+    try{const body={query};if(state.reveal)body.reveal=true;if(state.selectedHost){const host=state.catalog?.hosts.find((item)=>item.id===state.selectedHost);const searchHosts=host?.searchHosts || [state.selectedHost];body.hosts=searchHosts.length===1 ? searchHosts[0] : searchHosts;}else if(state.catalog?.hosts?.length){body.hosts=[...new Set(state.catalog.hosts.flatMap((host)=>host.searchHosts || [host.id]))];}if(state.browseTarget){body.hosts=state.browseTarget.host;body.roots=[state.browseTarget.path];}await streamSearch(await request(api.search,{method:"POST",body:JSON.stringify(body)}),version);}
+    catch(error){if(version===state.viewVersion){dom.count.textContent="Unavailable";setSearchState("error",`Search failed: ${errorMessage(error)}`);clear(dom.results).append(element("div","empty-results","Search unavailable."));}}
+}
+  function fetchRemote(query,id){return request(api.federated,{method:"POST",body:JSON.stringify({query,sources:[id],limit:20,...(state.reveal?{reveal:true}:{}),...(state.sourceChips.includes("summary")?{summarize:true}:{})})});}
+  async function searchRemote(query,chosen,version,ownsFooter){
+    const container=clear(dom.sourceResults);container.hidden=false;
+    const groups=chosen.map(source=>{const group=element("section","source-group"),heading=element("h3","source-group-heading",`${source.label||source.id} · ищу…`),body=element("div","source-group-body");group.append(heading,body);container.append(group);return{source,heading,body};});
+    if(ownsFooter){dom.count.textContent="Идёт поиск…";setSearchState("running","Идёт поиск…");}
+    const outcomes=await Promise.all(groups.map(async group=>{
+      const outcome=await fetchRemote(query,group.source.id).then(payload=>sourceModel.sourceOutcome(payload,group.source.id),error=>sourceModel.failedOutcome(errorMessage(error)));
+      if(version===state.viewVersion)renderRemoteGroup(group,outcome);
+      return outcome;
+    }));
+    if(ownsFooter&&version===state.viewVersion){const footer=sourceModel.remoteFooter(outcomes);dom.count.textContent=`${footer.count} найдено`;setSearchState(footer.kind,footer.text);}
+  }
+  function renderRemoteGroup(group,outcome){
+    group.heading.textContent=`${group.source.label||group.source.id} · ${sourceModel.statusText(outcome.status)}`;
+    clear(group.body);
+    if(outcome.summary)group.body.append(element("p","source-summary",outcome.summary));
+    outcome.hits.forEach(hit=>group.body.append(remoteHit(hit)));
+    if(!outcome.hits.length&&outcome.status.state==="ok")group.body.append(element("small","","Ничего не найдено."));
+  }
+  function remoteHit(hit){
+    const row=element("article","source-hit"),title=element("div","source-hit-title"),url=sourceModel.httpUrl(hit.locator),label=text(hit.title)||"Без названия";
+    if(url){const link=element("a","",label);link.href=url;link.target="_blank";link.rel="noopener noreferrer";title.append(link);}
+    else{const copy=element("button","quiet-button source-copy","Скопировать ссылку");copy.type="button";copy.addEventListener("click",()=>copyText(JSON.stringify(hit.locator??{})));title.append(element("span","",label),copy);}
+    row.append(title);
+    const when=sourceModel.timestampText(hit.timestamp);if(when)row.append(element("small","source-hit-date",when));
+    row.append(element("p","source-hit-snippet",text(hit.snippet)));
+    return row;
+  }
+  function copyText(value){try{navigator.clipboard.writeText(value).catch(()=>{});}catch{}}
   function previewText(payload) { const source = dataOf(payload); if (typeof source.text === "string") return source.text; if (typeof source.content === "string") return source.content; if (Array.isArray(source.chunks)) return source.chunks.map((chunk) => typeof chunk === "string" ? chunk : pick(chunk, ["text", "content"], "")).join("\n"); if (Array.isArray(source.lines)) return source.lines.map(line => typeof line === "string" ? line : pick(line, ["text", "content"], "")).join("\n"); return "No preview text was returned."; }
   function previewType(path) { const name=text(path).split(/[\\/]/).pop().toLowerCase(); if(name.endsWith(".md")||name.endsWith(".markdown"))return "markdown"; if(name.endsWith(".json"))return "json"; if(name.endsWith(".html")||name.endsWith(".htm"))return "html"; if(/\.(png|jpe?g|webp|tiff?|bmp|gif|avif|pdf)$/.test(name))return "ocr"; return "text"; }
   function sourcePreviewView(entry) { return (entry.matchLine||entry.line)&&previewType(entry.path)!=="ocr"?"window":"match"; }
@@ -449,6 +534,6 @@
   dom.fileEditorClose.addEventListener("click",closeFileEditor);
   dom.fileEditor.addEventListener("close",()=>{if(state.previewBody&&state.fileEditorReturnParent){const details=state.fileEditorReturnParent.querySelector(".detail-panel");if(details)state.fileEditorReturnParent.insertBefore(state.previewBody,details);else state.fileEditorReturnParent.append(state.previewBody);}state.fileEditorReturnParent=null;state.reveal=false;state.previewPayload=null;state.previewPayloads={};if(state.previewEntry)loadFilePreview(state.previewEntry);dom.fileEditorMain.replaceChildren();});
   document.querySelectorAll("[data-sort]").forEach(button=>button.addEventListener("click",()=>{state.direction=state.sort === button.dataset.sort ? -state.direction : 1;state.sort=button.dataset.sort;document.querySelectorAll("[data-sort]").forEach(item=>{item.setAttribute("aria-sort",item.dataset.sort===state.sort ? state.direction===1 ? "ascending" : "descending" : "none");item.lastElementChild.textContent=item.dataset.sort===state.sort ? state.direction===1 ? "⌃" : "⌄" : "";});if(state.mode === "browse")renderBrowseEntries(state.results);else renderResults(state.results);}));
-  dom.form.addEventListener("submit", performSearch); dom.locations.addEventListener("click", selectLocation); dom.refresh.addEventListener("click", () => { loadCatalog(); loadBackup(); loadHostStatus(); loadTelemetry(); loadRedaction(); }); renderPath();renderBookmarks();loadRedaction();loadCatalog();loadBackup();loadHostStatus();loadTelemetry();
+  dom.form.addEventListener("submit", performSearch); dom.locations.addEventListener("click", selectLocation); dom.refresh.addEventListener("click", () => { loadCatalog(); loadSources(); loadBackup(); loadHostStatus(); loadTelemetry(); loadRedaction(); }); renderPath();renderBookmarks();loadRedaction();loadCatalog();loadSources();loadBackup();loadHostStatus();loadTelemetry();
   if(typeof setInterval === "function")setInterval(()=>{if(!document.hidden)loadHostStatus();},15000);
 })();

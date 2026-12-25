@@ -728,7 +728,7 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
                 tool_meta("ocr_extract", "Extract bounded image/PDF bytes with this host's explicit CPU, CUDA or Apple CoreML worker."),
             ];
             tools.extend([
-                tool_meta("federated_sources", "List federated source IDs and their search, read, write, history and supersede capabilities."),
+                tool_meta("federated_sources", "List searchable sources with their capabilities (indexed, live, semantic, external and others), whether each is configured, and what each capability means."),
                 tool_meta("federated_search", "Search selected sources in parallel and merge by reciprocal rank. Use federated_sources to discover capabilities. A failed source does not discard other hits."),
             ]);
             if state.service.native_full_access && state.require_peer_auth {

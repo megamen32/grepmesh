@@ -2,13 +2,16 @@
 <html lang="en">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark">
-  <title>GrepMesh — Files</title><link rel="stylesheet" href="/ui/console.css?v=file-editor-20261021c">
+  <title>GrepMesh — Files</title><link rel="stylesheet" href="/ui/console.css?v=sources-20261225">
 </head>
 <body class="finder-app">
 <main class="finder-window">
   <aside class="finder-sidebar" aria-label="Sidebar">
     <div class="sidebar-brand"><span class="brand-mark">⌘</span><strong>GrepMesh</strong></div>
     <div class="sidebar-scroll">
+      <section id="sources-section" class="sources-section" aria-label="Где искать" hidden>
+        <h2 class="section-label">Где искать</h2><div id="sources-sidebar" class="sources-sidebar"></div><div id="source-chips" class="source-chips" hidden></div>
+      </section>
       <h2 class="section-label">Bookmarks</h2><div id="bookmarks-sidebar" class="locations-sidebar"></div>
       <h2 class="section-label">Devices</h2><div id="host-sidebar" class="host-sidebar"></div>
       <h2 class="section-label">Locations</h2><div id="locations-sidebar" class="locations-sidebar"></div>
@@ -42,6 +45,7 @@
       </div>
       <div id="results" class="results finder-list" aria-live="polite"></div>
     </div>
+    <div id="source-results" class="source-results" aria-live="polite" hidden></div>
     <details id="host-failures" class="host-failures" hidden></details>
     <section id="telemetry-panel" class="telemetry-panel" hidden aria-label="Search history"><div class="history-heading"><h2>Search history</h2><button id="close-telemetry" class="quiet-button">Back to files</button></div><p id="telemetry-retention" class="muted"></p><div id="telemetry-records"></div></section>
     <footer class="browser-status"><span id="results-count">Choose a location</span><div id="search-state" class="search-state idle" role="status"><span class="state-dot"></span><span>Ready</span></div></footer>
@@ -63,5 +67,6 @@
   <div class="file-editor-layout"><aside id="file-editor-sidebar" class="file-editor-sidebar"></aside><section id="file-editor-main" class="file-editor-main" aria-label="File contents"></section></div>
 </dialog>
 <script src="/ui/markdown-it.js?v=15.0.3" defer></script>
-<script src="/ui/console.js?v=file-editor-20261021c" defer></script>
+<script src="/ui/sources.js?v=sources-20261225" defer></script>
+<script src="/ui/console.js?v=sources-20261225" defer></script>
 </body></html>
