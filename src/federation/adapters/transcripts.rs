@@ -5,6 +5,16 @@ use tokio::{
     process::Command,
 };
 
+pub(super) const SOURCE: Source = Source {
+    id: "transcripts",
+    label: "Local transcripts",
+    description: "Agent session logs on this host: messages with every word, one hit per session.",
+    default_on: true,
+    budget_ms: 4000,
+    setup: "",
+    connect: |_| Box::new(Transcripts::from_env()),
+};
+
 pub(super) struct Transcripts(pub Vec<PathBuf>);
 
 impl Transcripts {
@@ -28,11 +38,13 @@ impl Transcripts {
 }
 
 impl SourceAdapter for Transcripts {
-    fn id(&self) -> &'static str {
-        "transcripts"
-    }
     fn capabilities(&self) -> Capabilities {
-        Capabilities::SEARCH_READ
+        Capabilities {
+            search: true,
+            live: true,
+            read: true,
+            ..Capabilities::NONE
+        }
     }
 
     fn search<'a>(&'a self, request: &'a Search, budget: Duration) -> BoxFuture<'a, Result<Page>> {
@@ -253,6 +265,7 @@ fn rank_sessions(
         partial,
         truncated,
         timed_out,
+        ..Page::default()
     }
 }
 

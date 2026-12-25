@@ -4,14 +4,30 @@ use crate::{
     mcp::{MeshService, SearchArgs},
 };
 
+pub(super) const SOURCE: Source = Source {
+    id: "files",
+    label: "Files",
+    description:
+        "Files on every GrepMesh host, by text; file_hosts and file_roots narrow the scope.",
+    default_on: true,
+    budget_ms: 4000,
+    setup: "",
+    connect: |service| Box::new(Files(service)),
+};
+
 pub(super) struct Files<'a>(pub &'a MeshService);
 
 impl SourceAdapter for Files<'_> {
-    fn id(&self) -> &'static str {
-        "files"
-    }
     fn capabilities(&self) -> Capabilities {
-        Capabilities::SEARCH_READ
+        Capabilities {
+            search: true,
+            indexed: true,
+            live: true,
+            hosts: true,
+            preview: true,
+            read: true,
+            ..Capabilities::NONE
+        }
     }
 
     fn search<'a>(&'a self, request: &'a Search, budget: Duration) -> BoxFuture<'a, Result<Page>> {
@@ -52,6 +68,7 @@ impl SourceAdapter for Files<'_> {
                 partial: response.partial,
                 timed_out: false,
                 truncated: response.truncated,
+                ..Page::default()
             })
         })
     }
