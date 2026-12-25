@@ -906,6 +906,20 @@ pub struct RedactionConfig {
     pub extra_patterns: Vec<String>,
     #[serde(default)]
     pub index_secret_files: bool,
+    /// Fingerprints of known secrets (no values): results show a secret's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_secrets_file: Option<PathBuf>,
+}
+
+impl RedactionConfig {
+    /// Apply a settings form: a field the form does not have keeps its value.
+    pub(crate) fn updated(&self, form: &serde_json::Value) -> serde_json::Result<Self> {
+        let mut merged = serde_json::to_value(self)?;
+        if let (Some(merged), Some(form)) = (merged.as_object_mut(), form.as_object()) {
+            merged.extend(form.clone());
+        }
+        serde_json::from_value(merged)
+    }
 }
 
 impl AppConfig {
@@ -995,6 +1009,22 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::{default_exclude_globs, default_exclude_globs_for, AppConfig};
+
+    #[test]
+    fn a_settings_form_keeps_fields_it_does_not_have() {
+        let current = super::RedactionConfig {
+            known_secrets_file: Some("/var/lib/known.json".into()),
+            index_secret_files: true,
+            ..Default::default()
+        };
+        let saved = current
+            .updated(&serde_json::json!({"mcp": "off", "index_secret_files": false}))
+            .unwrap();
+        assert_eq!(saved.known_secrets_file, current.known_secrets_file);
+        assert_eq!(saved.mcp, super::McpRedactionMode::Off);
+        assert!(!saved.index_secret_files);
+        assert!(current.updated(&serde_json::json!({"mcp": "?"})).is_err());
+    }
 
     #[test]
     fn index_secret_files_omits_only_the_builtin_secret_globs() {

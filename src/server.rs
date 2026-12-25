@@ -34,9 +34,10 @@ struct AppState {
 
 pub async fn run_server(mut config: AppConfig) -> Result<()> {
     let redaction_policy = Arc::new(std::sync::RwLock::new(
-        crate::redact::compile_policy(&config.redaction)
+        crate::redact::load_policy(&config.redaction)
             .map_err(|error| anyhow!("invalid redaction policy: {error}"))?,
     ));
+    crate::known_secrets::spawn_refresh(Arc::clone(&redaction_policy));
     let peer_auth_token = config
         .peer_auth_token_env
         .as_deref()

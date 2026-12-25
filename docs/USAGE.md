@@ -82,6 +82,14 @@ GrepMesh is optimized for a comfortable local-first default. It does not silentl
 
 The built-in exclusions are operational rather than security policy: dependency/build/cache trees and dynamic pseudo-filesystems such as `/proc`, `/sys`, `/dev`, and `/run` are skipped because indexing them is noisy, expensive, or unstable. Add any organization-specific exclusions explicitly with `exclude_globs`. Peer bearer authentication is also opt-in through `peer_auth_token_env`.
 
+### Finding where a password is written
+
+Type the password (or any other string) into the ordinary search. Credential files (`.env`, keys, `*secret*` and the like) stay out of the index, but the live scan reads them. There a hit gives only the place and the setting's name, for example `DB_PASS=[REDACTED]`, without neighbouring lines, and only when the whole value was typed: parts of a value and regular expressions find nothing in such files, so a value cannot be guessed piece by piece. `limits.search_live_exclude_globs` still keeps a path out of the live scan too.
+
+The typed text is not written to telemetry or search history (only its length is) and is not passed to `rg` in its arguments.
+
+Optionally, `redaction.known_secrets_file` names a file with fingerprints of known secrets, as written by `leakwatch fingerprint` (it holds no values). A known secret in any output is then shown by name: `[REDACTED:name]`. Copy the file over whenever it suits; it is read again within half a minute of a change. Without the file, or with a broken one, search works as usual.
+
 ## Image OCR
 
 Image OCR is enabled by default because the bilingual model set is small. GrepMesh uses OAR-OCR with automatic model download and caches models under OAR-OCR's normal cache (`~/.oar` unless `OAR_HOME` is set). The default pipeline is `pp-ocrv6_tiny_det.onnx` + `eslav_pp-ocrv5_mobile_rec.onnx` + `ppocrv5_eslav_dict.txt`; the Eastern-Slavic dictionary contains both Latin and Cyrillic characters.

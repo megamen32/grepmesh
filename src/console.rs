@@ -323,12 +323,12 @@ async fn save_settings(State(state): State<ConsoleState>, Json(request): Json<Va
         };
     }
     if let Some(value) = request.get("redaction") {
-        next.redaction = match serde_json::from_value(value.clone()) {
+        next.redaction = match next.redaction.updated(value) {
             Ok(redaction) => redaction,
             Err(error) => return bad_request(format!("invalid redaction settings: {error}")),
         };
     }
-    let compiled = match crate::redact::compile_policy(&next.redaction) {
+    let compiled = match crate::redact::load_policy(&next.redaction) {
         Ok(policy) => policy,
         Err(error) => return bad_request(format!("invalid extra_patterns regex: {error}")),
     };
@@ -383,7 +383,7 @@ async fn redaction_test(Json(request): Json<Value>) -> Response {
         Ok(policy) => policy,
         Err(error) => return bad_request(format!("invalid redaction settings: {error}")),
     };
-    let compiled = match crate::redact::compile_policy(&policy) {
+    let compiled = match crate::redact::load_policy(&policy) {
         Ok(policy) => policy,
         Err(error) => return bad_request(format!("invalid extra_patterns regex: {error}")),
     };

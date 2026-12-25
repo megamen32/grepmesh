@@ -34,7 +34,10 @@ struct HostTiming {
 #[derive(Clone, Serialize, Deserialize)]
 struct SearchTelemetry {
     job_id: String,
-    query: String,
+    /// Never the text itself: people search for passwords. Older records held it as
+    /// `query`, which is dropped on load.
+    #[serde(default)]
+    query_shape: String,
     started_ms: u64,
     finished_ms: u64,
     duration_ms: u64,
@@ -218,7 +221,7 @@ impl SearchJobs {
                     started,
                     record: SearchTelemetry {
                         job_id: job_id.clone(),
-                        query: args.query.chars().take(512).collect(),
+                        query_shape: crate::secret_search::query_shape(&args.query),
                         started_ms,
                         finished_ms: 0,
                         duration_ms: 0,
@@ -1076,7 +1079,7 @@ mod tests {
                 started: Instant::now() - Duration::from_millis(30),
                 record: SearchTelemetry {
                     job_id: "job-telemetry".into(),
-                    query: "needle".into(),
+                    query_shape: "1 words, 6 characters".into(),
                     started_ms: now_ms() - 30,
                     finished_ms: 0,
                     duration_ms: 0,
@@ -1132,7 +1135,7 @@ mod tests {
         assert_eq!(modified, fs::metadata(&path).unwrap().modified().unwrap());
         let data = restored.telemetry().unwrap();
         let record = &data["records"][0];
-        assert_eq!(record["query"], "needle");
+        assert_eq!(record["query_shape"], "1 words, 6 characters");
         assert_eq!(record["status"], "partial");
         assert_eq!(record["result_count"], 2);
         assert!(record["duration_ms"].as_u64().unwrap() >= 30);
@@ -1144,7 +1147,7 @@ mod tests {
     fn telemetry_retention_bounds_age_count_and_bytes() {
         let make = |finished_ms| SearchTelemetry {
             job_id: "job-retention".into(),
-            query: "q".repeat(4096),
+            query_shape: "q".repeat(4096),
             started_ms: finished_ms,
             finished_ms,
             duration_ms: 1,

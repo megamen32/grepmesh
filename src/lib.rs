@@ -13,6 +13,7 @@ pub mod console;
 mod federation;
 pub mod index;
 pub mod jobs;
+mod known_secrets;
 pub mod mcp;
 mod media_limits;
 #[cfg(unix)]
@@ -34,6 +35,7 @@ pub mod ranked;
 pub mod rebuild_guard;
 mod redact;
 pub mod remote_index;
+mod secret_search;
 pub mod server;
 pub mod stt;
 pub mod tasks;

@@ -15,7 +15,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command as TokioCommand,
     time::{timeout, Instant},
 };
@@ -1235,7 +1235,7 @@ impl LocalBackend {
         }
 
         let (sender, mut received) = tokio::sync::mpsc::channel(16);
-        let mut live_excludes = self.exclude_globs.clone();
+        let mut live_excludes = crate::secret_search::live_exclude_globs(&self.exclude_globs);
         live_excludes.extend(self.limits.search_live_exclude_globs.iter().cloned());
         // Relative path globs can have different meaning for each root.
         let scan_roots = if self.limits.search_live_deduplicate_roots && path_globs.is_empty() {
@@ -1839,16 +1839,21 @@ async fn search_text_impl(
     command
         .arg("--max-filesize")
         .arg(max_file_bytes.to_string())
-        .arg("--")
-        .arg(query)
-        .arg(".");
+        // The typed text may be a password; arguments are visible to every local user.
+        .args(["-f", "-", "--", "."]);
     let mut child = command
         .current_dir(root)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("start rg search in {}", root.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // rg may stop reading early on a bad pattern; its own diagnostic explains that.
+        let patterns = crate::secret_search::pattern_lines(query);
+        let _ = stdin.write_all(patterns.as_bytes()).await;
+    }
     let Some(mut stdout) = child.stdout.take() else {
         terminate_child(&mut child).await;
         return Err(anyhow!("rg search did not provide stdout"));
@@ -2098,17 +2103,18 @@ async fn search_hit_from_rg_line(
     };
     let abs = root.join(strip_current_dir_prefix(rel_path));
     let remaining = deadline.saturating_duration_since(Instant::now());
-    let context = if context_lines == 0 {
-        vec![MatchLine {
-            line_number: line_no,
-            text: text.to_owned(),
-        }]
-    } else {
-        timeout(remaining, read_context(&abs, line_no, context_lines))
-            .await
-            .map_err(|_| anyhow!("rg search timed out"))??
-    };
-    Ok(Some(SearchHit {
+    let context =
+        if context_lines == 0 || crate::secret_search::is_secret_file(&abs.display().to_string()) {
+            vec![MatchLine {
+                line_number: line_no,
+                text: text.to_owned(),
+            }]
+        } else {
+            timeout(remaining, read_context(&abs, line_no, context_lines))
+                .await
+                .map_err(|_| anyhow!("rg search timed out"))??
+        };
+    let hit = SearchHit {
         live_rg: true,
         score: None,
         host_id: host_id.to_string(),
@@ -2128,7 +2134,8 @@ async fn search_hit_from_rg_line(
                 .unwrap_or(1),
         },
         ..Default::default()
-    }))
+    };
+    Ok(crate::secret_search::visible_hit(hit, query, mode))
 }
 
 async fn find_paths_impl(
