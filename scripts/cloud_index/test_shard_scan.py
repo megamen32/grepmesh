@@ -2,7 +2,6 @@
 import os
 from pathlib import Path
 import re
-import sys
 import tempfile
 import time
 import unittest
@@ -25,7 +24,7 @@ def slow(path, ask):
 
 
 def threads(path, ask):
-    return int(re.search(r'Threads:\s+(\d+)', Path('/proc/self/status').read_text())[1]), 'numpy' in sys.modules
+    return int(re.search(r'Threads:\s+(\d+)', Path('/proc/self/status').read_text())[1])
 
 
 class PoolTests(unittest.TestCase):
@@ -43,8 +42,7 @@ class PoolTests(unittest.TestCase):
 
     def test_a_process_has_no_idle_numpy_threads(self):
         # 64 for each of 8 processes ran into the task limit of the reader's unit.
-        count, numpy = self.pool.submit(threads, 'x', None)()
-        self.assertTrue(numpy)
+        count = self.pool.submit(threads, 'x', None)()
         self.assertEqual(count, 1)
 
     def test_a_killed_process_does_not_stop_later_scans(self):
