@@ -1,5 +1,4 @@
 """Identical text is stored and searched once, and every path of it stays findable."""
-import io
 import json
 from pathlib import Path
 import sqlite3
@@ -9,8 +8,9 @@ import unittest
 
 import cloud_index as ci
 from multi_cloud import MultiReader
+from serve_fixture import stream as fixture_stream
 from refresh_source import StagingStore, build, partition
-from shared_bodies import MAX_COPIES, bucket_of, record_paths, shown_path, with_copies
+from shared_bodies import MAX_COPIES, bucket_of, record_paths, shown_path, snapshot_time, with_copies
 from test_refresh_source import stream
 
 BUCKETS = 4
@@ -23,6 +23,12 @@ class PureTests(unittest.TestCase):
     def test_same_text_always_lands_in_the_same_bucket(self):
         shas = [ci.digest(str(i).encode()) for i in range(200)]
         self.assertEqual({bucket_of(s, 8) for s in shas}, set(range(8)))
+
+    def test_a_repacked_archive_keeps_its_time(self):
+        self.assertEqual(snapshot_time({'generated_at': 5.0}, 9.0), 5.0)
+
+    def test_a_fresh_stream_is_as_old_as_now(self):
+        self.assertEqual(snapshot_time({}, 9.0), 9.0)
 
     def test_copies_travel_with_their_text(self):
         doc = {'kind': 'document', 'path': '/a', 'size': 1, 'mtime_ns': 5, 'sha256': 's', 'body': 'x'}
@@ -44,6 +50,22 @@ class PureTests(unittest.TestCase):
 
     def test_the_shortest_path_is_shown(self):
         self.assertEqual(shown_path(['/wt/fix/a.rs', '/main/a.rs', '/copy/a.rs']), '/copy/a.rs')
+
+
+class FixtureTests(unittest.TestCase):
+    """The Rust integration test feeds its reader with this stream."""
+
+    def test_fixture_stream_groups_identical_bodies(self):
+        for documents, expected in [
+            ({}, []),
+            ({'/a': 'x', '/b': 'y'}, [['/a'], ['/b']]),
+            ({'/c': 'x', '/a': 'x', '/b': 'y'}, [['/a', '/c'], ['/b']]),
+        ]:
+            with self.subTest(documents=documents):
+                head, *records, end = map(json.loads, fixture_stream(documents, 'server-88'))
+                self.assertEqual((head['kind'], head['source_host']), ('begin', 'server-88'))
+                self.assertEqual([[path for path, _, _ in record_paths(r)] for r in records], expected)
+                self.assertEqual((end['kind'], end['count']), ('end', len(documents)))
 
 
 class ArchiveTests(unittest.TestCase):

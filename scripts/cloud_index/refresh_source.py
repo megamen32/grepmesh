@@ -163,7 +163,10 @@ def partition(stream, root, host, source_root, buckets, reserve):
         with gzip.open(root / name, 'rb') as f:
             for block in iter(lambda: f.read(1024 * 1024), b''):
                 identity.update(block)
+    if oversized and header.get('oversize'):
+        raise ValueError('Large documents both in the stream and by reference')
     return {'generation': identity.hexdigest()[:24], 'documents': total,
+            'oversize': header.get('oversize'),
             'oversized': oversized, 'texts': len(seen), 'counts': counts, 'skipped': footer.get('skipped', {})}
 
 
@@ -200,6 +203,9 @@ def build(staging, scratch, receipt, host, source_root, buckets):
         (scratch / 'oversize.gz').unlink()
         entries[0]['oversize'] = {'host': host, 'snapshot': snapshot,
                                   'gram_filter': large['gram_filter']}
+    elif receipt.get('oversize'):
+        # A repacked archive keeps its large documents where they are.
+        entries[0]['oversize'] = receipt['oversize']
     return entries
 
 
