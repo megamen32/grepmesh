@@ -2895,8 +2895,13 @@ mod tests {
                 ))
                 .unwrap();
             let paths: Vec<_> = found.hits.iter().map(|hit| hit.path.clone()).collect();
-            let wanted = ["a/b/c/d/e/new.txt", "app/.token", "app/settings.json"]
-                .map(|name| root.join(name).display().to_string());
+            let wanted = [
+                "a/b/c/d/e/new.txt",
+                "app/.token",
+                "app/settings.json",
+                "app/settings.json.bak-1",
+            ]
+            .map(|name| root.join(name).display().to_string());
             assert_eq!(paths, wanted, "{found:?}");
             return;
         }
@@ -2905,7 +2910,12 @@ mod tests {
         fs::create_dir_all(&deep).unwrap();
         fs::write(deep.join("new.txt"), "marker\n").unwrap();
         fs::create_dir(temp.path().join("app")).unwrap();
-        for name in ["settings.json", ".token", "other.log"] {
+        for name in [
+            "settings.json",
+            "settings.json.bak-1",
+            ".token",
+            "other.log",
+        ] {
             fs::write(temp.path().join("app").join(name), "marker\n").unwrap();
         }
         let rg = temp.path().join("rg");
