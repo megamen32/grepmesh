@@ -10,6 +10,7 @@ import argparse, contextlib, fnmatch, hashlib, json, os, re, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from gram_filter import query_bits
+from shards_ahead import SECTIONS_AHEAD
 from cloud_index import CloudStore, Reader, sre_literal_required, incomplete_note, SharedShardCache, ensure_tmpfs, safe_scope, serve, MIB, MAX_RESULTS, HOST, \
     compile_bounded_regex, regex_match_positions
 from oversize_support import OversizeIndex, oversize_pointer_key
@@ -376,7 +377,7 @@ class MultiReader:
                 return reader.scope,TimeoutError('Global cloud text deadline; scope not searched')
             return read_scope(reader,budget)
         if selected:
-            # Four independent scopes at most. Each queued scope receives the
+            # Sections download side by side and are searched one at a time. Each receives the
             # remaining global budget, never a fresh per-scope deadline.
             if glob:
                 # Path SQL uses Python casefold callbacks. Parallel SQLite scans
@@ -387,7 +388,7 @@ class MultiReader:
             else:
                 # Results keep scope order, so once there are enough of them the
                 # scopes still waiting cannot change the answer.
-                pool=ThreadPoolExecutor(max_workers=min(4,len(selected)))
+                pool=ThreadPoolExecutor(max_workers=min(SECTIONS_AHEAD,len(selected)))
                 try:
                     for name,out in pool.map(read_with_shared_deadline,selected):
                         add_result(name,out)

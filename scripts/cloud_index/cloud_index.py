@@ -6,11 +6,11 @@ The native fleet database is NEVER deleted or modified by this module.
 from __future__ import annotations
 import argparse, base64, collections, itertools, contextlib, fnmatch, gzip, hashlib, hmac, io, json
 import os, pathlib, re, shlex, shutil, sqlite3, subprocess, sys, threading, time, zlib
-from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote
 
 import gram_filter
+from shards_ahead import FETCHES, SHARDS_AHEAD, prefetched_shards
 from shared_bodies import copies_of, json_bytes, record_paths, shown_path, snapshot_time
 
 P = pathlib.Path
@@ -546,73 +546,6 @@ def get_gram_filters(store,spec,scope,manifest_sha,shards):
     return found
 
 
-def prefetched_shards(store, parts, cached, started, deadline_seconds, workers=6, limiter=None):
-    """Fetch a bounded lookahead of cloud blobs concurrently, preserving order.
-
-    Only compressed bytes are fetched by workers. A single owning query thread
-    verifies checksums, opens SQLite and mutates its bounded tmpfs LRU cache.
-    This never admits a partially downloaded shard as a search result.
-    """
-    if not parts:
-        return
-    queue = collections.deque()
-    remaining = iter(parts)
-    # The popped current future counts against this queue's RAM headroom.
-    max_queued = max(1,min(workers, len(parts)))
-    pool = ThreadPoolExecutor(max_workers=max_queued,
-                              thread_name_prefix='grepmesh-cloud-get')
-    def bounded_get(key, size):
-        if limiter is None:
-            return store.get(key, size)
-        remaining = deadline_seconds - (time.monotonic() - started)
-        if remaining <= 0 or not limiter.acquire(timeout=remaining):
-            raise TimeoutError('Shared cloud fetch admission deadline')
-        try:
-            # A query may expire while waiting for an earlier timed-out
-            # query's rclone subprocess. Never start a stale cloud fetch.
-            if time.monotonic() - started >= deadline_seconds:
-                raise TimeoutError('Shared cloud fetch deadline')
-            return store.get(key, size)
-        finally:
-            limiter.release()
-
-    def submit_one():
-        try:
-            part = next(remaining)
-        except StopIteration:
-            return
-        if part['sha256'] in cached:
-            queue.append((part, None))
-        else:
-            future = pool.submit(bounded_get, part['key'], part['packed_bytes'])
-            queue.append((part, future))
-    try:
-        for _ in range(max_queued):
-            submit_one()
-        while queue:
-            part, future = queue.popleft()
-            if future is None:
-                payload = None
-            else:
-                budget = deadline_seconds - (time.monotonic()-started)
-                if budget <= 0:
-                    payload = TimeoutError('cloud shard deadline')
-                else:
-                    try:
-                        payload = future.result(timeout=budget)
-                    except Exception as error:
-                        payload = error
-            yield part, payload
-            # Refill only AFTER the caller consumes this result. This keeps
-            # the queued plus current futures within max_queued and still
-            # advances through every part when workers=1.
-            if time.monotonic()-started < deadline_seconds:
-                submit_one()
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
-
-
-
 def sql_path_rows(connection, table, pattern, roots, authorized_roots, path_globs, deadline, limit):
     """Read only matching authorized rows from the existing immutable SQLite.
 
@@ -667,14 +600,14 @@ class SharedShardCache:
     The cache includes decoded SQLite shard files, not the transient compressed
     request bodies; those remain subject to caller memory/cgroup bounds.
     """
-    def __init__(self,limit):
+    def __init__(self,limit,fetches=FETCHES):
         if not isinstance(limit,int) or limit < 64*MIB:
             raise ValueError('Shared cache requires at least 64 MiB')
         self.limit=limit
         self.lock=threading.RLock()
         # Shared across all Reader queries, including old timed-out workers.
         # The rclone subprocess can outlive the query deadline (up to 90s).
-        self.fetch_slots=threading.BoundedSemaphore(2)
+        self.fetch_slots=threading.BoundedSemaphore(fetches)
         self.entries=collections.OrderedDict()
         self.used=0
 
@@ -924,6 +857,15 @@ class Reader:
                 finally:c.close()
         raise FileNotFoundError('Historical path is not in the searchable cloud snapshot')
 
+    def candidates(self,m,literal,glob):
+        """Shards that may hold this literal text, in archive order."""
+        wanted=gram_filter.query_bits(literal);folded=literal.casefold()
+        return [part for part in m['parts'] if glob or (
+            might_match(part['bloom'],folded) and
+            (part['sha256'] not in self.quadgram_filters or
+             quadgram_might_match(self.quadgram_filters[part['sha256']],literal)) and
+            (part['sha256'] not in self.gram_filters or
+             gram_filter.may_contain(self.gram_filters[part['sha256']],wanted)))]
     def query(self,query,limit=20,glob=False,case_sensitive=False,roots=None,path_globs=None,deadline_seconds=25,authorized_roots=None,regex=False):
         if not query or len(query)>2048:raise ValueError('Query must be 1..2048 characters')
         limit=max(1,min(limit,MAX_RESULTS));hits=[];incomplete=[];started=time.monotonic();reads0=self.store.gets
@@ -936,9 +878,16 @@ class Reader:
             gram_source=sre_literal_required(query) or ''
         else:
             std_compiled=None;gram_source='' if glob else query
-        with self.lock:
-            if not self.manifest:self.refresh()
-            m=self.manifest
+        if not self.manifest:
+            with self.lock:
+                if not self.manifest:self.refresh()
+        m=self.manifest
+        # A search by name reads the path index alone, without the shards.
+        candidates=[] if glob and m.get('path_index') else self.candidates(m,gram_source,glob)
+        # Sections share one lock: download before it, or they download one after another.
+        with contextlib.closing(prefetched_shards(self.store,candidates,self.cache,started,deadline_seconds,
+                workers=SHARDS_AHEAD if self.shared_cache else 6,
+                limiter=self.shared_cache.fetch_slots if self.shared_cache else None)) as prefetched, self.lock:
             if roots and not any(r in ['local',self.scope,m['source_root']] for r in roots):
                 permitted=[str(P(r)) for r in roots if P(r).is_absolute() and P(r).is_relative_to(m['source_root'])]
                 if not permitted:raise ValueError('No authorized root in this corpus')
@@ -969,16 +918,7 @@ class Reader:
                     'cloud_fetches':self.store.gets-reads0,
                     'elapsed_ms':round((time.monotonic()-started)*1000,2),
                     'complete_for_policy':m['complete_for_policy']}
-            wanted=gram_filter.query_bits(gram_source)
-            candidates=[part for part in m['parts'] if glob or (
-                might_match(part['bloom'],gram_source.casefold()) and
-                (part['sha256'] not in self.quadgram_filters or
-                 quadgram_might_match(self.quadgram_filters[part['sha256']],gram_source)) and
-                (part['sha256'] not in self.gram_filters or
-                 gram_filter.may_contain(self.gram_filters[part['sha256']],wanted)))]
             searched=0
-            prefetched=prefetched_shards(self.store,candidates,self.cache,started,deadline_seconds,
-                workers=2 if self.shared_cache else 6, limiter=self.shared_cache.fetch_slots if self.shared_cache else None)
             for part,downloaded in prefetched:
                 if time.monotonic()-started>deadline_seconds:incomplete.append('query deadline reached; remaining shards not searched');break
                 try:
@@ -1047,7 +987,6 @@ class Reader:
                     searched+=1
                 except Exception as e:incomplete.append(type(e).__name__+': '+str(e)[:180])
                 if len(hits)>limit:break
-            prefetched.close()
         return {'shards_total':len(candidates),'shards_missed':len(candidates)-searched if incomplete else 0,'results':hits[:limit],'partial':bool(incomplete),'truncated':len(hits)>limit,'warnings':incomplete,'content_indexed':True,'scope':self.scope,'source_documents':m['documents'],'cache_bytes':self.used,'cache_limit_bytes':self.limit,'cloud_fetches':self.store.gets-reads0,'elapsed_ms':round((time.monotonic()-started)*1000,2),'complete_for_policy':m['complete_for_policy']}
 
 
