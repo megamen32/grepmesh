@@ -1,6 +1,7 @@
 """Shards are searched in several processes; the answer is the one a single process gives."""
 import os
 from pathlib import Path
+import re
 import tempfile
 import time
 import unittest
@@ -22,6 +23,10 @@ def slow(path, ask):
     return [], None
 
 
+def threads(path, ask):
+    return int(re.search(r'Threads:\s+(\d+)', Path('/proc/self/status').read_text())[1])
+
+
 class PoolTests(unittest.TestCase):
     def setUp(self):
         self.pool = shard_scan.ScanPool(4)
@@ -34,6 +39,11 @@ class PoolTests(unittest.TestCase):
         for scan in [self.pool.submit(slow, 'x', None) for _ in range(4)]:
             self.assertEqual(scan(), ([], None))
         self.assertLess(time.monotonic() - began, 1.5)
+
+    def test_a_process_has_no_idle_numpy_threads(self):
+        # 64 for each of 8 processes ran into the task limit of the reader's unit.
+        count = self.pool.submit(threads, 'x', None)()
+        self.assertEqual(count, 1)
 
     def test_a_killed_process_does_not_stop_later_scans(self):
         scan = self.pool.submit(die, 'x', None)
