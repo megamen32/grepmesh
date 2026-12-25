@@ -246,7 +246,10 @@ async fn local_console_ui_and_catalog_have_a_browser_safe_success_shape() {
         assert!(ui.contains(&format!("data-sort=\"{column}\"")));
     }
     assert!(ui.contains("<script src=\"/ui/markdown-it.js?v=15.0.3\" defer></script>"));
-    assert!(ui.contains("<script src=\"/ui/console.js?v=file-editor-20261021c\" defer></script>"));
+    assert!(ui.contains("<script src=\"/ui/sources.js?v=sources-20261225\" defer></script>"));
+    assert!(ui.contains("<script src=\"/ui/console.js?v=sources-20261225\" defer></script>"));
+    assert!(ui.contains("id=\"sources-section\""));
+    assert!(ui.contains("id=\"source-results\""));
     assert!(!ui.contains("Directory browsing is not available yet."));
     assert!(ui.contains("id=\"host-failures\""));
 
@@ -268,6 +271,27 @@ async fn local_console_ui_and_catalog_have_a_browser_safe_success_shape() {
     assert!(script.contains("streamSearch"));
     assert!(script.contains("/api/host-status"));
     assert!(script.contains("/api/telemetry"));
+    assert!(script.contains("/api/federated/search"));
+    assert!(script.contains("GrepMeshSources"));
+    let sources_script = client
+        .get(format!(
+            "{}/ui/sources.js?v=sources-20261225",
+            harness.local_base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sources_script.status(), StatusCode::OK);
+    assert!(sources_script
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/javascript")));
+    assert!(sources_script
+        .text()
+        .await
+        .unwrap()
+        .contains("globalThis.GrepMeshSources"));
     let markdown = client
         .get(format!("{}/ui/markdown-it.js?v=15.0.3", harness.local_base))
         .send()
@@ -297,6 +321,17 @@ async fn local_console_ui_and_catalog_have_a_browser_safe_success_shape() {
             && host.get("bearer").is_none()
             && host.get("url").is_none()
     }));
+
+    let sources = client
+        .get(format!("{}/api/sources", harness.local_base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sources.status(), StatusCode::OK);
+    assert_browser_json(&sources);
+    let sources: Value = sources.json().await.unwrap();
+    assert!(sources["sources"].is_array());
+    assert!(sources["capabilities"].is_object());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -10,6 +10,17 @@ pub(super) struct Endpoint {
     pub header: Option<(&'static str, String)>,
 }
 
+pub(super) fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// A trimmed setting; blank counts as absent.
+pub(super) fn non_empty(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 pub(super) async fn call_tool(
     client: &Client,
     endpoint: &Endpoint,
@@ -77,6 +88,13 @@ mod tests {
         for body in [text, structured, &stream] {
             assert_eq!(tool_payload(body).unwrap(), json!({"a":1}));
         }
+    }
+
+    #[test]
+    fn blank_settings_count_as_absent() {
+        assert_eq!(non_empty(Some(" a ".into())), Some("a".to_owned()));
+        assert_eq!(non_empty(Some("  ".into())), None);
+        assert_eq!(non_empty(None), None);
     }
 
     #[test]

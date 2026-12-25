@@ -169,6 +169,7 @@ pub(crate) fn router(
         .route("/ui/console.css", get(stylesheet))
         .route("/ui/console.js", get(script))
         .route("/ui/markdown-it.js", get(markdown_script))
+        .route("/ui/sources.js", get(sources_script))
         .route("/ui/settings", get(settings_page))
         .route("/ui/settings.js", get(settings_script))
         .route("/api/settings", get(settings).post(save_settings))
@@ -181,6 +182,8 @@ pub(crate) fn router(
         .route("/api/search/status", post(search_status))
         .route("/api/search/events", post(search_events))
         .route("/api/preview", post(preview))
+        .route("/api/sources", get(federated_sources))
+        .route("/api/federated/search", post(federated_search))
         .route("/api/backup/availability", get(backup_availability))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -406,6 +409,13 @@ async fn script() -> impl IntoResponse {
     )
 }
 
+async fn sources_script() -> impl IntoResponse {
+    (
+        [("content-type", "application/javascript; charset=utf-8")],
+        include_str!("../web/sources.js"),
+    )
+}
+
 async fn markdown_script() -> impl IntoResponse {
     (
         [("content-type", "application/javascript; charset=utf-8")],
@@ -578,6 +588,39 @@ async fn search(State(state): State<ConsoleState>, Json(mut request): Json<Value
             Err(error) => bad_request(error.to_string()),
         },
         Err(error) => bad_request(error.to_string()),
+    }
+}
+
+async fn federated_sources(State(state): State<ConsoleState>) -> Json<Value> {
+    Json(crate::federation::list(&state.service))
+}
+
+async fn federated_search(
+    State(state): State<ConsoleState>,
+    Json(mut request): Json<Value>,
+) -> Response {
+    if let Err(error) = reject_browser_metadata(&request) {
+        return error;
+    }
+    let reveal = match take_reveal(&mut request) {
+        Ok(reveal) => reveal,
+        Err(error) => return bad_request(error),
+    };
+    match crate::federation::call(&state.service, request).await {
+        Ok(data) => Json(redact_console_data(&state, data, reveal)).into_response(),
+        Err(error) => bad_request(error.to_string()),
+    }
+}
+
+/// Removes the browser-only `reveal` flag so federation arguments stay strict.
+fn take_reveal(request: &mut Value) -> Result<bool, &'static str> {
+    match request
+        .as_object_mut()
+        .and_then(|object| object.remove("reveal"))
+    {
+        None => Ok(false),
+        Some(Value::Bool(reveal)) => Ok(reveal),
+        Some(_) => Err("reveal must be a boolean"),
     }
 }
 
@@ -1124,6 +1167,35 @@ fn bad_request(message: impl Into<String>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn take_reveal_removes_the_flag_and_rejects_non_booleans() {
+        let cases = [
+            (json!({"query": "q"}), Ok(false), json!({"query": "q"})),
+            (
+                json!({"query": "q", "reveal": true}),
+                Ok(true),
+                json!({"query": "q"}),
+            ),
+            (
+                json!({"query": "q", "reveal": false}),
+                Ok(false),
+                json!({"query": "q"}),
+            ),
+            (
+                json!({"query": "q", "reveal": "yes"}),
+                Err("reveal must be a boolean"),
+                json!({"query": "q"}),
+            ),
+        ];
+        for (input, expected, remaining) in cases {
+            let mut request = input;
+            assert_eq!(take_reveal(&mut request), expected);
+            if expected.is_ok() {
+                assert_eq!(request, remaining);
+            }
+        }
+    }
 
     #[test]
     fn browser_rejects_client_supplied_filesystem_acl() {
