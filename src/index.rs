@@ -3427,6 +3427,7 @@ impl IndexManager {
             }
             let mut pending = persistent_state.is_none();
             let mut draining = false;
+            let mut sweep_cursor = 0;
             let mut hot_batches = HotBatches::new();
             let mut generation = 0;
             loop {
@@ -3527,9 +3528,13 @@ impl IndexManager {
                                             fs::canonicalize(root).ok().filter(|p| p != root)
                                         })
                                         .collect::<Vec<_>>();
-                                    missing =
-                                        event_queue::transient_candidates(&c, cutoff, &aliases)
-                                            .map_err(|e| e.to_string())?;
+                                    (missing, sweep_cursor) = event_queue::transient_candidates(
+                                        &c,
+                                        cutoff,
+                                        &aliases,
+                                        sweep_cursor,
+                                    )
+                                    .map_err(|e| e.to_string())?;
                                 }
                                 Ok(batch)
                             })
