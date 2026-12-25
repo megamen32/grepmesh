@@ -6262,7 +6262,7 @@ mod tests {
         fs::write(&path, "old_token").unwrap();
         index.replace_document(&path, "old_token").unwrap();
         fs::write(&path, "unreadable replacement").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
         if fs::File::open(&path).is_ok() {
             return;
         }
