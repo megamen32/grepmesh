@@ -11,6 +11,8 @@ CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/grepmesh-mcp
+# git checks merges in a throwaway object folder; /tmp is read-only and must stay visible.
+Environment=TMPDIR=/var/lib/grepmesh-mcp
 ExecStart=/usr/local/bin/grepmesh-mcp --config /etc/grepmesh-mcp/native.json --disk-usage-scan
 Nice=19
 IOSchedulingClass=idle
