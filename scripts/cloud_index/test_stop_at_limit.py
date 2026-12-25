@@ -1,5 +1,6 @@
 """A search that already has all its results does not open the remaining scopes."""
 from pathlib import Path
+import json
 import tempfile
 import time
 import unittest
@@ -54,6 +55,18 @@ class StopAtLimit(unittest.TestCase):
         self.assertEqual(len(out['results']), 290)
         self.assertFalse(out['truncated'])
         self.assertEqual(len(self.query('common word', 5000)['results']), 290)
+
+    def test_a_big_answer_loses_line_ends_before_places(self):
+        def answer(count, letters, budget):
+            hits = [{'path': f'/{n}', 'text': letters} for n in range(count)]
+            kept, cut = ci.fit_answer(hits, budget)
+            self.assertLessEqual(len(json.dumps(kept, ensure_ascii=False).encode()), budget)
+            return len(kept), cut
+        self.assertEqual(answer(1000, 'я' * 3000, 3 << 20), (1000, False))
+        self.assertEqual(answer(1000, '\x01' * 3000, 3 << 20), (1000, False))
+        self.assertEqual(answer(3, 'short', 1000), (3, False))
+        kept, cut = answer(1000, 'x' * 3000, 50_000)
+        self.assertTrue(cut and 100 < kept < 1000)
 
 
 if __name__ == '__main__':

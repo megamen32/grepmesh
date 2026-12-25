@@ -22,6 +22,14 @@ pub(crate) fn running_message(job_id: &str, found: usize) -> String {
     )
 }
 
+/// A finished search whose places did not all fit in this answer.
+pub(crate) fn more_pages_message(job_id: &str, cursor: &str) -> String {
+    format!(
+        "The search is finished, but there are more places. Call the tool search_status with \
+         job_id={job_id} and cursor={cursor}, and go on until no cursor is returned."
+    )
+}
+
 /// Whether a host has answered. A host that only failed says nothing about how long a search
 /// takes, so it must not start the countdown for the others.
 pub(crate) fn any_host_answered(
@@ -62,6 +70,12 @@ mod tests {
         assert!(nothing.contains("search_status") && nothing.contains("job_id=job-1"));
         assert!(nothing.contains("not a final answer"), "{nothing}");
         assert!(running_message("job-1", 7).contains("7 places so far"));
+    }
+
+    #[test]
+    fn a_finished_search_with_more_places_names_the_next_page() {
+        let message = more_pages_message("job-1", "page-2");
+        assert!(message.contains("job_id=job-1") && message.contains("cursor=page-2"));
     }
 
     #[test]

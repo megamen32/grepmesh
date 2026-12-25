@@ -23,6 +23,7 @@ INDEX_LAYOUT = 'fts5-trigram-detail-none-v2'
 MIB = 1024 * 1024
 MAX_DOCUMENT = MIB
 MAX_RESULTS = 1000  # the most places GrepMesh lets a caller ask for
+MAX_HITS_BYTES = 3 * MIB  # GrepMesh refuses an answer over 4 MiB as a whole
 MAX_RAW_SHARD = 64 * MIB
 MAX_MANIFEST = 16 * MIB
 BLOOM_BYTES = 16384
@@ -175,6 +176,23 @@ def sre_literal_required(pattern):
         pass  # accumulated contiguous prefix stays; later elements break it
     literal = ''.join(chr(c) for c in chars[:64])
     return literal if len(literal) >= 2 else None
+
+
+def fit_answer(hits,budget):
+    """Hits that fit `budget` bytes of JSON, and whether some were left out.
+
+    Many places matter more than long lines, so lines are cut to an even share first.
+    """
+    size=lambda hit:len(json.dumps(hit,ensure_ascii=False).encode())+2
+    if sum(map(size,hits))<=budget:return hits,False
+    share=max(200,budget//len(hits)//8)  # one character is up to 6 bytes of JSON
+    kept=[];used=0
+    for hit in hits:
+        short={**hit,'text':hit['text'][:share]}
+        used+=size(short)
+        if used>budget:return kept,True
+        kept.append(short)
+    return kept,False
 
 
 def compile_bounded_regex(pattern):
@@ -1213,6 +1231,7 @@ def serve(reader,port):
                         path_only=name=='find_paths' or (name in ('search','search_text') and query.startswith('path:') and args.get('mode')!='regex')
                         if name!='find_paths' and path_only:query=query[5:]
                         out=reader.query(query,int(args.get('limit',args.get('max_matches',20))),glob=path_only,case_sensitive=args.get('mode')=='literal',roots=args.get('roots'),path_globs=args.get('path_globs'),authorized_roots=allowed,regex=args.get('mode')=='regex')
+                        out['results'],cut=fit_answer(out['results'],MAX_HITS_BYTES);out['truncated']=out['truncated'] or cut
                         env=envelope(args,out['partial'],short_error(out['warnings']));env['truncated']=out['truncated'];out.update(env)
                         if name=='find_paths':out['paths']=[{'host':HOST,'path':r['path'],'kind':'file'} for r in out['results']]
                     else:raise ValueError('Unsupported tool')

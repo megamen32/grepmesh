@@ -163,7 +163,10 @@ impl SearchHit {
     /// Where the typed text starts in the line, from 1.
     fn with_column(self, query: &str, mode: &SearchMode) -> Self {
         let found = match mode {
-            SearchMode::Regex => None,
+            // ripgrep uses the same engine; a pattern only it accepts points at the line.
+            SearchMode::Regex => regex::Regex::new(query)
+                .ok()
+                .and_then(|pattern| pattern.find(&self.text).map(|found| found.start())),
             SearchMode::Ranked | SearchMode::Literal => self.text.find(query),
             SearchMode::CaseInsensitiveLiteral => self
                 .text
@@ -178,34 +181,9 @@ impl SearchHit {
 
     /// About how many bytes this hit takes in an answer.
     pub(crate) fn weight(&self) -> usize {
-        let lines = self.context.iter().map(|line| line.text.as_str());
-        crate::long_lines::weight(&self.path, lines.chain([self.text.as_str()]))
-    }
-
-    /// Keep only the part of long lines near the match.
-    fn with_short_lines(self) -> Self {
-        let (text, column) = crate::long_lines::store(self.text, self.column);
-        let context = self
-            .context
-            .into_iter()
-            .map(|line| {
-                let at = if line.line_number == self.line_number {
-                    self.column
-                } else {
-                    1
-                };
-                MatchLine {
-                    text: crate::long_lines::store(line.text, at).0,
-                    ..line
-                }
-            })
-            .collect();
-        Self {
-            text,
-            column,
-            context,
-            ..self
-        }
+        let lines = self.context.iter().map(|line| 40 + line.text.len());
+        let copies = self.copy_paths.iter().map(String::len);
+        300 + self.path.len() + self.text.len() + lines.sum::<usize>() + copies.sum::<usize>()
     }
 }
 
@@ -1250,9 +1228,7 @@ impl LocalBackend {
                                             .collect(),
                                         ..Default::default()
                                     })
-                                    .map(|hit| {
-                                        hit.with_column(&query, &column_mode).with_short_lines()
-                                    })
+                                    .map(|hit| hit.with_column(&query, &column_mode))
                                     .collect();
                                 Ok(SearchOutcome {
                                     hits,
@@ -1909,7 +1885,8 @@ impl LocalBackend {
 }
 
 /// Settings and the files people name lie near the top of a tree; a home folder has millions of
-/// files below. Look through the tops of all roots first, then through everything.
+/// files below. Start with the tops of all roots, then go through everything.
+/// This is an order, not a barrier: one slow root must not hold up the others.
 const TOP_LEVELS: usize = 3;
 
 fn scan_order<'a>(roots: &[&'a PathBuf]) -> Vec<(&'a PathBuf, Option<usize>)> {
@@ -2265,7 +2242,7 @@ async fn search_hit_from_rg_line(
         ..Default::default()
     };
     let hit = hit.with_column(query, mode);
-    Ok(crate::secret_search::visible_hit(hit, query, mode).map(SearchHit::with_short_lines))
+    Ok(crate::secret_search::visible_hit(hit, query, mode))
 }
 
 async fn find_paths_impl(

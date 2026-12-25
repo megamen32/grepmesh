@@ -723,7 +723,7 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
                 "protocolVersion": protocol_version,
                 "serverInfo": {"name": "grepmesh", "version": env!("CARGO_PKG_VERSION")},
                 "capabilities": {"tools": {"listChanged": false}},
-                "instructions": "Use GrepMesh when the location is unknown, the search may span multiple mesh hosts, or its configured cross-host scopes are needed. For a known local checkout or explicitly named local path, prefer bounded shell rg/find; it is faster and avoids unnecessary mesh fan-out. Search returns indexed passages first and scans authorized roots with live ripgrep in parallel. Set mode=literal or mode=regex for exact matching. Set rank=false for host/path/line order within the indexed and live groups. For multi-host search, set a small wait_ms and use read_text only for an exact result path and host. If a search returns state=running, it is not finished, even with empty results: call search_status with its job_id until state changes. Hits from a host named archive are older copies from the full cloud index and arrive after the live ones. Surface partial host_status failures rather than treating partial results as complete.",
+                "instructions": "Use GrepMesh when the location is unknown, the search may span multiple mesh hosts, or its configured cross-host scopes are needed. For a known local checkout or explicitly named local path, prefer bounded shell rg/find; it is faster and avoids unnecessary mesh fan-out. Search returns indexed passages first and scans authorized roots with live ripgrep in parallel. Set mode=literal or mode=regex for exact matching. Set rank=false for host/path/line order within the indexed and live groups. For multi-host search, set a small wait_ms and use read_text only for an exact result path and host. If a search returns state=running, it is not finished, even with empty results: call search_status with its job_id until state changes. Any answer with a cursor has more places: go on with search_status until no cursor is returned. Hits from a host named archive are older copies from the full cloud index and arrive after the live ones. Surface partial host_status failures rather than treating partial results as complete.",
             })
         }
         "tools/list" => {
@@ -960,9 +960,10 @@ pub(crate) async fn call_tool(
                 jobs.wait(&job_id, Duration::from_millis(wait_ms)).await;
                 let mut data = jobs.status(&job_id, None, None)?;
                 let running = jobs.is_running(&job_id);
-                if !running {
+                if !running && data.get("cursor").is_none() {
                     // Explicit wait callers historically receive a normal
-                    // final search response, not a job envelope.
+                    // final search response, not a job envelope. With more
+                    // pages to come they need the job to go on.
                     for field in [
                         "state",
                         "job_id",
@@ -976,7 +977,6 @@ pub(crate) async fn call_tool(
                             .remove(field);
                     }
                 }
-                data = short_lines(data, service);
                 if !verbose {
                     data = compact_job_search_data(data)?;
                 }
@@ -1020,7 +1020,7 @@ pub(crate) async fn call_tool(
                     .get("page_size")
                     .and_then(Value::as_u64)
                     .map(|value| value as usize);
-                let data = short_lines(jobs.status(job_id, cursor, page_size)?, service);
+                let data = jobs.status(job_id, cursor, page_size)?;
                 let data = if data.get("state").and_then(Value::as_str) == Some("expired")
                     || jobs.is_verbose(job_id)?
                 {
@@ -1060,14 +1060,6 @@ fn compact_job_search_data(data: Value) -> Result<Value> {
         }
     }
     Ok(compact)
-}
-
-/// Show only the part of long lines near the match, with secrets already masked.
-fn short_lines(data: Value, service: &MeshService) -> Value {
-    let policy = service.redaction_policy_snapshot();
-    crate::long_lines::show(data, |value| {
-        crate::redact::redact_mcp_value(value, &policy)
-    })
 }
 
 fn tool_content(data: Value, service: &MeshService) -> Result<Value> {
@@ -1170,7 +1162,6 @@ async fn start_search_task(state: &AppState, params: Value) -> Result<Value> {
 }
 
 fn finished_task_content(state: &AppState, job_id: &str, snapshot: Value) -> Result<Value> {
-    let snapshot = short_lines(snapshot, &state.service);
     let data = if state.jobs.is_verbose(job_id)? {
         snapshot
     } else {

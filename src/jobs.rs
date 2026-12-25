@@ -3,7 +3,7 @@ use crate::{
     config::LimitsConfig,
     long_lines::page_length,
     mcp::{HostsInput, MeshService, SearchArgs},
-    search_wait::{any_host_answered, expired_stragglers, running_message},
+    search_wait::{any_host_answered, expired_stragglers, more_pages_message, running_message},
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -294,10 +294,12 @@ impl SearchJobs {
                     let recorder = jobs.clone();
                     let record_job = completed_job_id.clone();
                     let record_host = target.clone();
+                    let publisher = service.clone();
                     let publish = Arc::new(move |hits: Vec<SearchHit>, index_done: bool| {
+                        let found = short_lines(json!({"results": hits}), &publisher);
                         if let Ok(mut entries) = recorder.inner.lock() {
                             if let Some(job) = entries.get_mut(&record_job) {
-                                Self::merge_result(job, json!({"results": hits}));
+                                Self::merge_result(job, found);
                                 if index_done {
                                     job.pending_index_hosts.remove(&record_host);
                                 }
@@ -354,6 +356,7 @@ impl SearchJobs {
                         .and_then(Value::as_array)
                         .map_or(0, Vec::len),
                 };
+                let outcome = outcome.map(|result| short_lines(result.data, &service));
                 let job_store = jobs.clone();
                 if let Ok(mut entries) = job_store.inner.lock() {
                     let Some(job) = entries.get_mut(&completed_job_id) else {
@@ -362,7 +365,7 @@ impl SearchJobs {
                     job.pending_hosts.remove(&target);
                     job.pending_index_hosts.remove(&target);
                     match outcome {
-                        Ok(result) => Self::merge_result(job, result.data),
+                        Ok(data) => Self::merge_result(job, data),
                         Err(error) => {
                             job.host_status.insert(
                                 target.clone(),
@@ -709,6 +712,9 @@ impl SearchJobs {
             data["next_poll_after_ms"] = Value::from(NEXT_POLL_AFTER_MS);
             data["message"] = Value::String(running_message(job_id, job.results.len()));
         }
+        if let (false, Some(cursor)) = (running, &next_cursor) {
+            data["message"] = Value::String(more_pages_message(job_id, cursor));
+        }
         if let Some(next_cursor) = next_cursor {
             data["cursor"] = Value::String(next_cursor);
         }
@@ -976,6 +982,14 @@ fn artifact_path(store: &JobPersistence, job_id: &str) -> Result<PathBuf> {
         return Err(anyhow::anyhow!("invalid search job id"));
     }
     Ok(store.dir.join(format!("{job_id}.json")))
+}
+
+/// Hits are kept with short lines; a line that is cut has its secrets masked before.
+fn short_lines(data: Value, service: &MeshService) -> Value {
+    let policy = service.redaction_policy_snapshot();
+    crate::long_lines::shorten(data, |value| {
+        crate::redact::redact_value_with_policy(value, &policy)
+    })
 }
 
 fn trim_telemetry(records: &mut Vec<SearchTelemetry>) -> Result<()> {

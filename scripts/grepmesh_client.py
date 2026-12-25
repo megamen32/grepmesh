@@ -249,6 +249,24 @@ def _await_terminal(
     raise GrepMeshContractError("unknown terminal search state {!r}".format(state))
 
 
+def _with_all_pages(payload: Dict[str, Any], base_url: str, timeout: float) -> Dict[str, Any]:
+    """Collect the places a finished search did not fit into its first answer."""
+    results = list(payload.get("results") or [])
+    page = payload
+    seen = set()
+    while page.get("cursor") and page.get("job_id") and page["cursor"] not in seen:
+        seen.add(page["cursor"])
+        page = search_status(
+            page["job_id"], cursor=page["cursor"], base_url=base_url, timeout=timeout
+        )
+        results.extend(page.get("results") or [])
+    if page is payload:
+        return payload
+    whole = {key: value for key, value in page.items() if key not in ("cursor", "message")}
+    whole.update({key: results for key in ("results", "matches") if key in page})
+    return whole
+
+
 def search(
     query: str,
     hosts: List[str],
@@ -300,6 +318,7 @@ def search(
         poll_interval_max_s=poll_interval_max_s,
         sleep=sleep,
     )
+    payload = _with_all_pages(payload, base_url=base_url, timeout=timeout)
     return validate_search_payload(payload)
 
 

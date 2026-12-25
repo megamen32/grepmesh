@@ -133,7 +133,8 @@ def search_payload(state=None, **overrides):
             {
                 "state": state,
                 "job_id": "job-stub-1",
-                "cursor": "cursor-0",
+                # A finished search has a cursor only when more places follow.
+                **({"cursor": "cursor-0"} if state == "running" else {}),
                 "pending_hosts": ["server-88"],
                 "next_poll_after_ms": 30000,
                 "message": "Search continues; poll search_status.",
@@ -233,6 +234,19 @@ class ClientContractTests(unittest.TestCase):
         self.assertEqual(result["partial"], False)
         self.assertEqual(len(server.requests), 2)
         self.assertEqual(server.requests[1]["body"]["params"]["name"], "search_status")
+
+    def test_search_collects_every_page_of_a_finished_search(self):
+        def responder(record):
+            cursor = record["body"]["params"]["arguments"].get("cursor")
+            page = search_payload(state="complete", job_id="job-abc")
+            page["results"] = [{"path": "/b" if cursor else "/a"}]
+            if not cursor:
+                page["cursor"] = "page-2"
+            return 200, tool_call_envelope(page)
+
+        result = self.run_search(self.stub(responder))
+        self.assertEqual([hit["path"] for hit in result["results"]], ["/a", "/b"])
+        self.assertNotIn("cursor", result)
 
     def test_running_without_job_id_is_contract_violation(self):
         broken = search_payload(state="running")

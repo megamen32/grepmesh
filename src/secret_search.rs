@@ -116,10 +116,18 @@ fn whole_value(line: &str, value: &str, ignore_case: bool) -> Option<Range<usize
 }
 
 /// Where a key of the typed kind starts in `line`.
-fn key_of_kind(line: &str, kind: &str) -> Option<Range<usize>> {
-    let kind = kind.trim();
-    KEY_KINDS.contains(&kind).then_some(())?;
-    line.match_indices(kind)
+fn key_of_kind(line: &str, kind: &str, ignore_case: bool) -> Option<Range<usize>> {
+    // ASCII letters keep their place when the case is dropped.
+    let plain = |text: &str| match ignore_case {
+        true => text.to_ascii_lowercase(),
+        false => text.to_owned(),
+    };
+    let (line, kind) = (plain(line), plain(kind.trim()));
+    KEY_KINDS
+        .iter()
+        .any(|known| plain(known) == kind)
+        .then_some(())?;
+    line.match_indices(&kind)
         .map(|(at, _)| at..at + kind.len())
         .find(|found| !line[..found.start].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
 }
@@ -167,7 +175,8 @@ pub(crate) fn visible_hit(hit: SearchHit, query: &str, mode: &SearchMode) -> Opt
 /// Turn a line into a place if it holds the whole typed value or a key of the typed kind.
 pub(crate) fn only_place(hit: SearchHit, query: &str, ignore_case: bool) -> Option<SearchHit> {
     let found = query.lines().find_map(|value| {
-        whole_value(&hit.text, value, ignore_case).or_else(|| key_of_kind(&hit.text, value))
+        whole_value(&hit.text, value, ignore_case)
+            .or_else(|| key_of_kind(&hit.text, value, ignore_case))
     })?;
     let text = mask_line(&hit.text, &found);
     Some(SearchHit {
@@ -329,7 +338,12 @@ mod tests {
         for guess in ["gptk", "gptk_A", "gptk_Ab3", "ptk_"] {
             assert_eq!(shown(guess), None, "{guess}");
         }
-        assert!(key_of_kind("task_ghp_x", "ghp_").is_none());
+        let any_case = |query: &str| {
+            let mode = SearchMode::CaseInsensitiveLiteral;
+            visible_hit(hit("/etc/a.env", line), query, &mode).is_some()
+        };
+        assert!(any_case("GPTK_") && !any_case("GPTK_A") && shown("GPTK_").is_none());
+        assert!(key_of_kind("task_ghp_x", "ghp_", false).is_none());
     }
 
     #[test]

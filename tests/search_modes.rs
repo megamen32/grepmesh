@@ -60,7 +60,7 @@ async fn search_modes_and_globs_preserve_match_metadata() {
         .await
         .unwrap();
     assert_eq!(regex.len(), 1);
-    assert_eq!(regex[0].column, 1);
+    assert_eq!(regex[0].column, 8);
 }
 
 #[tokio::test]
