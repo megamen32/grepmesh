@@ -1,5 +1,4 @@
 """Identical text is stored and searched once, and every path of it stays findable."""
-import io
 import json
 from pathlib import Path
 import sqlite3
@@ -9,6 +8,7 @@ import unittest
 
 import cloud_index as ci
 from multi_cloud import MultiReader
+from serve_fixture import stream as fixture_stream
 from refresh_source import StagingStore, build, partition
 from shared_bodies import MAX_COPIES, bucket_of, record_paths, shown_path, with_copies
 from test_refresh_source import stream
@@ -44,6 +44,22 @@ class PureTests(unittest.TestCase):
 
     def test_the_shortest_path_is_shown(self):
         self.assertEqual(shown_path(['/wt/fix/a.rs', '/main/a.rs', '/copy/a.rs']), '/copy/a.rs')
+
+
+class FixtureTests(unittest.TestCase):
+    """The Rust integration test feeds its reader with this stream."""
+
+    def test_fixture_stream_groups_identical_bodies(self):
+        for documents, expected in [
+            ({}, []),
+            ({'/a': 'x', '/b': 'y'}, [['/a'], ['/b']]),
+            ({'/c': 'x', '/a': 'x', '/b': 'y'}, [['/a', '/c'], ['/b']]),
+        ]:
+            with self.subTest(documents=documents):
+                head, *records, end = map(json.loads, fixture_stream(documents, 'server-88'))
+                self.assertEqual((head['kind'], head['source_host']), ('begin', 'server-88'))
+                self.assertEqual([[path for path, _, _ in record_paths(r)] for r in records], expected)
+                self.assertEqual((end['kind'], end['count']), ('end', len(documents)))
 
 
 class ArchiveTests(unittest.TestCase):

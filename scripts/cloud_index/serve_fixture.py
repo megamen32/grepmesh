@@ -5,20 +5,23 @@ Usage: serve_fixture.py PORT WORKDIR SOURCE_HOST < {"path": "body", ...}
 The signing key comes from GREPMESH_CLOUD_ACL_SECRET, the reader's own id from
 GREPMESH_CLOUD_HOST_ID, exactly as in production.
 """
-import hashlib, json, pathlib, sys
-from cloud_index import MIB, MemoryStore, Publisher, Reader, document, json_bytes, serve
+import json, pathlib, sys
+from cloud_index import MIB, MemoryStore, Publisher, Reader, document, serve
+from shared_bodies import with_copies
 
 
 def stream(documents, source_host):
     yield json.dumps({'kind': 'begin', 'format': 1, 'source_host': source_host,
                       'source_root': '/', 'policy': 'fixture'}) + '\n'
-    logical = hashlib.sha256()
+    texts, copies = {}, {}
     for path, body in sorted(documents.items()):
         doc = document(path, body, len(body.encode()), 1)
-        logical.update(json_bytes([path, doc['sha256']]))
-        yield json.dumps(doc) + '\n'
-    yield json.dumps({'kind': 'end', 'count': len(documents), 'skipped': {},
-                      'logical_sha256': logical.hexdigest(), 'complete_for_policy': True}) + '\n'
+        if doc['sha256'] in texts:
+            copies.setdefault(doc['sha256'], []).append([path, doc['size'], doc['mtime_ns']])
+        else:
+            texts[doc['sha256']] = json.dumps(doc) + '\n'
+    end = json.dumps({'kind': 'end', 'skipped': {}, 'complete_for_policy': True}) + '\n'
+    yield from with_copies([*texts.values(), end], copies, len(documents))
 
 
 def main():
