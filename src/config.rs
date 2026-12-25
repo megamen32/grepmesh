@@ -197,6 +197,10 @@ pub struct LimitsConfig {
     /// Additional exclusions for live ripgrep only; the index remains searchable.
     #[serde(default)]
     pub search_live_exclude_globs: Vec<String>,
+    /// Socket of the root service that finds a typed value in files this user cannot read
+    /// (see `grepmesh-mcp --places`). Without it such files stay unsearched.
+    #[serde(default)]
+    pub search_places_socket: Option<PathBuf>,
     /// Skip nested live scan roots when an ancestor covers the same filesystem.
     #[serde(default)]
     pub search_live_deduplicate_roots: bool,
@@ -370,6 +374,7 @@ impl Default for LimitsConfig {
             search_index_lane_timeout_ms: default_search_index_lane_timeout_ms(),
             search_live_lane_timeout_ms: default_search_live_lane_timeout_ms(),
             search_live_exclude_globs: Vec::new(),
+            search_places_socket: None,
             search_live_deduplicate_roots: false,
             hot_index_path: None,
             hot_index_roots: Vec::new(),

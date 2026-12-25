@@ -94,6 +94,11 @@ pub(crate) fn visible_hit(hit: SearchHit, query: &str, mode: &SearchMode) -> Opt
         SearchMode::CaseInsensitiveLiteral => true,
         SearchMode::Ranked | SearchMode::Literal => false,
     };
+    only_place(hit, query, ignore_case)
+}
+
+/// Turn a line into a place if it holds the whole typed value.
+pub(crate) fn only_place(hit: SearchHit, query: &str, ignore_case: bool) -> Option<SearchHit> {
     let holds = |value| holds_whole_value(&hit.text, value, ignore_case);
     query.lines().any(holds).then(|| {
         let text = mask_line(&hit.text);

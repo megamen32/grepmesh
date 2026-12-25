@@ -987,6 +987,9 @@ impl LocalBackend {
                 .remote_index
                 .as_ref()
                 .is_some_and(|store| store.owns_requested_roots(&root_names));
+        // Root-only files answer a caller with verified roots, for a search of the whole host.
+        #[cfg(unix)]
+        let places_roots = read_roots.clone().filter(|_| !explicitly_scoped);
         let mut roots = match self.selected_roots(&root_names) {
             Ok(roots) => roots,
             Err(_) if remote_index_only => Vec::new(),
@@ -1244,6 +1247,15 @@ impl LocalBackend {
             roots.iter().collect()
         };
         let mut pending_scans = Vec::new();
+        #[cfg(unix)]
+        if let (Some(socket), Some(question), Some(places_roots)) = (
+            self.limits.search_places_socket.as_deref(),
+            crate::places::question(query, &mode, &path_globs),
+            places_roots,
+        ) {
+            let scan = self.root_only_places(socket, question, places_roots, sender.clone());
+            pending_scans.push(scan.boxed());
+        }
         for root in scan_roots {
             // A slow root must not consume the whole mesh search budget while
             // other configured roots still have useful indexed/live results.
@@ -1251,7 +1263,7 @@ impl LocalBackend {
             let mode = &mode;
             let path_globs = &path_globs;
             let live_excludes = &live_excludes;
-            pending_scans.push(async move {
+            let scan = async move {
                 search_text_impl(
                     &self.host_id,
                     root,
@@ -1269,7 +1281,8 @@ impl LocalBackend {
                     sender,
                 )
                 .await
-            });
+            };
+            pending_scans.push(scan.boxed());
         }
         let scans = stream::iter(pending_scans).buffer_unordered(4);
         let mut scans = (!roots.is_empty()).then_some(scans);
@@ -1399,6 +1412,42 @@ impl LocalBackend {
         }
         self.enrich_search_metadata(&mut result.hits);
         Ok(result)
+    }
+
+    /// Places in files this process cannot read, from the root service. If it does not
+    /// answer, the search goes on and says what is missing.
+    #[cfg(unix)]
+    async fn root_only_places(
+        &self,
+        socket: &Path,
+        question: crate::places::Question,
+        read_roots: Vec<String>,
+        sender: tokio::sync::mpsc::Sender<SearchHit>,
+    ) -> Result<SearchOutcome> {
+        let answer = match crate::places::ask(socket, &question).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                tracing::warn!(%error, "root-only files were not searched");
+                crate::places::Answer {
+                    problems: vec!["root-only files were not searched".into()],
+                    ..Default::default()
+                }
+            }
+        };
+        for place in answer.places {
+            if crate::places::may_see(&place.path, &read_roots) {
+                let hit = SearchHit {
+                    host_id: self.host_id.clone(),
+                    ..place
+                };
+                sender.send(hit).await.context("live search cancelled")?;
+            }
+        }
+        Ok(SearchOutcome {
+            partial: !answer.problems.is_empty(),
+            partial_error: (!answer.problems.is_empty()).then(|| answer.problems.join(", ")),
+            ..Default::default()
+        })
     }
 
     pub async fn find_paths(

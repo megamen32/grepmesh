@@ -31,6 +31,8 @@ pub mod ocr;
 #[cfg(feature = "ocr")]
 mod ocr_png;
 pub(crate) mod placement_client;
+#[cfg(unix)]
+pub mod places;
 pub mod ranked;
 pub mod rebuild_guard;
 mod redact;

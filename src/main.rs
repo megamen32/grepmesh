@@ -31,10 +31,28 @@ fn verify_cache_compaction_resources() -> anyhow::Result<()> {
     anyhow::bail!("cache-body compaction is available only on Linux hosts")
 }
 
+#[cfg(unix)]
+fn serve_places(settings: &std::path::Path) -> anyhow::Result<()> {
+    let settings = serde_json::from_slice(&std::fs::read(settings)?)?;
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?
+        .block_on(grepmesh::places::serve(settings))
+}
+
+#[cfg(not(unix))]
+fn serve_places(_: &std::path::Path) -> anyhow::Result<()> {
+    anyhow::bail!("--places needs Unix sockets")
+}
+
 #[derive(Parser, Debug)]
 struct Args {
-    #[arg(long)]
-    config: PathBuf,
+    #[arg(long, required_unless_present = "places")]
+    config: Option<PathBuf>,
+    /// Run the small root service that tells where a typed value is written, then nothing else.
+    #[arg(long, conflicts_with = "config")]
+    places: Option<PathBuf>,
     /// Export an explicit sorted JSONL inventory of canonical source file paths, then exit.
     #[arg(long, conflicts_with = "compact_cache_bodies")]
     cloud_export: Option<PathBuf>,
@@ -61,7 +79,11 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    let config = AppConfig::from_path(&args.config)?;
+    if let Some(settings) = args.places {
+        return serve_places(&settings);
+    }
+    let config = args.config.expect("required by the argument parser");
+    let config = AppConfig::from_path(&config)?;
     if args.cloud_export_roots || args.cloud_export.is_some() {
         return grepmesh::cloud_export::run(&config, args.cloud_export.as_deref());
     }
