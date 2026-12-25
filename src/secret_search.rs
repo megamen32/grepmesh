@@ -11,10 +11,12 @@ use crate::{
 };
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use regex::Regex;
-use std::sync::LazyLock;
+use std::{ops::Range, sync::LazyLock};
 
 /// Shorter text is too easy to guess and matches everywhere.
 const SHORTEST_VALUE: usize = 4;
+/// So many letters and digits typed in one run are not found by trying in a reasonable time.
+const LONG_RUN: usize = 8;
 
 static SECRET_FILES: LazyLock<GlobSet> = LazyLock::new(|| {
     SECRET_EXCLUDE_GLOBS
@@ -52,30 +54,57 @@ pub(crate) fn live_exclude_globs(index_globs: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Whether `value` stands in `line` on its own, not as a part of a longer word.
-pub(crate) fn holds_whole_value(line: &str, value: &str, ignore_case: bool) -> bool {
+/// Where `value` stands in `line` on its own, not as a part of a longer value.
+///
+/// A delimiter such as `=`, `:` or a quote ends a value. Punctuation that passwords contain
+/// ends one only beside a long run of typed letters and digits, so that short parts of a password
+/// (`fake` in `Xy7$fake/pass`) cannot be tried one after another.
+fn whole_value(line: &str, value: &str, ignore_case: bool) -> Option<Range<usize>> {
     if value.trim().chars().count() < SHORTEST_VALUE {
-        return false;
+        return None;
     }
     let (line, value) = if ignore_case {
         (line.to_ascii_lowercase(), value.to_ascii_lowercase())
     } else {
         (line.to_owned(), value.to_owned())
     };
-    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-    line.char_indices().any(|(at, _)| {
-        line[at..].starts_with(&value)
-            && !word(line[..at].chars().next_back())
-            && !word(line[at + value.len()..].chars().next())
-    })
+    let delimiter = |c: char| c.is_whitespace() || "\"'`=:,;@<>()[]{}|&\\".contains(c);
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let long = |run: usize| run >= LONG_RUN;
+    let long_start = long(value.chars().take_while(|c| word(*c)).count());
+    let long_end = long(value.chars().rev().take_while(|c| word(*c)).count());
+    let ends = |next: Option<char>, long_run: bool| {
+        next.is_none_or(|c| delimiter(c) || (long_run && !word(c)))
+    };
+    line.match_indices(&value)
+        .map(|(at, _)| at..at + value.len())
+        .find(|found| {
+            let before = &line[..found.start];
+            // `${NAME:-value}` in a shell script.
+            (before.ends_with(":-") || ends(before.chars().next_back(), long_start))
+                && ends(line[found.end..].chars().next(), long_end)
+        })
 }
 
-/// Keep the setting's name, hide the rest of the line.
-pub(crate) fn mask_line(line: &str) -> String {
-    match NAMED_VALUE.captures(line) {
-        Some(parts) => format!("{}{}{MASK}", &parts[1], &parts[2]),
-        None => MASK.to_owned(),
-    }
+/// Keep the setting's name, hide the rest of the line. A "name" that is a part of the found
+/// value is no name.
+fn mask_line(line: &str, found: &Range<usize>) -> String {
+    NAMED_VALUE
+        .captures(line)
+        .filter(|parts| {
+            let name = parts.get(1).expect("name group");
+            found.start >= name.end() || found.end <= name.end()
+        })
+        .map_or_else(
+            || MASK.to_owned(),
+            |parts| format!("{}{}{MASK}", &parts[1], &parts[2]),
+        )
+}
+
+/// Whether a line was already reduced to a place.
+#[cfg(unix)]
+pub(crate) fn is_place(text: &str) -> bool {
+    mask_line(text, &(text.len()..text.len())) == text
 }
 
 /// One pattern per typed line. An empty line would match every line of every file.
@@ -99,18 +128,18 @@ pub(crate) fn visible_hit(hit: SearchHit, query: &str, mode: &SearchMode) -> Opt
 
 /// Turn a line into a place if it holds the whole typed value.
 pub(crate) fn only_place(hit: SearchHit, query: &str, ignore_case: bool) -> Option<SearchHit> {
-    let holds = |value| holds_whole_value(&hit.text, value, ignore_case);
-    query.lines().any(holds).then(|| {
-        let text = mask_line(&hit.text);
-        SearchHit {
-            context: vec![MatchLine {
-                line_number: hit.line_number,
-                text: text.clone(),
-            }],
-            text,
-            column: 1,
-            ..hit
-        }
+    let found = query
+        .lines()
+        .find_map(|value| whole_value(&hit.text, value, ignore_case))?;
+    let text = mask_line(&hit.text, &found);
+    Some(SearchHit {
+        context: vec![MatchLine {
+            line_number: hit.line_number,
+            text: text.clone(),
+        }],
+        text,
+        column: 1,
+        ..hit
     })
 }
 
@@ -179,25 +208,56 @@ mod tests {
 
     #[test]
     fn a_value_is_found_whole_but_not_piece_by_piece() {
+        let found = |line: &str, value: &str| whole_value(line, value, false).is_some();
         let line = format!("PASSWORD={VALUE}");
-        assert!(holds_whole_value(&line, VALUE, false));
-        assert!(holds_whole_value(&line, "password", true));
-        assert!(!holds_whole_value(&line, "password", false));
-        for part in ["PASSWORD=X", "PASSWORD=Xy", "Xy7$fak", "pas", ""] {
-            assert!(!holds_whole_value(&line, part, false), "{part}");
+        for whole in [
+            line.clone(),
+            format!("url: 'postgres://me:{VALUE}@host/db'"),
+            format!("x=\"${{PASSWORD:-{VALUE}}}\""),
+            format!(r#"{{"a":"{VALUE}\n"}}"#),
+            VALUE.to_owned(),
+        ] {
+            assert!(found(&whole, VALUE), "{whole}");
         }
-        assert!(holds_whole_value("ключ: пароль-мой", "пароль-мой", false));
+        assert!(whole_value(&line, "password", true).is_some());
+        assert!(!found(&line, "password"));
+        for part in [
+            "PASSWORD=X",
+            "PASSWORD=Xy7",
+            "Xy7$fak",
+            "Xy7$fake",
+            "fake",
+            "pass",
+            "pas",
+            "",
+        ] {
+            assert!(!found(&line, part), "{part}");
+        }
+        assert!(found("ключ: пароль-мой", "пароль-мой"));
+        // The last part of a webhook address is long enough to be typed alone.
+        let hook = "HOOK=https://hooks.example/services/T000/abcdefghijkl";
+        assert!(found(hook, "abcdefghijkl"));
+        assert!(!found(hook, "T000"));
+        // A product name is found inside a path.
+        assert!(found("BIN=/opt/gptadmin-node/run", "gptadmin"));
     }
 
     #[test]
     fn a_masked_line_keeps_the_name_only() {
-        let name = |text: &str| mask_line(text);
-        assert_eq!(name(&format!("DB_PASS={VALUE}")), "DB_PASS=[REDACTED]");
-        assert_eq!(name("  export A.b-c = x y"), "A.b-c=[REDACTED]");
-        assert_eq!(name(r#"  "token": "abc","#), "token:[REDACTED]");
+        let name =
+            |text: &str, value: &str| mask_line(text, &whole_value(text, value, false).unwrap());
+        assert_eq!(
+            name(&format!("DB_PASS={VALUE}"), VALUE),
+            "DB_PASS=[REDACTED]"
+        );
+        assert_eq!(name("  export A.b-c = long y", "long"), "A.b-c=[REDACTED]");
+        assert_eq!(name(r#"  "token": "abcd","#, "abcd"), "token:[REDACTED]");
+        assert_eq!(name("OLD_TOKEN=abcd", "OLD_TOKEN"), "OLD_TOKEN=[REDACTED]");
         for text in ["QWxhZGRpbg==", "machine host password abc", VALUE] {
-            assert_eq!(name(text), MASK, "{text}");
+            assert_eq!(name(text, text), MASK, "{text}");
         }
+        // The first part of a bare password only looks like a name.
+        assert_eq!(name("alpha:bravo-charlie", "alpha:bravo-charlie"), MASK);
     }
 
     #[test]

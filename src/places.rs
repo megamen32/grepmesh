@@ -8,7 +8,7 @@ use crate::{
     backend::{LocalBackend, SearchHit, SearchMode},
     config::LimitsConfig,
     index::IndexManager,
-    secret_search::{mask_line, only_place},
+    secret_search::{is_place, only_place},
 };
 use anyhow::{Context, Result};
 use base64::Engine;
@@ -181,7 +181,7 @@ async fn file_places(settings: &Settings, question: &Question) -> Answer {
                 .into_iter()
                 .filter_map(|hit| {
                     // Lines from credential files arrive masked: they were checked already.
-                    match hit.text == mask_line(&hit.text) {
+                    match is_place(&hit.text) {
                         true => Some(hit),
                         false => only_place(hit, &question.query, question.ignore_case),
                     }

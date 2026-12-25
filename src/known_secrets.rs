@@ -199,6 +199,13 @@ pub(crate) fn load(path: Option<&Path>) -> KnownSecrets {
     }
 }
 
+type Changed = Option<std::time::SystemTime>;
+
+/// The first look only remembers the state: the list was read at start.
+fn must_reload(seen: Option<Changed>, now: Changed) -> bool {
+    seen.is_some_and(|seen| seen != now)
+}
+
 /// Take over a list that was synced again, without a restart.
 pub(crate) fn spawn_refresh(policy: SharedRedactionPolicy) {
     tokio::spawn(async move {
@@ -208,7 +215,7 @@ pub(crate) fn spawn_refresh(policy: SharedRedactionPolicy) {
             let state = path
                 .as_deref()
                 .and_then(|path| fs::metadata(path).ok()?.modified().ok());
-            if seen.is_some_and(|seen| seen != state) {
+            if must_reload(seen, state) {
                 let known = load(path.as_deref());
                 if let Ok(mut policy) = policy.write() {
                     policy.known = Arc::new(known);
@@ -282,5 +289,20 @@ pub(crate) mod tests {
     fn marks_are_recognised() {
         assert!(is_mark(&mark("a \"b\"]")));
         assert!(!is_mark("[REDACTED]") && !is_mark("x[REDACTED:a]"));
+    }
+
+    #[test]
+    fn the_list_is_read_again_only_after_a_change() {
+        let at = |seconds| Some(std::time::UNIX_EPOCH + Duration::from_secs(seconds));
+        for (seen, now, reload) in [
+            (None, at(1), false),
+            (Some(at(1)), at(1), false),
+            (Some(at(1)), at(2), true),
+            (Some(at(1)), None, true),
+            (Some(None), None, false),
+            (Some(None), at(1), true),
+        ] {
+            assert_eq!(must_reload(seen, now), reload, "{seen:?} {now:?}");
+        }
     }
 }
