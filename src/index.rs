@@ -2014,6 +2014,7 @@ impl PersistentIndex {
 
     fn prune_pages(&self, excluded: impl Fn(&Path) -> bool) -> Result<(), String> {
         let mut c = self.connection()?;
+        let skipped = scan_journal::skipped(&c).map_err(|e| e.to_string())?;
         let mut cursor = String::new();
         loop {
             let page = {
@@ -2029,6 +2030,10 @@ impl PersistentIndex {
             };
             cursor.clone_from(last);
             for path in page.iter().map(Path::new) {
+                // A skipped mount may reappear empty before cleanup.
+                if !skipped.is_empty() && path.ancestors().any(|parent| skipped.contains(parent)) {
+                    continue;
+                }
                 if row_is_removable(row_evidence(path), excluded(path)) {
                     self.remove_document_with_connection(&mut c, path)?;
                 }
@@ -5968,6 +5973,35 @@ fn excluded(path: &Path, root: &Path, excludes: &GlobSet) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // Fast integration (<2s, max 20s): a skipped directory is not evidence of deletion.
+    #[test]
+    fn skipped_directory_preserves_index_until_next_successful_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let index = PersistentIndex::open(root.join("index.sqlite")).unwrap();
+        let mut c = index.connection().unwrap();
+        let offline = root.join("mount");
+        let document = offline.join("note.txt");
+        fs::create_dir(&offline).unwrap();
+        fs::write(&document, "offline_token").unwrap();
+        index.replace_document(&document, "offline_token").unwrap();
+        fs::remove_file(&document).unwrap();
+        fs::remove_dir(&offline).unwrap();
+        scan_journal::begin(&mut c, "scope", 1).unwrap();
+        scan_journal::enqueue_directory(&index, &mut c, root, &offline).unwrap();
+        drop(c);
+        let mut c = index.connection().unwrap();
+        assert_eq!(scan_journal::begin(&mut c, "scope", 2).unwrap(), 1);
+        // An empty mount point reappearing alone cannot confirm a deletion.
+        fs::create_dir(&offline).unwrap();
+        index.prune_pages(|_| false).unwrap();
+        assert_eq!(index.candidates("offline_token").unwrap(), vec![document]);
+        scan_journal::finish_cycle(&c).unwrap();
+        scan_journal::begin(&mut c, "scope", 2).unwrap();
+        scan_journal::enqueue_directory(&index, &mut c, root, &offline).unwrap();
+        index.prune_pages(|_| false).unwrap();
+        assert!(index.candidates("offline_token").unwrap().is_empty());
+    }
     // Fast integration (<2s, max 20s): resuming an old pass cannot clear a later overflow.
     #[test]
     fn resumed_scan_only_clears_overflow_seen_at_generation_start() {
@@ -6196,6 +6230,7 @@ mod tests {
         fs::write(&file, "surviving_text").unwrap();
         index.replace_document(&file, "surviving_text").unwrap();
         let mut c = index.connection().unwrap();
+        scan_journal::begin(&mut c, "scope", 1).unwrap();
         let tx = c.transaction().unwrap();
         for i in 0..130 {
             let path = dir.path().join(format!("removed{i}"));
