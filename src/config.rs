@@ -789,6 +789,9 @@ pub struct AppConfig {
     pub limits: LimitsConfig,
     #[serde(default)]
     pub exclude_globs: Vec<String>,
+    /// Folder sizes for the `disk_usage` tool. Off while `roots` is empty.
+    #[serde(default)]
+    pub disk_usage: crate::disk_usage::DiskUsageConfig,
     #[serde(default)]
     pub topology_cache_path: Option<PathBuf>,
     /// Optional local operational-state parent. Does not add search/read roots.

@@ -55,12 +55,13 @@ pub fn resolve(headers: &axum::http::HeaderMap) -> Option<Profile> {
 
 /// Whether a searcher may issue this JSON-RPC request. Pure: decides from the payload only.
 pub fn searcher_allows(payload: &Value) -> bool {
-    const TOOLS: [&str; 5] = [
+    const TOOLS: [&str; 6] = [
         "search",
         "search_text",
         "search_status",
         "find_paths",
         "list_locations",
+        "disk_usage",
     ];
     match payload["method"].as_str().unwrap_or_default() {
         "initialize" | "ping" | "server/discover" | "tools/list" | "tasks/get" | "tasks/update"
@@ -130,7 +131,13 @@ mod tests {
 
     #[test]
     fn searcher_can_search_but_not_read_browse_or_administer() {
-        for tool in ["search", "search_text", "search_status", "find_paths"] {
+        for tool in [
+            "search",
+            "search_text",
+            "search_status",
+            "find_paths",
+            "disk_usage",
+        ] {
             assert!(searcher_allows(&call(tool)), "{tool}");
         }
         for tool in [

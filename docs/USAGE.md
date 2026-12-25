@@ -102,6 +102,21 @@ Without `wait_ms` a search answers with the first indexed hit, or after 20 secon
 
 The beginning that all keys of one kind share (`gptk_`, `ghp_`, `sk-ant-`, `AKIA` and so on, listed in `src/secret_search.rs`) may be typed alone, also for credential files: the answer shows where such keys stand, not the keys.
 
+## Finding what fills a disk
+
+The search index skips `node_modules`, build output and caches, and those are often the biggest folders. So disk usage has its own small snapshot: `grepmesh-mcp --config … --disk-usage-scan` measures each filesystem in `disk_usage.roots` and saves every folder and file from 1 MiB up. The `disk_usage` tool only reads that file.
+
+- `disk_usage {host}`: rubbish candidates grouped by kind (build output, installed packages, caches, old copies, archives, logs, git worktrees), unchanged for `idle_days` (7).
+- `disk_usage {host, path}`: the biggest children of a folder, like GDU.
+
+A worktree is offered only when its branch is merged (squash merges count) or fully pushed, and nothing is uncommitted. Worktrees with unsaved work are listed apart and never enter the total; the same goes for a `trash` folder that contains one. Folders used by a running program, a mount or a unit file are left out. Nothing is ever deleted.
+
+```json
+"disk_usage": {"roots": ["/"], "exclude_globs": ["/var/lib/docker"], "pause_io_pressure": 25, "stop_io_pressure": 50}
+```
+
+Run the scan from `deploy/disk-usage/` (idle IO priority, one disk after another). It pauses while the host is busy, gives up when it is overloaded, and then the previous snapshot stays.
+
 ## Image OCR
 
 Image OCR is enabled by default because the bilingual model set is small. GrepMesh uses OAR-OCR with automatic model download and caches models under OAR-OCR's normal cache (`~/.oar` unless `OAR_HOME` is set). The default pipeline is `pp-ocrv6_tiny_det.onnx` + `eslav_pp-ocrv5_mobile_rec.onnx` + `ppocrv5_eslav_dict.txt`; the Eastern-Slavic dictionary contains both Latin and Cyrillic characters.
