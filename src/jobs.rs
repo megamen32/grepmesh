@@ -1008,11 +1008,23 @@ fn artifact_path(store: &JobPersistence, job_id: &str) -> Result<PathBuf> {
 }
 
 /// Hits are kept with short lines; a line that is cut has its secrets masked before.
+/// That takes a while for a line of megabytes, and other questions are answered meanwhile.
 fn short_lines(data: Value, service: &MeshService) -> Value {
     let policy = service.redaction_policy_snapshot();
-    crate::long_lines::shorten(data, |value| {
-        crate::redact::redact_value_with_policy(value, &policy)
+    beside_the_answers(|| {
+        crate::long_lines::shorten(data, |value| {
+            crate::redact::redact_value_with_policy(value, &policy)
+        })
     })
+}
+
+/// Do long work while another thread takes over the waiting questions.
+fn beside_the_answers<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor::MultiThread};
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == MultiThread => tokio::task::block_in_place(work),
+        _ => work(),
+    }
 }
 
 fn trim_telemetry(records: &mut Vec<SearchTelemetry>) -> Result<()> {
@@ -1043,6 +1055,7 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{backend::LocalBackend, topology::Topology};
 
     #[test]
     fn fresh_results_are_released_after_index_lanes_without_waiting_for_hosts() {
@@ -1106,6 +1119,40 @@ mod tests {
         let kept: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(!kept.to_string().contains("typed-password"));
         assert_eq!(kept[0]["result_count"], 2);
+    }
+
+    /// The thread that answers other questions must not be the one that masks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn masking_a_long_line_does_not_hold_up_other_answers() {
+        let files = tempfile::tempdir().unwrap();
+        let line = format!("cedar_needle {}", "let a=b.c(d,1);".repeat(70_000));
+        fs::write(files.path().join("bundle.js"), line).unwrap();
+        let local = LocalBackend::new("A", files.path(), Default::default());
+        let service = MeshService::new(local, Topology::new("A", vec![]));
+        service.redaction_policy.write().unwrap().known =
+            Arc::new(crate::known_secrets::tests::many());
+        let slowest = Arc::new(Mutex::new(Duration::ZERO));
+        let answers = slowest.clone();
+        tokio::spawn(async move {
+            loop {
+                let asked = Instant::now();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let mut slowest = answers.lock().unwrap();
+                *slowest = asked.elapsed().max(*slowest);
+            }
+        });
+        let jobs = SearchJobs::default();
+        let question = json!({"query":"cedar_needle","mode":"literal"});
+        let job = jobs
+            .start(service, serde_json::from_value(question).unwrap())
+            .unwrap();
+        while jobs.is_running(&job) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let found = jobs.snapshot(&job).unwrap();
+        assert_eq!(found["results"].as_array().unwrap().len(), 1, "{found}");
+        let slowest = *slowest.lock().unwrap();
+        assert!(slowest < Duration::from_secs(2), "{slowest:?}");
     }
 
     #[test]

@@ -11,6 +11,7 @@ use serde::Deserialize;
 use sha2::Sha256;
 use std::{
     borrow::Cow,
+    cmp::Reverse,
     collections::{BTreeMap, HashMap},
     fs,
     ops::Range,
@@ -20,6 +21,9 @@ use std::{
 };
 
 const REFRESH: Duration = Duration::from_secs(30);
+
+/// Bytes scanned at a time, so that the hashes stay in the processor's cache.
+const BLOCK: usize = 4 * 1024;
 
 #[derive(Deserialize)]
 struct Item {
@@ -45,7 +49,29 @@ struct Candidate {
 struct SameLength {
     /// base^len, removes the byte that leaves the window.
     power: u64,
+    /// One bit for the low half of each roll. It rejects nearly every place in a
+    /// long line without a look into `by_roll`.
+    maybe: Vec<u64>,
     by_roll: HashMap<u32, Vec<Candidate>>,
+}
+
+impl SameLength {
+    fn new(power: u64) -> Self {
+        Self {
+            power,
+            maybe: vec![0; 1 << 10],
+            by_roll: HashMap::new(),
+        }
+    }
+
+    fn add(&mut self, roll: u32, candidate: Candidate) {
+        self.maybe[(roll as u16 >> 6) as usize] |= 1 << (roll & 63);
+        self.by_roll.entry(roll).or_default().push(candidate);
+    }
+
+    fn may_have(&self, roll: u32) -> bool {
+        self.maybe[(roll as u16 >> 6) as usize] >> (roll & 63) & 1 == 1
+    }
 }
 
 #[derive(Debug, Default)]
@@ -105,17 +131,14 @@ impl KnownSecrets {
         for item in prints.items.into_iter().filter(|item| item.len > 0) {
             by_len
                 .entry(item.len)
-                .or_insert_with(|| SameLength {
-                    power: base.wrapping_pow(item.len as u32),
-                    by_roll: HashMap::new(),
-                })
-                .by_roll
-                .entry(item.roll)
-                .or_default()
-                .push(Candidate {
-                    name: item.name,
-                    mac: item.mac,
-                });
+                .or_insert_with(|| SameLength::new(base.wrapping_pow(item.len as u32)))
+                .add(
+                    item.roll,
+                    Candidate {
+                        name: item.name,
+                        mac: item.mac,
+                    },
+                );
         }
         Ok(Self {
             key: prints.key,
@@ -126,43 +149,63 @@ impl KnownSecrets {
 
     /// Places of known secrets, longest first where they overlap.
     pub(crate) fn find(&self, text: &str) -> Vec<(Range<usize>, &str)> {
-        let bytes = text.as_bytes();
-        let mut found: Vec<(Range<usize>, &str)> = Vec::new();
-        for (&len, same) in self
-            .by_len
-            .iter()
-            .rev()
-            .filter(|(len, _)| **len <= bytes.len())
-        {
-            let mut hash = 0u64;
-            for (i, &byte) in bytes.iter().enumerate() {
-                hash = step(hash, self.base, byte);
-                if i >= len {
-                    let gone = u64::from(bytes[i - len]) + 1;
-                    hash = hash.wrapping_sub(same.power.wrapping_mul(gone));
-                }
-                let Some(candidates) = (i + 1 >= len)
-                    .then(|| same.by_roll.get(&top(hash)))
-                    .flatten()
-                else {
-                    continue;
-                };
-                let place = i + 1 - len..i + 1;
-                let whole_chars =
-                    text.is_char_boundary(place.start) && text.is_char_boundary(place.end);
-                let free = found
-                    .iter()
-                    .all(|(taken, _)| taken.end <= place.start || place.end <= taken.start);
-                if whole_chars && free {
-                    let window = mac(&self.key, &bytes[place.clone()]);
-                    if let Some(hit) = candidates.iter().find(|c| c.mac == window) {
-                        found.push((place, &hit.name));
-                    }
+        // The list may name any length; only what fits into the text counts.
+        let Some((&longest, _)) = self.by_len.range(..=text.len()).next_back() else {
+            return Vec::new();
+        };
+        let mut hashes = Vec::with_capacity(text.len().min(BLOCK + longest) + 1);
+        let found = (0..text.len())
+            .step_by(BLOCK)
+            .flat_map(|start| self.find_from(text, start, longest, &mut hashes))
+            .collect();
+        without_overlaps(found)
+    }
+
+    /// Known secrets that start in the block at `start`. `hashes` is room for its work.
+    fn find_from(
+        &self,
+        text: &str,
+        start: usize,
+        longest: usize,
+        hashes: &mut Vec<u64>,
+    ) -> Vec<(Range<usize>, &str)> {
+        let end = text.len().min(start + BLOCK + longest);
+        let bytes = &text.as_bytes()[start..end];
+        // The hash of a part is the hash up to its end without the hash up to its start.
+        hashes.clear();
+        hashes.push(0);
+        hashes.extend(bytes.iter().scan(0, |hash, &byte| {
+            *hash = step(*hash, self.base, byte);
+            Some(*hash)
+        }));
+        let mut found = Vec::new();
+        for (&len, same) in self.by_len.range(..=bytes.len()) {
+            for (at, (&before, &after)) in hashes.iter().zip(&hashes[len..]).enumerate().take(BLOCK)
+            {
+                let roll = top(after.wrapping_sub(before.wrapping_mul(same.power)));
+                if same.may_have(roll) {
+                    let place = start + at..start + at + len;
+                    found.extend(
+                        self.name(text, &place, same, roll)
+                            .map(|name| (place, name)),
+                    );
                 }
             }
         }
-        found.sort_by_key(|(place, _)| place.start);
         found
+    }
+
+    fn name<'a>(
+        &self,
+        text: &str,
+        place: &Range<usize>,
+        same: &'a SameLength,
+        roll: u32,
+    ) -> Option<&'a str> {
+        let candidates = same.by_roll.get(&roll)?;
+        let window = mac(&self.key, text.get(place.clone())?.as_bytes());
+        let hit = candidates.iter().find(|c| c.mac == window)?;
+        Some(&hit.name)
     }
 
     pub(crate) fn mask<'a>(&self, text: &'a str) -> Cow<'a, str> {
@@ -180,6 +223,21 @@ impl KnownSecrets {
         out.push_str(&text[end..]);
         Cow::Owned(out)
     }
+}
+
+/// Of overlapping places keep the longest, then the first; in the order of the text.
+fn without_overlaps(mut found: Vec<(Range<usize>, &str)>) -> Vec<(Range<usize>, &str)> {
+    found.sort_by_key(|(place, _)| (Reverse(place.len()), place.start));
+    let mut kept: BTreeMap<usize, (usize, &str)> = BTreeMap::new();
+    for (place, name) in found {
+        let before = kept.range(..place.end).next_back();
+        if before.is_none_or(|(_, (end, _))| *end <= place.start) {
+            kept.insert(place.start, (place.end, name));
+        }
+    }
+    kept.into_iter()
+        .map(|(start, (end, name))| (start..end, name))
+        .collect()
 }
 
 /// Read the list if there is one. A missing or broken list never stops masking or search.
@@ -263,6 +321,24 @@ pub(crate) mod tests {
         serde_json::to_vec(&json!({"key": key, "items": items, "too_simple": ["pin"]})).unwrap()
     }
 
+    /// As many different lengths as a real list has.
+    pub(crate) fn many() -> KnownSecrets {
+        let values: Vec<_> = (0..60)
+            .map(|n| format!("{VALUE}{}", "q".repeat(n)))
+            .collect();
+        let named: Vec<_> = values.iter().map(|value| ("db", value.as_str())).collect();
+        KnownSecrets::parse(&file(&named)).unwrap()
+    }
+
+    #[test]
+    #[ignore = "prints how fast long lines are masked: --release -- --ignored --nocapture"]
+    fn speed_on_a_long_line() {
+        let (known, text) = (many(), "let a=b.c(d,1);".repeat(70_000));
+        let started = std::time::Instant::now();
+        assert!(known.find(&text).is_empty());
+        println!("{} bytes in {:?}", text.len(), started.elapsed());
+    }
+
     #[test]
     fn a_known_value_becomes_its_name() {
         let known = KnownSecrets::parse(&file(&[("db main", VALUE), ("other", "Never_here_991x")]))
@@ -285,12 +361,68 @@ pub(crate) mod tests {
         assert_eq!(known.mask(VALUE), "[REDACTED:short]");
     }
 
+    #[test]
+    fn a_secret_is_found_wherever_the_blocks_of_a_long_line_meet() {
+        let known = many();
+        for before in [
+            0,
+            1,
+            BLOCK - VALUE.len(),
+            BLOCK - 5,
+            BLOCK - 1,
+            BLOCK,
+            3 * BLOCK + 7,
+        ] {
+            let text = format!(
+                "{}{VALUE}qq;{VALUE}",
+                "я".repeat(before / 2) + &"-".repeat(before % 2)
+            );
+            let found: Vec<_> = known
+                .find(&text)
+                .into_iter()
+                .map(|(place, _)| place)
+                .collect();
+            let second = before + VALUE.len() + 3;
+            let expected = [before..second - 1, second..second + VALUE.len()];
+            assert_eq!(found, expected, "after {before} bytes");
+        }
+    }
+
+    #[test]
+    fn of_overlapping_places_the_longest_then_the_first_stays() {
+        for (found, expected) in [
+            (
+                vec![(0..5, "a"), (3..12, "b"), (12..14, "c")],
+                vec![(3..12, "b"), (12..14, "c")],
+            ),
+            (
+                vec![(4..8, "b"), (0..4, "a"), (6..10, "c")],
+                vec![(0..4, "a"), (4..8, "b")],
+            ),
+            (vec![(2..4, "in"), (0..9, "out")], vec![(0..9, "out")]),
+        ] {
+            assert_eq!(without_overlaps(found), expected);
+        }
+    }
+
     /// Made with `leakwatch fingerprint`, so both programs keep the same format.
     #[test]
     fn reads_a_file_written_by_leakwatch() {
         let known =
             KnownSecrets::parse(include_bytes!("../tests/fixtures/leakwatch.json")).unwrap();
         assert_eq!(known.mask(VALUE), "[REDACTED:tok]");
+    }
+
+    #[test]
+    fn an_impossible_length_in_the_list_does_not_stop_the_others() {
+        let mut list: serde_json::Value = serde_json::from_slice(&file(&[("db", VALUE)])).unwrap();
+        let mut odd = list["items"][0].clone();
+        odd["len"] = json!(usize::MAX);
+        list["items"].as_array_mut().unwrap().push(odd);
+        let known = KnownSecrets::parse(list.to_string().as_bytes()).unwrap();
+        for (text, shown) in [("", ""), ("a", "a"), (VALUE, "[REDACTED:db]")] {
+            assert_eq!(known.mask(text), shown);
+        }
     }
 
     #[test]
