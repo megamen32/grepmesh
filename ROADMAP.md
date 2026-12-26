@@ -15,3 +15,7 @@
 - Track changes during the interval between a filesystem notification and its first durable commit separately from replay of already committed events. Restart reconciliation covers this gap; a bounded recovery time under load remains unmeasured.
 
 Loss of a committed event, missing searchable text after processing, stale replacements, access failures and destructive cleanup are correctness issues. Fix reproducible cases separately from performance tuning.
+
+## Deferred transport work
+
+- Repeat a lost search start on plain HTTP routes too. `mesh-core` turns a 502, 503, 504 or timeout of `PeerTransport::call_remote_direct` into text, so `peer_poll::lost_on_the_way` recognises such losses only on meshd routes. It needs a typed error from `mesh-core` that keeps the redaction.
