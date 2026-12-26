@@ -202,14 +202,30 @@ mod tests {
     use std::{
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicUsize, Ordering::Relaxed},
+            Arc,
+        },
     };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{UnixListener, UnixStream},
+        sync::Mutex,
     };
 
+    /// `attach` reads the process environment, so the scenarios set it in turn.
+    static ENVIRONMENT: Mutex<()> = Mutex::const_new(());
+
+    /// Which status questions, counted from 0, meshd answers with 502.
+    type Broken = fn(usize) -> bool;
+
     /// The part of meshd that carries a request to the other machine's GrepMesh.
-    async fn carry(mut caller: UnixStream, target: PathBuf) {
+    async fn carry(
+        mut caller: UnixStream,
+        target: PathBuf,
+        broken: Broken,
+        asked: Arc<AtomicUsize>,
+    ) {
         let (mut seen, mut chunk) = (Vec::new(), [0u8; 8192]);
         // The body is one JSON object, so it is whole as soon as it parses.
         let mut request: Value = loop {
@@ -223,6 +239,12 @@ mod tests {
                 }
             }
         };
+        if request["body"]["name"] == "search_status" && broken(asked.fetch_add(1, Relaxed)) {
+            let refusal =
+                "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            caller.write_all(refusal.as_bytes()).await.unwrap();
+            return;
+        }
         request["peer"] = json!("id-a");
         let mut peer = UnixStream::connect(target).await.unwrap();
         peer.write_all(request.to_string().as_bytes())
@@ -244,8 +266,8 @@ mod tests {
         MeshService::new(local, Topology::new(host, peers))
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_page_of_long_lines_from_another_machine_arrives_whole() {
+    /// Search machine B from machine A for a word that 60 files of B hold.
+    async fn search_over_mesh(broken: Broken) -> Value {
         let (files_a, files_b, wire) = (
             tempfile::tempdir().unwrap(),
             tempfile::tempdir().unwrap(),
@@ -260,16 +282,19 @@ mod tests {
         let meshd = wire.path().join("meshd.sock");
         let target = wire.path().join("grepmesh.sock");
         let listener = UnixListener::bind(&meshd).unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
         tokio::spawn(async move {
             while let Ok((caller, _)) = listener.accept().await {
-                tokio::spawn(carry(caller, target.clone()));
+                tokio::spawn(carry(caller, target.clone(), broken, asked.clone()));
             }
         });
 
+        let environment = ENVIRONMENT.lock().await;
         std::env::set_var("GREPMESH_MESHD_SOCKET", &meshd);
         std::env::set_var("GREPMESH_TRUSTED_READERS", r#"{"id-a":"A"}"#);
         let mut b = service("B", files_b.path(), vec![]);
         attach(&mut b, SearchJobs::default()).await.unwrap();
+        drop(environment);
 
         let url = "meshd://id-b".to_owned();
         let mut a = service(
@@ -296,9 +321,31 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        let data = jobs.snapshot(&job).unwrap();
+        jobs.snapshot(&job).unwrap()
+    }
+
+    fn assert_whole(data: &Value) {
         let found = data["results"].as_array().unwrap().len();
         assert_eq!(found, 60, "{}", data["host_status"]);
-        assert_eq!(data["state"], "complete");
+        assert_eq!(data["state"], "complete", "{}", data["host_status"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_of_long_lines_from_another_machine_arrives_whole() {
+        assert_whole(&search_over_mesh(|_| false).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_broken_answer_between_pages_does_not_end_the_search() {
+        assert_whole(&search_over_mesh(|question| question == 0).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_machine_that_stops_answering_is_named_as_partial() {
+        let data = search_over_mesh(|_| true).await;
+        let status = &data["host_status"][0];
+        assert_eq!(status["host_id"], "B");
+        assert_eq!(status["state"], "partial", "{status}");
+        assert!(status["error"].as_str().unwrap().contains("polling failed"));
     }
 }

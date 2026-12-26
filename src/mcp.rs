@@ -1669,14 +1669,14 @@ impl MeshService {
                             ));
                         }
                         tokio::time::sleep(Duration::from_millis(50)).await;
-                        let page = service
-                            .call_remote(
-                                &peer,
-                                "search_status",
-                                json!({"job_id":job_id,"cursor":cursor}),
-                            )
-                            .await
-                            .and_then(decode_tool_result::<Value>);
+                        let question = json!({"job_id":job_id,"cursor":cursor});
+                        let page = crate::peer_poll::ask_until_answered(deadline, || async {
+                            service
+                                .call_remote(&peer, "search_status", question.clone())
+                                .await
+                                .and_then(decode_tool_result::<Value>)
+                        })
+                        .await;
                         data = match page {
                             Ok(page) => page,
                             Err(error) => {
