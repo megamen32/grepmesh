@@ -25,6 +25,8 @@ mod media_limits;
 #[cfg(unix)]
 pub(crate) mod mesh_ocr_task;
 #[cfg(unix)]
+mod mesh_routes;
+#[cfg(unix)]
 mod mesh_stt_task;
 #[cfg(unix)]
 mod mesh_task;
