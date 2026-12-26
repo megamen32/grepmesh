@@ -202,14 +202,44 @@ mod tests {
     use std::{
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+            Arc,
+        },
     };
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{UnixListener, UnixStream},
+        sync::Mutex,
     };
 
+    /// `attach` reads the process environment, so the scenarios set it in turn.
+    static ENVIRONMENT: Mutex<()> = Mutex::const_new(());
+
+    /// What meshd does with a status question.
+    enum Fault {
+        None,
+        BadGateway,
+        Silence,
+    }
+
+    /// The fault for a status question: its number from 0, and whether an
+    /// earlier answer already brought places.
+    type Faults = fn(usize, bool) -> Fault;
+
+    #[derive(Default)]
+    struct Seen {
+        questions: AtomicUsize,
+        places: AtomicBool,
+    }
+
     /// The part of meshd that carries a request to the other machine's GrepMesh.
-    async fn carry(mut caller: UnixStream, target: PathBuf) {
+    async fn carry(
+        mut caller: UnixStream,
+        target: PathBuf,
+        faults: Faults,
+        seen_before: Arc<Seen>,
+    ) {
         let (mut seen, mut chunk) = (Vec::new(), [0u8; 8192]);
         // The body is one JSON object, so it is whole as soon as it parses.
         let mut request: Value = loop {
@@ -223,6 +253,18 @@ mod tests {
                 }
             }
         };
+        if request["body"]["name"] == "search_status" {
+            let question = seen_before.questions.fetch_add(1, Relaxed);
+            match faults(question, seen_before.places.load(Relaxed)) {
+                Fault::None => {}
+                Fault::BadGateway => {
+                    let refusal = "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                    caller.write_all(refusal.as_bytes()).await.unwrap();
+                    return;
+                }
+                Fault::Silence => return std::future::pending().await,
+            }
+        }
         request["peer"] = json!("id-a");
         let mut peer = UnixStream::connect(target).await.unwrap();
         peer.write_all(request.to_string().as_bytes())
@@ -231,6 +273,9 @@ mod tests {
         peer.shutdown().await.unwrap();
         let mut answer = Vec::new();
         peer.read_to_end(&mut answer).await.unwrap();
+        if String::from_utf8_lossy(&answer).contains(".txt") {
+            seen_before.places.store(true, Relaxed);
+        }
         let head = format!(
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
             answer.len()
@@ -244,8 +289,28 @@ mod tests {
         MeshService::new(local, Topology::new(host, peers))
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_page_of_long_lines_from_another_machine_arrives_whole() {
+    fn question() -> Value {
+        json!({"query":"cedar_needle","hosts":["B"],"mode":"literal","limit":1000})
+    }
+
+    /// Search machine B from machine A for a word that 60 files of B hold.
+    async fn search_over_mesh(faults: Faults) -> Value {
+        let (_files, a) = machine_a(faults).await;
+        let jobs = SearchJobs::default();
+        let job = jobs
+            .start(a, serde_json::from_value(question()).unwrap())
+            .unwrap();
+        for _ in 0..200 {
+            if !jobs.is_running(&job) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        jobs.snapshot(&job).unwrap()
+    }
+
+    /// Machine A with its mesh to machine B, and the folders both stand on.
+    async fn machine_a(faults: Faults) -> ([tempfile::TempDir; 3], MeshService) {
         let (files_a, files_b, wire) = (
             tempfile::tempdir().unwrap(),
             tempfile::tempdir().unwrap(),
@@ -260,16 +325,19 @@ mod tests {
         let meshd = wire.path().join("meshd.sock");
         let target = wire.path().join("grepmesh.sock");
         let listener = UnixListener::bind(&meshd).unwrap();
+        let seen = Arc::new(Seen::default());
         tokio::spawn(async move {
             while let Ok((caller, _)) = listener.accept().await {
-                tokio::spawn(carry(caller, target.clone()));
+                tokio::spawn(carry(caller, target.clone(), faults, seen.clone()));
             }
         });
 
+        let environment = ENVIRONMENT.lock().await;
         std::env::set_var("GREPMESH_MESHD_SOCKET", &meshd);
         std::env::set_var("GREPMESH_TRUSTED_READERS", r#"{"id-a":"A"}"#);
         let mut b = service("B", files_b.path(), vec![]);
         attach(&mut b, SearchJobs::default()).await.unwrap();
+        drop(environment);
 
         let url = "meshd://id-b".to_owned();
         let mut a = service(
@@ -285,20 +353,53 @@ mod tests {
         );
         a.native_full_access = true;
         a.mesh = b.mesh.clone();
-        let jobs = SearchJobs::default();
-        let query = json!({"query":"cedar_needle","hosts":["B"],"mode":"literal","limit":1000});
-        let job = jobs
-            .start(a, serde_json::from_value(query).unwrap())
-            .unwrap();
-        for _ in 0..200 {
-            if !jobs.is_running(&job) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        let data = jobs.snapshot(&job).unwrap();
+        ([files_a, files_b, wire], a)
+    }
+
+    fn assert_whole(data: &Value) {
         let found = data["results"].as_array().unwrap().len();
         assert_eq!(found, 60, "{}", data["host_status"]);
-        assert_eq!(data["state"], "complete");
+        assert_eq!(data["state"], "complete", "{}", data["host_status"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_of_long_lines_from_another_machine_arrives_whole() {
+        assert_whole(&search_over_mesh(|_, _| Fault::None).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_broken_answer_between_pages_does_not_end_the_search() {
+        assert_whole(
+            &search_over_mesh(|question, _| match question {
+                0 => Fault::BadGateway,
+                _ => Fault::None,
+            })
+            .await,
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_machine_that_stops_answering_is_named_as_partial() {
+        let data = search_over_mesh(|_, _| Fault::BadGateway).await;
+        let status = &data["host_status"][0];
+        assert_eq!(status["host_id"], "B");
+        assert_eq!(status["state"], "partial", "{status}");
+        assert!(status["error"].as_str().unwrap().contains("polling failed"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn places_that_arrived_stay_when_the_machine_falls_silent() {
+        let (_files, a) = machine_a(|_, places| match places {
+            true => Fault::Silence,
+            false => Fault::None,
+        })
+        .await;
+        let found = a
+            .call_search(serde_json::from_value(question()).unwrap())
+            .await
+            .unwrap();
+        let places = found.data["results"].as_array().unwrap().len();
+        assert!(places > 0, "{:?}", found.host_status);
+        assert!(found.partial);
     }
 }
