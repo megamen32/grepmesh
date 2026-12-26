@@ -216,14 +216,19 @@ mod tests {
     /// `attach` reads the process environment, so the scenarios set it in turn.
     static ENVIRONMENT: Mutex<()> = Mutex::const_new(());
 
-    /// What meshd does with a status question.
+    const BAD_GATEWAY: &[u8] =
+        b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+    /// What meshd does with a question about a search.
     enum Fault {
         None,
         BadGateway,
+        /// The other machine gets the question, its answer is lost.
+        LostAnswer,
         Silence,
     }
 
-    /// The fault for a status question: its number from 0, and whether an
+    /// The fault for a question: its number (0 starts the search), and whether an
     /// earlier answer already brought places.
     type Faults = fn(usize, bool) -> Fault;
 
@@ -253,15 +258,16 @@ mod tests {
                 }
             }
         };
-        if request["body"]["name"] == "search_status" {
+        let mut lost = false;
+        if request["body"]["name"] != "hello" {
             let question = seen_before.questions.fetch_add(1, Relaxed);
             match faults(question, seen_before.places.load(Relaxed)) {
                 Fault::None => {}
                 Fault::BadGateway => {
-                    let refusal = "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
-                    caller.write_all(refusal.as_bytes()).await.unwrap();
+                    caller.write_all(BAD_GATEWAY).await.unwrap();
                     return;
                 }
+                Fault::LostAnswer => lost = true,
                 Fault::Silence => return std::future::pending().await,
             }
         }
@@ -275,6 +281,10 @@ mod tests {
         peer.read_to_end(&mut answer).await.unwrap();
         if String::from_utf8_lossy(&answer).contains(".txt") {
             seen_before.places.store(true, Relaxed);
+        }
+        if lost {
+            caller.write_all(BAD_GATEWAY).await.unwrap();
+            return;
         }
         let head = format!(
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
@@ -295,7 +305,12 @@ mod tests {
 
     /// Search machine B from machine A for a word that 60 files of B hold.
     async fn search_over_mesh(faults: Faults) -> Value {
-        let (_files, a) = machine_a(faults).await;
+        search_and_count_jobs(faults).await.0
+    }
+
+    /// The same, with the number of searches that ran on B.
+    async fn search_and_count_jobs(faults: Faults) -> (Value, usize) {
+        let (_files, a, jobs_of_b) = machine_a(faults).await;
         let jobs = SearchJobs::default();
         let job = jobs
             .start(a, serde_json::from_value(question()).unwrap())
@@ -306,11 +321,11 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        jobs.snapshot(&job).unwrap()
+        (jobs.snapshot(&job).unwrap(), jobs_of_b.count())
     }
 
     /// Machine A with its mesh to machine B, and the folders both stand on.
-    async fn machine_a(faults: Faults) -> ([tempfile::TempDir; 3], MeshService) {
+    async fn machine_a(faults: Faults) -> ([tempfile::TempDir; 3], MeshService, SearchJobs) {
         let (files_a, files_b, wire) = (
             tempfile::tempdir().unwrap(),
             tempfile::tempdir().unwrap(),
@@ -336,7 +351,8 @@ mod tests {
         std::env::set_var("GREPMESH_MESHD_SOCKET", &meshd);
         std::env::set_var("GREPMESH_TRUSTED_READERS", r#"{"id-a":"A"}"#);
         let mut b = service("B", files_b.path(), vec![]);
-        attach(&mut b, SearchJobs::default()).await.unwrap();
+        let jobs_of_b = SearchJobs::default();
+        attach(&mut b, jobs_of_b.clone()).await.unwrap();
         drop(environment);
 
         let url = "meshd://id-b".to_owned();
@@ -353,7 +369,7 @@ mod tests {
         );
         a.native_full_access = true;
         a.mesh = b.mesh.clone();
-        ([files_a, files_b, wire], a)
+        ([files_a, files_b, wire], a, jobs_of_b)
     }
 
     fn assert_whole(data: &Value) {
@@ -371,7 +387,7 @@ mod tests {
     async fn a_broken_answer_between_pages_does_not_end_the_search() {
         assert_whole(
             &search_over_mesh(|question, _| match question {
-                0 => Fault::BadGateway,
+                1 => Fault::BadGateway,
                 _ => Fault::None,
             })
             .await,
@@ -380,7 +396,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_machine_that_stops_answering_is_named_as_partial() {
-        let data = search_over_mesh(|_, _| Fault::BadGateway).await;
+        let data = search_over_mesh(|question, _| match question {
+            0 => Fault::None,
+            _ => Fault::BadGateway,
+        })
+        .await;
         let status = &data["host_status"][0];
         assert_eq!(status["host_id"], "B");
         assert_eq!(status["state"], "partial", "{status}");
@@ -389,7 +409,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn places_that_arrived_stay_when_the_machine_falls_silent() {
-        let (_files, a) = machine_a(|_, places| match places {
+        let (_files, a, _) = machine_a(|_, places| match places {
             true => Fault::Silence,
             false => Fault::None,
         })
@@ -401,5 +421,22 @@ mod tests {
         let places = found.data["results"].as_array().unwrap().len();
         assert!(places > 0, "{:?}", found.host_status);
         assert!(found.partial);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_first_answer_neither_loses_the_machine_nor_doubles_its_work() {
+        let first_undelivered: Faults = |question, _| match question {
+            0 => Fault::BadGateway,
+            _ => Fault::None,
+        };
+        let first_answer_lost: Faults = |question, _| match question {
+            0 => Fault::LostAnswer,
+            _ => Fault::None,
+        };
+        for faults in [first_undelivered, first_answer_lost] {
+            let (data, searches) = search_and_count_jobs(faults).await;
+            assert_whole(&data);
+            assert_eq!(searches, 1);
+        }
     }
 }

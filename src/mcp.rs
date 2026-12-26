@@ -1520,7 +1520,8 @@ impl MeshService {
         publish: Option<std::sync::Arc<dyn Fn(Vec<SearchHit>, bool) + Send + Sync>>,
     ) -> Result<(Vec<SearchHit>, Vec<PerHostStatus>, bool, bool)> {
         // Every machine hands over what it has before the whole search ends.
-        let deadline = tokio::time::Instant::now() + overall_timeout - overall_timeout / 10;
+        let deadline =
+            tokio::time::Instant::now() + crate::peer_poll::hand_over_after(overall_timeout);
         let mut futures = Vec::new();
         for target in unique_hosts(&normalized.hosts) {
             let service = self.clone();
@@ -1595,29 +1596,29 @@ impl MeshService {
                     let peer = service
                         .peer_config(&target)
                         .ok_or_else(|| anyhow!("unknown peer {}", target))?;
-                    let value = service
-                        .call_remote(
-                            &peer,
-                            "search_text",
-                            json!({
-                                "query": query,
-                                "budget_ms": overall_timeout.as_millis() as u64,
-                                "verbose": true,
-                                "rank": rank,
-                                "hosts": ["local"],
-                                "request_id": request_id,
-                                "origin_host": origin_host,
-                                "hop_count": hop_count,
-                                "limit": limit,
-                                "context_lines": context_lines,
-                                "mode": mode,
-                                "path_globs": path_globs,
-                                "roots": roots,
-                                "filesystem_acl": filesystem_acl,
-                                "wait_ms": 1,
-                            }),
-                        )
-                        .await?;
+                    let question = json!({
+                        "query": query,
+                        "budget_ms": overall_timeout.as_millis() as u64,
+                        "verbose": true,
+                        "rank": rank,
+                        "hosts": ["local"],
+                        "request_id": request_id,
+                        "origin_host": origin_host,
+                        "hop_count": hop_count,
+                        "limit": limit,
+                        "context_lines": context_lines,
+                        "mode": mode,
+                        "path_globs": path_globs,
+                        "roots": roots,
+                        "filesystem_acl": filesystem_acl,
+                        "wait_ms": 1,
+                    });
+                    let value = crate::peer_poll::ask_until_answered(
+                        deadline,
+                        crate::peer_poll::lost_on_the_way,
+                        || service.call_remote(&peer, "search_text", question.clone()),
+                    )
+                    .await?;
                     let mut data = decode_tool_result::<Value>(value)?;
                     let mut collected = Vec::new();
                     let mut cursor: Option<String> = None;
@@ -1671,12 +1672,16 @@ impl MeshService {
                         }
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         let question = json!({"job_id":job_id,"cursor":cursor});
-                        let page = crate::peer_poll::ask_until_answered(deadline, || async {
-                            service
-                                .call_remote(&peer, "search_status", question.clone())
-                                .await
-                                .and_then(decode_tool_result::<Value>)
-                        })
+                        let page = crate::peer_poll::ask_until_answered(
+                            deadline,
+                            |_| true,
+                            || async {
+                                service
+                                    .call_remote(&peer, "search_status", question.clone())
+                                    .await
+                                    .and_then(decode_tool_result::<Value>)
+                            },
+                        )
                         .await;
                         data = match page {
                             Ok(page) => page,
