@@ -1519,6 +1519,8 @@ impl MeshService {
         overall_timeout: Duration,
         publish: Option<std::sync::Arc<dyn Fn(Vec<SearchHit>, bool) + Send + Sync>>,
     ) -> Result<(Vec<SearchHit>, Vec<PerHostStatus>, bool, bool)> {
+        // Every machine hands over what it has before the whole search ends.
+        let deadline = tokio::time::Instant::now() + overall_timeout - overall_timeout / 10;
         let mut futures = Vec::new();
         for target in unique_hosts(&normalized.hosts) {
             let service = self.clone();
@@ -1619,7 +1621,6 @@ impl MeshService {
                     let mut data = decode_tool_result::<Value>(value)?;
                     let mut collected = Vec::new();
                     let mut cursor: Option<String> = None;
-                    let deadline = tokio::time::Instant::now() + overall_timeout;
                     let mut index_done = false;
                     loop {
                         if let Some(rows) = data.get("results").and_then(Value::as_array) {

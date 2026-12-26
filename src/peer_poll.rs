@@ -1,6 +1,8 @@
 //! When to ask a machine again for a page of results it failed to deliver.
 //! The question carries its own cursor, so asking twice returns the same page.
+use anyhow::{anyhow, Result};
 use std::{future::Future, time::Duration};
+use tokio::time::{sleep, timeout_at, Instant};
 
 /// Failed questions in a row after which the machine counts as gone.
 const TRIES: u32 = 4;
@@ -11,25 +13,27 @@ fn next_pause(failed_in_a_row: u32, time_left: Duration) -> Option<Duration> {
     (failed_in_a_row < TRIES && pause < time_left).then_some(pause)
 }
 
-pub(crate) async fn ask_until_answered<T, E, F>(
-    deadline: tokio::time::Instant,
+/// The first answer to `ask`, or why there was none before `deadline`.
+pub(crate) async fn ask_until_answered<T, F>(
+    deadline: Instant,
     mut ask: impl FnMut() -> F,
-) -> Result<T, E>
+) -> Result<T>
 where
-    F: Future<Output = Result<T, E>>,
+    F: Future<Output = Result<T>>,
 {
     let mut failed = 0;
     loop {
-        let error = match ask().await {
-            Ok(answer) => return Ok(answer),
-            Err(error) => error,
+        let error = match timeout_at(deadline, ask()).await {
+            Ok(Ok(answer)) => return Ok(answer),
+            Ok(Err(error)) => error,
+            Err(_) => return Err(anyhow!("no answer before the search ended")),
         };
         failed += 1;
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let left = deadline.saturating_duration_since(Instant::now());
         let Some(pause) = next_pause(failed, left) else {
             return Err(error);
         };
-        tokio::time::sleep(pause).await;
+        sleep(pause).await;
     }
 }
 
