@@ -1,4 +1,6 @@
 //! meshd supplies authenticated machine IDs. Only GrepMesh grants file access.
+#[cfg(unix)]
+use crate::mesh_routes::{greeting, next_routes, with_routes, Routes};
 use crate::{jobs::SearchJobs, mcp::MeshService};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
@@ -38,7 +40,7 @@ pub(crate) async fn attach(_: &mut MeshService, _: SearchJobs) -> Result<()> {
 
 #[cfg(unix)]
 pub(crate) async fn attach(service: &mut MeshService, jobs: SearchJobs) -> Result<()> {
-    use crate::topology::{PeerConfig, Topology};
+    use crate::topology::Topology;
     use std::{
         collections::BTreeMap, env, os::unix::fs::MetadataExt, path::PathBuf, sync::Arc,
         time::Duration,
@@ -126,52 +128,50 @@ pub(crate) async fn attach(service: &mut MeshService, jobs: SearchJobs) -> Resul
     });
     service.mesh = Some(mesh.clone());
     tokio::spawn(async move {
+        let mut routes = Routes::default();
         loop {
-            let result: Result<Value, reqwest::Error> = async {
-                mesh.client
-                    .get("http://localhost/v1/peers")
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await
-            }
-            .await;
-            if let Ok(data) = result {
-                let mut peers = pinned.clone();
-                for id in data["peers"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    let Some(name) = grants.get(id) else { continue };
-                    if name == &host
-                        || !mesh
-                            .send(id, json!({"name":"hello"}))
-                            .await
-                            .is_ok_and(|v| v["host"] == *name)
-                    {
-                        continue;
-                    }
-                    let url = format!("meshd://{id}");
-                    peers.retain(|p| p.host_id != *name);
-                    peers.push(PeerConfig {
-                        host_id: name.clone(),
-                        local_url: url.clone(),
-                        routable_url: url,
-                        gptadmin_proxy_url: None,
-                        gptadmin_relay_url: None,
-                    });
-                }
+            if let Ok(next) = greet_all(&mesh, &host, &grants, &routes).await {
+                routes = next;
                 if let Ok(mut current) = topology.write() {
-                    *current = Topology::new(host.clone(), peers);
+                    *current = Topology::new(host.clone(), with_routes(&pinned, &routes, &grants));
                 }
             }
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
     });
     Ok(())
+}
+
+/// Greet every granted machine that meshd lists, and say which routes to use now.
+#[cfg(unix)]
+async fn greet_all(
+    mesh: &Mesh,
+    host: &str,
+    grants: &std::collections::BTreeMap<String, String>,
+    routes: &Routes,
+) -> Result<Routes> {
+    let listed: Value = mesh
+        .client
+        .get("http://localhost/v1/peers")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let mut greetings = Vec::new();
+    for id in listed["peers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let Some(name) = grants.get(id).filter(|name| *name != host) else {
+            continue;
+        };
+        let answer = mesh.send(id, json!({"name":"hello"})).await;
+        greetings.push((id.to_owned(), greeting(answer.ok().as_ref(), name)));
+    }
+    Ok(next_routes(routes, greetings))
 }
 
 #[cfg(unix)]
@@ -200,6 +200,7 @@ mod tests {
         topology::{PeerConfig, Topology},
     };
     use std::{
+        collections::BTreeMap,
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
         sync::{
@@ -292,6 +293,60 @@ mod tests {
         );
         caller.write_all(head.as_bytes()).await.unwrap();
         caller.write_all(&answer).await.unwrap();
+    }
+
+    /// A meshd that lists machine B and answers its greetings from the script.
+    async fn greetings_of_b(answers: &'static [&'static [u8]]) -> (tempfile::TempDir, Mesh) {
+        let wire = tempfile::tempdir().unwrap();
+        let socket = wire.path().join("meshd.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let mut answers = answers.iter();
+            while let Ok((mut caller, _)) = listener.accept().await {
+                let mut chunk = [0u8; 8192];
+                let read = caller.read(&mut chunk).await.unwrap();
+                let answer = match chunk[..read].starts_with(b"GET /v1/peers") {
+                    true => ok(r#"{"peers":["id-b"]}"#),
+                    false => answers.next().unwrap().to_vec(),
+                };
+                caller.write_all(&answer).await.unwrap();
+            }
+        });
+        let client = reqwest::Client::builder()
+            .unix_socket(socket)
+            .no_proxy()
+            .build()
+            .unwrap();
+        (wire, Mesh { client })
+    }
+
+    fn ok(body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn one_missed_greeting_does_not_send_the_next_search_to_another_address() {
+        const HELLO: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 12\r\nconnection: close\r\n\r\n{\"host\":\"B\"}";
+        let (_wire, mesh) = greetings_of_b(&[HELLO, BAD_GATEWAY]).await;
+        let grants = BTreeMap::from([("id-b".to_owned(), "B".to_owned())]);
+        let plain = |url: &str| PeerConfig {
+            host_id: "B".into(),
+            local_url: url.into(),
+            routable_url: url.into(),
+            gptadmin_proxy_url: None,
+            gptadmin_relay_url: None,
+        };
+        let mut routes = Routes::default();
+        for _ in 0..2 {
+            routes = greet_all(&mesh, "A", &grants, &routes).await.unwrap();
+            let peers = with_routes(&[plain("http://b.invalid/mcp")], &routes, &grants);
+            let urls: Vec<_> = peers.iter().map(|p| p.local_url.as_str()).collect();
+            assert_eq!(urls, ["meshd://id-b"]);
+        }
     }
 
     fn service(host: &str, root: &Path, peers: Vec<PeerConfig>) -> MeshService {

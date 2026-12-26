@@ -3279,7 +3279,7 @@ mod tests {
         let command = temp.path().join("rg");
         fs::write(
             &command,
-            "#!/bin/bash\necho $$ > pid\nprintf './doc\\0001:marker\\n'\nexec /bin/sleep 20\n",
+            "#!/bin/bash\necho $$ > pid.$$; mv pid.$$ pid\nprintf './doc\\0001:marker\\n'\nexec /bin/sleep 20\n",
         )
         .unwrap();
         fs::set_permissions(command, fs::Permissions::from_mode(0o700)).unwrap();
