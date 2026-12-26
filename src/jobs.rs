@@ -191,11 +191,6 @@ impl SearchJobs {
         let started_ms = now_ms();
         let job_id = fresh_handle("job")?;
         let targets = service.resolve_search_hosts(&args)?;
-        if let Ok(mut recent) = self.recent.lock() {
-            if let Some(running) = recent.claim(&args, &job_id, started) {
-                return Ok(running);
-            }
-        }
         let limit = service
             .local
             .limits
@@ -206,6 +201,13 @@ impl SearchJobs {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("search job lock poisoned"))?;
             self.prune(&mut jobs)?;
+            let mut recent = self
+                .recent
+                .lock()
+                .map_err(|_| anyhow::anyhow!("recent searches lock poisoned"))?;
+            if let Some(running) = recent.find(&args, started, |job| jobs.contains_key(job)) {
+                return Ok(running);
+            }
             jobs.insert(
                 job_id.clone(),
                 SearchJob {
@@ -225,7 +227,12 @@ impl SearchJobs {
                     durability_error: None,
                 },
             );
-            self.persist(&job_id, jobs.get_mut(&job_id).expect("inserted job"))?;
+            let saved = self.persist(&job_id, jobs.get_mut(&job_id).expect("inserted job"));
+            if saved.is_err() {
+                jobs.remove(&job_id);
+            }
+            saved?;
+            recent.remember(&args, &job_id, started);
         }
 
         {
