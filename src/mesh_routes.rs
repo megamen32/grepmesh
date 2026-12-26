@@ -2,7 +2,7 @@
 //! a short fault: the pinned address behind it may not work at all.
 use crate::topology::PeerConfig;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{cmp::Reverse, collections::BTreeMap};
 
 /// Greetings missed in a row after which the route is given up.
 const GIVEN_UP_AFTER: u32 = 3;
@@ -45,15 +45,18 @@ pub(crate) fn next_routes(
         .collect()
 }
 
-/// The pinned machines, with a meshd address for each that has a route.
+/// The pinned machines, with a meshd address for each that has a route. A machine
+/// granted under two ids gets the one that missed fewer greetings.
 pub(crate) fn with_routes(
     pinned: &[PeerConfig],
     routes: &Routes,
     names: &BTreeMap<String, String>,
 ) -> Vec<PeerConfig> {
-    let routed: BTreeMap<&String, String> = routes
-        .keys()
-        .filter_map(|id| Some((names.get(id)?, format!("meshd://{id}"))))
+    let mut by_missed: Vec<_> = routes.iter().collect();
+    by_missed.sort_by_key(|(_, missed)| Reverse(**missed));
+    let routed: BTreeMap<&String, String> = by_missed
+        .into_iter()
+        .filter_map(|(id, _)| Some((names.get(id)?, format!("meshd://{id}"))))
         .collect();
     pinned
         .iter()
@@ -131,5 +134,16 @@ mod tests {
             .collect();
         let expected = [("C", "http://pinned"), ("B", "meshd://id-b")];
         assert_eq!(found, expected.map(|(h, u)| (h.to_owned(), u.to_owned())));
+    }
+
+    #[test]
+    fn of_two_ids_of_a_machine_the_answering_one_is_used() {
+        let names = ["old", "new"].map(|id| (id.to_owned(), "B".to_owned()));
+        for (old, new, expected) in [(1, 0, "meshd://new"), (0, 2, "meshd://old")] {
+            let routes = Routes::from([("old".to_owned(), old), ("new".to_owned(), new)]);
+            let found = with_routes(&[], &routes, &names.clone().into());
+            let urls: Vec<_> = found.iter().map(|p| p.local_url.as_str()).collect();
+            assert_eq!(urls, [expected]);
+        }
     }
 }
