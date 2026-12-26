@@ -1514,6 +1514,32 @@ mod tests {
         assert_eq!(compact["results"][0]["data"], "needle");
     }
 
+    #[test]
+    fn places_name_their_machine_while_other_machines_still_search() {
+        let host_shown = |finished: &[&str], pending: &[&str]| {
+            let finished: Vec<_> = finished
+                .iter()
+                .map(|host| json!({"host_id": host, "ok": true, "partial": false, "timed_out": false}))
+                .collect();
+            let compact = compact_job_search_data(json!({
+                "state": "running", "job_id": "j", "request_id": "j", "origin_host": "A",
+                "hop_count": 0, "host_id": "A", "partial": true, "truncated": false,
+                "results": [{"host_id": "B", "path": "/etc/b.env", "line_number": 1,
+                    "column": 1, "text": "needle", "context": []}],
+                "host_status": finished, "pending_hosts": pending
+            }))
+            .unwrap();
+            compact["results"][0]["host"].as_str().map(str::to_owned)
+        };
+        let named = Some("B".to_owned());
+        assert_eq!(host_shown(&[], &["A", "B"]), named);
+        assert_eq!(host_shown(&["B"], &["A"]), named);
+        assert_eq!(host_shown(&["A", "B"], &[]), named);
+        assert_eq!(host_shown(&[], &["B"]), None);
+        assert_eq!(host_shown(&["B"], &["B"]), None);
+        assert_eq!(host_shown(&["B"], &[]), None);
+    }
+
     #[tokio::test]
     async fn initialize_routes_known_local_searches_to_rg() {
         let temp = tempfile::tempdir().unwrap();

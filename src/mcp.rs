@@ -418,7 +418,21 @@ fn compact_search_results(
         .collect()
 }
 
-fn render_search_response(response: SearchResponse<SearchHit>, verbose: bool) -> Result<Value> {
+/// Machines still searching count too: their absence so far does not make it a search of one.
+fn searches_several_hosts(finished: &[PerHostStatus], pending: &[String]) -> bool {
+    let hosts: BTreeSet<&str> = finished
+        .iter()
+        .map(|status| status.host_id.as_str())
+        .chain(pending.iter().map(String::as_str))
+        .collect();
+    hosts.len() > 1
+}
+
+fn render_search_response(
+    response: SearchResponse<SearchHit>,
+    pending_hosts: &[String],
+    verbose: bool,
+) -> Result<Value> {
     if verbose {
         return with_search_matches_alias(response);
     }
@@ -439,13 +453,21 @@ fn render_search_response(response: SearchResponse<SearchHit>, verbose: bool) ->
         host_id,
         partial,
         truncated,
-        results: compact_search_results(results, host_status.len() > 1),
+        results: compact_search_results(
+            results,
+            searches_several_hosts(&host_status, pending_hosts),
+        ),
         host_status,
     })?)
 }
 
 pub fn compact_search_response_data(data: Value) -> Result<Value> {
-    render_search_response(serde_json::from_value(data)?, false)
+    let pending_hosts = data
+        .get("pending_hosts")
+        .map(Vec::<String>::deserialize)
+        .transpose()?
+        .unwrap_or_default();
+    render_search_response(serde_json::from_value(data)?, &pending_hosts, false)
 }
 
 fn with_search_paths_alias<T: Serialize>(
@@ -846,6 +868,7 @@ impl MeshService {
                 results,
                 host_status: host_status.clone(),
             },
+            &[],
             verbose,
         )?;
         Ok(self.wrap_result(
@@ -2546,6 +2569,7 @@ mod tests {
                 hit("A", "/same.rs", &[(17, "line 17")]),
                 hit("A", "/same.rs", &[(16, "line 16")]),
             ]),
+            &[],
             false,
         )
         .unwrap();
@@ -2565,6 +2589,7 @@ mod tests {
     fn verbose_search_text_keeps_legacy_raw_results_and_matches_alias() {
         let rendered = render_search_response(
             response(vec![hit("A", "/same.rs", &[(16, "line 16")])]),
+            &[],
             true,
         )
         .unwrap();
