@@ -149,11 +149,13 @@ impl KnownSecrets {
 
     /// Places of known secrets, longest first where they overlap.
     pub(crate) fn find(&self, text: &str) -> Vec<(Range<usize>, &str)> {
-        let longest = self.by_len.keys().next_back().copied().unwrap_or_default();
-        let mut hashes = Vec::with_capacity(BLOCK + longest + 1);
+        // The list may name any length; only what fits into the text counts.
+        let Some((&longest, _)) = self.by_len.range(..=text.len()).next_back() else {
+            return Vec::new();
+        };
+        let mut hashes = Vec::with_capacity(text.len().min(BLOCK + longest) + 1);
         let found = (0..text.len())
             .step_by(BLOCK)
-            .filter(|_| longest > 0)
             .flat_map(|start| self.find_from(text, start, longest, &mut hashes))
             .collect();
         without_overlaps(found)
@@ -409,6 +411,18 @@ pub(crate) mod tests {
         let known =
             KnownSecrets::parse(include_bytes!("../tests/fixtures/leakwatch.json")).unwrap();
         assert_eq!(known.mask(VALUE), "[REDACTED:tok]");
+    }
+
+    #[test]
+    fn an_impossible_length_in_the_list_does_not_stop_the_others() {
+        let mut list: serde_json::Value = serde_json::from_slice(&file(&[("db", VALUE)])).unwrap();
+        let mut odd = list["items"][0].clone();
+        odd["len"] = json!(usize::MAX);
+        list["items"].as_array_mut().unwrap().push(odd);
+        let known = KnownSecrets::parse(list.to_string().as_bytes()).unwrap();
+        for (text, shown) in [("", ""), ("a", "a"), (VALUE, "[REDACTED:db]")] {
+            assert_eq!(known.mask(text), shown);
+        }
     }
 
     #[test]
