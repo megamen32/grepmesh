@@ -88,7 +88,7 @@ Type the password (or any other string) into the ordinary search. Credential fil
 
 Every hit names its machine when several machines answered. `old_copy: true` marks a path that looks like a kept copy (`*.bak*`, `*.before-*`, dated folders); such rows come last on a page. `limit` may go up to 1000 when every place matters.
 
-Files that only root may read need the separate root service, because GrepMesh itself runs as an ordinary user. It answers only whole values of at least 8 characters, and only with places. `deploy/places/` has the unit and example settings; point `limits.search_places_socket` at its socket. With `kubernetes` set it also searches Secrets, ConfigMaps and workload settings (`k8s://namespace/kind/name/...`). Only callers with verified read roots get its places. Without the service, or while it is down, the search works and says that root-only files were not searched.
+Files that only root may read need the separate root service, because GrepMesh itself runs as an ordinary user. It answers only whole values of at least 8 characters, and only with places. `deploy/places/` has the unit and example settings; point `limits.search_places_socket` at its socket. With `kubernetes` set it also searches Secrets, ConfigMaps and workload settings (`k8s://namespace/kind/name/...`). Only callers with verified read roots get its places. Without the service, or while it is down, the search works and says that root-only files were not searched. It needs `rg` on its `PATH` or beside its own program (a copy that only root can change); without it the host answers `live rg unavailable: ripgrep missing`.
 
 The typed text is not written to telemetry or search history (only its length is) and is not passed to `rg` in its arguments.
 
