@@ -23,7 +23,8 @@ use std::{
 };
 use tokio::time::timeout;
 
-pub use mesh_core::request::{normalize_request, HostsInput, NormalizedRequest};
+pub use crate::request_id::normalize_request;
+pub use mesh_core::request::{HostsInput, NormalizedRequest};
 #[cfg(test)]
 use mesh_core::transport::validated_loopback_proxy_url;
 use mesh_core::transport::PeerTransport;

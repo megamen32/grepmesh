@@ -44,6 +44,7 @@ pub mod ranked;
 pub mod rebuild_guard;
 mod redact;
 pub mod remote_index;
+mod request_id;
 mod search_stream;
 mod search_wait;
 mod secret_search;
