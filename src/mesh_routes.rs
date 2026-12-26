@@ -1,6 +1,7 @@
 //! Which machines are reached through meshd. A machine keeps its route through
 //! a short fault: the pinned address behind it may not work at all.
 use crate::topology::PeerConfig;
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Greetings missed in a row after which the route is given up.
@@ -15,6 +16,15 @@ pub(crate) enum Greeting {
     /// The id answers under another name than the one it was granted.
     Other,
     Missed,
+}
+
+/// What the answer to a greeting says about the machine granted as `name`.
+pub(crate) fn greeting(answer: Option<&Value>, name: &str) -> Greeting {
+    match answer {
+        None => Greeting::Missed,
+        Some(answer) if answer["host"] == name => Greeting::Same,
+        Some(_) => Greeting::Other,
+    }
 }
 
 /// The routes after one round of greetings. A machine meshd no longer lists has none.
@@ -68,6 +78,19 @@ mod tests {
         next_routes(&before.into_iter().collect(), [("b".into(), greeting)])
             .get("b")
             .copied()
+    }
+
+    #[test]
+    fn a_greeting_counts_as_missed_only_without_an_answer() {
+        let answer = |host: &str| Some(serde_json::json!({"host": host}));
+        for (answer, expected) in [
+            (None, Greeting::Missed),
+            (answer("B"), Greeting::Same),
+            (answer("C"), Greeting::Other),
+            (Some(Value::Null), Greeting::Other),
+        ] {
+            assert_eq!(greeting(answer.as_ref(), "B"), expected, "{answer:?}");
+        }
     }
 
     #[test]

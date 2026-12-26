@@ -1,6 +1,6 @@
 //! meshd supplies authenticated machine IDs. Only GrepMesh grants file access.
 #[cfg(unix)]
-use crate::mesh_routes::{next_routes, with_routes, Greeting, Routes};
+use crate::mesh_routes::{greeting, next_routes, with_routes, Routes};
 use crate::{jobs::SearchJobs, mcp::MeshService};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
@@ -168,12 +168,8 @@ async fn greet_all(
         let Some(name) = grants.get(id).filter(|name| *name != host) else {
             continue;
         };
-        let greeting = match mesh.send(id, json!({"name":"hello"})).await {
-            Ok(answer) if answer["host"] == *name => Greeting::Same,
-            Ok(_) => Greeting::Other,
-            Err(_) => Greeting::Missed,
-        };
-        greetings.push((id.to_owned(), greeting));
+        let answer = mesh.send(id, json!({"name":"hello"})).await;
+        greetings.push((id.to_owned(), greeting(answer.ok().as_ref(), name)));
     }
     Ok(next_routes(routes, greetings))
 }
