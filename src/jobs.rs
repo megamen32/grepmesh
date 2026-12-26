@@ -65,6 +65,7 @@ pub struct SearchJobs {
     persistence: Option<Arc<JobPersistence>>,
     telemetry: Arc<Mutex<TelemetryStore>>,
     changes: Arc<tokio::sync::watch::Sender<u64>>,
+    recent: Arc<Mutex<crate::repeated_start::RecentStarts>>,
 }
 
 struct JobPersistence {
@@ -117,6 +118,7 @@ impl Default for SearchJobs {
             persistence: None,
             telemetry: Arc::new(Mutex::new(TelemetryStore::default())),
             changes: Arc::new(tokio::sync::watch::channel(0).0),
+            recent: Default::default(),
         }
     }
 }
@@ -169,6 +171,7 @@ impl SearchJobs {
             inner: Arc::new(Mutex::new(BTreeMap::new())),
             telemetry: Arc::new(Mutex::new(telemetry)),
             changes: Arc::new(tokio::sync::watch::channel(0).0),
+            recent: Default::default(),
             persistence: Some(Arc::new(JobPersistence {
                 dir,
                 ttl_ms: limits.search_job_ttl_ms.max(1_000),
@@ -176,6 +179,11 @@ impl SearchJobs {
                 store_max_bytes: limits.search_job_store_max_bytes.max(4 * 1024),
             })),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn count(&self) -> usize {
+        self.inner.lock().unwrap().len()
     }
 
     pub fn start(&self, service: MeshService, args: SearchArgs) -> Result<String> {
@@ -193,6 +201,13 @@ impl SearchJobs {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("search job lock poisoned"))?;
             self.prune(&mut jobs)?;
+            let mut recent = self
+                .recent
+                .lock()
+                .map_err(|_| anyhow::anyhow!("recent searches lock poisoned"))?;
+            if let Some(running) = recent.find(&args, started, |job| jobs.contains_key(job)) {
+                return Ok(running);
+            }
             jobs.insert(
                 job_id.clone(),
                 SearchJob {
@@ -212,7 +227,12 @@ impl SearchJobs {
                     durability_error: None,
                 },
             );
-            self.persist(&job_id, jobs.get_mut(&job_id).expect("inserted job"))?;
+            let saved = self.persist(&job_id, jobs.get_mut(&job_id).expect("inserted job"));
+            if saved.is_err() {
+                jobs.remove(&job_id);
+            }
+            saved?;
+            recent.remember(&args, &job_id, started);
         }
 
         {
