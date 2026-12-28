@@ -45,3 +45,4 @@ capability does not work for a query, the adapter names it in `degraded`.
 | `keenable` | `GREPMESH_KEENABLE_API_KEY` (optional, works without) |
 | `transcripts` | `GREPMESH_TRANSCRIPT_ROOTS` (optional) |
 | `userio` | `GREPMESH_USERIO_MCP_URL`, `GREPMESH_USERIO_TOKEN` |
+| `cloud` | `GREPMESH_CLOUD_REMOTES`, `GREPMESH_CLOUD_CACHE` |

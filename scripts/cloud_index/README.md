@@ -149,3 +149,11 @@ damaged filter only makes the search slower. For archives published earlier:
 
 An unfinished search is marked partial, and its first warning says how many
 shards were not searched.
+
+## rclone cloud content cache
+
+Set `GREPMESH_CLOUD_REMOTES` to comma-separated rclone remotes and
+`GREPMESH_CLOUD_CACHE` to a private writable directory. Run `rclone_sync.py`
+once per remote before searching. The `cloud` federation source then searches
+the cached UTF-8 files through the same federation path used by the CLI, MCP,
+and console. Changed objects are copied and removed objects are dropped.
