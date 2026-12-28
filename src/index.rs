@@ -10043,17 +10043,73 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let transient = root.join("removed/deep/transient.txt");
         let stored = root.join("removed/deep/stored.txt");
+        let stored_descendant = root.join("removed/stored-tree/file.txt");
+        let sibling = root.join("removed/free-sibling/file.txt");
+        let exact = root.join("removed/exact-state");
         fs::create_dir_all(transient.parent().unwrap()).unwrap();
+        fs::create_dir_all(stored_descendant.parent().unwrap()).unwrap();
+        fs::create_dir_all(sibling.parent().unwrap()).unwrap();
         fs::write(&transient, "temporary content").unwrap();
         fs::write(&stored, "stored_content").unwrap();
+        fs::write(&stored_descendant, "subtree_descendant").unwrap();
+        fs::write(&sibling, "prefix_sibling").unwrap();
+        fs::write(&exact, "exact_state").unwrap();
         let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
         index.replace_document(&stored, "stored_content").unwrap();
+        index
+            .replace_document(&stored_descendant, "subtree_descendant")
+            .unwrap();
+        index.replace_document(&sibling, "prefix_sibling").unwrap();
+        index.replace_document(&exact, "exact_state").unwrap();
         fs::remove_dir_all(root.join("removed")).unwrap();
         let mut c = index.connection().unwrap();
         event_queue::init(&c).unwrap();
         scan_journal::begin(&mut c, "known root", 1).unwrap();
         let device = device_id(&fs::symlink_metadata(&root).unwrap()).unwrap();
         assert!(scan_journal::same_mount(&c, &root, Some(device)).unwrap());
+        let queued_child = root.join("gone/branch/child.txt");
+        event_queue::enqueue(
+            &mut c,
+            &BTreeMap::from([(queued_child.clone(), PendingIndexEvent::default())]),
+            1,
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO grepmesh_renames VALUES(?1,?2)",
+            params![
+                root.join("target-elsewhere").to_str(),
+                root.join("gone/rename-source/child").to_str()
+            ],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO grepmesh_renames VALUES(?1,?2)",
+            params![
+                root.join("gone/rename-target/child").to_str(),
+                root.join("source-elsewhere").to_str()
+            ],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO grepmesh_rename_cursor VALUES(?1,'after')",
+            [root.join("gone/cursor-branch/child").to_str()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO grepmesh_scan_queue VALUES(?1,?2)",
+            params![root.to_str(), root.join("gone/scan-queued/child").to_str()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO grepmesh_scan_skipped VALUES(?1,?2,'unreadable')",
+            params![root.to_str(), root.join("gone/scan-skipped/child").to_str()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO grepmesh_scan_skipped VALUES(?1,?2,'unreadable')",
+            params![root.to_str(), root.join("skipped-ancestor").to_str()],
+        )
+        .unwrap();
 
         let unknown = root.with_file_name("unknown");
         let changed = root.with_file_name("changed");
@@ -10067,6 +10123,10 @@ mod tests {
         symlink(&unknown, root.join("alias")).unwrap();
 
         let ordinary = PendingIndexEvent::default();
+        let subtree = PendingIndexEvent {
+            new_subtree: true,
+            ..Default::default()
+        };
         let rows = [
             (
                 transient.clone(),
@@ -10079,10 +10139,64 @@ mod tests {
             (
                 root.join("gone/branch"),
                 root.clone(),
-                PendingIndexEvent {
-                    new_subtree: true,
-                    ..Default::default()
-                },
+                subtree.clone(),
+                true,
+                false,
+            ),
+            (
+                root.join("removed/free"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                true,
+            ),
+            (
+                root.join("removed/stored-tree"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                false,
+            ),
+            (exact.clone(), root.clone(), subtree.clone(), true, false),
+            (
+                root.join("gone/rename-source"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                false,
+            ),
+            (
+                root.join("gone/rename-target"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                false,
+            ),
+            (
+                root.join("gone/cursor-branch"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                false,
+            ),
+            (
+                root.join("gone/scan-queued"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                false,
+            ),
+            (
+                root.join("gone/scan-skipped"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                false,
+            ),
+            (
+                root.join("skipped-ancestor/deep/subtree"),
+                root.clone(),
+                subtree,
                 true,
                 false,
             ),
@@ -10147,7 +10261,11 @@ mod tests {
             let jobs = {
                 let slot = queue.lock().unwrap();
                 event_queue::select_page(
-                    event_queue::candidates(slot.as_ref().unwrap(), 1_000_000, 0).unwrap(),
+                    event_queue::candidates(slot.as_ref().unwrap(), 1_000_000, 0)
+                        .unwrap()
+                        .into_iter()
+                        .filter(|row| row.0 == path)
+                        .collect(),
                 )
             };
             assert!(jobs.contains_key(&path));
@@ -10193,6 +10311,23 @@ mod tests {
             assert_eq!(!remaining, expected, "{path:?}");
         }
         assert_eq!(index.candidates("stored_content").unwrap(), vec![stored]);
+        assert_eq!(
+            index.candidates("subtree_descendant").unwrap(),
+            vec![stored_descendant]
+        );
+        assert_eq!(index.candidates("prefix_sibling").unwrap(), vec![sibling]);
+        assert_eq!(index.candidates("exact_state").unwrap(), vec![exact]);
+        assert!(queue
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM grepmesh_events WHERE path=?1)",
+                [queued_child.to_str()],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap());
     }
 
     #[test]
