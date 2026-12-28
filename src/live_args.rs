@@ -13,6 +13,8 @@ pub(crate) enum Target {
     Tops(usize),
     /// These files. ripgrep applies no path filter to named files.
     Files(Vec<String>),
+    /// One explicitly selected regular file; failure is not a missing recent-change hint.
+    ExactFile(String),
 }
 
 /// Names of settings files, of their saved copies (`config.toml.bak-1`), and names that begin
@@ -56,10 +58,11 @@ pub(crate) fn live_args(
         Target::Tops(depth) => (flag("--max-depth", depth.to_string()).into(), words(&["."])),
         // A changed file may be gone by now.
         Target::Files(files) => (words(&["--no-messages"]), files.clone()),
+        Target::ExactFile(file) => (vec![], vec![file.clone()]),
     };
     let max_file_bytes = match target {
         Target::Settings(_) => max_file_bytes.min(SETTINGS_MAX_BYTES),
-        Target::Tree | Target::Tops(_) | Target::Files(_) => max_file_bytes,
+        Target::Tree | Target::Tops(_) | Target::Files(_) | Target::ExactFile(_) => max_file_bytes,
     };
     [
         "-n",

@@ -1675,6 +1675,46 @@ mod tests {
         assert!(response["result"]["content"][0]["text"].is_string());
     }
 
+    #[tokio::test]
+    async fn explicit_file_root_search_is_complete_and_does_not_read_siblings() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let selected = root.join("one.txt");
+        let other = root.join("other.txt");
+        fs::write(&selected, "file-root-marker in selected\n").unwrap();
+        fs::write(&other, "file-root-marker in sibling\n").unwrap();
+        let state = task_test_state(&root);
+        for (id, globs, expected) in [
+            (10, vec![], 1),
+            (11, vec!["one.txt"], 1),
+            (12, vec!["other.txt"], 0),
+            (13, vec!["!one.txt"], 0),
+        ] {
+            let response = handle_rpc_inner(
+                state.clone(),
+                json!({"id": id, "method": "tools/call", "params": {
+                    "name": "search", "arguments": {
+                        "query": "file-root-marker", "mode": "literal",
+                        "roots": [selected.to_str().unwrap()], "hosts": "local",
+                        "path_globs": globs, "wait_ms": 5000
+                    }
+                }}),
+            )
+            .await
+            .unwrap();
+            let data: Value =
+                serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            // Completed legacy search replies omit the job envelope.
+            assert_eq!(data["partial"], false, "{data}");
+            let hits = data["results"].as_array().unwrap();
+            assert_eq!(hits.len(), expected, "{data}");
+            assert!(hits
+                .iter()
+                .all(|hit| hit["path"] == selected.to_str().unwrap()));
+        }
+    }
+
     #[test]
     fn task_methods_mirror_task_id_in_mcp_name() {
         let mut headers = HeaderMap::new();
