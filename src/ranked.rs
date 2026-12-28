@@ -1403,6 +1403,85 @@ mod tests {
         assert!(backend.ranked_search_bounded(invalid).await.is_err());
     }
 
+    #[tokio::test]
+    async fn ranked_exact_basename_ignores_unmatched_stale_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let stale = root.join("a").join("README.md");
+        let matched = root.join("b").join("README.md");
+        let denied = root.join("c").join("README.md");
+        let named = root.join("d").join("unusualcanary.rs");
+        for path in [&stale, &matched, &denied, &named] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        fs::write(&stale, "unrelated\n").unwrap();
+        fs::write(&matched, "unusualcanary definition\n").unwrap();
+        fs::write(&denied, "unusualcanary unusualcanary\n").unwrap();
+        fs::write(&named, "filename evidence\n").unwrap();
+        let backend = fixture_backend(
+            root,
+            &[
+                (&stale, "unrelated\n"),
+                (&matched, "unusualcanary definition\n"),
+                (&denied, "unusualcanary unusualcanary\n"),
+                (&named, "filename evidence\n"),
+            ],
+        );
+        // The stale document has the requested basename but is irrelevant to
+        // the term. It must not force a partial result.
+        fs::write(&stale, "still unrelated, now changed\n").unwrap();
+        let mut exact = request(root, "unusualcanary");
+        exact.path_globs = vec![
+            "**/README.md".into(),
+            "**/unusualcanary.rs".into(),
+            "!**/c/**".into(),
+        ];
+        let exact = backend.ranked_search_bounded(exact).await.unwrap();
+        let mut general = request(root, "unusualcanary");
+        general.path_globs = vec!["**/*.md".into(), "**/*.rs".into(), "!**/c/**".into()];
+        let general = backend.ranked_search_bounded(general).await.unwrap();
+        assert!(!exact.partial, "{:?}", exact.warnings);
+        assert!(!general.partial, "{:?}", general.warnings);
+        assert_eq!(exact.hits.len(), 2);
+        assert_eq!(exact.hits.len(), general.hits.len());
+        for (exact, general) in exact.hits.iter().zip(&general.hits) {
+            assert_eq!(exact.path, general.path);
+            assert_eq!(exact.score, general.score);
+        }
+    }
+
+    #[tokio::test]
+    async fn ranked_dense_basename_falls_back_without_truncating_matching_docs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        // More exact-name candidates than the bounded SQL prefilter admits.
+        // The only term match comes last in path order.
+        let documents: Vec<_> = (0..131)
+            .map(|i| {
+                let path = root.join(format!("repo-{i:03}")).join("README.md");
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let body = if i == 130 {
+                    "unusualcanary definition\n"
+                } else {
+                    "unrelated\n"
+                };
+                fs::write(&path, body).unwrap();
+                (path, body)
+            })
+            .collect();
+        let refs: Vec<_> = documents
+            .iter()
+            .map(|(path, body)| (path.as_path(), *body))
+            .collect();
+        let backend = fixture_backend(root, &refs);
+        let mut exact = request(root, "unusualcanary");
+        exact.path_globs = vec!["**/README.md".into()];
+        let result = backend.ranked_search_bounded(exact).await.unwrap();
+        assert!(!result.partial, "{:?}", result.warnings);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].path, documents[130].0.display().to_string());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn ranked_source_fifo_and_symlink_replacements_are_nonblocking_and_denied() {
