@@ -1,13 +1,13 @@
 //! The scan itself: measure, ask git about worktrees, save. Reads only; writes one snapshot.
 use super::{
     classify::{self, Kind},
-    pace,
+    cloud, pace,
     snapshot::{self, Candidate, Header, WorktreeState},
     walk,
     worktrees::{self, Verdict},
-    DiskUsageConfig, Entry,
+    DiskUsageConfig, Entry, Totals,
 };
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,26 +24,79 @@ const UNIT_FOLDERS: &[&str] = &[
 ];
 
 pub fn run(config: &DiskUsageConfig) -> Result<()> {
-    ensure!(!config.roots.is_empty(), "disk_usage.roots is empty");
+    ensure!(
+        !config.roots.is_empty() || !config.remotes.is_empty(),
+        "disk_usage.roots and disk_usage.remotes are empty"
+    );
     let exclude = globs(&config.exclude_globs)?;
-    let mut turn = || pace::wait_for_turn(config.pause_io_pressure, config.stop_io_pressure);
-    for root in &config.roots {
-        ensure!(turn(), "stopped: the host is busy");
-        let started = now();
-        let (entries, totals) = walk::walk(root, &exclude, config.min_kib, &mut turn)?;
-        let candidates = find(&entries, &totals.git, &paths_in_use());
-        let header = Header::new(root, started, now(), &totals, candidates);
-        let file = snapshot::file_for(&config.snapshot_dir, root);
-        snapshot::write(&file, &header, &entries)?;
-        eprintln!(
-            "disk usage of {}: {} files and folders in {} s, {} candidates, {} unreadable folders",
-            root.display(),
-            totals.seen,
-            header.finished - started,
-            header.candidates.len(),
-            totals.unreadable
-        );
+    let clouds = config
+        .remotes
+        .iter()
+        .map(|remote| (remote.clone(), scan_cloud(config, remote, &exclude)));
+    let disks = config.roots.iter().map(|root| {
+        let name = root.display().to_string();
+        (name, scan_disk(config, root, &exclude))
+    });
+    // One disk that fails must not cost the others their fresh snapshot.
+    let failed: Vec<String> = clouds
+        .chain(disks)
+        .filter_map(|(name, result)| Some(format!("{name}: {:#}", result.err()?)))
+        .collect();
+    if !failed.is_empty() {
+        bail!(failed.join("; "));
     }
+    Ok(())
+}
+
+fn scan_disk(config: &DiskUsageConfig, root: &Path, exclude: &GlobSet) -> Result<()> {
+    let mut turn = || pace::wait_for_turn(config.pause_io_pressure, config.stop_io_pressure);
+    ensure!(turn(), "stopped: the host is busy");
+    let started = now();
+    let (entries, totals) = walk::walk(root, exclude, config.min_kib, &mut turn)?;
+    let candidates = find(&entries, &totals.git, &paths_in_use());
+    save(config, root, started, &entries, &totals, candidates)
+}
+
+/// Small files are kept too: the list is the only way to find a cloud file by name.
+fn scan_cloud(config: &DiskUsageConfig, remote: &str, exclude: &GlobSet) -> Result<()> {
+    let started = now();
+    let (entries, totals) = cloud::list(&config.rclone, remote, exclude)?;
+    let candidates = classify::candidates(&entries)
+        .into_iter()
+        .filter(|(entry, _)| entry.kib >= config.min_kib)
+        .map(|(entry, kind)| Candidate {
+            entry: entry.clone(),
+            kind,
+            in_use: false,
+            worktree: None,
+        })
+        .collect();
+    let root = PathBuf::from(cloud::root(remote));
+    save(config, &root, started, &entries, &totals, candidates)
+}
+
+fn save(
+    config: &DiskUsageConfig,
+    root: &Path,
+    started: i64,
+    entries: &[Entry],
+    totals: &Totals,
+    candidates: Vec<Candidate>,
+) -> Result<()> {
+    let header = Header::new(root, started, now(), totals, candidates);
+    snapshot::write(
+        &snapshot::file_for(&config.snapshot_dir, root),
+        &header,
+        entries,
+    )?;
+    eprintln!(
+        "disk usage of {}: {} files and folders in {} s, {} candidates, {} unreadable",
+        root.display(),
+        totals.seen,
+        header.finished - started,
+        header.candidates.len(),
+        totals.unreadable
+    );
     Ok(())
 }
 
@@ -386,6 +439,36 @@ mod tests {
             .map(|c| (c.kind, c.worktree.as_ref().map(|state| state.verdict)))
             .collect();
         assert_eq!(verdicts, [(Kind::OldCopy, Some(Verdict::HasUnsavedWork))]);
+    }
+
+    #[test]
+    fn a_cloud_disk_is_listed_while_a_broken_one_only_reports_itself() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let rclone = temp.path().join("rclone");
+        let script = "#!/bin/sh\nfor last; do :; done\n[ \"$last\" = c: ] || exit 3\n\
+            printf '9\\t2026-01-02 03:04:05\\tnotes.txt\\n3145728\\t2026-01-02 03:04:05\\told/a.zip\\n'\n";
+        fs::write(&rclone, script).unwrap();
+        fs::set_permissions(&rclone, fs::Permissions::from_mode(0o755)).unwrap();
+        let config = DiskUsageConfig {
+            remotes: vec!["broken:".into(), "c:".into()],
+            rclone,
+            snapshot_dir: temp.path().join("out"),
+            ..Default::default()
+        };
+        let error = run(&config).unwrap_err().to_string();
+        assert!(error.starts_with("broken:"), "{error}");
+        let ask = |question: serde_json::Value| {
+            let question = serde_json::from_value(question).unwrap();
+            super::super::tool::answer(&config, &question, now()).unwrap()
+        };
+        let found = ask(serde_json::json!({"name": "NOTES"}));
+        assert_eq!(found["disks"][1]["found"][0]["path"], "c:/notes.txt");
+        let inside = ask(serde_json::json!({"path": "c:old"}));
+        assert_eq!(inside["folder"]["children"][0]["path"], "c:/old/a.zip");
+        let rubbish = ask(serde_json::json!({}));
+        assert_eq!(rubbish["disks"][1]["rubbish"]["groups"][0]["count"], 1);
+        assert!(rubbish["disks"][0]["error"].is_string());
     }
 
     #[test]

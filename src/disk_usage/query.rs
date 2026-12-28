@@ -57,6 +57,27 @@ fn item(candidate: &Candidate, now: i64) -> Item {
     }
 }
 
+/// Biggest first: files and folders whose own name contains the text, any letter case.
+pub fn named(mut entries: Vec<Entry>, limit: usize, now: i64) -> Vec<Item> {
+    entries.sort_by(|a, b| b.kib.cmp(&a.kib).then(a.path.cmp(&b.path)));
+    entries.truncate(limit);
+    entries.iter().map(|entry| plain(entry, now)).collect()
+}
+
+pub fn has_name(path: &str, lowercase_text: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.to_lowercase().contains(lowercase_text)
+}
+
+fn plain(entry: &Entry, now: i64) -> Item {
+    Item {
+        path: entry.path.clone(),
+        gib: gib(entry.kib),
+        idle_days: idle(entry, now),
+        worktree: None,
+    }
+}
+
 fn idle(entry: &Entry, now: i64) -> i64 {
     (now - entry.changed).max(0) / DAY
 }
@@ -158,12 +179,7 @@ pub fn folder(entries: &[Entry], path: &str, limit: usize, now: i64) -> Option<F
         other_gib: gib(own.kib.saturating_sub(shown)),
         children: children
             .into_iter()
-            .map(|entry| Item {
-                path: entry.path.clone(),
-                gib: gib(entry.kib),
-                idle_days: idle(entry, now),
-                worktree: None,
-            })
+            .map(|entry| plain(entry, now))
             .collect(),
     })
 }

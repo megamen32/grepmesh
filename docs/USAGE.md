@@ -108,12 +108,23 @@ The search index skips `node_modules`, build output and caches, and those are of
 
 - `disk_usage {host}`: rubbish candidates grouped by kind (build output, installed packages, caches, old copies, archives, logs, git worktrees), unchanged for `idle_days` (7).
 - `disk_usage {host, path}`: the biggest children of a folder, like GDU.
+- `disk_usage {host, name}`: files and folders with this text in their name, biggest first; add `path` to look inside one folder.
 
 A worktree is offered only when its branch is merged (squash merges count) or fully pushed, and nothing is uncommitted. Worktrees with unsaved work are listed apart and never enter the total; the same goes for a `trash` folder that contains one. Folders used by a running program, a mount or a unit file are left out. Nothing is ever deleted.
 
 ```json
 "disk_usage": {"roots": ["/"], "exclude_globs": ["/var/lib/docker"], "pause_io_pressure": 25, "stop_io_pressure": 50}
 ```
+
+### Cloud disks
+
+Any cloud that [rclone](https://rclone.org/overview/) can reach is added by its rclone name:
+
+```json
+"disk_usage": {"roots": ["/"], "remotes": ["yadisk:", "gdrive:photos"], "rclone": "/usr/local/bin/rclone"}
+```
+
+The scan lists names, sizes and dates and downloads no content. Every file is kept, so `name` finds small ones too. Paths look like `yadisk:/photos/2026`. If a listing fails, the previous snapshot stays and the other disks are still measured. rclone runs as the scan's user and needs its config (`rclone config`). Some clouds renew their token during a run, so the unit must be able to write there: add a drop-in with `ReadWritePaths=/home/<user>/.config/rclone`.
 
 Run the scan from `deploy/disk-usage/` (idle IO priority, one disk after another). It pauses while the host is busy, gives up when it is overloaded, and then the previous snapshot stays.
 

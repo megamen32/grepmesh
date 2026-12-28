@@ -1,5 +1,8 @@
 //! The `disk_usage` tool: answers from this host's snapshot. Peers answer for themselves.
-use super::{classify::Kind, query, snapshot, DiskUsageConfig};
+use super::{
+    classify::{self, Kind},
+    cloud, query, snapshot, DiskUsageConfig,
+};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -10,6 +13,9 @@ pub struct Question {
     /// Show what is inside this folder. Without it: what looks like rubbish.
     #[serde(default)]
     pub path: Option<String>,
+    /// Find files and folders by a part of their name, inside `path` if it is given.
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub kind: Option<Kind>,
     #[serde(default)]
@@ -28,7 +34,8 @@ pub fn schema() -> Value {
         "required": ["host"],
         "properties": {
             "host": {"type": "string"},
-            "path": {"type": "string", "description": "Absolute folder: list its biggest children. Omit it to get rubbish candidates grouped by kind."},
+            "path": {"type": "string", "description": "Absolute folder, or a cloud folder such as yadisk:/photos: list its biggest children. Omit it to get rubbish candidates grouped by kind."},
+            "name": {"type": "string", "description": "Part of a file or folder name, any letter case: list the matches, biggest first. Cloud disks know every file; local disks only big ones."},
             "kind": {"type": "string", "enum": ["build_output", "dependencies", "cache", "old_copy", "archive", "log", "worktree"]},
             "idle_days": {"type": "integer", "minimum": 0, "default": DEFAULT_IDLE_DAYS, "description": "Only candidates unchanged for this many days."},
             "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT, "description": "Items per group."}
@@ -46,18 +53,18 @@ fn root_of<'a>(roots: &'a [PathBuf], path: &str) -> Option<&'a PathBuf> {
 
 pub fn answer(config: &DiskUsageConfig, question: &Question, now: i64) -> Result<Value> {
     ensure!(
-        !config.roots.is_empty(),
-        "this host has no disk_usage.roots in its config"
+        !config.roots.is_empty() || !config.remotes.is_empty(),
+        "this host has no disk_usage.roots or remotes in its config"
     );
+    let roots = config.all_roots();
     let limit = question.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
-    if let Some(path) = &question.path {
-        let path = if path.len() > 1 {
-            path.trim_end_matches('/')
-        } else {
-            path
-        };
-        let root = root_of(&config.roots, path)
-            .ok_or_else(|| anyhow!("{path} is outside the measured roots"))?;
+    let path = question.path.as_deref().map(tidy);
+    if let Some(name) = &question.name {
+        return find(config, &roots, name, path.as_deref(), limit, now);
+    }
+    if let Some(path) = path.as_deref() {
+        let root =
+            root_of(&roots, path).ok_or_else(|| anyhow!("{path} is outside the measured roots"))?;
         let file = snapshot::file_for(&config.snapshot_dir, root);
         let header = read_header(&file, root)?;
         let level = snapshot::read_entries(&file, |entry| query::is_level(&entry.path, path))?;
@@ -75,8 +82,7 @@ pub fn answer(config: &DiskUsageConfig, question: &Question, now: i64) -> Result
         limit,
     };
     // One root without a snapshot must not hide the others.
-    let disks: Vec<Value> = config
-        .roots
+    let disks: Vec<Value> = roots
         .iter()
         .map(
             |root| match read_header(&snapshot::file_for(&config.snapshot_dir, root), root) {
@@ -92,6 +98,52 @@ pub fn answer(config: &DiskUsageConfig, question: &Question, now: i64) -> Result
         "note": "Candidates only, nothing is deleted. in_use is what this service could see; ask the owner before deleting.",
         "disks": disks,
     }))
+}
+
+/// `/a/` is `/a`; `yadisk:a` is `yadisk:/a`.
+fn tidy(path: &str) -> String {
+    match path.trim_end_matches('/') {
+        "" => "/".to_owned(),
+        local if local.starts_with('/') => local.to_owned(),
+        remote => cloud::root(remote),
+    }
+}
+
+fn find(
+    config: &DiskUsageConfig,
+    roots: &[PathBuf],
+    name: &str,
+    inside: Option<&str>,
+    limit: usize,
+    now: i64,
+) -> Result<Value> {
+    let name = name.trim().to_lowercase();
+    ensure!(!name.is_empty(), "name is empty");
+    let one = inside.map(|path| {
+        root_of(roots, path).ok_or_else(|| anyhow!("{path} is outside the measured roots"))
+    });
+    let one = one.transpose()?;
+    let search = |root: &PathBuf| -> Result<Value> {
+        let file = snapshot::file_for(&config.snapshot_dir, root);
+        let header = read_header(&file, root)?;
+        let entries = snapshot::read_entries(&file, |entry| {
+            query::has_name(&entry.path, &name)
+                && inside.is_none_or(|folder| classify::is_inside(&entry.path, folder))
+        })?;
+        Ok(json!({
+            "measured": measured(&header, now),
+            "count": entries.len(),
+            "found": query::named(entries, limit, now),
+        }))
+    };
+    let disks: Vec<Value> = roots
+        .iter()
+        .filter(|root| one.is_none_or(|only| only == *root))
+        .map(|root| {
+            search(root).unwrap_or_else(|error| json!({"root": root, "error": error.to_string()}))
+        })
+        .collect();
+    Ok(json!({"disks": disks}))
 }
 
 fn read_header(file: &Path, root: &Path) -> Result<snapshot::Header> {
