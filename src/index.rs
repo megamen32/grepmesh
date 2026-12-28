@@ -4748,8 +4748,7 @@ fn reconcile_event_paths(
                 }
             } else if path == key.as_path()
                 && jobs.and_then(|jobs| jobs.get(&key)).is_some_and(|job| {
-                    !job.event.new_subtree
-                        && !job.event.renamed
+                    !job.event.renamed
                         && matches!(
                             event_queue::retire_unindexed_missing_ancestor(
                                 persistent,
@@ -4757,6 +4756,7 @@ fn reconcile_event_paths(
                                 root,
                                 path,
                                 job.version,
+                                job.event.new_subtree,
                             ),
                             Ok(true)
                         )
