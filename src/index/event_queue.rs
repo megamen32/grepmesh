@@ -541,7 +541,8 @@ fn transient_missing(
 
 // The same state check is used for the transient sweep and the confirmed
 // missing-ancestor retry. It never reads file bodies or scans indexed paths.
-const UNINDEXED_EVENT: &str = "AND NOT EXISTS(SELECT 1 FROM grepmesh_extraction_cache WHERE path=grepmesh_events.path)
+const UNINDEXED_EVENT: &str =
+    "AND NOT EXISTS(SELECT 1 FROM grepmesh_extraction_cache WHERE path=grepmesh_events.path)
     AND NOT EXISTS(SELECT 1 FROM grepmesh_document_rows WHERE path=grepmesh_events.path)
     AND NOT EXISTS(SELECT 1 FROM grepmesh_path_bodies WHERE path=grepmesh_events.path)
     AND NOT EXISTS(SELECT 1 FROM grepmesh_file_versions WHERE path=grepmesh_events.path)
