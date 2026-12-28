@@ -618,9 +618,105 @@ fn missing_ancestor_root(root: &Path, path: &Path) -> Option<(u64, u64)> {
     None
 }
 
-/// Retire an ordinary failed event only when its intermediate ancestor is
+/// Plain subtrees additionally need proof that no child work, indexed state,
+/// or relocation/reconciliation evidence remains. Every query is a point or
+/// path-prefix lookup and executes under the same writer transaction as the
+/// versioned event acknowledgement.
+#[cfg(unix)]
+fn subtree_has_evidence(c: &Connection, root: &Path, path: &Path) -> rusqlite::Result<bool> {
+    let name = path
+        .to_str()
+        .ok_or_else(|| rusqlite::Error::InvalidPath(path.to_owned()))?;
+    let root_name = root
+        .to_str()
+        .ok_or_else(|| rusqlite::Error::InvalidPath(root.to_owned()))?;
+    if name.ends_with('/') {
+        return Ok(true);
+    }
+    // Binary range for descendants only: '/x/...' but never '/x-sibling/...'.
+    // No pattern operators, so names containing '%' or '_' are literal.
+    let prefix = format!("{name}/");
+    let end = format!("{name}0");
+    let exact = |table: &str, column: &str, value: &str| -> rusqlite::Result<bool> {
+        c.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {column}=?1)"),
+            [value],
+            |row| row.get(0),
+        )
+    };
+    let descendant = |table: &str, column: &str| -> rusqlite::Result<bool> {
+        c.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {column}>=?1 AND {column}<?2)"),
+            params![prefix, end],
+            |row| row.get(0),
+        )
+    };
+    // Exact indexed state is checked again by UNINDEXED_EVENT at deletion.
+    for table in [
+        "grepmesh_extraction_cache",
+        "grepmesh_document_rows",
+        "grepmesh_path_bodies",
+        "grepmesh_file_versions",
+        "grepmesh_pending_ocr",
+        "grepmesh_ocr_holds",
+        "grepmesh_ocr_results",
+        "grepmesh_ocr_attempts",
+        "grepmesh_ocr_empty_results",
+        "grepmesh_events",
+    ] {
+        if descendant(table, "path")? {
+            return Ok(true);
+        }
+    }
+    let relocation_columns = [
+        ("grepmesh_renames", "source"),
+        ("grepmesh_renames", "target"),
+        ("grepmesh_rename_cursor", "target"),
+    ];
+    for (table, column) in relocation_columns {
+        if exact(table, column, name)? || descendant(table, column)? {
+            return Ok(true);
+        }
+    }
+    for table in ["grepmesh_scan_queue", "grepmesh_scan_skipped"] {
+        if c.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE root=?1 AND path=?2)"),
+            params![root_name, name],
+            |row| row.get::<_, bool>(0),
+        )? || c.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE root=?1 AND path>=?2 AND path<?3)"),
+            params![root_name, prefix, end],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(true);
+        }
+    }
+    // An enclosing move can cover this subtree even when there is no
+    // relocation row below it. Preserve it, and any enclosing scan gap.
+    for parent in path.ancestors().skip(1).take_while(|p| p.starts_with(root)) {
+        let parent_name = parent
+            .to_str()
+            .ok_or_else(|| rusqlite::Error::InvalidPath(parent.to_owned()))?;
+        for (table, column) in relocation_columns {
+            if exact(table, column, parent_name)? {
+                return Ok(true);
+            }
+        }
+        if c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM grepmesh_scan_skipped WHERE root=?1 AND path=?2)",
+            params![root_name, parent_name],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Retire a failed non-rename event only when its intermediate ancestor is
 /// proven absent under the recorded root and no indexed/OCR state exists.
-/// Never infer loss of a document or a subtree from this evidence.
+/// Plain subtrees also require all descendant and reconciliation state absent.
+/// This never removes any document or child event.
 #[cfg(unix)]
 pub(super) fn retire_unindexed_missing_ancestor(
     index: &PersistentIndex,
@@ -628,6 +724,7 @@ pub(super) fn retire_unindexed_missing_ancestor(
     root: &Path,
     path: &Path,
     version: i64,
+    subtree: bool,
 ) -> Result<bool, String> {
     let Some(identity) = missing_ancestor_root(root, path) else {
         return Ok(false);
@@ -644,13 +741,19 @@ pub(super) fn retire_unindexed_missing_ancestor(
     if !recorded || missing_ancestor_root(root, path) != Some(identity) {
         return Ok(false);
     }
+    if subtree
+        && (subtree_has_evidence(&tx, root, path).map_err(|error| error.to_string())?
+            || missing_ancestor_root(root, path) != Some(identity))
+    {
+        return Ok(false);
+    }
     let removed = tx
         .execute(
             &format!(
                 "DELETE FROM grepmesh_events WHERE version=?1 AND path=?2
-                 AND attempts>0 AND subtree=0 AND renamed=0 {UNINDEXED_EVENT}"
+                 AND attempts>0 AND subtree=?3 AND renamed=0 {UNINDEXED_EVENT}"
             ),
-            params![version, path.to_str()],
+            params![version, path.to_str(), subtree],
         )
         .map_err(|error| error.to_string())?;
     tx.commit().map_err(|error| error.to_string())?;
@@ -664,6 +767,7 @@ pub(super) fn retire_unindexed_missing_ancestor(
     _root: &Path,
     _path: &Path,
     _version: i64,
+    _subtree: bool,
 ) -> Result<bool, String> {
     Ok(false)
 }
@@ -822,7 +926,6 @@ mod tests {
     fn missing_ancestor_retirement_cannot_acknowledge_replacement_version() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let path = root.join("gone/deep/file.txt");
         let index = PersistentIndex::open(root.join("index.sqlite")).unwrap();
         let mut c = index.connection().unwrap();
         init(&c).unwrap();
@@ -833,19 +936,37 @@ mod tests {
             device_id(&fs::symlink_metadata(&root).unwrap()),
         )
         .unwrap());
-        let events = BTreeMap::from([(path.clone(), PendingIndexEvent::default())]);
-        enqueue(&mut c, &events, 2).unwrap();
-        let old = due(&c, 2).unwrap()[&path].version;
-        finish(&c, &path, old, false, 2).unwrap();
-        enqueue(&mut c, &events, 3).unwrap();
-        let new = due(&c, 3).unwrap()[&path].version;
-        assert_ne!(old, new);
-        assert!(!retire_unindexed_missing_ancestor(&index, &mut c, &root, &path, old).unwrap());
-        assert!(!retire_unindexed_missing_ancestor(&index, &mut c, &root, &path, new).unwrap());
-        assert_eq!(due(&c, 3).unwrap()[&path].version, new);
-        finish(&c, &path, new, false, 3).unwrap();
-        assert!(retire_unindexed_missing_ancestor(&index, &mut c, &root, &path, new).unwrap());
-        assert_eq!(backlog(&c).unwrap().0, 0);
+        for subtree in [false, true] {
+            let path = root.join(format!("gone/deep/file-{subtree}.txt"));
+            let events = BTreeMap::from([(
+                path.clone(),
+                PendingIndexEvent {
+                    new_subtree: subtree,
+                    ..Default::default()
+                },
+            )]);
+            enqueue(&mut c, &events, 2).unwrap();
+            let old = due(&c, 2).unwrap()[&path].version;
+            finish(&c, &path, old, false, 2).unwrap();
+            enqueue(&mut c, &events, 3).unwrap();
+            let new = due(&c, 3).unwrap()[&path].version;
+            assert_ne!(old, new);
+            assert!(
+                !retire_unindexed_missing_ancestor(&index, &mut c, &root, &path, old, subtree)
+                    .unwrap()
+            );
+            assert!(
+                !retire_unindexed_missing_ancestor(&index, &mut c, &root, &path, new, subtree)
+                    .unwrap()
+            );
+            assert_eq!(due(&c, 3).unwrap()[&path].version, new);
+            finish(&c, &path, new, false, 3).unwrap();
+            assert!(
+                retire_unindexed_missing_ancestor(&index, &mut c, &root, &path, new, subtree)
+                    .unwrap()
+            );
+            assert_eq!(backlog(&c).unwrap().0, 0);
+        }
     }
 
     #[test]
