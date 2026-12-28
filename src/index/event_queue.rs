@@ -696,6 +696,107 @@ mod tests {
         );
     }
     #[test]
+    fn drain_status_counts_only_committed_row_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let mut c = index.connection().unwrap();
+        init(&c).unwrap();
+        let document_path = dir.path().join("document.txt");
+        fs::write(&document_path, "queue telemetry fixture").unwrap();
+        let metadata = fs::metadata(&document_path).unwrap();
+        let document = IndexedDocument {
+            stamp: Some(scan_journal::fingerprint(&metadata)),
+            path: document_path.clone(),
+            body: "queue telemetry fixture".into(),
+            size: metadata.len(),
+            mtime_ns: metadata_mtime_ns(&metadata),
+        };
+        let paths = ["done", "retry", "deferred", "stale", "sweep-a", "sweep-b"];
+        let events = paths
+            .into_iter()
+            .map(PathBuf::from)
+            .chain([document_path.clone()])
+            .map(|path| (path, PendingIndexEvent::default()))
+            .collect();
+        enqueue(&mut c, &events, 1).unwrap();
+        let version = |path: &Path| -> i64 {
+            c.query_row(
+                "SELECT version FROM grepmesh_events WHERE path=?1",
+                params![path.to_str().unwrap()],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let doc_version = version(&document_path);
+        let done = version(Path::new("done"));
+        let retry = version(Path::new("retry"));
+        let deferred = version(Path::new("deferred"));
+        let stale = version(Path::new("stale"));
+        let sweep_a = version(Path::new("sweep-a"));
+        let sweep_b = version(Path::new("sweep-b"));
+        enqueue(
+            &mut c,
+            &BTreeMap::from([(PathBuf::from("stale"), PendingIndexEvent::default())]),
+            2,
+        )
+        .unwrap();
+        index
+            .replace_scanned_document_with_connection(
+                &mut c,
+                &document,
+                dir.path(),
+                None,
+                Some(doc_version),
+            )
+            .unwrap();
+        c.execute_batch("CREATE TRIGGER stop_sweep BEFORE DELETE ON grepmesh_events WHEN OLD.path='sweep-b' BEGIN SELECT RAISE(ABORT,'sweep failed'); END;").unwrap();
+        let queue = Mutex::new(Some(c));
+        let outcomes = [
+            (document_path, doc_version, Outcome::Done),
+            (PathBuf::from("done"), done, Outcome::Done),
+            (PathBuf::from("retry"), retry, Outcome::Retry),
+            (PathBuf::from("deferred"), deferred, Outcome::Deferred(100)),
+            (PathBuf::from("stale"), stale, Outcome::Done),
+            (PathBuf::from("stale"), stale, Outcome::Retry),
+            (PathBuf::from("stale"), stale, Outcome::Deferred(100)),
+        ];
+        let missing = [
+            Missing {
+                version: sweep_a,
+                covering_parent: None,
+            },
+            Missing {
+                version: sweep_b,
+                covering_parent: None,
+            },
+        ];
+        assert!(complete(&index, &queue, &outcomes, &missing, 3).is_err());
+        let mut manager = IndexManager::disabled();
+        manager.persistent = Some(index.clone());
+        let status = || serde_json::to_value(manager.status().maintenance).unwrap();
+        let before = status();
+        assert_eq!(before["event_drain"]["completed_rows"], 2);
+        assert_eq!(before["event_drain"]["retried_rows"], 1);
+        assert_eq!(before["event_drain"]["deferred_rows"], 1);
+        assert_eq!(before["event_drain"]["swept_rows"], 0);
+        queue
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .execute_batch("DROP TRIGGER stop_sweep;")
+            .unwrap();
+        complete(&index, &queue, &[], &missing[..1], 4).unwrap();
+        // A repeat of already committed effects changes no row.
+        complete(&index, &queue, &[], &missing[..1], 4).unwrap();
+        let after = status();
+        assert_eq!(after["event_drain"]["completed_rows"], 2);
+        assert_eq!(after["event_drain"]["retried_rows"], 1);
+        assert_eq!(after["event_drain"]["deferred_rows"], 1);
+        assert_eq!(after["event_drain"]["swept_rows"], 1);
+    }
+
+    #[test]
     fn distinct_burst_returns_overflow_for_durable_fallback() {
         let (tx, rx) = Intake::channel();
         let (sent, done) = mpsc::channel();
