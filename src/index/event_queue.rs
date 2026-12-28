@@ -637,10 +637,10 @@ fn subtree_has_evidence(c: &Connection, root: &Path, path: &Path) -> rusqlite::R
     // No pattern operators, so names containing '%' or '_' are literal.
     let prefix = format!("{name}/");
     let end = format!("{name}0");
-    let exact = |table: &str, column: &str| -> rusqlite::Result<bool> {
+    let exact = |table: &str, column: &str, value: &str| -> rusqlite::Result<bool> {
         c.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {column}=?1)"),
-            [name],
+            [value],
             |row| row.get(0),
         )
     };
@@ -668,12 +668,13 @@ fn subtree_has_evidence(c: &Connection, root: &Path, path: &Path) -> rusqlite::R
             return Ok(true);
         }
     }
-    for (table, column) in [
+    let relocation_columns = [
         ("grepmesh_renames", "source"),
         ("grepmesh_renames", "target"),
         ("grepmesh_rename_cursor", "target"),
-    ] {
-        if exact(table, column)? || descendant(table, column)? {
+    ];
+    for (table, column) in relocation_columns {
+        if exact(table, column, name)? || descendant(table, column)? {
             return Ok(true);
         }
     }
@@ -683,20 +684,27 @@ fn subtree_has_evidence(c: &Connection, root: &Path, path: &Path) -> rusqlite::R
             params![root_name, name],
             |row| row.get::<_, bool>(0),
         )? || c.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM {table} WHERE root=?1 AND path>=?2 AND path<?3)"
-            ),
+            &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE root=?1 AND path>=?2 AND path<?3)"),
             params![root_name, prefix, end],
             |row| row.get::<_, bool>(0),
         )? {
             return Ok(true);
         }
     }
-    // Preserve a subtree beneath a scan gap, just as prune_pages does.
+    // An enclosing move can cover this subtree even when there is no
+    // relocation row below it. Preserve it, and any enclosing scan gap.
     for parent in path.ancestors().skip(1).take_while(|p| p.starts_with(root)) {
+        let parent_name = parent
+            .to_str()
+            .ok_or_else(|| rusqlite::Error::InvalidPath(parent.to_owned()))?;
+        for (table, column) in relocation_columns {
+            if exact(table, column, parent_name)? {
+                return Ok(true);
+            }
+        }
         if c.query_row(
             "SELECT EXISTS(SELECT 1 FROM grepmesh_scan_skipped WHERE root=?1 AND path=?2)",
-            params![root_name, parent.to_str()],
+            params![root_name, parent_name],
             |row| row.get::<_, bool>(0),
         )? {
             return Ok(true);
@@ -733,7 +741,10 @@ pub(super) fn retire_unindexed_missing_ancestor(
     if !recorded || missing_ancestor_root(root, path) != Some(identity) {
         return Ok(false);
     }
-    if subtree && subtree_has_evidence(&tx, root, path).map_err(|error| error.to_string())? {
+    if subtree
+        && (subtree_has_evidence(&tx, root, path).map_err(|error| error.to_string())?
+            || missing_ancestor_root(root, path) != Some(identity))
+    {
         return Ok(false);
     }
     let removed = tx

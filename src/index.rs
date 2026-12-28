@@ -4749,6 +4749,13 @@ fn reconcile_event_paths(
             } else if path == key.as_path()
                 && jobs.and_then(|jobs| jobs.get(&key)).is_some_and(|job| {
                     !job.event.renamed
+                        // Scan evidence is keyed by root. Do not infer absence
+                        // for a subtree intersecting another configured root.
+                        && (!job.event.new_subtree
+                            || configured_roots.iter().all(|(other, canonical)| {
+                                other == root
+                                    || !(key.starts_with(canonical) || canonical.starts_with(&key))
+                            }))
                         && matches!(
                             event_queue::retire_unindexed_missing_ancestor(
                                 persistent,
@@ -10096,6 +10103,14 @@ mod tests {
         )
         .unwrap();
         c.execute(
+            "INSERT INTO grepmesh_renames VALUES(?1,?2)",
+            params![
+                root.join("ancestor-target").to_str(),
+                root.join("rename-ancestor").to_str()
+            ],
+        )
+        .unwrap();
+        c.execute(
             "INSERT INTO grepmesh_scan_queue VALUES(?1,?2)",
             params![root.to_str(), root.join("gone/scan-queued/child").to_str()],
         )
@@ -10122,6 +10137,7 @@ mod tests {
         fs::remove_dir(&detached).unwrap();
         symlink(&unknown, root.join("alias")).unwrap();
 
+        let nested_root = root.join("gone/overlap-branch/nested-root");
         let ordinary = PendingIndexEvent::default();
         let subtree = PendingIndexEvent {
             new_subtree: true,
@@ -10174,6 +10190,20 @@ mod tests {
             ),
             (
                 root.join("gone/cursor-branch"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                false,
+            ),
+            (
+                root.join("rename-ancestor/gone/subtree"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                false,
+            ),
+            (
+                root.join("gone/overlap-branch"),
                 root.clone(),
                 subtree.clone(),
                 true,
@@ -10273,7 +10303,7 @@ mod tests {
             let done = reconcile_event_paths(
                 &paths,
                 &BTreeMap::new(),
-                &BTreeMap::from([("docs".into(), vec![root])]),
+                &BTreeMap::from([("docs".into(), vec![root, nested_root.clone()])]),
                 &[],
                 &Default::default(),
                 &mut BTreeMap::new(),
