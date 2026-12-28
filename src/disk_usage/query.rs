@@ -268,4 +268,31 @@ mod tests {
         assert!(folder(&level, "/missing", 1, DAY).is_none());
         assert!(is_level("/home/r", "/home") && !is_level("/home/r", "/"));
     }
+
+    #[test]
+    fn a_name_matches_the_last_part_only_in_any_letter_case() {
+        for (path, text, expected) in [
+            ("c:/Photos/Wedding.MOV", "wedding", true),
+            ("c:/Photos/Свадьба.mov", "свадьба", true),
+            ("c:/wedding/one.mov", "wedding", false),
+            ("c:", "c:", true),
+        ] {
+            assert_eq!(has_name(path, text), expected, "{path} {text}");
+        }
+    }
+
+    #[test]
+    fn matches_come_biggest_first_then_by_path_up_to_the_limit() {
+        let one = |path: &str, kib| Entry {
+            path: path.into(),
+            kib,
+            changed: 0,
+            dir: false,
+        };
+        let entries = vec![one("/b", 5), one("/small", 1), one("/a", 5), one("/big", 9)];
+        let found = named(entries, 3, 2 * DAY);
+        let paths: Vec<_> = found.iter().map(|item| item.path.as_str()).collect();
+        assert_eq!(paths, ["/big", "/a", "/b"]);
+        assert_eq!(found[0].idle_days, 2);
+    }
 }

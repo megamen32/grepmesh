@@ -61,16 +61,7 @@ fn scan_disk(config: &DiskUsageConfig, root: &Path, exclude: &GlobSet) -> Result
 fn scan_cloud(config: &DiskUsageConfig, remote: &str, exclude: &GlobSet) -> Result<()> {
     let started = now();
     let (entries, totals) = cloud::list(&config.rclone, remote, exclude)?;
-    let candidates = classify::candidates(&entries)
-        .into_iter()
-        .filter(|(entry, _)| entry.kib >= config.min_kib)
-        .map(|(entry, kind)| Candidate {
-            entry: entry.clone(),
-            kind,
-            in_use: false,
-            worktree: None,
-        })
-        .collect();
+    let candidates = cloud::candidates(&entries, config.min_kib);
     let root = PathBuf::from(cloud::root(remote));
     save(config, &root, started, &entries, &totals, candidates)
 }
@@ -447,7 +438,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let rclone = temp.path().join("rclone");
         let script = "#!/bin/sh\nfor last; do :; done\n[ \"$last\" = c: ] || exit 3\n\
-            printf '9\\t2026-01-02 03:04:05\\tnotes.txt\\n3145728\\t2026-01-02 03:04:05\\told/a.zip\\n'\n";
+            echo '[' '\n{\"Path\":\"notes.txt\",\"Size\":9,\"ModTime\":\"2026-01-02T03:04:05Z\"},'\n\
+            echo '{\"Path\":\"old/a.zip\",\"Size\":3145728,\"ModTime\":\"2026-01-02T03:04:05Z\"}' '\n]'\n";
         fs::write(&rclone, script).unwrap();
         fs::set_permissions(&rclone, fs::Permissions::from_mode(0o755)).unwrap();
         let config = DiskUsageConfig {
