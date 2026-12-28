@@ -29,19 +29,31 @@ pub fn run(config: &DiskUsageConfig) -> Result<()> {
         "disk_usage.roots and disk_usage.remotes are empty"
     );
     let exclude = globs(&config.exclude_globs)?;
-    let clouds = config
-        .remotes
-        .iter()
-        .map(|remote| (remote.clone(), scan_cloud(config, remote, &exclude)));
-    let disks = config.roots.iter().map(|root| {
-        let name = root.display().to_string();
-        (name, scan_disk(config, root, &exclude))
+    let named = |(name, result): (String, Result<()>)| Some(format!("{name}: {:#}", result.err()?));
+    // One disk that fails must not cost the others their fresh snapshot. The clouds have a
+    // thread of their own: they wait for answers and don't touch the disks.
+    let failed: Vec<String> = std::thread::scope(|scope| {
+        let clouds = scope.spawn(|| {
+            let scans = config
+                .remotes
+                .iter()
+                .map(|remote| (remote.clone(), scan_cloud(config, remote, &exclude)));
+            scans.filter_map(named).collect::<Vec<_>>()
+        });
+        let disks: Vec<_> = config
+            .roots
+            .iter()
+            .map(|root| {
+                let name = root.display().to_string();
+                (name, scan_disk(config, root, &exclude))
+            })
+            .filter_map(named)
+            .collect();
+        let clouds = clouds
+            .join()
+            .unwrap_or_else(|_| vec!["clouds: the scan crashed".into()]);
+        clouds.into_iter().chain(disks).collect()
     });
-    // One disk that fails must not cost the others their fresh snapshot.
-    let failed: Vec<String> = clouds
-        .chain(disks)
-        .filter_map(|(name, result)| Some(format!("{name}: {:#}", result.err()?)))
-        .collect();
     if !failed.is_empty() {
         bail!(failed.join("; "));
     }
@@ -461,6 +473,34 @@ mod tests {
         let rubbish = ask(serde_json::json!({}));
         assert_eq!(rubbish["disks"][1]["rubbish"]["groups"][0]["count"], 1);
         assert!(rubbish["disks"][0]["error"].is_string());
+    }
+
+    /// Listing a big cloud takes hours of waiting for its answers, and that must not hold up the disks.
+    #[test]
+    fn disks_are_measured_while_a_cloud_is_still_listed() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("disk");
+        fs::create_dir_all(&root).unwrap();
+        let snapshot_dir = temp.path().join("out");
+        let rclone = temp.path().join("rclone");
+        let script = format!(
+            "#!/bin/sh\nfor i in 1 2 3 4 5 6 7 8 9 10; do\n\
+             [ -e '{}' ] && echo '[]' && exit 0\nsleep 1\ndone\nexit 3\n",
+            snapshot::file_for(&snapshot_dir, &root).display()
+        );
+        fs::write(&rclone, script).unwrap();
+        fs::set_permissions(&rclone, fs::Permissions::from_mode(0o755)).unwrap();
+        let config = DiskUsageConfig {
+            roots: vec![root],
+            remotes: vec!["slow:".into()],
+            rclone,
+            snapshot_dir,
+            pause_io_pressure: 101,
+            stop_io_pressure: 102,
+            ..Default::default()
+        };
+        run(&config).unwrap();
     }
 
     #[test]
