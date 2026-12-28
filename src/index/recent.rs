@@ -78,7 +78,7 @@ impl Wanted {
         })
     }
 
-    fn wants(&self, path: &Path) -> bool {
+    pub(crate) fn wants(&self, path: &Path) -> bool {
         let Some(root) = self.root_of(path) else {
             return false;
         };

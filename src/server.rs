@@ -1705,11 +1705,13 @@ mod tests {
             let data: Value =
                 serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
                     .unwrap();
-            assert_eq!(data["state"], "complete", "{data}");
+            // Completed legacy search replies omit the job envelope.
             assert_eq!(data["partial"], false, "{data}");
             let hits = data["results"].as_array().unwrap();
             assert_eq!(hits.len(), expected, "{data}");
-            assert!(hits.iter().all(|hit| hit["path"] == selected.to_str().unwrap()));
+            assert!(hits
+                .iter()
+                .all(|hit| hit["path"] == selected.to_str().unwrap()));
         }
     }
 

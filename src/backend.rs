@@ -1097,6 +1097,16 @@ impl LocalBackend {
         roots.retain(|root| !excluded_path(root, &configured, &exclusions));
         roots.sort();
         roots.dedup();
+        // A regular-file root is already canonical and authorized. Apply its
+        // path filter before any index or live lane; an empty relative path
+        // would otherwise cause a filename exclusion to miss the selected file.
+        let mut selected = Vec::with_capacity(roots.len());
+        for root in roots {
+            if !root.is_file() || wanted_explicit_file(&root, &path_globs, &self.exclude_globs)? {
+                selected.push(root);
+            }
+        }
+        let roots = selected;
         let remote_relevant = self.remote_index.as_ref().is_some_and(|store| {
             !explicitly_scoped || remote_index_only || store.overlaps_local_roots(&roots)
         });
@@ -1293,6 +1303,8 @@ impl LocalBackend {
         } else {
             roots.iter().collect()
         };
+        let (file_roots, scan_roots): (Vec<_>, Vec<_>) =
+            scan_roots.into_iter().partition(|root| root.is_file());
         let mut pending_scans = Vec::new();
         #[cfg(unix)]
         if let (Some(socket), Some(question), Some(places_roots)) = (
@@ -1308,19 +1320,36 @@ impl LocalBackend {
                 Instant::now() + Duration::from_millis(self.limits.search_live_lane_timeout_ms),
             )
         };
-        pending_scans.push(
-            self.scan_recent_changes(
-                query,
-                context_lines,
-                &mode,
-                &scan_roots,
-                &path_globs,
-                &live_excludes,
-                lane_end(),
-                sender.clone(),
-            )
-            .boxed(),
-        );
+        if !scan_roots.is_empty() {
+            pending_scans.push(
+                self.scan_recent_changes(
+                    query,
+                    context_lines,
+                    &mode,
+                    &scan_roots,
+                    &path_globs,
+                    &live_excludes,
+                    lane_end(),
+                    sender.clone(),
+                )
+                .boxed(),
+            );
+        }
+        for file in file_roots {
+            pending_scans.push(
+                self.scan_selected_file(
+                    file,
+                    query,
+                    context_lines,
+                    &mode,
+                    &path_globs,
+                    &live_excludes,
+                    lane_end(),
+                    sender.clone(),
+                )
+                .boxed(),
+            );
+        }
         for (root, target) in scan_order(&scan_roots) {
             // A slow root must not consume the whole mesh search budget while
             // other configured roots still have useful indexed/live results.
@@ -1479,6 +1508,49 @@ impl LocalBackend {
         }
         self.enrich_search_metadata(&mut result.hits);
         Ok(result)
+    }
+
+    /// Search a selected regular file directly instead of using it as rg's
+    /// working directory. The file selection was already authorized.
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_selected_file(
+        &self,
+        file: &Path,
+        query: &str,
+        context_lines: usize,
+        mode: &SearchMode,
+        path_globs: &[String],
+        exclude_globs: &[String],
+        deadline: Instant,
+        sender: tokio::sync::mpsc::Sender<SearchHit>,
+    ) -> Result<SearchOutcome> {
+        let parent = file.parent().context("selected file has no parent")?;
+        if !wanted_explicit_file(file, path_globs, exclude_globs)? {
+            return Ok(SearchOutcome::default());
+        }
+        let metadata = fs::symlink_metadata(file).context("read selected file metadata")?;
+        anyhow::ensure!(metadata.is_file(), "selected root is no longer a regular file");
+        anyhow::ensure!(
+            metadata.len() <= self.limits.max_file_bytes,
+            "selected file exceeds the live search size limit"
+        );
+        let path = file.to_str().context("selected file path is not UTF-8")?;
+        search_text_impl(
+            &self.host_id,
+            parent,
+            query,
+            context_lines,
+            mode,
+            &[],
+            &[],
+            Target::ExactFile(path.to_owned()),
+            self.limits.search_live_threads,
+            self.limits.max_file_bytes,
+            self.limits.search_live_output_bytes,
+            deadline,
+            sender,
+        )
+        .await
     }
 
     /// Files that changed and are not in the index yet, newest first.
@@ -1961,6 +2033,17 @@ impl LocalBackend {
     }
 }
 
+/// Named paths bypass ripgrep's globs. Apply the existing path policy to
+/// the basename relative to its parent before passing that one file to rg.
+fn wanted_explicit_file(file: &Path, path_globs: &[String], exclude_globs: &[String]) -> Result<bool> {
+    let parent = file
+        .parent()
+        .context("selected file has no parent")?
+        .to_path_buf();
+    let wanted = Wanted::new(&[&parent], path_globs, exclude_globs).map_err(|e| anyhow!(e))?;
+    Ok(wanted.wants(file))
+}
+
 /// Settings and the files people name lie near the top of a tree; a home folder has millions of
 /// files below. Start with the settings of all roots, which are few and small, then take the
 /// tops, then go through everything.
@@ -2180,7 +2263,9 @@ async fn search_text_impl(
         if status.code() == Some(2) {
             // A named file that is gone leaves no message.
             let quiet = matches!(target, Target::Files(_)) && stderr.is_empty();
-            if !(quiet || all_diagnostics_benign || permission_only_traversal_diagnostic(&stderr)) {
+            if matches!(target, Target::ExactFile(_))
+                || !(quiet || all_diagnostics_benign || permission_only_traversal_diagnostic(&stderr))
+            {
                 let diagnostic = non_readable_traversal_diagnostic(&stderr).ok_or_else(|| {
                     anyhow!(
                         "rg search failed with {}: {}",
