@@ -1450,6 +1450,38 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn ranked_dense_basename_falls_back_without_truncating_matching_docs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        // More exact-name candidates than the bounded SQL prefilter admits.
+        // The only term match comes last in path order.
+        let documents: Vec<_> = (0..131)
+            .map(|i| {
+                let path = root.join(format!("repo-{i:03}")).join("README.md");
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let body = if i == 130 {
+                    "unusualcanary definition\n"
+                } else {
+                    "unrelated\n"
+                };
+                fs::write(&path, body).unwrap();
+                (path, body)
+            })
+            .collect();
+        let refs: Vec<_> = documents
+            .iter()
+            .map(|(path, body)| (path.as_path(), *body))
+            .collect();
+        let backend = fixture_backend(root, &refs);
+        let mut exact = request(root, "unusualcanary");
+        exact.path_globs = vec!["**/README.md".into()];
+        let result = backend.ranked_search_bounded(exact).await.unwrap();
+        assert!(!result.partial, "{:?}", result.warnings);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].path, documents[130].0.display().to_string());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn ranked_source_fifo_and_symlink_replacements_are_nonblocking_and_denied() {
