@@ -4746,6 +4746,23 @@ fn reconcile_event_paths(
                 {
                     completed.insert(key);
                 }
+            } else if path == key.as_path()
+                && jobs.and_then(|jobs| jobs.get(&key)).is_some_and(|job| {
+                    !job.event.new_subtree
+                        && !job.event.renamed
+                        && matches!(
+                            event_queue::retire_unindexed_missing_ancestor(
+                                persistent,
+                                &mut batch_connection,
+                                root,
+                                path,
+                                job.version,
+                            ),
+                            Ok(true)
+                        )
+                })
+            {
+                completed.insert(key);
             }
             continue;
         }
@@ -10051,7 +10068,13 @@ mod tests {
 
         let ordinary = PendingIndexEvent::default();
         let rows = [
-            (transient.clone(), root.clone(), ordinary.clone(), true, true),
+            (
+                transient.clone(),
+                root.clone(),
+                ordinary.clone(),
+                true,
+                true,
+            ),
             (stored.clone(), root.clone(), ordinary.clone(), true, false),
             (
                 root.join("gone/branch"),

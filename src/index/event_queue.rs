@@ -539,6 +539,134 @@ fn transient_missing(
         .map(|(page, next)| (missing_versions(page, aliases), next))
 }
 
+// The same state check is used for the transient sweep and the confirmed
+// missing-ancestor retry. It never reads file bodies or scans indexed paths.
+const UNINDEXED_EVENT: &str = "AND NOT EXISTS(SELECT 1 FROM grepmesh_extraction_cache WHERE path=grepmesh_events.path)
+    AND NOT EXISTS(SELECT 1 FROM grepmesh_document_rows WHERE path=grepmesh_events.path)
+    AND NOT EXISTS(SELECT 1 FROM grepmesh_path_bodies WHERE path=grepmesh_events.path)
+    AND NOT EXISTS(SELECT 1 FROM grepmesh_file_versions WHERE path=grepmesh_events.path)
+    AND NOT EXISTS(SELECT 1 FROM grepmesh_pending_ocr WHERE path=grepmesh_events.path)
+    AND NOT EXISTS(SELECT 1 FROM grepmesh_ocr_holds WHERE path=grepmesh_events.path)
+    AND NOT EXISTS(SELECT 1 FROM grepmesh_ocr_results WHERE path=grepmesh_events.path)
+    AND NOT EXISTS(SELECT 1 FROM grepmesh_ocr_attempts WHERE path=grepmesh_events.path)
+    AND NOT EXISTS(SELECT 1 FROM grepmesh_ocr_empty_results WHERE path=grepmesh_events.path)";
+
+#[cfg(unix)]
+fn missing_ancestor_root(root: &Path, path: &Path) -> Option<(u64, u64)> {
+    use std::{
+        ffi::{CString, OsStr},
+        os::{
+            fd::{AsRawFd, FromRawFd, OwnedFd},
+            unix::{ffi::OsStrExt, fs::MetadataExt},
+        },
+        path::Component,
+    };
+
+    fn open_dir_at(directory: &fs::File, name: &OsStr) -> std::io::Result<fs::File> {
+        let name = CString::new(name.as_bytes()).map_err(|_| ErrorKind::InvalidInput)?;
+        // SAFETY: valid directory fd and NUL-terminated component string.
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: a nonnegative fd from openat is newly owned.
+        Ok(fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    fn open_root(root: &Path) -> Option<fs::File> {
+        if !root.is_absolute() {
+            return None;
+        }
+        let mut directory = fs::File::open("/").ok()?;
+        for component in root.components() {
+            match component {
+                Component::RootDir => {}
+                Component::Normal(name) => directory = open_dir_at(&directory, name).ok()?,
+                _ => return None,
+            }
+        }
+        Some(directory)
+    }
+
+    let relative = path.strip_prefix(root).ok()?;
+    // A missing leaf with an existing parent is the existing reconciliation
+    // path. Only inspect an intermediate component here.
+    let parent = relative.parent()?;
+    let mut directory = open_root(root)?;
+    let metadata = directory.metadata().ok()?;
+    let identity = (metadata.dev(), metadata.ino());
+    for component in parent.components() {
+        let Component::Normal(name) = component else {
+            return None;
+        };
+        match open_dir_at(&directory, name) {
+            Ok(next) if next.metadata().ok()?.dev() == identity.0 => directory = next,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let current = open_root(root)?.metadata().ok()?;
+                return ((current.dev(), current.ino()) == identity).then_some(identity);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Retire an ordinary failed event only when its intermediate ancestor is
+/// proven absent under the recorded root and no indexed/OCR state exists.
+/// Never infer loss of a document or a subtree from this evidence.
+#[cfg(unix)]
+pub(super) fn retire_unindexed_missing_ancestor(
+    index: &PersistentIndex,
+    c: &mut Connection,
+    root: &Path,
+    path: &Path,
+    version: i64,
+) -> Result<bool, String> {
+    let Some(identity) = missing_ancestor_root(root, path) else {
+        return Ok(false);
+    };
+    let _lease = index.write_lease()?;
+    let tx = c.transaction().map_err(|error| error.to_string())?;
+    let recorded: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM grepmesh_scan_mounts WHERE root=?1 AND device=?2)",
+            params![root.to_str(), identity.0.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if !recorded || missing_ancestor_root(root, path) != Some(identity) {
+        return Ok(false);
+    }
+    let removed = tx
+        .execute(
+            &format!(
+                "DELETE FROM grepmesh_events WHERE version=?1 AND path=?2
+                 AND attempts>0 AND subtree=0 AND renamed=0 {UNINDEXED_EVENT}"
+            ),
+            params![version, path.to_str()],
+        )
+        .map_err(|error| error.to_string())?;
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(removed != 0)
+}
+
+#[cfg(not(unix))]
+pub(super) fn retire_unindexed_missing_ancestor(
+    _index: &PersistentIndex,
+    _c: &mut Connection,
+    _root: &Path,
+    _path: &Path,
+    _version: i64,
+) -> Result<bool, String> {
+    Ok(false)
+}
+
 pub(super) fn complete(
     index: &PersistentIndex,
     queue: &Mutex<Option<Connection>>,
@@ -590,18 +718,11 @@ pub(super) fn ack_batch(
     }
     if !missing.is_empty() {
         // Check the version and all stored state under the same writer as the acknowledgement.
-        let mut clear = tx.prepare("DELETE FROM grepmesh_events WHERE version=?1 AND attempts=0
+        let mut clear = tx.prepare(&format!(
+            "DELETE FROM grepmesh_events WHERE version=?1 AND attempts=0
             AND (?2 IS NULL OR EXISTS(SELECT 1 FROM grepmesh_events AS parent WHERE parent.path=?2
-                AND parent.subtree=1 AND parent.version>?1 AND parent.attempts=0))
-            AND NOT EXISTS(SELECT 1 FROM grepmesh_extraction_cache WHERE path=grepmesh_events.path)
-            AND NOT EXISTS(SELECT 1 FROM grepmesh_document_rows WHERE path=grepmesh_events.path)
-            AND NOT EXISTS(SELECT 1 FROM grepmesh_path_bodies WHERE path=grepmesh_events.path)
-            AND NOT EXISTS(SELECT 1 FROM grepmesh_file_versions WHERE path=grepmesh_events.path)
-            AND NOT EXISTS(SELECT 1 FROM grepmesh_pending_ocr WHERE path=grepmesh_events.path)
-            AND NOT EXISTS(SELECT 1 FROM grepmesh_ocr_holds WHERE path=grepmesh_events.path)
-            AND NOT EXISTS(SELECT 1 FROM grepmesh_ocr_results WHERE path=grepmesh_events.path)
-            AND NOT EXISTS(SELECT 1 FROM grepmesh_ocr_attempts WHERE path=grepmesh_events.path)
-            AND NOT EXISTS(SELECT 1 FROM grepmesh_ocr_empty_results WHERE path=grepmesh_events.path)")?;
+                AND parent.subtree=1 AND parent.version>?1 AND parent.attempts=0)) {UNINDEXED_EVENT}"
+        ))?;
         for item in missing
             .iter()
             .filter(|item| !outcomes.iter().any(|(_, id, _)| *id == item.version))
@@ -695,6 +816,37 @@ mod tests {
             1
         );
     }
+    #[cfg(unix)]
+    #[test]
+    fn missing_ancestor_retirement_cannot_acknowledge_replacement_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("gone/deep/file.txt");
+        let index = PersistentIndex::open(root.join("index.sqlite")).unwrap();
+        let mut c = index.connection().unwrap();
+        init(&c).unwrap();
+        scan_journal::begin(&mut c, "root", 1).unwrap();
+        assert!(scan_journal::same_mount(
+            &c,
+            &root,
+            device_id(&fs::symlink_metadata(&root).unwrap()),
+        )
+        .unwrap());
+        let events = BTreeMap::from([(path.clone(), PendingIndexEvent::default())]);
+        enqueue(&mut c, &events, 2).unwrap();
+        let old = due(&c, 2).unwrap()[&path].version;
+        finish(&c, &path, old, false, 2).unwrap();
+        enqueue(&mut c, &events, 3).unwrap();
+        let new = due(&c, 3).unwrap()[&path].version;
+        assert_ne!(old, new);
+        assert!(!retire_unindexed_missing_ancestor(&index, &mut c, &root, &path, old).unwrap());
+        assert!(!retire_unindexed_missing_ancestor(&index, &mut c, &root, &path, new).unwrap());
+        assert_eq!(due(&c, 3).unwrap()[&path].version, new);
+        finish(&c, &path, new, false, 3).unwrap();
+        assert!(retire_unindexed_missing_ancestor(&index, &mut c, &root, &path, new).unwrap());
+        assert_eq!(backlog(&c).unwrap().0, 0);
+    }
+
     #[test]
     fn distinct_burst_returns_overflow_for_durable_fallback() {
         let (tx, rx) = Intake::channel();
