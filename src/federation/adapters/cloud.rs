@@ -36,7 +36,10 @@ fn configured() -> Option<(PathBuf, Vec<String>)> {
 }
 
 fn terms(query: &str) -> Vec<String> {
-    query.split_whitespace().map(|word| word.to_lowercase()).collect()
+    query
+        .split_whitespace()
+        .map(|word| word.to_lowercase())
+        .collect()
 }
 
 fn matches(text: &str, words: &[String]) -> bool {
@@ -46,18 +49,29 @@ fn matches(text: &str, words: &[String]) -> bool {
 
 impl SourceAdapter for Cloud {
     fn capabilities(&self) -> Capabilities {
-        Capabilities { search: true, indexed: true, read: true, external: true, hosts: true, ..Capabilities::NONE }
+        Capabilities {
+            search: true,
+            indexed: true,
+            read: true,
+            external: true,
+            hosts: true,
+            ..Capabilities::NONE
+        }
     }
 
-    fn configured(&self) -> bool { configured().is_some() }
+    fn configured(&self) -> bool {
+        configured().is_some()
+    }
 
     fn search<'a>(&'a self, request: &'a Search, _budget: Duration) -> BoxFuture<'a, Result<Page>> {
         Box::pin(async move {
             let (cache, remotes) = configured().context("cloud source is not configured")?;
             let query = request.query.clone();
             let limit = request.limit();
-            tokio::task::spawn_blocking(move || search_cached(&cache, &remotes, &query, limit))
-                .await??
+            Ok(
+                tokio::task::spawn_blocking(move || search_cached(&cache, &remotes, &query, limit))
+                    .await??,
+            )
         })
     }
 }
@@ -73,19 +87,32 @@ fn search_cached(cache: &PathBuf, remotes: &[String], query: &str, limit: usize)
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
         for file in files {
-            if hits.len() >= limit { break; }
+            if hits.len() >= limit {
+                break;
+            }
             let body = cache.join(&root).join(&file.path);
             if let Ok(text) = fs::read_to_string(&body) {
                 if matches(&text, &words) {
-                    hits.push(Hit { source: "cloud", id: format!("cloud:{remote}:{}", file.path),
-                        title: format!("{remote}/{}", file.path), snippet: excerpt(&text), score: 0.0,
-                        timestamp: Some(Value::String(file.mod_time)), key: None, revision: None,
-                        locator: json!({"remote":remote,"path":file.path}) });
+                    hits.push(Hit {
+                        source: "cloud",
+                        id: format!("cloud:{remote}:{}", file.path),
+                        title: format!("{remote}/{}", file.path),
+                        snippet: excerpt(&text),
+                        score: 0.0,
+                        timestamp: Some(Value::String(file.mod_time)),
+                        key: None,
+                        revision: None,
+                        locator: json!({"remote":remote,"path":file.path}),
+                    });
                 }
             }
         }
     }
-    Ok(Page { hits, partial: false, ..Page::default() })
+    Ok(Page {
+        hits,
+        partial: false,
+        ..Page::default()
+    })
 }
 
 #[cfg(test)]
