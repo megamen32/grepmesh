@@ -330,6 +330,14 @@ pub(super) fn backlog(c: &Connection) -> rusqlite::Result<(usize, Option<u64>)> 
     )
 }
 
+// Keep the last successful pair together when the periodic read fails.
+pub(super) fn publish_backlog(snapshot: &mut IndexSnapshot, sample: Option<(usize, Option<u64>)>) {
+    if let Some((count, oldest)) = sample {
+        snapshot.pending_events = count;
+        snapshot.oldest_pending_event_ms = oldest;
+    }
+}
+
 pub(super) fn has_backlog(page: &BTreeMap<PathBuf, Job>) -> bool {
     page.len() == 16
 }
@@ -341,7 +349,6 @@ pub(super) struct DrainPage {
     pub candidates: Candidates,
     pub sweep: BTreeMap<i64, PathBuf>,
     pub next_sweep_cursor: i64,
-    pub backlog: Option<(usize, Option<u64>)>,
 }
 
 pub(super) fn read_drain_page(
@@ -351,7 +358,6 @@ pub(super) fn read_drain_page(
     continuing: bool,
     sweep_cursor: i64,
 ) -> rusqlite::Result<DrainPage> {
-    let backlog = backlog(c).ok();
     let candidates = candidates(c, cutoff, debounce_ms)?;
     let (sweep, next_sweep_cursor) = if continuing {
         transient_candidates(c, cutoff, sweep_cursor)?
@@ -362,7 +368,6 @@ pub(super) fn read_drain_page(
         candidates,
         sweep,
         next_sweep_cursor,
-        backlog,
     })
 }
 
@@ -752,6 +757,41 @@ mod tests {
         );
         c.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         assert_eq!(backlog(&c)?, (0, None));
+        Ok(())
+    }
+
+    #[test]
+    fn periodic_backlog_metrics_keep_the_last_successful_pair() -> rusqlite::Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        init(&c)?;
+        let mut snapshot = IndexSnapshot::default();
+        // Unavailable at startup: do not invent another sample.
+        publish_backlog(&mut snapshot, None);
+        assert_eq!(
+            (snapshot.pending_events, snapshot.oldest_pending_event_ms),
+            (0, None)
+        );
+        enqueue(
+            &mut c,
+            &BTreeMap::from([(PathBuf::from("old"), PendingIndexEvent::default())]),
+            13,
+        )?;
+        publish_backlog(&mut snapshot, backlog(&c).ok());
+        assert_eq!(
+            (snapshot.pending_events, snapshot.oldest_pending_event_ms),
+            (1, Some(13))
+        );
+        publish_backlog(&mut snapshot, None);
+        assert_eq!(
+            (snapshot.pending_events, snapshot.oldest_pending_event_ms),
+            (1, Some(13))
+        );
+        c.execute("DELETE FROM grepmesh_events", [])?;
+        publish_backlog(&mut snapshot, backlog(&c).ok());
+        assert_eq!(
+            (snapshot.pending_events, snapshot.oldest_pending_event_ms),
+            (0, None)
+        );
         Ok(())
     }
 

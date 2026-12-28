@@ -2661,6 +2661,7 @@ pub struct IndexSnapshot {
     pub reconciling: bool,
     /// Inputs waiting in the durable OCR queue. Never part of readiness.
     pub pending_ocr: usize,
+    /// Last successful event queue sample from the periodic metrics worker.
     pub pending_events: usize,
     pub oldest_pending_event_ms: Option<u64>,
     pub recovery_required: bool,
@@ -3610,6 +3611,11 @@ impl IndexManager {
                             })
                             .ok()
                         });
+                        // Exact event backlog counts belong to this periodic worker,
+                        // not the hot path that drains 16 jobs per page.
+                        let backlog = metrics_db
+                            .as_ref()
+                            .and_then(|c| event_queue::backlog(c).ok());
                         let failed = metrics_db.and_then(|c| {
                             c.query_row(
                                 "SELECT count(*) FROM grepmesh_ocr_attempts WHERE failures >= 4",
@@ -3620,6 +3626,7 @@ impl IndexManager {
                         });
                         if let Ok(mut current) = snapshot.write() {
                             current.maintenance.ocr_failed = failed;
+                            event_queue::publish_backlog(&mut current, backlog);
                             if let Some(n) = gaps {
                                 current.maintenance.scan_gaps = n;
                             }
@@ -3761,12 +3768,6 @@ impl IndexManager {
                                     sweep_cursor,
                                 )
                                 .map_err(|e| e.to_string())?;
-                                if let Some((count, oldest)) = page.backlog {
-                                    if let Ok(mut snapshot) = state.write() {
-                                        snapshot.pending_events = count;
-                                        snapshot.oldest_pending_event_ms = oldest;
-                                    }
-                                }
                                 sweep = page.sweep;
                                 sweep_cursor = page.next_sweep_cursor;
                                 Ok(page.candidates)
