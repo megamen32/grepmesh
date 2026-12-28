@@ -10017,6 +10017,161 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn drain_retires_only_unindexed_retry_beneath_known_root() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("root");
+        fs::create_dir(&root).unwrap();
+        let transient = root.join("removed/deep/transient.txt");
+        let stored = root.join("removed/deep/stored.txt");
+        fs::create_dir_all(transient.parent().unwrap()).unwrap();
+        fs::write(&transient, "temporary content").unwrap();
+        fs::write(&stored, "stored_content").unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        index.replace_document(&stored, "stored_content").unwrap();
+        fs::remove_dir_all(root.join("removed")).unwrap();
+        let mut c = index.connection().unwrap();
+        event_queue::init(&c).unwrap();
+        scan_journal::begin(&mut c, "known root", 1).unwrap();
+        let device = device_id(&fs::symlink_metadata(&root).unwrap()).unwrap();
+        assert!(scan_journal::same_mount(&c, &root, Some(device)).unwrap());
+
+        let unknown = root.with_file_name("unknown");
+        let changed = root.with_file_name("changed");
+        let detached = root.with_file_name("detached");
+        fs::create_dir(&unknown).unwrap();
+        fs::create_dir(&changed).unwrap();
+        fs::create_dir(&detached).unwrap();
+        assert!(scan_journal::same_mount(&c, &changed, Some(device ^ 1)).unwrap());
+        assert!(scan_journal::same_mount(&c, &detached, Some(device)).unwrap());
+        fs::remove_dir(&detached).unwrap();
+        symlink(&unknown, root.join("alias")).unwrap();
+
+        let ordinary = PendingIndexEvent::default();
+        let rows = [
+            (transient.clone(), root.clone(), ordinary.clone(), true, true),
+            (stored.clone(), root.clone(), ordinary.clone(), true, false),
+            (
+                root.join("gone/branch"),
+                root.clone(),
+                PendingIndexEvent {
+                    new_subtree: true,
+                    ..Default::default()
+                },
+                true,
+                false,
+            ),
+            (
+                root.join("gone/renamed.txt"),
+                root.clone(),
+                PendingIndexEvent {
+                    renamed: true,
+                    ..Default::default()
+                },
+                true,
+                false,
+            ),
+            (
+                root.join("alias/gone/file.txt"),
+                root.clone(),
+                ordinary.clone(),
+                true,
+                false,
+            ),
+            (
+                unknown.join("gone/file.txt"),
+                unknown,
+                ordinary.clone(),
+                true,
+                false,
+            ),
+            (
+                changed.join("gone/file.txt"),
+                changed,
+                ordinary.clone(),
+                true,
+                false,
+            ),
+            (
+                detached.join("gone/file.txt"),
+                detached,
+                ordinary.clone(),
+                true,
+                false,
+            ),
+            (root.join("gone/fresh.txt"), root, ordinary, false, false),
+        ];
+        let queue = Mutex::new(Some(c));
+        for (path, root, event, retried, expected) in rows {
+            let version = {
+                let mut slot = queue.lock().unwrap();
+                let c = slot.as_mut().unwrap();
+                event_queue::enqueue(c, &BTreeMap::from([(path.clone(), event)]), 2).unwrap();
+                let version: i64 = c
+                    .query_row(
+                        "SELECT version FROM grepmesh_events WHERE path=?1",
+                        [path.to_str().unwrap()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if retried {
+                    event_queue::finish(c, &path, version, false, 2).unwrap();
+                }
+                version
+            };
+            let jobs = {
+                let slot = queue.lock().unwrap();
+                event_queue::select_page(
+                    event_queue::candidates(slot.as_ref().unwrap(), 1_000_000, 0).unwrap(),
+                )
+            };
+            assert!(jobs.contains_key(&path));
+            let paths = BTreeSet::from([path.clone()]);
+            let done = reconcile_event_paths(
+                &paths,
+                &BTreeMap::new(),
+                &BTreeMap::from([("docs".into(), vec![root])]),
+                &[],
+                &Default::default(),
+                &mut BTreeMap::new(),
+                &Arc::new(RwLock::new(IndexSnapshot::default())),
+                1 << 20,
+                None,
+                None,
+                &index,
+                None,
+                Some(EventSchedule {
+                    batches: &mut HotBatches::new(),
+                    started: Instant::now(),
+                    immediate: &paths,
+                    jobs: &jobs,
+                }),
+            );
+            let outcome = if done.contains(&path) {
+                event_queue::Outcome::Done
+            } else {
+                event_queue::Outcome::Retry
+            };
+            event_queue::complete(&index, &queue, &[(path.clone(), version, outcome)], &[], 3)
+                .unwrap();
+            let remaining: bool = queue
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM grepmesh_events WHERE version=?1)",
+                    [version],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(!remaining, expected, "{path:?}");
+        }
+        assert_eq!(index.candidates("stored_content").unwrap(), vec![stored]);
+    }
+
     #[test]
     fn missing_parent_does_not_prove_file_deletion() {
         let dir = tempfile::tempdir().unwrap();
