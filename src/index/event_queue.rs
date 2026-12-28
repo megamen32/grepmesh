@@ -330,11 +330,46 @@ pub(super) fn backlog(c: &Connection) -> rusqlite::Result<(usize, Option<u64>)> 
     )
 }
 
+// Keep the last successful pair together when the periodic read fails.
+pub(super) fn publish_backlog(snapshot: &mut IndexSnapshot, sample: Option<(usize, Option<u64>)>) {
+    if let Some((count, oldest)) = sample {
+        snapshot.pending_events = count;
+        snapshot.oldest_pending_event_ms = oldest;
+    }
+}
+
 pub(super) fn has_backlog(page: &BTreeMap<PathBuf, Job>) -> bool {
     page.len() == 16
 }
 
 pub(super) type Candidates = Vec<(PathBuf, Job, bool)>;
+
+/// All reads needed for one durable drain page.
+pub(super) struct DrainPage {
+    pub candidates: Candidates,
+    pub sweep: BTreeMap<i64, PathBuf>,
+    pub next_sweep_cursor: i64,
+}
+
+pub(super) fn read_drain_page(
+    c: &Connection,
+    cutoff: u64,
+    debounce_ms: u64,
+    continuing: bool,
+    sweep_cursor: i64,
+) -> rusqlite::Result<DrainPage> {
+    let candidates = candidates(c, cutoff, debounce_ms)?;
+    let (sweep, next_sweep_cursor) = if continuing {
+        transient_candidates(c, cutoff, sweep_cursor)?
+    } else {
+        (BTreeMap::new(), sweep_cursor)
+    };
+    Ok(DrainPage {
+        candidates,
+        sweep,
+        next_sweep_cursor,
+    })
+}
 
 pub(super) fn candidates(
     c: &Connection,
@@ -677,6 +712,89 @@ mod tests {
         producer.join().unwrap();
         assert_eq!(result, Ok(true));
     }
+    #[test]
+    fn drain_pages_do_not_recount_the_backlog() -> rusqlite::Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let c = Connection::open_in_memory()?;
+        init(&c)?;
+        c.execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<48)
+              INSERT INTO grepmesh_events SELECT i, 'synthetic-queue-event-'||i,1,0,0,0,i,0,i FROM n",
+        )?;
+        // SQL preparation calls the authorizer, including the COUNT function.
+        let count_queries = Arc::new(AtomicUsize::new(0));
+        let observed = count_queries.clone();
+        c.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(
+                ctx.action,
+                AuthAction::Function {
+                    function_name: "count"
+                }
+            ) {
+                observed.fetch_add(1, Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }));
+        let mut cursor = 0;
+        for round in 0..3 {
+            let page = read_drain_page(&c, 50_000, 15_000, round > 0, cursor)?;
+            cursor = page.next_sweep_cursor;
+            let jobs = select_page(page.candidates);
+            assert_eq!(jobs.len(), 16);
+            for (path, job) in jobs {
+                finish(&c, &path, job.version, true, 50_000)?;
+            }
+        }
+        assert!(read_drain_page(&c, 50_000, 15_000, true, cursor)?
+            .candidates
+            .is_empty());
+        assert_eq!(
+            count_queries.load(Ordering::Relaxed),
+            0,
+            "draining must not run the queue telemetry aggregate"
+        );
+        c.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(backlog(&c)?, (0, None));
+        Ok(())
+    }
+
+    #[test]
+    fn periodic_backlog_metrics_keep_the_last_successful_pair() -> rusqlite::Result<()> {
+        let mut c = Connection::open_in_memory()?;
+        init(&c)?;
+        let mut snapshot = IndexSnapshot::default();
+        // Unavailable at startup: do not invent another sample.
+        publish_backlog(&mut snapshot, None);
+        assert_eq!(
+            (snapshot.pending_events, snapshot.oldest_pending_event_ms),
+            (0, None)
+        );
+        enqueue(
+            &mut c,
+            &BTreeMap::from([(PathBuf::from("old"), PendingIndexEvent::default())]),
+            13,
+        )?;
+        publish_backlog(&mut snapshot, backlog(&c).ok());
+        assert_eq!(
+            (snapshot.pending_events, snapshot.oldest_pending_event_ms),
+            (1, Some(13))
+        );
+        publish_backlog(&mut snapshot, None);
+        assert_eq!(
+            (snapshot.pending_events, snapshot.oldest_pending_event_ms),
+            (1, Some(13))
+        );
+        c.execute("DELETE FROM grepmesh_events", [])?;
+        publish_backlog(&mut snapshot, backlog(&c).ok());
+        assert_eq!(
+            (snapshot.pending_events, snapshot.oldest_pending_event_ms),
+            (0, None)
+        );
+        Ok(())
+    }
+
     #[test]
     fn ready_page_cost_is_bounded_on_large_backlogs() -> rusqlite::Result<()> {
         let c = Connection::open_in_memory()?;

@@ -340,6 +340,7 @@ pub struct HostStatus {
     pub maintenance: crate::index::MaintenanceStatus,
     #[serde(default)]
     pub pending_ocr: usize,
+    /// Last successful event queue sample (normally every 60 seconds).
     #[serde(default)]
     pub pending_events: usize,
     #[serde(default)]
