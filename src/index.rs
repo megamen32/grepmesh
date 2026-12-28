@@ -3748,29 +3748,28 @@ impl IndexManager {
                         let staged = {
                             let now = unix_time_ms();
                             event_queue::stage(index, &queue, &mut event_batch, now).and_then(|c| {
-                                if let Ok((count, oldest)) = event_queue::backlog(&c) {
-                                    if let Ok(mut snapshot) = state.write() {
-                                        snapshot.pending_events = count;
-                                        snapshot.oldest_pending_event_ms = oldest;
-                                    }
-                                }
                                 let cutoff = if continuing {
                                     now.saturating_sub(2_000)
                                 } else {
                                     now
                                 };
-                                let batch = event_queue::candidates(
+                                let page = event_queue::read_drain_page(
                                     &c,
                                     cutoff,
                                     activity_config.hot_debounce_ms,
+                                    continuing,
+                                    sweep_cursor,
                                 )
                                 .map_err(|e| e.to_string())?;
-                                if continuing {
-                                    (sweep, sweep_cursor) =
-                                        event_queue::transient_candidates(&c, cutoff, sweep_cursor)
-                                            .map_err(|e| e.to_string())?;
+                                if let Some((count, oldest)) = page.backlog {
+                                    if let Ok(mut snapshot) = state.write() {
+                                        snapshot.pending_events = count;
+                                        snapshot.oldest_pending_event_ms = oldest;
+                                    }
                                 }
-                                Ok(batch)
+                                sweep = page.sweep;
+                                sweep_cursor = page.next_sweep_cursor;
+                                Ok(page.candidates)
                             })
                         };
                         match staged {
