@@ -2,9 +2,11 @@
 //!
 //! The text index skips `node_modules`, build output and caches, which are often the
 //! biggest folders. A scan (`grepmesh-mcp --disk-usage-scan`) walks one filesystem,
-//! writes a small snapshot file, and the `disk_usage` tool only reads that file.
+//! writes a small snapshot file, and the `disk_usage` tool only reads that file. Cloud disks
+//! are listed through rclone into the same kind of file.
 //! Nothing in this module deletes anything.
 pub mod classify;
+pub mod cloud;
 pub mod pace;
 pub mod query;
 #[cfg(unix)]
@@ -39,8 +41,11 @@ pub struct Totals {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DiskUsageConfig {
-    /// Filesystem roots to measure. Empty: the tool and the scan are off.
+    /// Filesystem roots to measure. No roots and no remotes: the tool and the scan are off.
     pub roots: Vec<PathBuf>,
+    /// Cloud disks to list, by their rclone names: `yadisk:`, `gdrive:photos`.
+    pub remotes: Vec<String>,
+    pub rclone: PathBuf,
     pub snapshot_dir: PathBuf,
     /// Never measured and never shown.
     pub exclude_globs: Vec<String>,
@@ -51,10 +56,20 @@ pub struct DiskUsageConfig {
     pub stop_io_pressure: u32,
 }
 
+impl DiskUsageConfig {
+    /// Everything that has a snapshot: filesystem roots, then cloud disks.
+    pub fn all_roots(&self) -> Vec<PathBuf> {
+        let clouds = self.remotes.iter().map(|remote| cloud::root(remote).into());
+        self.roots.iter().cloned().chain(clouds).collect()
+    }
+}
+
 impl Default for DiskUsageConfig {
     fn default() -> Self {
         Self {
             roots: Vec::new(),
+            remotes: Vec::new(),
+            rclone: PathBuf::from("rclone"),
             snapshot_dir: PathBuf::from("/var/lib/grepmesh-mcp/disk-usage"),
             exclude_globs: Vec::new(),
             min_kib: 1024,

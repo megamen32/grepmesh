@@ -57,6 +57,27 @@ fn item(candidate: &Candidate, now: i64) -> Item {
     }
 }
 
+/// Biggest first: files and folders whose own name contains the text, any letter case.
+pub fn named(mut entries: Vec<Entry>, limit: usize, now: i64) -> Vec<Item> {
+    entries.sort_by(|a, b| b.kib.cmp(&a.kib).then(a.path.cmp(&b.path)));
+    entries.truncate(limit);
+    entries.iter().map(|entry| plain(entry, now)).collect()
+}
+
+pub fn has_name(path: &str, lowercase_text: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.to_lowercase().contains(lowercase_text)
+}
+
+fn plain(entry: &Entry, now: i64) -> Item {
+    Item {
+        path: entry.path.clone(),
+        gib: gib(entry.kib),
+        idle_days: idle(entry, now),
+        worktree: None,
+    }
+}
+
 fn idle(entry: &Entry, now: i64) -> i64 {
     (now - entry.changed).max(0) / DAY
 }
@@ -158,12 +179,7 @@ pub fn folder(entries: &[Entry], path: &str, limit: usize, now: i64) -> Option<F
         other_gib: gib(own.kib.saturating_sub(shown)),
         children: children
             .into_iter()
-            .map(|entry| Item {
-                path: entry.path.clone(),
-                gib: gib(entry.kib),
-                idle_days: idle(entry, now),
-                worktree: None,
-            })
+            .map(|entry| plain(entry, now))
             .collect(),
     })
 }
@@ -251,5 +267,32 @@ mod tests {
         );
         assert!(folder(&level, "/missing", 1, DAY).is_none());
         assert!(is_level("/home/r", "/home") && !is_level("/home/r", "/"));
+    }
+
+    #[test]
+    fn a_name_matches_the_last_part_only_in_any_letter_case() {
+        for (path, text, expected) in [
+            ("c:/Photos/Wedding.MOV", "wedding", true),
+            ("c:/Photos/Свадьба.mov", "свадьба", true),
+            ("c:/wedding/one.mov", "wedding", false),
+            ("c:", "c:", true),
+        ] {
+            assert_eq!(has_name(path, text), expected, "{path} {text}");
+        }
+    }
+
+    #[test]
+    fn matches_come_biggest_first_then_by_path_up_to_the_limit() {
+        let one = |path: &str, kib| Entry {
+            path: path.into(),
+            kib,
+            changed: 0,
+            dir: false,
+        };
+        let entries = vec![one("/b", 5), one("/small", 1), one("/a", 5), one("/big", 9)];
+        let found = named(entries, 3, 2 * DAY);
+        let paths: Vec<_> = found.iter().map(|item| item.path.as_str()).collect();
+        assert_eq!(paths, ["/big", "/a", "/b"]);
+        assert_eq!(found[0].idle_days, 2);
     }
 }
