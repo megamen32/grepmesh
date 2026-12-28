@@ -1529,7 +1529,10 @@ impl LocalBackend {
             return Ok(SearchOutcome::default());
         }
         let metadata = fs::symlink_metadata(file).context("read selected file metadata")?;
-        anyhow::ensure!(metadata.is_file(), "selected root is no longer a regular file");
+        anyhow::ensure!(
+            metadata.is_file(),
+            "selected root is no longer a regular file"
+        );
         anyhow::ensure!(
             metadata.len() <= self.limits.max_file_bytes,
             "selected file exceeds the live search size limit"
@@ -2035,7 +2038,11 @@ impl LocalBackend {
 
 /// Named paths bypass ripgrep's globs. Apply the existing path policy to
 /// the basename relative to its parent before passing that one file to rg.
-fn wanted_explicit_file(file: &Path, path_globs: &[String], exclude_globs: &[String]) -> Result<bool> {
+fn wanted_explicit_file(
+    file: &Path,
+    path_globs: &[String],
+    exclude_globs: &[String],
+) -> Result<bool> {
     let parent = file
         .parent()
         .context("selected file has no parent")?
@@ -2264,7 +2271,9 @@ async fn search_text_impl(
             // A named file that is gone leaves no message.
             let quiet = matches!(target, Target::Files(_)) && stderr.is_empty();
             if matches!(target, Target::ExactFile(_))
-                || !(quiet || all_diagnostics_benign || permission_only_traversal_diagnostic(&stderr))
+                || !(quiet
+                    || all_diagnostics_benign
+                    || permission_only_traversal_diagnostic(&stderr))
             {
                 let diagnostic = non_readable_traversal_diagnostic(&stderr).ok_or_else(|| {
                     anyhow!(
