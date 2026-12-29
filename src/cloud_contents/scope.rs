@@ -65,9 +65,19 @@ fn below<'a>(place: &'a str, disk: &str) -> Option<&'a str> {
     }
 }
 
+/// The folder in front of the first wildcard of a glob, if there is one.
+fn named_folder(glob: &str) -> Option<String> {
+    let wild = glob.find(['*', '?', '[', '{', '\\']).unwrap_or(glob.len());
+    let (folder, _) = glob[..wild].rsplit_once('/')?;
+    let folder = folder.trim_matches('/');
+    (!folder.is_empty()).then(|| folder.to_owned())
+}
+
 /// Folders and globs of one question, relative to one disk.
 pub struct Scope {
     folders: Vec<String>,
+    /// Folders that the wanted globs name: `docs` in `docs/**`.
+    named: Vec<String>,
     wanted: Option<GlobSet>,
     rejected: GlobSet,
 }
@@ -99,6 +109,10 @@ impl Scope {
             .partition(|glob| glob.starts_with('!'));
         Ok(Some(Self {
             folders,
+            named: wanted
+                .iter()
+                .filter_map(|glob| named_folder(glob))
+                .collect(),
             wanted: (!wanted.is_empty()).then(|| globs(wanted)).transpose()?,
             rejected: globs(rejected.into_iter().map(|glob| &glob[1..]))?,
         }))
@@ -120,11 +134,13 @@ impl Scope {
     /// Places of the question that an update leaves out: nothing can be found there.
     pub fn left_out(&self, excludes: &[String]) -> Result<Vec<String>> {
         let excludes = globs(excludes.iter().map(String::as_str))?;
-        // `target/**` holds what is in the folder, not the folder.
+        // `target/**` holds what is in the folder, not the folder. No real file has this name.
+        let inside = |at: &str| format!("{at}/\u{1}");
         let left = |at: &&String| {
-            !at.is_empty() && (excludes.is_match(at) || excludes.is_match(format!("{at}/x")))
+            !at.is_empty() && (excludes.is_match(at) || excludes.is_match(inside(at)))
         };
-        Ok(self.folders.iter().filter(left).cloned().collect())
+        let places = self.folders.iter().chain(&self.named);
+        Ok(places.filter(left).cloned().collect())
     }
 
     /// Whether some file of this folder could belong to the question.
@@ -208,20 +224,26 @@ mod tests {
 
     #[test]
     fn a_question_about_a_folder_that_is_left_out_is_told_so() {
-        let left = excludes("box:", "box:grep", &strings(&["backups/**"]));
-        for (roots, expected) in [
-            (&["box:/a/target"][..], &["a/target"][..]),
-            (&["box:/a/target/debug/x.d"], &["a/target/debug/x.d"]),
-            (&["box:/backups", "box:/a"], &["backups"]),
-            (&["box:/a"], &[]),
-            (&["box:"], &[]),
-            (&[], &[]),
+        let left = excludes("box:", "box:grep", &strings(&["backups/**", "docs/x"]));
+        for (roots, globs, expected) in [
+            (&["box:/a/target"][..], &[][..], &["a/target"][..]),
+            (&["box:/a/target/debug/x.d"], &[], &["a/target/debug/x.d"]),
+            (&["box:/backups", "box:/a"], &[], &["backups"]),
+            (&["box:/docs"], &[], &[]),
+            (&["box:/docs/x"], &[], &["docs/x"]),
+            (&["box:/a"], &[], &[]),
+            (&["box:"], &["backups/**"], &["backups"]),
+            (&[], &["backups/old/*.txt", "a/**"], &["backups/old"]),
+            (&["box:"], &["*.txt", "!backups/**"], &[]),
+            (&[], &[], &[]),
         ] {
-            let scope = Scope::new("box:", &strings(roots), &[]).unwrap().unwrap();
+            let scope = Scope::new("box:", &strings(roots), &strings(globs))
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 scope.left_out(&left).unwrap(),
                 strings(expected),
-                "{roots:?}"
+                "{roots:?} {globs:?}"
             );
         }
     }
