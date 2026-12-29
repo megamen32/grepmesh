@@ -128,6 +128,31 @@ The scan lists names, sizes and dates and downloads no content. Every file is ke
 
 Run the scan from `deploy/disk-usage/` (idle IO priority, one disk after another). It pauses while the host is busy, gives up when it is overloaded, and then the previous snapshot stays.
 
+#### Searching inside cloud files
+
+The content index is a separate opt-in cache that uses the same rclone names:
+
+```json
+"cloud_index": {
+  "remotes": ["yadisk:", "local:/srv/sample"],
+  "rclone": "/home/me/.local/bin/rclone",
+  "path": "/var/lib/grepmesh-mcp/cloud-index.sqlite3",
+  "mode": "full",
+  "refresh_ms": 60000
+}
+```
+
+`full` keeps readable UTF-8 and converts Office/PDF files up to the configured
+limit. `fast` keeps only plain files up to 1 MiB, so it is useful while a full
+remote is still being indexed. An update lists each remote, compares size,
+modification time and the rclone checksum, and downloads only changed objects.
+Unreadable documents stay out of the results and make the answer `partial`.
+The cache is on the configured local path; original cloud objects are never
+changed. `federated_search` includes the `cloud` source automatically when it
+is configured; use `cloud_roots` to narrow it to a remote folder. The one-shot
+operator commands are `grepmesh-mcp --config config.json --cloud-index-update`
+and `grepmesh-mcp --config config.json --cloud-search '<json request>'`.
+
 ## Image OCR
 
 Image OCR is enabled by default because the bilingual model set is small. GrepMesh uses OAR-OCR with automatic model download and caches models under OAR-OCR's normal cache (`~/.oar` unless `OAR_HOME` is set). The default pipeline is `pp-ocrv6_tiny_det.onnx` + `eslav_pp-ocrv5_mobile_rec.onnx` + `ppocrv5_eslav_dict.txt`; the Eastern-Slavic dictionary contains both Latin and Cyrillic characters.

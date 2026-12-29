@@ -103,6 +103,10 @@ pub(super) struct Search {
     #[serde(default)]
     file_roots: Vec<String>,
     file_hosts: Option<crate::mcp::HostsInput>,
+    #[serde(default)]
+    cloud_roots: Vec<String>,
+    #[serde(default)]
+    regex: bool,
 }
 
 impl Search {
@@ -177,6 +181,8 @@ pub(super) fn search_schema() -> Value {
                 "description":"Shorter per-source deadlines in milliseconds keyed by source ID."},
             "file_roots":{"type":"array","items":{"type":"string"}},
             "file_hosts":{"anyOf":[{"type":"string","enum":["local","*"]},{"type":"array","items":{"type":"string"}}]}
+            ,"cloud_roots":{"type":"array","items":{"type":"string"},"description":"Optional rclone paths to search inside; defaults to every configured cloud remote."},
+            "regex":{"type":"boolean","default":false,"description":"Interpret query as a case-insensitive regular expression for the cloud source."}
         }
     })
 }

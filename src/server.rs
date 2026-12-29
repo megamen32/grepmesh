@@ -161,6 +161,7 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
         MeshService::new(local, topology)
             .with_redaction_policy(Arc::clone(&redaction_policy))
             .with_disk_usage(config.disk_usage.clone())
+            .with_cloud_index(config.cloud_index.clone())
             .with_peer_auth_token(peer_auth_token.clone()),
     );
     let jobs = SearchJobs::persistent(config.job_store_root(), &service.local.limits)?;

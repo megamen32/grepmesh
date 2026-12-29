@@ -420,6 +420,53 @@ impl Default for LimitsConfig {
     }
 }
 
+/// Persistent content index for files reachable through rclone.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CloudIndexConfig {
+    /// Rclone paths such as `yadisk:` or `local:/tmp/sample`.
+    pub remotes: Vec<String>,
+    /// SQLite database containing remote metadata and extracted bodies.
+    pub path: PathBuf,
+    /// rclone executable used for listing and downloads.
+    pub rclone: PathBuf,
+    /// `fast` indexes only small plain files; `full` also converts Office/PDF files.
+    pub mode: CloudIndexMode,
+    /// Maximum object size read by the content index.
+    pub max_file_bytes: u64,
+    /// A successful update is reused for this many milliseconds by searches.
+    pub refresh_ms: u64,
+    /// Additional remote-path globs to skip.
+    pub exclude_globs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudIndexMode {
+    Fast,
+    Full,
+}
+
+impl Default for CloudIndexMode {
+    fn default() -> Self {
+        Self::Full
+    }
+}
+
+impl Default for CloudIndexConfig {
+    fn default() -> Self {
+        Self {
+            remotes: Vec::new(),
+            path: PathBuf::from("/var/lib/grepmesh-mcp/cloud-index.sqlite3"),
+            rclone: PathBuf::from("rclone"),
+            mode: CloudIndexMode::Full,
+            max_file_bytes: 64 * 1024 * 1024,
+            refresh_ms: 60_000,
+            exclude_globs: Vec::new(),
+        }
+    }
+}
+
 const DEFAULT_BACKUP_CATALOG_STALE_AFTER_MS: u64 = 24 * 60 * 60 * 1_000;
 
 /// Optional, fixture-only configuration for the local backup catalog.
@@ -793,6 +840,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub disk_usage: crate::disk_usage::DiskUsageConfig,
     #[serde(default)]
+    pub cloud_index: CloudIndexConfig,
+    #[serde(default)]
     pub topology_cache_path: Option<PathBuf>,
     /// Optional local operational-state parent. Does not add search/read roots.
     /// Keep durable jobs out of cloud-backed or protected document folders.
@@ -975,6 +1024,12 @@ impl AppConfig {
         }
         if cfg.limits.max_file_bytes == 0 {
             cfg.limits.max_file_bytes = default_max_file_bytes();
+        }
+        if cfg.cloud_index.remotes.is_empty() {
+            cfg.cloud_index.remotes = cfg.disk_usage.remotes.clone();
+        }
+        if cfg.cloud_index.rclone == PathBuf::from("rclone") {
+            cfg.cloud_index.rclone = cfg.disk_usage.rclone.clone();
         }
         if let Some(source) = cfg.remote_index_source.as_ref() {
             if source.source_host != cfg.host_id {

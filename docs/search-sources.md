@@ -45,3 +45,8 @@ capability does not work for a query, the adapter names it in `degraded`.
 | `keenable` | `GREPMESH_KEENABLE_API_KEY` (optional, works without) |
 | `transcripts` | `GREPMESH_TRANSCRIPT_ROOTS` (optional) |
 | `userio` | `GREPMESH_USERIO_MCP_URL`, `GREPMESH_USERIO_TOKEN` |
+
+The `cloud` source is configured in `cloud_index.remotes` with rclone paths.
+It uses the same incremental content cache for `federated_search`, the console
+API, and the `--cloud-search` command-line adapter. `cloud_roots` narrows a
+federated query to one configured remote folder.

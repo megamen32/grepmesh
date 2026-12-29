@@ -5,6 +5,7 @@ pub mod backend;
 pub mod backup_catalog;
 pub mod body_refs;
 pub mod cloud_export;
+pub mod cloud_index;
 mod cloud_transport;
 pub mod compute;
 pub mod compute_client;

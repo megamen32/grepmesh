@@ -531,6 +531,7 @@ pub struct MeshService {
     direct_keys: Arc<BTreeMap<String, String>>,
     /// Archives of old copies, searched like hosts by whoever may search peers.
     pub(crate) archives: Arc<crate::cloud_transport::Routes>,
+    pub(crate) cloud_index: Arc<crate::cloud_index::CloudIndex>,
     peer_auth_token: Option<String>,
     seen_requests: Arc<std::sync::Mutex<BTreeMap<String, Instant>>>,
 }
@@ -553,9 +554,15 @@ impl MeshService {
             mesh: None,
             direct_keys: Arc::default(),
             archives: Arc::default(),
+            cloud_index: Arc::new(crate::cloud_index::CloudIndex::new(Default::default())),
             peer_auth_token: None,
             seen_requests: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         }
+    }
+
+    pub(crate) fn with_cloud_index(mut self, config: crate::config::CloudIndexConfig) -> Self {
+        self.cloud_index = Arc::new(crate::cloud_index::CloudIndex::new(config));
+        self
     }
 
     pub(crate) fn with_redaction_policy(

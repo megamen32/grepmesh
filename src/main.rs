@@ -62,6 +62,12 @@ struct Args {
     /// Measure disk_usage.roots, save the result for the disk_usage tool, then exit.
     #[arg(long, conflicts_with_all = ["cloud_export", "cloud_export_roots", "compact_cache_bodies"])]
     disk_usage_scan: bool,
+    /// Search configured rclone remotes; the next argument is the benchmark JSON request.
+    #[arg(long, conflicts_with_all = ["cloud_export", "cloud_export_roots", "disk_usage_scan", "compact_cache_bodies", "cloud_index_update"])]
+    cloud_search: Option<String>,
+    /// Force an incremental content-index update, then exit.
+    #[arg(long, conflicts_with_all = ["cloud_export", "cloud_export_roots", "disk_usage_scan", "compact_cache_bodies", "cloud_search"])]
+    cloud_index_update: bool,
     /// Compact one bounded batch of verified duplicate extraction-cache bodies and exit.
     #[arg(long)]
     compact_cache_bodies: bool,
@@ -87,6 +93,23 @@ fn main() -> anyhow::Result<()> {
     }
     let config = args.config.expect("required by the argument parser");
     let config = AppConfig::from_path(&config)?;
+    if let Some(request) = args.cloud_search {
+        println!(
+            "{}",
+            serde_json::to_string(&grepmesh::cloud_index::run_cli(
+                &config.cloud_index,
+                &request
+            )?)?
+        );
+        return Ok(());
+    }
+    if args.cloud_index_update {
+        println!(
+            "{}",
+            serde_json::to_string(&grepmesh::cloud_index::update_cli(&config.cloud_index)?)?
+        );
+        return Ok(());
+    }
     if args.disk_usage_scan {
         #[cfg(unix)]
         return grepmesh::disk_usage::scan::run(&config.disk_usage);

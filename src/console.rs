@@ -282,6 +282,7 @@ async fn settings(State(state): State<ConsoleState>) -> Response {
         "root": config.root,
         "roots": config.roots,
         "exclude_globs": config.exclude_globs,
+        "cloud_index": config.cloud_index,
         "index_path": config.index_path,
         "stt": config.stt,
         "ocr": config.ocr,
