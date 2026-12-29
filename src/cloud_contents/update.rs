@@ -127,7 +127,7 @@ fn update(config: &CloudContentsConfig, disk: &CloudDisk, reader: &Reader) -> Re
         disk.index,
         old.head.root
     );
-    let excludes = scope::excludes(&disk.remote, &disk.index, &disk.exclude_globs);
+    let excludes = disk.excludes();
     let rules: Vec<String> = excludes
         .iter()
         .filter_map(|g| scope::folder_rule(g))
