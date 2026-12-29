@@ -294,16 +294,16 @@ impl CloudIndex {
             )?;
             return Ok((0, 0, 0));
         }
-        let reused = object.checksum.starts_with("hash:")
-            .then(|| {
-                db.query_row(
-                    "SELECT id FROM cloud_documents d JOIN cloud_files f ON f.doc_id=d.id WHERE f.remote=?1 AND f.checksum=?2 AND f.status='indexed' LIMIT 1",
-                    params![remote, object.checksum],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()
-            })
-            .transpose()?;
+        let reused = if object.checksum.starts_with("hash:") {
+            db.query_row(
+                "SELECT id FROM cloud_documents d JOIN cloud_files f ON f.doc_id=d.id WHERE f.remote=?1 AND f.checksum=?2 AND f.status='indexed' LIMIT 1",
+                params![remote, object.checksum],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
         let (doc_id, status, reason, read, bytes) = if let Some(doc_id) = reused {
             (Some(doc_id), "indexed", None, 0, 0)
         } else if object.size > self.config.max_file_bytes || object.size as usize > MAX_BODY_BYTES
