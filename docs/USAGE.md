@@ -5,8 +5,8 @@
 This table is derived from the current MCP registry (`src/server.rs`) and the
 console request code (`web/console.js`). The CLI keeps its original
 `grepmesh <query>` form and also exposes every MCP question through
-`grepmesh tool <name> --args '<JSON object>'`; the JSON object is passed to the
-same MCP endpoint unchanged.
+`grepmesh tool <name> --args '<JSON object>'`; it sends the same JSON-RPC
+`tools/call` request and prints the server response.
 
 | Question | Console | CLI | MCP |
 | --- | --- | --- | --- |
