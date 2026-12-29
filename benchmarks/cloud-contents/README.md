@@ -4,4 +4,6 @@
 
 `check.py ANSWERS.json ROOT COMMAND…` asks every question through `COMMAND` and compares the paths. The top of the file describes the command. An answer over 60 seconds or one that does not call itself complete counts as wrong.
 
+Results: [29 December 2026](2026-12-29-results.md).
+
 `try.py` does the whole way with programs from a build: it indexes a remote with an empty cache, starts a server of its own on a free port and runs `check.py` with `ask_grepmesh.py`, which asks through the `grepmesh` command line client. CI runs it on every pull request with an rclone `alias` remote and also changes, deletes, renames and adds a file.

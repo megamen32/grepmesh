@@ -81,21 +81,25 @@ pub(crate) async fn call(
 ) -> Result<Value> {
     let (host, tool) = (host.to_owned(), tool.to_owned());
     let answer = tokio::task::spawn_blocking(move || {
-        let answer = answer(&clouds, &host, &tool, arguments, max_bytes);
-        give_memory_back();
-        answer
+        keep_no_large_buffers();
+        answer(&clouds, &host, &tool, arguments, max_bytes)
     });
     let text = serde_json::to_string(&answer.await.context("cloud search stopped")??)?;
     Ok(json!({"content": [{"type": "text", "text": text}], "isError": false}))
 }
 
-/// Packs are unpacked on many threads, and the allocator would keep hundreds of MiB of that
-/// for a next search that may come tomorrow.
-fn give_memory_back() {
+/// Packs are unpacked on many threads. By default glibc learns from the first large buffers to
+/// keep up to 64 MiB for every thread, for a next search that may come tomorrow. With fixed
+/// thresholds large buffers go back to the system as soon as they are dropped.
+fn keep_no_large_buffers() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    // SAFETY: it only returns free pages to the system and may be called at any time.
-    unsafe {
-        libc::malloc_trim(0);
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        // SAFETY: both only set a number inside the allocator and may be called at any time.
+        ONCE.call_once(|| unsafe {
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 256 << 10);
+            libc::mallopt(libc::M_TRIM_THRESHOLD, 1 << 20);
+        });
     }
 }
 
