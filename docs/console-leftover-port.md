@@ -14,10 +14,10 @@ already redone in main or must not come back.
 | Opaque preview handles | main: random `preview_id`, five-minute TTL, bounded count, host and source host kept per handle. |
 | Exact read for the indexed-match preview | main: the preview always runs `read_text` again, a snippet does not grant a read. |
 | Refusal of forged browser metadata | main: `reject_browser_metadata` on search, status, events, browse and preview; a key present with `null` is refused too. |
-| Recheck of the login while results stream | main rechecks before every event and while waiting. **Missing, ported in this PR:** a briefly unreachable verifier ended the search with "authorization failed". Now it holds the stream (no result is sent) and ends it only after 5 unavailable answers in a row; a refused login still ends it at once (`src/console_stream.rs`). |
+| Recheck of the login while results stream | main rechecks before every event and while waiting. **Missing, ported in PR #208:** a briefly unreachable verifier ended the search with "authorization failed". Now it holds the stream (no result is sent) and ends it only after 5 unavailable answers in a row; a refused login still ends it at once (`src/console_stream.rs`). |
 | Delegated read roots, symlink checks against Hub roots | **Not needed**: no Hub-delegated roots. The owner roots in main are local configuration (`GREPMESH_OWNER_ROOTS`). |
 | Hidden settings/backup and search-only locations in the UI for Hub profiles | **Not needed**: there are no restricted browser profiles; the owner sees everything. |
-| Every host stops at the job's result limit | **Missing, ported in the per-host limit PR** (`fix/search-host-limit`). |
+| Every host stops at the job's result limit | **Missing, ported in PR #209** (`src/host_search.rs`). |
 | Separate cloud bridge timeout (75 s) | main: `cloud_timeout_ms`. |
 | Clearer cloud bridge errors | **Not needed**: they named the signed GPT Admin bridge. |
 | SSE and response bounds raised to 16 MiB for Hub tasks | **Not needed**: Hub task transport only. |
