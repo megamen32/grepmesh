@@ -50,10 +50,18 @@ def main():
     parser.add_argument("--config", required=True)
     args = parser.parse_args()
     inventory = export(args.rclone, args.remote, args.root)
+    source_config = json.loads(Path(args.config).read_text())
+    source_config["root"] = args.root
+    source_config["roots"] = {}
+    source_config["index_path"] = None
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json", delete=False) as config:
+        json.dump(source_config, config)
+        config_path = config.name
     try:
-        subprocess.run([args.grepmesh, "--config", args.config, "--cloud-export", inventory], check=True)
+        subprocess.run([args.grepmesh, "--config", config_path, "--cloud-export", inventory], check=True)
     finally:
         Path(inventory).unlink(missing_ok=True)
+        Path(config_path).unlink(missing_ok=True)
         shutil.rmtree(args.root, ignore_errors=True)
 
 

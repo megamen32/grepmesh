@@ -65,6 +65,15 @@ jobs:
             --skip index::tests::empty_result_cannot_acknowledge_a_newer_file_version \
             --skip index::tests::energy_recovery_metadata_scan_waits_for_document_commit \
             --skip index::tests::mesh_discovery_queues_durably_and_excludes_never_enter_ocr
+      - name: Build command-line artifact
+        if: matrix.check == 'unit'
+        run: cargo build --locked --no-default-features --release --bin grepmesh-mcp
+      - name: Upload command-line artifact
+        if: matrix.check == 'unit'
+        uses: actions/upload-artifact@v4
+        with:
+          name: grepmesh-mcp-linux
+          path: target/release/grepmesh-mcp
 
   ocr-unit:
     name: unit (ocr)
