@@ -5,7 +5,7 @@
 //! whole index and a run that was cut off is simply continued by the next one.
 use super::{
     answer::NOT_TEXT,
-    catalog::{Catalog, Head, Pack, State},
+    catalog::{Catalog, Head, Pack, Row, State},
     grams,
     pack::{self, Part, PACK_BYTES},
     plan::{self, Fetch},
@@ -278,7 +278,7 @@ impl Run<'_> {
                 arrived += 1;
                 self.report.downloaded_files += 1;
                 self.report.downloaded_bytes += fetch.size;
-                let state = self.take_in(&file, &fetch.path)?;
+                let state = self.take_in(&file)?;
                 for row in &fetch.rows {
                     self.catalog.rows[*row].state = state.clone();
                 }
@@ -288,20 +288,14 @@ impl Run<'_> {
         Ok(arrived)
     }
 
-    fn take_in(&mut self, file: &Path, name: &str) -> Result<State> {
+    fn take_in(&mut self, file: &Path) -> Result<State> {
         let id = pack::id(&fs::read(file)?);
         if self.known.contains(&id) {
             return Ok(State::Text(id));
         }
         let text = match self.reader.text(file) {
             Ok(text) => text,
-            Err(why) => {
-                if why != NOT_TEXT {
-                    let known = &mut self.report.could_not_be_read;
-                    known.insert(name.to_owned(), why.clone());
-                }
-                return Ok(State::Unread { why });
-            }
+            Err(why) => return Ok(State::Unread { why }),
         };
         for (first_line, part) in pack::cut(&text, PACK_BYTES) {
             self.writer.add(Part {
@@ -335,8 +329,9 @@ impl Run<'_> {
 
     fn finished(self, started: Instant) -> Report {
         let Catalog { head, packs, rows } = self.catalog;
-        let waiting = |row: &&super::catalog::Row| row.state == State::Waiting;
+        let waiting = |row: &&Row| row.state == State::Waiting;
         Report {
+            could_not_be_read: unread(&rows),
             files: rows.len(),
             packs: packs.len(),
             index_bytes: packs.iter().map(|pack| pack.stored).sum(),
@@ -348,6 +343,16 @@ impl Run<'_> {
             ..self.report
         }
     }
+}
+
+/// Files that should have a text, and why there is none. Data without a text is no surprise.
+fn unread(rows: &[Row]) -> BTreeMap<String, String> {
+    rows.iter()
+        .filter_map(|row| match &row.state {
+            State::Unread { why } if why != NOT_TEXT => Some((row.path.clone(), why.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A name that stays inside the folder it is joined to.
@@ -513,6 +518,25 @@ mod tests {
         ] {
             assert_eq!(is_plain(path), expected, "{path}");
         }
+    }
+
+    #[test]
+    fn a_report_names_broken_documents_but_not_plain_data() {
+        let row = |path: &str, state| Row {
+            path: path.into(),
+            size: 1,
+            changed: 1,
+            hash: None,
+            state,
+        };
+        let without_text = |why: &str| State::Unread { why: why.into() };
+        let rows = [
+            row("a.docx", without_text("bad zip")),
+            row("b", without_text(NOT_TEXT)),
+            row("c", State::Waiting),
+        ];
+        let expected = BTreeMap::from([("a.docx".to_owned(), "bad zip".to_owned())]);
+        assert_eq!(unread(&rows), expected);
     }
 
     #[test]

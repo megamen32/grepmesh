@@ -52,12 +52,15 @@ pub fn search(config: &CloudContentsConfig, host: &str, question: &Question) -> 
         };
         match search_disk(config, disk, &scope, &query, question) {
             Ok(answer) => {
-                let tell = |text| format!("{root}: {text}");
+                let tell = |texts: Vec<String>| {
+                    let some = !texts.is_empty();
+                    some.then(|| format!("{root}: {}", texts.join("; ")))
+                };
                 let Coverage { missing, notes } = answer.coverage;
                 all.hits.extend(answer.hits);
                 all.truncated |= answer.truncated;
-                all.coverage.missing.extend(missing.into_iter().map(tell));
-                all.coverage.notes.extend(notes.into_iter().map(tell));
+                all.coverage.missing.extend(tell(missing));
+                all.coverage.notes.extend(tell(notes));
             }
             Err(error) => all.coverage.missing.push(format!("{root}: {error:#}")),
         }
