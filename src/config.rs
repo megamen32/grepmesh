@@ -46,12 +46,17 @@ pub fn default_exclude_globs() -> Vec<String> {
 }
 
 pub fn default_exclude_globs_for(index_secret_files: bool) -> Vec<String> {
-    let secrets =
-        (!index_secret_files).then(|| SECRET_EXCLUDE_GLOBS.iter().map(|glob| (*glob).to_owned()));
-    secrets
+    secret_exclude_globs(index_secret_files)
+        .into_iter()
+        .chain(base_exclude_globs())
+        .collect()
+}
+
+pub fn secret_exclude_globs(index_secret_files: bool) -> Vec<String> {
+    (!index_secret_files)
+        .then(|| SECRET_EXCLUDE_GLOBS.iter().map(|glob| (*glob).to_owned()))
         .into_iter()
         .flatten()
-        .chain(base_exclude_globs())
         .collect()
 }
 

@@ -81,10 +81,8 @@ impl CloudIndex {
         fs::create_dir_all(&state_dir)
             .with_context(|| format!("create cloud index state {}", state_dir.display()))?;
         let database = state_dir.join("index.sqlite3");
-        let mut excludes =
-            crate::config::default_exclude_globs_for(app.redaction.index_secret_files);
+        let mut excludes = crate::config::secret_exclude_globs(app.redaction.index_secret_files);
         excludes.extend(app.exclude_globs.iter().cloned());
-        excludes.extend(app.limits.index_activity.exclude_globs.iter().cloned());
         let mut exclude_builder = GlobSetBuilder::new();
         for pattern in excludes {
             exclude_builder.add(Glob::new(&pattern)?);
