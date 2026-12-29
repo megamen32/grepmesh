@@ -17,9 +17,10 @@ fn regex_anchor(pattern: &str) -> Option<String> {
     let mut best = String::new();
     let mut current = String::new();
     let mut escaped = false;
+    let mut in_class = false;
     for ch in pattern.chars() {
         if escaped {
-            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == ' ' {
+            if !in_class && (ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == ' ') {
                 current.push(ch);
             } else {
                 current.clear();
@@ -27,6 +28,16 @@ fn regex_anchor(pattern: &str) -> Option<String> {
             escaped = false;
         } else if ch == '\\' {
             escaped = true;
+        } else if ch == '[' {
+            if current.len() > best.len() {
+                best.clone_from(&current);
+            }
+            current.clear();
+            in_class = true;
+        } else if ch == ']' && in_class {
+            in_class = false;
+        } else if in_class {
+            continue;
         } else if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == ' ' {
             current.push(ch);
         } else {

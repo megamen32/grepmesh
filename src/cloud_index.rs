@@ -574,7 +574,7 @@ impl CloudIndex {
             cloud_path_parts(&self.remotes, &value).ok_or_else(|| anyhow!("unknown cloud path"))?;
         let db = Connection::open(&self.database)?;
         let body: String = db.query_row(
-            "SELECT d.body FROM cloud_files f JOIN cloud_documents d ON d.id=f.doc_id WHERE f.remote=?1 AND f.path=?2 AND f.status='indexed'",
+            "SELECT t.body FROM cloud_files f JOIN cloud_documents d ON d.id=f.doc_id JOIN cloud_fts t ON t.rowid=d.id WHERE f.remote=?1 AND f.path=?2 AND f.status='indexed'",
             params![remote, relative],
             |row| row.get(0),
         )?;
