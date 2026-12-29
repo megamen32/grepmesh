@@ -253,13 +253,14 @@ fn stale(connection: &Connection, refresh_ms: u64) -> Result<bool> {
     if refresh_ms == 0 {
         return Ok(true);
     }
-    let last: Option<u64> = connection
+    let last: Option<String> = connection
         .query_row(
             "SELECT value FROM cloud_meta WHERE key='last_sync_ms'",
             [],
             |row| row.get(0),
         )
         .optional()?;
+    let last = last.and_then(|last| last.parse::<u64>().ok());
     Ok(last.is_none_or(|last| now_ms().saturating_sub(last) >= refresh_ms))
 }
 
