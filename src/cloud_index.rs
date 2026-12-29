@@ -424,7 +424,7 @@ impl CloudIndex {
                 let _ = child.wait();
                 return Err(anyhow!("cloud file download deadline exceeded"));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(1));
         }
         let bytes = fs::metadata(temp.path())?.len();
         let body = cloud_export::extract_for_cloud(&self.app, temp.path())?
@@ -728,7 +728,7 @@ fn list_remote(rclone: &Path, remote: &str, deadline: Instant) -> Result<(Vec<Ob
             let _ = child.wait();
             return Ok((objects, true));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
