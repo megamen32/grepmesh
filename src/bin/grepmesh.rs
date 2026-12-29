@@ -1,7 +1,69 @@
 use anyhow::{anyhow, Context, Result};
+use clap::Parser;
 use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::time::Duration;
+
+/// Search the authorized GrepMesh endpoint. GREPMESH_URL defaults to
+/// http://127.0.0.1:9419/mcp; GREPMESH_PEER_TOKEN supplies an optional bearer token.
+/// Exit code: 0 found, 1 nothing found, 2 the answer is incomplete.
+#[derive(Debug, Parser)]
+#[command(name = "grepmesh")]
+struct Args {
+    /// The query is a regular expression.
+    #[arg(long, conflicts_with = "ignore_case")]
+    regex: bool,
+    /// Upper and lower case are the same.
+    #[arg(short, long)]
+    ignore_case: bool,
+    /// Search only in this folder, on a machine or on a cloud disk (yadisk:/documents).
+    #[arg(long = "in", value_name = "FOLDER")]
+    folders: Vec<String>,
+    /// Search only this machine or cloud disk.
+    #[arg(long = "host", value_name = "NAME")]
+    hosts: Vec<String>,
+    /// One JSON object per place.
+    #[arg(long)]
+    json: bool,
+    #[arg(allow_hyphen_values = true)]
+    query: String,
+}
+
+fn question(args: &Args) -> Value {
+    let mode = match (args.regex, args.ignore_case) {
+        (true, _) => "regex",
+        (_, true) => "case_insensitive_literal",
+        _ => "literal",
+    };
+    let hosts = match args.hosts.as_slice() {
+        [] => json!("*"),
+        hosts => json!(hosts),
+    };
+    json!({"query": args.query, "hosts": hosts, "roots": args.folders, "mode": mode,
+        "verbose": true, "wait_ms": 1})
+}
+
+/// What each machine says about the limits of its answer.
+fn remarks(data: &Value) -> Vec<String> {
+    let statuses = data["host_status"].as_array().into_iter().flatten();
+    statuses
+        .flat_map(|status| {
+            let host = status["host_id"].as_str().unwrap_or("unknown host");
+            ["error", "note"]
+                .into_iter()
+                .filter_map(|field| status[field].as_str())
+                .map(move |text| format!("{host}: {text}"))
+        })
+        .collect()
+}
+
+fn json_hit(hit: &Value) -> Value {
+    let host = match &hit["source_host"] {
+        Value::Null => &hit["host_id"],
+        source => source,
+    };
+    json!({"host": host, "path": hit["path"], "line": hit["line_number"], "text": hit["text"]})
+}
 
 fn format_hit(hit: &Value) -> Result<String> {
     let host = hit
@@ -63,27 +125,16 @@ fn call(
 }
 
 fn run() -> Result<i32> {
-    let mut args = std::env::args().skip(1);
-    let query = match (args.next(), args.next()) {
-        (Some(query), None) if query == "--help" || query == "-h" => {
-            println!("Usage: grepmesh QUERY\n\nSearch the authorized GrepMesh endpoint. GREPMESH_URL defaults to http://127.0.0.1:9419/mcp; GREPMESH_PEER_TOKEN supplies an optional bearer token.");
-            return Ok(0);
-        }
-        (Some(query), None) if !query.trim().is_empty() => query,
-        _ => return Err(anyhow!("usage: grepmesh QUERY")),
-    };
+    let args = Args::parse();
+    if args.query.trim().is_empty() {
+        return Err(anyhow!("the query is empty"));
+    }
     let url = std::env::var("GREPMESH_URL").unwrap_or_else(|_| "http://127.0.0.1:9419/mcp".into());
     let token = std::env::var("GREPMESH_PEER_TOKEN").ok();
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(120))
         .build()?;
-    let mut data = call(
-        &client,
-        &url,
-        token.as_deref(),
-        "search",
-        json!({"query":query,"hosts":"*","mode":"literal","verbose":true,"wait_ms":1}),
-    )?;
+    let mut data = call(&client, &url, token.as_deref(), "search", question(&args))?;
     let mut count = 0usize;
     let mut partial = false;
     let mut out = io::BufWriter::new(io::stdout().lock());
@@ -93,7 +144,10 @@ fn run() -> Result<i32> {
             .and_then(Value::as_array)
             .ok_or_else(|| anyhow!("search response has no results"))?;
         for hit in hits {
-            writeln!(out, "{}", format_hit(hit)?)?;
+            match args.json {
+                true => writeln!(out, "{}", json_hit(hit))?,
+                false => writeln!(out, "{}", format_hit(hit)?)?,
+            }
             count += 1;
         }
         let state = data.get("state").and_then(Value::as_str);
@@ -132,6 +186,9 @@ fn run() -> Result<i32> {
         }
     }
     out.flush()?;
+    for remark in remarks(&data) {
+        eprintln!("grepmesh: {remark}");
+    }
     if partial {
         eprintln!("grepmesh: search coverage is partial or results may be truncated");
         return Ok(2);
@@ -164,6 +221,35 @@ mod tests {
             format_hit(&json!({"host_id":"b","path":"/x","text":"hello"})).unwrap(),
             "b:/x:hello"
         );
+    }
+
+    #[test]
+    fn arguments_become_one_question_for_the_mesh() {
+        let ask = |args: &[&str]| {
+            let args = ["grepmesh"].into_iter().chain(args.iter().copied());
+            question(&Args::try_parse_from(args).unwrap())
+        };
+        let plain = ask(&["two words"]);
+        assert_eq!(plain["query"], "two words");
+        assert_eq!(
+            (&plain["mode"], &plain["hosts"]),
+            (&json!("literal"), &json!("*"))
+        );
+        assert_eq!(ask(&["--dashes"])["query"], "--dashes");
+        let narrow = ask(&["--regex", "--in", "box:/a b", "--host", "box", "x.*y"]);
+        assert_eq!(narrow["mode"], "regex");
+        assert_eq!(narrow["roots"], json!(["box:/a b"]));
+        assert_eq!(narrow["hosts"], json!(["box"]));
+        assert_eq!(ask(&["-i", "x"])["mode"], "case_insensitive_literal");
+    }
+
+    #[test]
+    fn errors_and_notes_name_their_host() {
+        let data = json!({"host_status": [
+            {"host_id": "a", "ok": true, "error": null},
+            {"host_id": "box", "ok": false, "error": "slow", "note": "as of today"}
+        ]});
+        assert_eq!(remarks(&data), ["box: slow", "box: as of today"]);
     }
 
     #[test]

@@ -523,6 +523,8 @@ fn default_read_roots(
 pub struct MeshService {
     pub local: LocalBackend,
     pub(crate) disk_usage: Arc<crate::disk_usage::DiskUsageConfig>,
+    /// Cloud disks with an index of their contents, searched like hosts.
+    pub(crate) clouds: Arc<crate::cloud_contents::CloudContentsConfig>,
     pub topology: Arc<RwLock<Topology>>,
     pub(crate) redaction_policy: crate::redact::SharedRedactionPolicy,
     pub client: Client,
@@ -540,6 +542,7 @@ impl MeshService {
         Self {
             local,
             disk_usage: Arc::default(),
+            clouds: Arc::default(),
             topology: Arc::new(RwLock::new(topology)),
             redaction_policy: Arc::new(RwLock::new(crate::redact::default_policy())),
             // Peer URLs are private mesh routes. They must not inherit a
@@ -629,6 +632,14 @@ impl MeshService {
         Ok(service)
     }
 
+    pub fn with_cloud_contents(
+        mut self,
+        config: crate::cloud_contents::CloudContentsConfig,
+    ) -> Self {
+        self.clouds = Arc::new(config);
+        self
+    }
+
     pub fn with_peer_auth_token(mut self, token: Option<String>) -> Self {
         self.peer_auth_token = token.filter(|value| !value.trim().is_empty());
         self
@@ -643,7 +654,21 @@ impl MeshService {
     fn known_host_ids(&self) -> Vec<String> {
         let mut hosts = self.live_host_ids();
         hosts.extend(self.archives.keys().cloned());
+        hosts.extend(self.clouds.hosts());
         hosts
+    }
+
+    fn is_cloud(&self, host: &str) -> bool {
+        self.clouds.disks_of(host).next().is_some()
+    }
+
+    /// Roots such as `yadisk:/documents` name their host themselves.
+    fn hosts_or_clouds(&self, hosts: Option<HostsInput>, roots: &[String]) -> Option<HostsInput> {
+        let clouds = crate::cloud_contents::peer::hosts_of_roots(&self.clouds, roots);
+        match means_every_host(&hosts) && !clouds.is_empty() {
+            true => Some(HostsInput::Many(clouds)),
+            false => hosts,
+        }
     }
 
     /// Hosts with their own files. A call too short or too specific for an
@@ -663,8 +688,9 @@ impl MeshService {
         }
     }
 
+    /// Answers from cloud storage and may take up to a minute.
     pub(crate) fn is_archive(&self, host: &str) -> bool {
-        self.archives.contains_key(host)
+        self.archives.contains_key(host) || self.is_cloud(host)
     }
 
     /// Resolve a user-facing search target once, before `SearchJobs` fans it
@@ -674,7 +700,7 @@ impl MeshService {
         let normalized = normalize_request(
             &self.local.host_id,
             self.known_host_ids(),
-            args.hosts.clone(),
+            self.hosts_or_clouds(args.hosts.clone(), &args.roots),
             None,
             None,
             None,
@@ -685,6 +711,9 @@ impl MeshService {
     fn peer_config(&self, host_id: &str) -> Option<crate::topology::PeerConfig> {
         if let Some(route) = self.archives.get(host_id) {
             return Some(route.as_peer(host_id));
+        }
+        if self.is_cloud(host_id) {
+            return Some(crate::cloud_contents::peer::as_peer(host_id));
         }
         self.topology
             .read()
@@ -780,6 +809,7 @@ impl MeshService {
                     self.local.root_paths.get("owner").map(Vec::as_slice),
                 )
             });
+        let hosts = self.hosts_or_clouds(hosts, &roots);
         // Background jobs call each host on its own and wait for the archive;
         // one short call over all hosts would only ever time out on it.
         let normalized = normalize_request(
@@ -900,6 +930,7 @@ impl MeshService {
             limit,
             roots,
         } = args;
+        let hosts = self.hosts_or_clouds(hosts, &roots);
         let normalized = normalize_request(
             &self.local.host_id,
             self.hosts_for_short_call(&hosts),
@@ -1188,7 +1219,11 @@ impl MeshService {
             .first()
             .cloned()
             .unwrap_or_else(|| self.local.host_id.clone());
-        if target != self.local.host_id && filesystem_acl.is_none() && !self.native_full_access {
+        if target != self.local.host_id
+            && filesystem_acl.is_none()
+            && !self.native_full_access
+            && !self.is_cloud(&target)
+        {
             anyhow::bail!("remote read requires GrepMesh permission")
         }
         let response = if target == self.local.host_id {
@@ -1582,7 +1617,10 @@ impl MeshService {
                         truncated,
                     ))
                 } else {
-                    if filesystem_acl.is_none() && !service.native_full_access {
+                    if filesystem_acl.is_none()
+                        && !service.native_full_access
+                        && !service.is_cloud(&target)
+                    {
                         return Ok((
                             Vec::new(),
                             vec![PerHostStatus::partial(
@@ -1976,6 +2014,16 @@ impl MeshService {
             if let Some(fields) = arguments.as_object_mut() {
                 fields.remove("mode");
             }
+        }
+        if self.is_cloud(&peer.host_id) {
+            return crate::cloud_contents::peer::call(
+                Arc::clone(&self.clouds),
+                &peer.host_id,
+                tool,
+                arguments,
+                self.local.limits.max_response_bytes,
+            )
+            .await;
         }
         if let Some(id) = peer.routable_url.strip_prefix("meshd://") {
             anyhow::ensure!(self.native_full_access, "remote access denied by GrepMesh");

@@ -4,6 +4,7 @@ mod archive_tests;
 pub mod backend;
 pub mod backup_catalog;
 pub mod body_refs;
+pub mod cloud_contents;
 pub mod cloud_export;
 mod cloud_transport;
 pub mod compute;

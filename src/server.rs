@@ -157,10 +157,17 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
     ) {
         crate::remote_index::spawn_source_sync(sync, index_path, remote_index_auth_token.clone());
     }
+    // A cloud disk is as private as the archive: with an owner key only the owner searches it.
+    let has_owner = env::var_os("GREPMESH_OWNER_KEY").is_some();
+    let open_clouds = match has_owner {
+        true => Default::default(),
+        false => config.cloud_contents.clone(),
+    };
     let service = Arc::new(
         MeshService::new(local, topology)
             .with_redaction_policy(Arc::clone(&redaction_policy))
             .with_disk_usage(config.disk_usage.clone())
+            .with_cloud_contents(open_clouds)
             .with_peer_auth_token(peer_auth_token.clone()),
     );
     let jobs = SearchJobs::persistent(config.job_store_root(), &service.local.limits)?;
@@ -193,7 +200,9 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
                 .map(|v| serde_json::from_str(&v.to_string_lossy()))
                 .transpose()?
                 .unwrap_or_default();
-            let mut personal = service.for_native_owner(roots)?;
+            let mut personal = service
+                .for_native_owner(roots)?
+                .with_cloud_contents(config.cloud_contents.clone());
             let topology = personal
                 .topology
                 .read()
@@ -724,7 +733,7 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
                 "protocolVersion": protocol_version,
                 "serverInfo": {"name": "grepmesh", "version": env!("CARGO_PKG_VERSION")},
                 "capabilities": {"tools": {"listChanged": false}},
-                "instructions": "Use GrepMesh when the location is unknown, the search may span multiple mesh hosts, or its configured cross-host scopes are needed. For a known local checkout or explicitly named local path, prefer bounded shell rg/find; it is faster and avoids unnecessary mesh fan-out. Search returns indexed passages first and scans authorized roots with live ripgrep in parallel. Set mode=literal or mode=regex for exact matching. Set rank=false for host/path/line order within the indexed and live groups. For multi-host search, set a small wait_ms and use read_text only for an exact result path and host. If a search returns state=running, it is not finished, even with empty results: call search_status with its job_id until state changes. Any answer with a cursor has more places: go on with search_status until no cursor is returned. Hits from a host named archive are older copies from the full cloud index and arrive after the live ones. Surface partial host_status failures rather than treating partial results as complete.",
+                "instructions": "Use GrepMesh when the location is unknown, the search may span multiple mesh hosts, or its configured cross-host scopes are needed. For a known local checkout or explicitly named local path, prefer bounded shell rg/find; it is faster and avoids unnecessary mesh fan-out. Search returns indexed passages first and scans authorized roots with live ripgrep in parallel. Set mode=literal or mode=regex for exact matching. Set rank=false for host/path/line order within the indexed and live groups. For multi-host search, set a small wait_ms and use read_text only for an exact result path and host. If a search returns state=running, it is not finished, even with empty results: call search_status with its job_id until state changes. Any answer with a cursor has more places: go on with search_status until no cursor is returned. Hits from a host named archive are older copies from the full cloud index and arrive after the live ones. A connected cloud disk is a host too: its paths look like yadisk:/folder, a root of that form is enough to search only there, and its host_status note says what was not searched. Surface partial host_status failures rather than treating partial results as complete.",
             })
         }
         "tools/list" => {
@@ -843,7 +852,7 @@ fn tool_meta(name: &str, description: &str) -> Value {
                 "budget_ms": {"type": "integer", "minimum": 0, "description": "Optional shorter search deadline, capped by limits.search_budget_ms (default 1500)."},
                 "rank": {"type": "boolean", "default": true, "description": "Rank matches within the indexed and live groups. False uses host/path/line order within each group."},
                 "verbose": {"type": "boolean", "description": "Return legacy per-line search hits instead of compact ranges."},
-                "roots": {"type": "array", "items": {"type": "string"}},
+                "roots": {"type": "array", "items": {"type": "string"}, "description": "Folders or configured root names to search in; yadisk:/folder is a folder of a connected cloud disk."},
                 "mode": {"type": "string", "default": "ranked", "enum": ["ranked", "literal", "regex", "case_insensitive_literal"]},
                 "path_globs": {"type": "array", "items": {"type": "string"}},
                 "context_lines": {"type": "integer", "minimum": 0},

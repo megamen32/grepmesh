@@ -370,6 +370,9 @@ pub struct PerHostStatus {
     #[serde(default)]
     pub state: Option<HostSearchState>,
     pub error: Option<String>,
+    /// Limits that do not make the answer partial: how old an index is, what it never holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl PerHostStatus {
@@ -379,6 +382,7 @@ impl PerHostStatus {
             ok: true,
             state: Some(HostSearchState::Ok),
             error: None,
+            note: None,
         }
     }
 
@@ -388,6 +392,7 @@ impl PerHostStatus {
             ok: false,
             state: Some(HostSearchState::Partial),
             error: Some(error.into()),
+            note: None,
         }
     }
 
@@ -397,6 +402,7 @@ impl PerHostStatus {
             ok: false,
             state: Some(HostSearchState::Failed),
             error: Some(error.into()),
+            note: None,
         }
     }
 
@@ -2584,7 +2590,7 @@ fn path_hit_from_rg_line(
     })
 }
 
-fn path_query_matches(pattern: &str, path: &str) -> bool {
+pub(crate) fn path_query_matches(pattern: &str, path: &str) -> bool {
     if pattern.contains('*') || pattern.contains('?') {
         return Glob::new(pattern)
             .map(|glob| glob.compile_matcher().is_match(path))

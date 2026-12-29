@@ -1523,6 +1523,7 @@ dependencies = [
  "png",
  "rayon",
  "regex",
+ "regex-syntax",
  "reqwest",
  "rusqlite",
  "serde",
@@ -1535,6 +1536,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ureq 2.12.1",
+ "zstd",
 ]
 
 [[package]]
