@@ -134,6 +134,17 @@ fn incomplete(data: &Value, running: bool) -> bool {
         || (!running && data.get("partial").and_then(Value::as_bool) == Some(true))
 }
 
+fn terminal_cursor_stalled(requested_cursor: &str, data: &Value) -> bool {
+    matches!(
+        data.get("state").and_then(Value::as_str),
+        Some("complete" | "failed" | "lost" | "expired" | "cancelled")
+    ) && data
+        .get("results")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+        && data.get("cursor").and_then(Value::as_str) == Some(requested_cursor)
+}
+
 fn call(
     client: &reqwest::blocking::Client,
     url: &str,
@@ -182,6 +193,7 @@ fn run() -> Result<i32> {
             let Some(cursor) = cursor else {
                 break;
             };
+            let requested_cursor = cursor.to_owned();
             let job = data
                 .get("job_id")
                 .and_then(Value::as_str)
@@ -199,13 +211,27 @@ fn run() -> Result<i32> {
                         .min(1000),
                 ));
             }
-            data = call(
+            let next = match call(
                 &client,
                 &url,
                 token.as_deref(),
                 "search_status",
                 json!({"job_id":job,"cursor":cursor,"page_size":64}),
-            )?;
+            ) {
+                Ok(next) => next,
+                Err(error) => {
+                    data["partial"] = Value::Bool(true);
+                    data["error"] = Value::String(error.to_string());
+                    eprintln!("grepmesh: search_status failed: {error:#}");
+                    break;
+                }
+            };
+            if terminal_cursor_stalled(&requested_cursor, &next) {
+                data = next;
+                data["partial"] = Value::Bool(true);
+                break;
+            }
+            data = next;
             if let Some(page) = data.get("results").and_then(Value::as_array) {
                 results.extend(page.iter().cloned());
             }
@@ -391,5 +417,19 @@ mod tests {
             serde_json::json!({"pattern":"needle","hosts":["archive"],"max_matches":7})
         );
         assert!(json);
+    }
+
+    #[test]
+    fn terminal_empty_page_with_the_same_cursor_is_stalled() {
+        let page = json!({"state":"lost", "cursor":"same", "results":[]});
+        assert!(terminal_cursor_stalled("same", &page));
+        assert!(!terminal_cursor_stalled(
+            "same",
+            &json!({"state":"running", "cursor":"same", "results":[]})
+        ));
+        assert!(!terminal_cursor_stalled(
+            "same",
+            &json!({"state":"lost", "cursor":"next", "results":[]})
+        ));
     }
 }

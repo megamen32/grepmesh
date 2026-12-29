@@ -662,8 +662,9 @@ impl SearchJobs {
             if let Some(mut restored) = self.load(job_id)? {
                 // A process restart cannot resume an in-flight task. Preserve
                 // completed data and make the loss explicit rather than lying.
-                if !restored.pending_hosts.is_empty() {
+                if restored.lost || !restored.pending_hosts.is_empty() {
                     restored.lost = true;
+                    restored.pending_index_hosts.clear();
                     for host_id in std::mem::take(&mut restored.pending_hosts) {
                         restored.host_status.insert(
                             host_id.clone(),
