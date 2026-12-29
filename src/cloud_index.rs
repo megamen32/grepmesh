@@ -229,28 +229,70 @@ impl CloudIndex {
             }
             let remote_seen = listing.0.len() as u64;
             report.files_seen += remote_seen;
+            let mut objects = listing.0.into_iter();
             let mut seen = 0u64;
             let mut remote_finished = true;
-            for object in listing.0 {
-                if Instant::now() >= deadline {
-                    report.complete = false;
-                    refresh_finished = false;
-                    remote_finished = false;
-                    report.warning = Some("cloud index refresh deadline reached".into());
+            loop {
+                let mut batch = Vec::with_capacity(8);
+                let mut exhausted = false;
+                while batch.len() < 8 {
+                    let Some(object) = objects.next() else {
+                        exhausted = true;
+                        break;
+                    };
+                    seen += 1;
+                    if self.exclude_globs.is_match(&object.path)
+                        || self
+                            .exclude_globs
+                            .is_match(remote_path(remote, &object.path))
+                    {
+                        continue;
+                    }
+                    batch.push(object);
+                }
+                if !batch.is_empty() {
+                    if Instant::now() >= deadline {
+                        report.complete = false;
+                        refresh_finished = false;
+                        remote_finished = false;
+                        report.warning = Some("cloud index refresh deadline reached".into());
+                        break;
+                    }
+                    let outcomes = std::thread::scope(|scope| {
+                        batch
+                            .into_iter()
+                            .map(|object| {
+                                let remote = remote.to_owned();
+                                scope.spawn(move || {
+                                    let mut worker_db = Connection::open(&self.database)?;
+                                    worker_db.busy_timeout(Duration::from_secs(30))?;
+                                    self.index_object(
+                                        &mut worker_db,
+                                        &remote,
+                                        &object,
+                                        epoch,
+                                        deadline,
+                                    )
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .map(|worker| {
+                                worker
+                                    .join()
+                                    .map_err(|_| anyhow!("cloud index worker panicked"))?
+                            })
+                            .collect::<Result<Vec<_>>>()
+                    })?;
+                    for outcome in outcomes {
+                        report.files_read += outcome.0;
+                        report.bytes_read += outcome.1;
+                        report.skipped += outcome.2;
+                    }
+                }
+                if exhausted {
                     break;
                 }
-                seen += 1;
-                if self.exclude_globs.is_match(&object.path)
-                    || self
-                        .exclude_globs
-                        .is_match(remote_path(remote, &object.path))
-                {
-                    continue;
-                }
-                let outcome = self.index_object(&mut db, remote, &object, epoch, deadline)?;
-                report.files_read += outcome.0;
-                report.bytes_read += outcome.1;
-                report.skipped += outcome.2;
             }
             if listing_complete && remote_finished && seen == remote_seen {
                 db.execute(
