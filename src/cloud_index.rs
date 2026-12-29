@@ -22,6 +22,7 @@ use std::{
 
 const FAST_MAX_BYTES: u64 = 1 << 20;
 const MAX_BODY_BYTES: u64 = 64 << 20;
+const DOWNLOAD_WORKERS: usize = 8;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub(crate) struct SyncStats {
@@ -299,6 +300,7 @@ fn sync_remote(
         listed_files: files.len() as u64,
         ..SyncStats::default()
     };
+    let mut changed = Vec::new();
     for file in files {
         let cloud_path = format!("{}{path}", cloud_root(remote), path = file.path);
         if excludes.is_match(&cloud_path) || !eligible(config, &file) {
@@ -312,7 +314,10 @@ fn sync_remote(
         {
             continue;
         }
-        match download_and_extract(config, remote, &file) {
+        changed.push(file);
+    }
+    for (file, result) in download_changed(config, remote, &changed) {
+        match result {
             Ok(Download::Body { body, bytes }) => {
                 replace_body(connection, remote, &file, &body, None)?;
                 stats.downloaded_files += 1;
@@ -339,6 +344,32 @@ fn sync_remote(
         delete_body(connection, remote, &path)?;
     }
     Ok(stats)
+}
+
+fn download_changed(
+    config: &CloudIndexConfig,
+    remote: &str,
+    files: &[RemoteFile],
+) -> Vec<(RemoteFile, Result<Download>)> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let workers = files.len().min(DOWNLOAD_WORKERS);
+    let chunk_size = files.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles = files.chunks(chunk_size).map(|chunk| {
+            scope.spawn(|| {
+                chunk
+                    .iter()
+                    .map(|file| (file.clone(), download_and_extract(config, remote, file)))
+                    .collect::<Vec<_>>()
+            })
+        });
+        handles
+            .map(|handle| handle.join().expect("cloud download worker panicked"))
+            .flatten()
+            .collect()
+    })
 }
 
 enum Download {
