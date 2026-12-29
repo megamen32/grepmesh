@@ -788,21 +788,6 @@ fn object_source(remote: &str, path: &str) -> String {
     }
 }
 
-fn needs_download(
-    old_checksum: Option<&str>,
-    checksum: &str,
-    old_size: u64,
-    old_mtime: u128,
-    size: u64,
-    mtime: u128,
-) -> bool {
-    old_checksum != Some(checksum) || old_size != size || old_mtime != mtime
-}
-
-fn can_reuse_checksum(old: Option<&str>, current: &str) -> bool {
-    old.is_some_and(|old| old == current && current.starts_with("hash:"))
-}
-
 include!("cloud_index_helpers.rs");
 
 #[cfg(test)]
