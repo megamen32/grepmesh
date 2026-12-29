@@ -1342,7 +1342,7 @@ impl LocalBackend {
                             &selected_mode,
                             &globs,
                             &selected_roots,
-                            index_deadline,
+                            index_deadline.into(),
                         )
                     })
                     .await??;

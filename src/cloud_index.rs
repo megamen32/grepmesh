@@ -767,7 +767,7 @@ fn remote_path(remote: &str, path: &str) -> String {
     }
 }
 
-fn cloud_path_parts<'a>(remotes: &'a [String], value: &str) -> Option<(&'a str, &str)> {
+fn cloud_path_parts<'a>(remotes: &'a [String], value: &'a str) -> Option<(&'a str, &'a str)> {
     remotes.iter().find_map(|remote| {
         let root = remote_path(remote, "");
         if value == root {
