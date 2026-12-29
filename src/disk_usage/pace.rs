@@ -1,5 +1,8 @@
 //! When a scan may read, must wait, or must give up.
-use std::time::Duration;
+use std::{path::Path, time::Duration};
+
+/// The pressure of the whole host. A cgroup has the same text in its own `io.pressure`.
+pub const HOST_PRESSURE: &str = "/proc/pressure/io";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pace {
@@ -8,7 +11,7 @@ pub enum Pace {
     Stop,
 }
 
-/// `full avg60` from /proc/pressure/io, percent. None where the kernel has no PSI.
+/// `full avg60` of a pressure file, percent. None where the kernel has no PSI.
 pub fn parse_full_avg60(text: &str) -> Option<f32> {
     text.lines()
         .find(|line| line.starts_with("full"))?
@@ -26,10 +29,10 @@ pub fn decide(pressure: Option<f32>, pause_at: u32, stop_at: u32) -> Pace {
     }
 }
 
-/// Blocks while the host is busy. False: give up.
-pub fn wait_for_turn(pause_at: u32, stop_at: u32) -> bool {
+/// Blocks while `file` tells of busy disks. False: give up.
+pub fn wait_for_turn(file: &Path, pause_at: u32, stop_at: u32) -> bool {
     loop {
-        let pressure = std::fs::read_to_string("/proc/pressure/io")
+        let pressure = std::fs::read_to_string(file)
             .ok()
             .and_then(|text| parse_full_avg60(&text));
         match decide(pressure, pause_at, stop_at) {
