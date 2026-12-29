@@ -288,7 +288,7 @@ pub fn run(config: &AppConfig, inventory: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn extract(
+pub(crate) fn extract(
     config: &AppConfig,
     ocr: Option<&OcrEngine>,
     stt: Option<&SttEngine>,
@@ -375,6 +375,13 @@ fn readable<T>(
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// The OCR of this host, if its settings have one.
+pub(crate) fn ocr_engine(config: &AppConfig) -> Option<OcrEngine> {
+    let ocr = runtime_ocr_config(config);
+    let limits = crate::media_limits::Limits::new(&ocr, &config.compute, &config.stt);
+    OcrEngine::with_limits(ocr, limits)
 }
 
 fn runtime_ocr_config(config: &AppConfig) -> crate::config::OcrConfig {

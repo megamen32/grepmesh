@@ -87,3 +87,35 @@ jobs:
           cargo test --locked --features ocr --lib -- \
             index::tests::energy_recovery_metadata_scan_waits_for_document_commit \
             index::tests::ocr_failure_budget_stops_dispatch_and_rescan_without_deleting_input
+
+  cloud-contents:
+    name: cloud contents (sample)
+    # The oldest GLIBC of the fleet, so that the uploaded programs start on every host.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        continue-on-error: true
+        with:
+          key: cloud-contents
+      - name: Install rclone
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends rclone ripgrep
+      - run: cargo build --locked --release --no-default-features --bins
+      - name: Index a sample on an rclone remote and ask the questions
+        env:
+          RCLONE_CONFIG_BOX_TYPE: alias
+          RCLONE_CONFIG_BOX_REMOTE: ${{ runner.temp }}/box
+        run: |
+          python3 benchmarks/cloud-contents/make_sample.py ci-1 "$RUNNER_TEMP/box/sample"
+          python3 benchmarks/cloud-contents/try.py target/release "$RUNNER_TEMP/work" \
+            box:sample box:index "$RUNNER_TEMP/box/sample-answers.json" --change
+      - uses: actions/upload-artifact@v4
+        with:
+          name: grepmesh-linux
+          path: |
+            target/release/grepmesh-mcp
+            target/release/grepmesh
+          retention-days: 7

@@ -792,6 +792,9 @@ pub struct AppConfig {
     /// Folder sizes for the `disk_usage` tool. Off while `roots` is empty.
     #[serde(default)]
     pub disk_usage: crate::disk_usage::DiskUsageConfig,
+    /// Text search inside the files of cloud disks. Off while `disks` is empty.
+    #[serde(default)]
+    pub cloud_contents: crate::cloud_contents::CloudContentsConfig,
     #[serde(default)]
     pub topology_cache_path: Option<PathBuf>,
     /// Optional local operational-state parent. Does not add search/read roots.

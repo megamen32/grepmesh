@@ -54,7 +54,7 @@ fn parse(line: &str) -> Line {
 }
 
 /// RFC 3339 (`2026-12-28T21:30:05.12+03:00`) as unix seconds.
-fn seconds(text: &str) -> Option<i64> {
+pub(crate) fn seconds(text: &str) -> Option<i64> {
     let (date, rest) = text.split_at_checked(19)?;
     let mut numbers = date.split(['-', 'T', ':']).map(str::parse::<i64>);
     let mut next = || numbers.next()?.ok();
