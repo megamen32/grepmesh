@@ -8,6 +8,7 @@ use crate::{
     backend::MatchLine,
     backup_catalog::{read_fixture_availability, BackupCatalogConfig},
     config::{AppConfig, RedactionConfig},
+    console_stream::{next_stream_auth, StreamAuth},
     jobs::SearchJobs,
     mcp::{
         ListDirectoryArgs, ListLocationsArgs, MeshService, ReadTextArgs, SearchArgs, StatusArgs,
@@ -713,23 +714,47 @@ async fn search_events(
             if done {
                 return None;
             }
-            let mut authorized = true;
+            // A briefly unreachable login verifier holds the stream instead of
+            // failing the search; nothing is sent until the login is valid.
+            let mut verdict = StreamAuth::Release;
+            let mut unavailable = 0;
             if !first {
                 loop {
                     tokio::select! {
-                                            changed = receiver.changed() => {
-                                                if changed.is_err() { return None; }
-                                                break;
-                                            }
-                                            _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                    if let Some(login)=&state.owner_login { if login.verify(&cookie).await.is_err(){authorized=false;break;} }
-                                            }
-                                        }
+                        changed = receiver.changed() => {
+                            if changed.is_err() { return None; }
+                            break;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                            if let Some(login) = &state.owner_login {
+                                verdict = next_stream_auth(login.verify(&cookie).await, unavailable);
+                                match verdict {
+                                    StreamAuth::Revoke => break,
+                                    StreamAuth::Hold(count) => unavailable = count,
+                                    StreamAuth::Release => unavailable = 0,
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if let Some(login) = &state.owner_login {
-                authorized = authorized && login.verify(&cookie).await.is_ok();
+                while verdict != StreamAuth::Revoke {
+                    verdict = next_stream_auth(login.verify(&cookie).await, unavailable);
+                    match verdict {
+                        StreamAuth::Hold(count) => {
+                            unavailable = count;
+                            tracing::warn!(
+                                count,
+                                "browser login verifier unavailable; holding results"
+                            );
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                        _ => break,
+                    }
+                }
             }
+            let authorized = verdict == StreamAuth::Release;
             let mut data = if authorized {
                 match state.jobs.snapshot(&job_id) {
                     Ok(value) => value,

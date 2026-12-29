@@ -15,6 +15,7 @@ mod compute_load;
 mod compute_ratings;
 pub mod config;
 pub mod console;
+mod console_stream;
 pub mod disk_usage;
 mod federation;
 mod hidden_spans;
