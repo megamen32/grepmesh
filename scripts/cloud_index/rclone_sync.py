@@ -5,7 +5,22 @@ The listing is the only complete cloud operation. Objects are copied only when
 their size or modification time changed; removed objects disappear from the
 cache on the same pass.
 """
-import argparse, json, os, pathlib, subprocess, tempfile
+import argparse, json, os, pathlib, re, subprocess, tempfile, zipfile
+
+def text_of(path):
+    raw = path.read_bytes()
+    if path.suffix.lower() == '.docx':
+        try:
+            with zipfile.ZipFile(path) as archive:
+                raw = archive.read('word/document.xml')
+            return re.sub(r'<[^>]+>', ' ', raw.decode('utf-8', 'ignore'))
+        except (KeyError, zipfile.BadZipFile):
+            return None
+    if path.suffix.lower() == '.pdf':
+        return re.sub(r'\s+', ' ', raw.decode('latin-1', 'ignore'))
+    if b'\0' in raw:
+        return None
+    return raw.decode('utf-8', 'ignore')
 
 def sync(rclone, remote, cache):
     cache = pathlib.Path(cache); cache.mkdir(parents=True, exist_ok=True)
@@ -19,7 +34,7 @@ def sync(rclone, remote, cache):
     for item in listing:
         path = item['Path']; target = root / path
         previous = old.get(path)
-        if previous != item or not target.is_file():
+        if previous != item or not target.is_file() or not target.with_name(target.name + '.text').is_file():
             target.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
                 tmp_name = tmp.name
@@ -29,6 +44,10 @@ def sync(rclone, remote, cache):
                 downloaded += item.get('Size', 0)
             finally:
                 pathlib.Path(tmp_name).unlink(missing_ok=True)
+        text = text_of(target)
+        if text is not None:
+            text_target = target.with_name(target.name + '.text')
+            text_target.write_text(text)
         current.append(item)
     keep = {item['Path'] for item in current}
     for path in sorted(root.rglob('*'), reverse=True):

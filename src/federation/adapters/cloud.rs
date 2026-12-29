@@ -90,7 +90,7 @@ fn search_cached(cache: &PathBuf, remotes: &[String], query: &str, limit: usize)
             if hits.len() >= limit {
                 break;
             }
-            let body = cache.join(&root).join(&file.path);
+            let body = cache.join(&root).join(format!("{}.text", file.path));
             if let Ok(text) = fs::read_to_string(&body) {
                 if matches(&text, &words) {
                     hits.push(Hit {
