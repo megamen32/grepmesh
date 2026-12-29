@@ -1,5 +1,31 @@
 # GrepMesh: console, peers and indexing
 
+## Questions available from each client
+
+This table is derived from the current MCP registry (`src/server.rs`) and the
+console request code (`web/console.js`). The CLI keeps its original
+`grepmesh <query>` form and also exposes every MCP question through
+`grepmesh tool <name> --args '<JSON object>'`; it sends the same JSON-RPC
+`tools/call` request and prints the server response.
+
+| Question | Console | CLI | MCP |
+| --- | --- | --- | --- |
+| Ranked or literal content search, with hosts, roots, globs, limits and partial results | `/api/search` and source search | `grepmesh <query>` or `grepmesh tool search --args …` | `search` |
+| Continue or cancel a partial search | `/api/search/events` | `grepmesh tool search_status --args …` | `search_status` |
+| Find matching file paths | browse/search APIs | `grepmesh tool find_paths --args …` | `find_paths` |
+| Read a bounded text range | file preview | `grepmesh tool read_text --args …` | `read_text` |
+| List configured locations | catalog/sidebar | `grepmesh tool list_locations --args …` | `list_locations` |
+| List a directory | `/api/browse` | `grepmesh tool list_directory --args …` | `list_directory` |
+| Find duplicate files | gap: no console control | `grepmesh tool find_duplicates --args …` | `find_duplicates` |
+| Explain disk usage and cloud-disk snapshots | gap: no console control | `grepmesh tool disk_usage --args …` | `disk_usage` |
+| Host/search status | `/api/catalog`, `/api/host-status` | `grepmesh tool search_status --args …` or the console APIs | `search_status` |
+| Choose external sources and search them | `/api/sources`, `/api/federated/search` | `grepmesh tool federated_sources --args …` / `federated_search` | `federated_sources` / `federated_search` |
+| OCR extraction and compute status | gap: no console control | `grepmesh tool ocr_extract --args …` / `compute_status` | `ocr_extract` / `compute_status` |
+
+The two console gaps are deliberate: duplicate scanning, disk-usage reports,
+OCR, and compute inspection are operational questions without a small existing
+console interaction. They remain available through the CLI and MCP.
+
 ## Browse in the local console
 
 Open `http://127.0.0.1:9419/ui/` in a browser on the machine running GrepMesh.

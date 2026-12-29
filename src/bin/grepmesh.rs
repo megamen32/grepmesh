@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::time::Duration;
@@ -10,6 +10,8 @@ use std::time::Duration;
 #[derive(Debug, Parser)]
 #[command(name = "grepmesh")]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// The query is a regular expression.
     #[arg(long, conflicts_with = "ignore_case")]
     regex: bool,
@@ -26,7 +28,23 @@ struct Args {
     #[arg(long)]
     json: bool,
     #[arg(allow_hyphen_values = true)]
-    query: String,
+    query: Option<String>,
+}
+
+/// Invoke any read-only MCP question with the same JSON arguments.
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Invoke an MCP tool directly. The argument object is passed unchanged.
+    Tool {
+        /// MCP tool name, such as find_paths or disk_usage.
+        name: String,
+        /// JSON object accepted by that MCP tool.
+        #[arg(long, default_value = "{}")]
+        args: String,
+        /// Print one JSON answer.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn question(args: &Args) -> Value {
@@ -39,8 +57,25 @@ fn question(args: &Args) -> Value {
         [] => json!("*"),
         hosts => json!(hosts),
     };
-    json!({"query": args.query, "hosts": hosts, "roots": args.folders, "mode": mode,
+    json!({"query": args.query.as_deref().unwrap_or_default(), "hosts": hosts, "roots": args.folders, "mode": mode,
         "verbose": true, "wait_ms": 1})
+}
+
+fn tool_question(command: &Command) -> Result<(&str, Value, bool)> {
+    match command {
+        Command::Tool { name, args, json } => Ok((
+            name.as_str(),
+            serde_json::from_str(args).context("--args must be a JSON object")?,
+            *json,
+        )),
+    }
+}
+
+fn print_tool_answer(data: &Value, _json_output: bool) -> Result<()> {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    writeln!(out, "{}", data)?;
+    out.flush()?;
+    Ok(())
 }
 
 /// What each machine says about the limits of its answer.
@@ -99,6 +134,17 @@ fn incomplete(data: &Value, running: bool) -> bool {
         || (!running && data.get("partial").and_then(Value::as_bool) == Some(true))
 }
 
+fn terminal_cursor_stalled(requested_cursor: &str, data: &Value) -> bool {
+    matches!(
+        data.get("state").and_then(Value::as_str),
+        Some("complete" | "failed" | "lost" | "expired" | "cancelled")
+    ) && data
+        .get("results")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+        && data.get("cursor").and_then(Value::as_str) == Some(requested_cursor)
+}
+
 fn call(
     client: &reqwest::blocking::Client,
     url: &str,
@@ -126,7 +172,91 @@ fn call(
 
 fn run() -> Result<i32> {
     let args = Args::parse();
-    if args.query.trim().is_empty() {
+    if let Some(command) = &args.command {
+        let (name, arguments, json_output) = tool_question(command)?;
+        let url =
+            std::env::var("GREPMESH_URL").unwrap_or_else(|_| "http://127.0.0.1:9419/mcp".into());
+        let token = std::env::var("GREPMESH_PEER_TOKEN").ok();
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()?;
+        let mut data = call(&client, &url, token.as_deref(), name, arguments)?;
+        let mut results = data
+            .get("results")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        loop {
+            let state = data.get("state").and_then(Value::as_str);
+            let running = state == Some("running");
+            let cursor = data.get("cursor").and_then(Value::as_str);
+            let Some(cursor) = cursor else {
+                break;
+            };
+            let requested_cursor = cursor.to_owned();
+            let job = data
+                .get("job_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("tool cursor has no job"))?;
+            if running
+                && data
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .map_or(true, |results| results.is_empty())
+            {
+                std::thread::sleep(Duration::from_millis(
+                    data.get("next_poll_after_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(200)
+                        .min(1000),
+                ));
+            }
+            let next = match call(
+                &client,
+                &url,
+                token.as_deref(),
+                "search_status",
+                json!({"job_id":job,"cursor":cursor,"page_size":64}),
+            ) {
+                Ok(next) => next,
+                Err(error) => {
+                    data["partial"] = Value::Bool(true);
+                    data["error"] = Value::String(error.to_string());
+                    eprintln!("grepmesh: search_status failed: {error:#}");
+                    break;
+                }
+            };
+            if terminal_cursor_stalled(&requested_cursor, &next) {
+                data = next;
+                data["partial"] = Value::Bool(true);
+                break;
+            }
+            data = next;
+            if let Some(page) = data.get("results").and_then(Value::as_array) {
+                results.extend(page.iter().cloned());
+            }
+        }
+        if !results.is_empty() {
+            data["results"] = Value::Array(results.clone());
+            if data.get("matches").is_some() {
+                data["matches"] = Value::Array(results);
+            }
+        }
+        print_tool_answer(&data, json_output)?;
+        return Ok(
+            if matches!(
+                data.get("state").and_then(Value::as_str),
+                Some("running" | "failed" | "lost" | "expired" | "cancelled")
+            ) || data.get("partial").and_then(Value::as_bool) == Some(true)
+                || data.get("truncated").and_then(Value::as_bool) == Some(true)
+            {
+                2
+            } else {
+                0
+            },
+        );
+    }
+    if args.query.as_deref().unwrap_or_default().trim().is_empty() {
         return Err(anyhow!("the query is empty"));
     }
     let url = std::env::var("GREPMESH_URL").unwrap_or_else(|_| "http://127.0.0.1:9419/mcp".into());
@@ -270,6 +400,36 @@ mod tests {
         assert!(!incomplete(
             &json!({"partial":true,"state":"running"}),
             true
+        ));
+    }
+
+    #[test]
+    fn tool_question_preserves_the_mcp_request_object() {
+        let command = Command::Tool {
+            name: "find_paths".into(),
+            args: r#"{"pattern":"needle","hosts":["archive"],"max_matches":7}"#.into(),
+            json: true,
+        };
+        let (name, args, json) = tool_question(&command).unwrap();
+        assert_eq!(name, "find_paths");
+        assert_eq!(
+            args,
+            serde_json::json!({"pattern":"needle","hosts":["archive"],"max_matches":7})
+        );
+        assert!(json);
+    }
+
+    #[test]
+    fn terminal_empty_page_with_the_same_cursor_is_stalled() {
+        let page = json!({"state":"lost", "cursor":"same", "results":[]});
+        assert!(terminal_cursor_stalled("same", &page));
+        assert!(!terminal_cursor_stalled(
+            "same",
+            &json!({"state":"running", "cursor":"same", "results":[]})
+        ));
+        assert!(!terminal_cursor_stalled(
+            "same",
+            &json!({"state":"lost", "cursor":"next", "results":[]})
         ));
     }
 }
