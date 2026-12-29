@@ -2,7 +2,7 @@ use crate::{
     backend::{HostSearchState, PerHostStatus, SearchHit},
     config::LimitsConfig,
     long_lines::page_length,
-    mcp::{HostsInput, MeshService, SearchArgs},
+    mcp::{MeshService, SearchArgs},
     search_wait::{any_host_answered, expired_stragglers, more_pages_message, running_message},
 };
 use anyhow::Result;
@@ -309,14 +309,7 @@ impl SearchJobs {
             let jobs = self.clone();
             let completed_job_id = job_id.clone();
             let service = service.clone();
-            let mut host_args = args.clone();
-            host_args.hosts = Some(HostsInput::One(target.clone()));
-            // Each host call must have its own mesh request id. A shared id is
-            // rejected by the existing request-loop guard.
-            host_args.request_id = None;
-            host_args.origin_host = None;
-            host_args.hop_count = None;
-            host_args.verbose = true;
+            let host_args = crate::host_search::host_search_args(&args, &target, limit);
             let task = tokio::spawn(async move {
                 let host_started = Instant::now();
                 let timeout = Duration::from_millis(service.local.limits.search_job_timeout_ms);
