@@ -166,6 +166,7 @@ async fn file_places(settings: &Settings, question: &Question) -> Answer {
         exclude_globs: crate::config::default_exclude_globs(),
         index: IndexManager::disabled(),
         remote_index: None,
+        cloud_index: None,
     };
     let mode = match question.ignore_case {
         true => SearchMode::CaseInsensitiveLiteral,

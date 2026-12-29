@@ -1170,7 +1170,7 @@ impl MeshService {
         } = args;
         if let Some(acl) = filesystem_acl.as_ref() {
             acl.validate_read()?;
-            if !acl.allows_path(&path) {
+            if !self.local.is_cloud_path(&path) && !acl.allows_path(&path) {
                 anyhow::bail!("filesystem ACL denies this document path")
             }
         }
@@ -1192,6 +1192,12 @@ impl MeshService {
             anyhow::bail!("remote read requires GrepMesh permission")
         }
         let response = if target == self.local.host_id {
+            if self.local.is_cloud_path(&path) {
+                anyhow::ensure!(
+                    self.native_full_access,
+                    "cloud read requires GrepMesh permission"
+                );
+            }
             anyhow::ensure!(
                 source_host
                     .as_deref()
@@ -2328,6 +2334,7 @@ mod tests {
             exclude_globs: Vec::new(),
             index: crate::index::IndexManager::disabled(),
             remote_index: None,
+            cloud_index: None,
         };
         let service = MeshService::new(local, Topology::new("test", vec![]));
         let response = service
@@ -2425,6 +2432,7 @@ mod tests {
             exclude_globs: vec![],
             index: crate::index::IndexManager::disabled(),
             remote_index: None,
+            cloud_index: None,
         };
         let service = MeshService::new(local, Topology::new("test", vec![]));
         let args = || {

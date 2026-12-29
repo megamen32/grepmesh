@@ -349,6 +349,17 @@ fn extract(
     Ok(Some(body))
 }
 
+/// Extract one already-downloaded cloud object with the same text, Office and
+/// OCR policy used by the local exporter. The caller owns the temporary file.
+pub(crate) fn extract_for_cloud(config: &AppConfig, path: &Path) -> Result<Option<String>> {
+    let ocr_config = runtime_ocr_config(config);
+    let limits = crate::media_limits::Limits::new(&ocr_config, &config.compute, &config.stt);
+    let ocr = OcrEngine::with_limits(ocr_config, limits);
+    let stt = SttEngine::with_limits(config.stt.clone(), limits);
+    let metadata = fs::metadata(path)?;
+    extract(config, ocr.as_ref(), stt.as_ref(), path, &metadata)
+}
+
 fn readable<T>(
     result: std::io::Result<T>,
     skipped: &mut BTreeMap<String, u64>,
@@ -377,7 +388,7 @@ fn readable<T>(
     }
 }
 
-fn runtime_ocr_config(config: &AppConfig) -> crate::config::OcrConfig {
+pub(crate) fn runtime_ocr_config(config: &AppConfig) -> crate::config::OcrConfig {
     let mut ocr = config.ocr.clone();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

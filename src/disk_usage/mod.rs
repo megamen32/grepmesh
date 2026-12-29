@@ -54,6 +54,33 @@ pub struct DiskUsageConfig {
     pub pause_io_pressure: u32,
     /// The scan gives up above this share and keeps the previous snapshot.
     pub stop_io_pressure: u32,
+    /// Optional full-text index for the configured rclone remotes.
+    #[serde(default)]
+    pub content_index: CloudContentIndexConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CloudContentIndexConfig {
+    /// Search cloud contents only when explicitly enabled.
+    pub enabled: bool,
+    /// Local SQLite state. The default is below `snapshot_dir`.
+    pub state_dir: Option<PathBuf>,
+    /// Maximum downloaded object size; larger files remain visible as skipped.
+    pub max_file_bytes: u64,
+    /// Do not list a remote again inside this interval.
+    pub refresh_interval_ms: u64,
+}
+
+impl Default for CloudContentIndexConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            state_dir: None,
+            max_file_bytes: 64 * 1024 * 1024,
+            refresh_interval_ms: 60_000,
+        }
+    }
 }
 
 impl DiskUsageConfig {
@@ -75,6 +102,7 @@ impl Default for DiskUsageConfig {
             min_kib: 1024,
             pause_io_pressure: 25,
             stop_io_pressure: 50,
+            content_index: CloudContentIndexConfig::default(),
         }
     }
 }

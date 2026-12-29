@@ -467,6 +467,7 @@ pub struct LocalBackend {
     pub exclude_globs: Vec<String>,
     pub index: IndexManager,
     pub remote_index: Option<crate::remote_index::RemoteIndexStore>,
+    pub cloud_index: Option<std::sync::Arc<crate::cloud_index::CloudIndex>>,
 }
 
 impl LocalBackend {
@@ -497,6 +498,7 @@ impl LocalBackend {
             exclude_globs: excludes,
             index,
             remote_index: None,
+            cloud_index: None,
         }
     }
 
@@ -650,11 +652,20 @@ impl LocalBackend {
             exclude_globs: excludes,
             index,
             remote_index: None,
+            cloud_index: None,
         }
     }
 
     pub fn with_remote_index_store(mut self, store: crate::remote_index::RemoteIndexStore) -> Self {
         self.remote_index = Some(store);
+        self
+    }
+
+    pub fn with_cloud_index(
+        mut self,
+        index: std::sync::Arc<crate::cloud_index::CloudIndex>,
+    ) -> Self {
+        self.cloud_index = Some(index);
         self
     }
 
@@ -750,7 +761,8 @@ impl LocalBackend {
     }
 
     pub fn list_locations(&self) -> Vec<Location> {
-        self.root_paths
+        let mut locations = self
+            .root_paths
             .iter()
             .flat_map(|(name, paths)| {
                 paths.iter().map(|path| Location {
@@ -759,7 +771,21 @@ impl LocalBackend {
                     path: path.display().to_string(),
                 })
             })
-            .collect()
+            .collect::<Vec<_>>();
+        if let Some(index) = &self.cloud_index {
+            locations.extend(index.locations().map(|(name, path)| Location {
+                host: self.host_id.clone(),
+                name: name.to_owned(),
+                path,
+            }));
+        }
+        locations
+    }
+
+    pub(crate) fn is_cloud_path(&self, path: &Path) -> bool {
+        self.cloud_index
+            .as_ref()
+            .is_some_and(|index| index.is_cloud_path(path))
     }
 
     pub fn list_directory(&self, path: &Path) -> Result<Vec<DirectoryEntry>> {
@@ -1031,12 +1057,15 @@ impl LocalBackend {
                 .remote_index
                 .as_ref()
                 .is_some_and(|store| store.owns_requested_roots(&root_names));
+        let cloud_only = self.cloud_index.as_ref().is_some_and(|index| {
+            !root_names.is_empty() && root_names.iter().all(|root| index.is_remote_root(root))
+        });
         // Root-only files answer a caller with verified roots, for a search of the whole host.
         #[cfg(unix)]
         let places_roots = read_roots.clone().filter(|_| !explicitly_scoped);
         let mut roots = match self.selected_roots(&root_names) {
             Ok(roots) => roots,
-            Err(_) if remote_index_only => Vec::new(),
+            Err(_) if remote_index_only || cloud_only => Vec::new(),
             Err(error) => return Err(error),
         };
         if let Some(allowed) = read_roots.as_ref() {
@@ -1111,6 +1140,10 @@ impl LocalBackend {
         let remote_relevant = self.remote_index.as_ref().is_some_and(|store| {
             !explicitly_scoped || remote_index_only || store.overlaps_local_roots(&roots)
         });
+        let cloud_relevant = self
+            .cloud_index
+            .as_ref()
+            .is_some_and(|index| !explicitly_scoped || cloud_only);
         let mut pages = stream::FuturesUnordered::new();
         let ranked = matches!(mode, SearchMode::Ranked)
             && self.index.has_search_index()
@@ -1118,7 +1151,7 @@ impl LocalBackend {
         let mut ranked_page = if ranked && !roots.is_empty() {
             let request = crate::ranked::RankedRequest {
                 query: query.into(),
-                roots: root_names,
+                roots: root_names.clone(),
                 read_roots: roots
                     .iter()
                     .map(|path| path.display().to_string())
@@ -1290,6 +1323,30 @@ impl LocalBackend {
                         hits,
                         ..Default::default()
                     })
+                }
+                .boxed(),
+            );
+        }
+        if let Some(index) = self.cloud_index.clone().filter(|_| cloud_relevant) {
+            let query = query.to_owned();
+            let globs = path_globs.clone();
+            let selected_roots = root_names.clone();
+            let selected_mode = snapshot_mode.clone();
+            pages.push(
+                async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        index.search(
+                            &query,
+                            limit,
+                            context_lines,
+                            &selected_mode,
+                            &globs,
+                            &selected_roots,
+                            index_deadline,
+                        )
+                    })
+                    .await??;
+                    Ok(result)
                 }
                 .boxed(),
             );
@@ -1939,6 +1996,17 @@ impl LocalBackend {
         read_roots: Option<&[String]>,
         redaction: Option<&crate::redact::CompiledRedactionPolicy>,
     ) -> Result<Vec<ReadChunk>> {
+        if self.is_cloud_path(path) {
+            anyhow::ensure!(
+                read_roots.is_none(),
+                "filesystem ACL is not valid for a local cloud path"
+            );
+            return self
+                .cloud_index
+                .as_ref()
+                .ok_or_else(|| anyhow!("cloud index is unavailable"))?
+                .read_text(path, start_line, end_line, redaction);
+        }
         // Search defaults may omit the primary root when named roots exist.
         // Reading a selected result is authorized against every configured root.
         let roots = std::iter::once(self.root.clone())
@@ -2857,6 +2925,7 @@ mod tests {
             exclude_globs: Vec::new(),
             index: crate::index::IndexManager::disabled(),
             remote_index: None,
+            cloud_index: None,
         };
         assert_eq!(
             backend.selected_roots(&["projects".into()]).unwrap(),
@@ -3060,6 +3129,7 @@ mod tests {
                 exclude_globs: Vec::new(),
                 index: crate::index::IndexManager::disabled(),
                 remote_index: None,
+                cloud_index: None,
             };
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -3135,6 +3205,7 @@ mod tests {
             exclude_globs: crate::config::default_exclude_globs(),
             index: crate::index::IndexManager::disabled(),
             remote_index: None,
+            cloud_index: None,
         };
         assert_eq!(
             backend.selected_roots(&[]).unwrap(),
@@ -3231,6 +3302,7 @@ mod tests {
             exclude_globs: Vec::new(),
             index: crate::index::IndexManager::disabled(),
             remote_index: None,
+            cloud_index: None,
         };
         let scan = backend
             .find_duplicates_bounded(10, vec!["docs".into()], vec![root])
@@ -3287,6 +3359,7 @@ mod tests {
             exclude_globs: Vec::new(),
             index,
             remote_index: None,
+            cloud_index: None,
         };
         let scan = backend
             .find_duplicates_bounded(10, vec!["docs".into()], vec![root])
@@ -3675,6 +3748,7 @@ mod tests {
             exclude_globs: Vec::new(),
             index: crate::index::IndexManager::disabled(),
             remote_index: Some(store),
+            cloud_index: None,
         };
 
         let result = backend
@@ -3732,6 +3806,7 @@ mod tests {
             exclude_globs: vec!["**/blocked.txt".into()],
             index: crate::index::IndexManager::disabled(),
             remote_index: None,
+            cloud_index: None,
         };
         for mode in [super::SearchMode::Literal, super::SearchMode::Regex] {
             let result = backend
@@ -3778,6 +3853,7 @@ mod tests {
                 &[],
             ),
             remote_index: None,
+            cloud_index: None,
         };
         for globs in [vec![], vec!["**/hostname".into()]] {
             let result = tokio::time::timeout(
@@ -3823,6 +3899,7 @@ mod tests {
                 &[(&pdf, "needle cached PDF extraction")],
             ),
             remote_index: None,
+            cloud_index: None,
         };
         let result = backend
             .search_text_bounded(
@@ -3863,6 +3940,7 @@ mod tests {
             exclude_globs: Vec::new(),
             index: crate::index::IndexManager::disabled(),
             remote_index: None,
+            cloud_index: None,
         };
         let partial = primary.join("partial.txt");
         std::fs::write(&partial, b"first line\n\xffunreadable trailing bytes").unwrap();
@@ -3953,6 +4031,7 @@ mod tests {
             exclude_globs: Vec::new(),
             index: crate::index::IndexManager::disabled(),
             remote_index: None,
+            cloud_index: None,
         };
         let expected = backend.list_directory(temp.path()).unwrap().remove(0);
         let paths = backend
@@ -4015,6 +4094,7 @@ mod tests {
             exclude_globs: Vec::new(),
             index: crate::index::IndexManager::disabled(),
             remote_index: None,
+            cloud_index: None,
         };
         let entries = backend.list_directory(temp.path()).unwrap();
         let expected = std::fs::metadata(&path)

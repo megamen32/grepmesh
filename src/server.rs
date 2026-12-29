@@ -138,6 +138,9 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
         config.ocr.clone(),
         config.redaction.index_secret_files,
     );
+    if let Some(cloud_index) = crate::cloud_index::CloudIndex::open(&config.disk_usage, &config)? {
+        local = local.with_cloud_index(cloud_index);
+    }
     let remote_index_store = config
         .remote_index_store
         .clone()

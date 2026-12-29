@@ -62,6 +62,9 @@ struct Args {
     /// Measure disk_usage.roots, save the result for the disk_usage tool, then exit.
     #[arg(long, conflicts_with_all = ["cloud_export", "cloud_export_roots", "compact_cache_bodies"])]
     disk_usage_scan: bool,
+    /// Refresh the configured rclone cloud contents index, then exit.
+    #[arg(long, conflicts_with_all = ["cloud_export", "cloud_export_roots", "disk_usage_scan", "compact_cache_bodies"])]
+    cloud_index_update: bool,
     /// Compact one bounded batch of verified duplicate extraction-cache bodies and exit.
     #[arg(long)]
     compact_cache_bodies: bool,
@@ -92,6 +95,20 @@ fn main() -> anyhow::Result<()> {
         return grepmesh::disk_usage::scan::run(&config.disk_usage);
         #[cfg(not(unix))]
         anyhow::bail!("--disk-usage-scan needs Linux or macOS");
+    }
+    if args.cloud_index_update {
+        let index = grepmesh::cloud_index::CloudIndex::open(&config.disk_usage, &config)?
+            .ok_or_else(|| anyhow::anyhow!("cloud content index is disabled or has no remotes"))?;
+        let report = index.refresh_now(std::time::Duration::from_secs(55))?;
+        println!(
+            "cloud index: complete={} files_seen={} files_read={} bytes_read={} skipped={}",
+            report.complete,
+            report.files_seen,
+            report.files_read,
+            report.bytes_read,
+            report.skipped
+        );
+        return Ok(());
     }
     if args.cloud_export_roots || args.cloud_export.is_some() {
         return grepmesh::cloud_export::run(&config, args.cloud_export.as_deref());
