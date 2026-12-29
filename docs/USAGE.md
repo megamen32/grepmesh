@@ -128,6 +128,37 @@ The scan lists names, sizes and dates and downloads no content. Every file is ke
 
 Run the scan from `deploy/disk-usage/` (idle IO priority, one disk after another). It pauses while the host is busy, gives up when it is overloaded, and then the previous snapshot stays.
 
+## Search inside the files of a cloud disk
+
+Any [rclone](https://rclone.org/overview/) remote can be searched by content like a machine. Name what to search and a folder for the index; the folder may lie on the same remote or on another one:
+
+```json
+"cloud_contents": {
+  "disks": [{"remote": "yadisk:", "index": "yadisk:grepmesh-contents", "exclude_globs": ["backups/**"]}],
+  "rclone": "/usr/local/bin/rclone"
+}
+```
+
+Then run `grepmesh-mcp --config … --cloud-contents-update` (`deploy/cloud-contents/` has a nightly unit, idle priority) and restart the server once, so that it reads the setting.
+
+The disk appears as a host named like its remote (`yadisk`) with paths like `yadisk:/documents/a.txt`. In MCP a root of that form is enough: `{"query": "…", "roots": ["yadisk:/documents"]}`. On the command line: `grepmesh --in yadisk:/documents "text"`. In the console, choose the device or one of its folders. A search over all hosts includes it, and its hits arrive after those of the machines. With an owner key only the owner's connections see it. In the default (ranked) mode a line must hold every word of the query.
+
+What the settings mean:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `cache_dir` | `/var/lib/grepmesh-mcp/cloud-contents` | downloads during an update, cached index parts between searches |
+| `cache_mib` | 512 | bound of that cache; 0 keeps nothing |
+| `parallel` | 8 | files moved at once |
+| `max_file_mib` | 256 | larger text files and documents are not searched |
+| `ocr` | false | read scanned PDFs with this host's `ocr` settings |
+
+- An update lists the disk and downloads only contents it has not seen. With checksums (Yandex, Google Drive and most others) a renamed, copied or touched file is not downloaded again; without them the date and size decide.
+- Read are text and code in UTF-8, PDF and Office documents, and files of an unknown kind up to 1 MiB if they turn out to be text. Not read are archives, media, databases and disk images, files that look like passwords or keys, and the package and build folders that the index of a machine leaves out too. Logs are read.
+- Every answer carries a `note` in `host_status`: how old the index is, which files could not be read and how many are never searched. It is `partial` when something that should have been searched was not: a folder that the cloud did not list, a file not downloaded yet, an index part that did not arrive within 55 seconds.
+- The update only adds files to the index folder. Old parts are not deleted. To start anew choose another folder; to switch the search off remove the entry from `disks`.
+- One disk needs one updater: do not run updates of the same index on two machines.
+
 ## Image OCR
 
 Image OCR is enabled by default because the bilingual model set is small. GrepMesh uses OAR-OCR with automatic model download and caches models under OAR-OCR's normal cache (`~/.oar` unless `OAR_HOME` is set). The default pipeline is `pp-ocrv6_tiny_det.onnx` + `eslav_pp-ocrv5_mobile_rec.onnx` + `ppocrv5_eslav_dict.txt`; the Eastern-Slavic dictionary contains both Latin and Cyrillic characters.

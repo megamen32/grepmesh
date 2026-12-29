@@ -209,10 +209,11 @@ impl Run<'_> {
             self.catalog.packs = others;
             let listed: HashSet<String> = joined.into_iter().flat_map(|p| p.docs).collect();
             for part in parts.into_iter().filter(|part| listed.contains(&part.doc)) {
-                match live.contains(&part.doc) {
-                    true => self.writer.add(part)?,
+                if live.contains(&part.doc) {
+                    self.writer.add(part)?;
+                } else {
                     // Should it come back, it has to be stored again.
-                    false => drop(self.known.remove(&part.doc)),
+                    self.known.remove(&part.doc);
                 }
             }
         }
