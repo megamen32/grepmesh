@@ -89,7 +89,10 @@ struct SearchJob {
     truncated: bool,
     cursors: BTreeMap<String, usize>,
     lost: bool,
+    cancelled: bool,
     durability_error: Option<String>,
+    /// The searches of the single hosts; dropping one ends its scans.
+    tasks: Vec<tokio::task::AbortHandle>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -108,6 +111,8 @@ struct PersistedSearchJob {
     truncated: bool,
     cursors: BTreeMap<String, usize>,
     lost: bool,
+    #[serde(default)]
+    cancelled: bool,
     durability_error: Option<String>,
 }
 
@@ -224,7 +229,9 @@ impl SearchJobs {
                     truncated: false,
                     cursors: BTreeMap::new(),
                     lost: false,
+                    cancelled: false,
                     durability_error: None,
+                    tasks: Vec::new(),
                 },
             );
             let saved = self.persist(&job_id, jobs.get_mut(&job_id).expect("inserted job"));
@@ -310,7 +317,7 @@ impl SearchJobs {
             host_args.origin_host = None;
             host_args.hop_count = None;
             host_args.verbose = true;
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 let host_started = Instant::now();
                 let timeout = Duration::from_millis(service.local.limits.search_job_timeout_ms);
                 let operation = async {
@@ -431,6 +438,7 @@ impl SearchJobs {
                         .send_modify(|revision| *revision = revision.wrapping_add(1));
                 };
             });
+            self.keep_for_cancel(&job_id, task.abort_handle());
         }
         self.watch_stragglers(
             job_id.clone(),
@@ -439,6 +447,54 @@ impl SearchJobs {
             service.local.limits.search_straggler_grace_ms,
         );
         Ok(job_id)
+    }
+
+    fn keep_for_cancel(&self, job_id: &str, task: tokio::task::AbortHandle) {
+        if let Ok(mut jobs) = self.inner.lock() {
+            match jobs.get_mut(job_id) {
+                // A repeated start knows the id already and may have cancelled it.
+                Some(job) if job.cancelled => task.abort(),
+                Some(job) => job.tasks.push(task),
+                None => {}
+            }
+        }
+    }
+
+    /// End a search and its scans on every machine. What it has found stays; a finished
+    /// or unknown search is left as it is.
+    pub fn cancel(&self, job_id: &str) -> Result<()> {
+        let mut jobs = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("search job lock poisoned"))?;
+        let Some(job) = jobs.get_mut(job_id) else {
+            return Ok(());
+        };
+        // Hosts reported as late are not pending any more, yet still search.
+        job.tasks.drain(..).for_each(|task| task.abort());
+        if !Self::mark_cancelled(job) {
+            return Ok(());
+        }
+        // The search has ended either way, so its readers hear of it before a full disk does.
+        self.changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+        let saved = self.persist(job_id, job);
+        self.complete_telemetry(job_id, None, true, job.results.len(), "cancelled")?;
+        saved
+    }
+
+    /// Whether there was anything left to cancel.
+    fn mark_cancelled(job: &mut SearchJob) -> bool {
+        if job.pending_hosts.is_empty() {
+            return false;
+        }
+        job.cancelled = true;
+        job.pending_index_hosts.clear();
+        for host in std::mem::take(&mut job.pending_hosts) {
+            let status = PerHostStatus::partial(host.clone(), "search cancelled");
+            job.host_status.insert(host, status);
+        }
+        true
     }
 
     /// Fail open on a slow host: once a faster host has finished, report the
@@ -709,7 +765,7 @@ impl SearchJobs {
                     .iter()
                     .all(|status| status.state == Some(HostSearchState::Failed));
         let mut data = json!({
-            "state": if running { "running" } else if job.lost { "lost" } else if failed { "failed" } else { "complete" },
+            "state": if running { "running" } else if job.lost { "lost" } else if job.cancelled { "cancelled" } else if failed { "failed" } else { "complete" },
             "job_id": job_id,
             "request_id": job_id,
             "created_ms": job.created_ms,
@@ -972,6 +1028,7 @@ impl PersistedSearchJob {
             truncated: job.truncated,
             cursors: job.cursors.clone(),
             lost: job.lost,
+            cancelled: job.cancelled,
             durability_error: job.durability_error.clone(),
         }
     }
@@ -991,7 +1048,9 @@ impl PersistedSearchJob {
             truncated: self.truncated,
             cursors: self.cursors,
             lost: self.lost,
+            cancelled: self.cancelled,
             durability_error: self.durability_error,
+            tasks: Vec::new(),
         }
     }
 }
@@ -1058,6 +1117,30 @@ mod tests {
     use crate::{backend::LocalBackend, topology::Topology};
 
     #[test]
+    fn cancelling_ends_what_runs_and_leaves_a_finished_search_alone() {
+        let job = |pending: &[&str]| {
+            let kept = json!({"created_ms": 1, "host_id": "A", "verbose": true, "limit": 10,
+                "pending_hosts": pending, "pending_index_hosts": pending,
+                "host_status": {"A": PerHostStatus::complete("A")}, "results": [],
+                "truncated": false, "cursors": {}, "lost": false, "durability_error": null});
+            serde_json::from_value::<PersistedSearchJob>(kept)
+                .unwrap()
+                .into_job()
+        };
+        let mut running = job(&["B"]);
+        assert!(SearchJobs::mark_cancelled(&mut running));
+        assert!(running.cancelled && running.pending_hosts.is_empty());
+        assert!(running.pending_index_hosts.is_empty() && running.host_status["A"].ok);
+        assert_eq!(
+            running.host_status["B"].error.as_deref(),
+            Some("search cancelled")
+        );
+        let mut finished = job(&[]);
+        assert!(!SearchJobs::mark_cancelled(&mut finished));
+        assert!(!finished.cancelled);
+    }
+
+    #[test]
     fn fresh_results_are_released_after_index_lanes_without_waiting_for_hosts() {
         let jobs = SearchJobs::default();
         let id = "job-deadbeef-77";
@@ -1075,7 +1158,9 @@ mod tests {
             truncated: false,
             cursors: BTreeMap::new(),
             lost: false,
+            cancelled: false,
             durability_error: None,
+            tasks: Vec::new(),
         };
         SearchJobs::merge_result(
             &mut job,
@@ -1291,7 +1376,9 @@ mod tests {
             truncated: false,
             cursors: BTreeMap::new(),
             lost: false,
+            cancelled: false,
             durability_error: None,
+            tasks: Vec::new(),
         };
         // A native host completes first and fills the limit with live matches.
         job.limit = 2;
@@ -1343,7 +1430,9 @@ mod tests {
                     .map(|index| (format!("page-{index:04}"), index))
                     .collect(),
                 lost: false,
+                cancelled: false,
                 durability_error: None,
+                tasks: Vec::new(),
             },
         );
         let job = entries.get_mut(job_id).unwrap();
@@ -1382,7 +1471,9 @@ mod tests {
                     .map(|offset| (format!("z-old-{offset:04}"), offset))
                     .collect(),
                 lost: false,
+                cancelled: false,
                 durability_error: None,
+                tasks: Vec::new(),
             },
         );
         drop(entries);
@@ -1417,7 +1508,9 @@ mod tests {
             truncated: false,
             cursors: BTreeMap::new(),
             lost: false,
+            cancelled: false,
             durability_error: None,
+            tasks: Vec::new(),
         };
         SearchJobs::merge_result(
             &mut job,
@@ -1473,7 +1566,9 @@ mod tests {
                 truncated: false,
                 cursors: BTreeMap::new(),
                 lost: false,
+                cancelled: false,
                 durability_error: None,
+                tasks: Vec::new(),
             },
         );
 
@@ -1536,7 +1631,9 @@ mod tests {
                 truncated: false,
                 cursors: BTreeMap::new(),
                 lost: false,
+                cancelled: false,
                 durability_error: None,
+                tasks: Vec::new(),
             },
         );
         jobs.persist(job_id, entries.get_mut(job_id).unwrap())

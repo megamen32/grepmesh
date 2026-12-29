@@ -700,6 +700,24 @@ fn validate_peer_auth(headers: &HeaderMap, expected: Option<&str>) -> anyhow::Re
     Ok(())
 }
 
+/// One request to a service with these searches, without the HTTP around it.
+#[cfg(test)]
+pub(crate) async fn ask(service: &MeshService, jobs: &SearchJobs, payload: Value) -> Value {
+    let state = AppState {
+        service: Arc::new(service.clone()),
+        compute: Arc::new(ComputeWorker::new(
+            service.local.host_id.clone(),
+            Default::default(),
+            Default::default(),
+        )),
+        jobs: jobs.clone(),
+        peer_auth_token: None,
+        remote_index_auth_token: None,
+        require_peer_auth: false,
+    };
+    handle_rpc_inner(state, payload).await.unwrap()
+}
+
 async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
     let id = payload.get("id").cloned().unwrap_or(Value::Null);
     let method = payload
@@ -897,7 +915,8 @@ fn tool_meta(name: &str, description: &str) -> Value {
             "type": "object",
             "properties": {
                 "hosts": hosts, "job_id": {"type": "string"},
-                "cursor": {"type": "string"}, "page_size": {"type": "integer", "minimum": 1}
+                "cursor": {"type": "string"}, "page_size": {"type": "integer", "minimum": 1},
+                "cancel": {"type": "boolean", "description": "Stop this search on every machine and keep what it has found."}
             }
         }),
         _ => json!({"type": "object", "properties": {"hosts": hosts}}),
@@ -1027,6 +1046,9 @@ pub(crate) async fn call_tool(
                     .get("page_size")
                     .and_then(Value::as_u64)
                     .map(|value| value as usize);
+                if arguments.get("cancel").and_then(Value::as_bool) == Some(true) {
+                    jobs.cancel(job_id)?;
+                }
                 let data = jobs.status(job_id, cursor, page_size)?;
                 let data = if data.get("state").and_then(Value::as_str) == Some("expired")
                     || jobs.is_verbose(job_id)?
@@ -1199,8 +1221,10 @@ fn handle_task_method(state: &AppState, method: &str, params: &Value) -> Result<
                 content,
             ))
         }
-        // Cancellation is cooperative; the bounded job finishes on its own deadline.
-        "tasks/cancel" => Ok(json!({"resultType": "complete"})),
+        "tasks/cancel" => {
+            state.jobs.cancel(task_id)?;
+            Ok(json!({"resultType": "complete"}))
+        }
         // Searches never request client input, so there is nothing to answer.
         _ => Ok(json!({"resultType": "complete"})),
     }

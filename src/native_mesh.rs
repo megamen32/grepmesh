@@ -193,7 +193,7 @@ async fn dispatch(
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         backend::LocalBackend,
@@ -221,7 +221,7 @@ mod tests {
         b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
 
     /// What meshd does with a question about a search.
-    enum Fault {
+    pub(crate) enum Fault {
         None,
         BadGateway,
         /// The other machine gets the question, its answer is lost.
@@ -231,7 +231,7 @@ mod tests {
 
     /// The fault for a question: its number (0 starts the search), and whether an
     /// earlier answer already brought places.
-    type Faults = fn(usize, bool) -> Fault;
+    pub(crate) type Faults = fn(usize, bool) -> Fault;
 
     #[derive(Default)]
     struct Seen {
@@ -380,7 +380,9 @@ mod tests {
     }
 
     /// Machine A with its mesh to machine B, and the folders both stand on.
-    async fn machine_a(faults: Faults) -> ([tempfile::TempDir; 3], MeshService, SearchJobs) {
+    pub(crate) async fn machine_a(
+        faults: Faults,
+    ) -> ([tempfile::TempDir; 3], MeshService, SearchJobs) {
         let (files_a, files_b, wire) = (
             tempfile::tempdir().unwrap(),
             tempfile::tempdir().unwrap(),

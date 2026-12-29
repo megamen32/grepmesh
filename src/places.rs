@@ -232,10 +232,11 @@ async fn kubernetes_answer(settings: &Settings, question: &Question) -> Answer {
 }
 
 async fn answer(settings: &Settings, stream: &mut UnixStream) -> Result<()> {
+    let (from_client, mut to_client) = stream.split();
+    let mut from_client = BufReader::new(from_client.take(MAX_REQUEST_BYTES));
     let mut line = String::new();
-    BufReader::new((&mut *stream).take(MAX_REQUEST_BYTES))
-        .read_line(&mut line)
-        .await?;
+    from_client.read_line(&mut line).await?;
+    from_client.get_mut().set_limit(u64::MAX);
     let asked: Question = serde_json::from_str(&line).context("read question")?;
     // The client's word is not enough: the same rule holds on this side.
     let mode = match asked.ignore_case {
@@ -245,18 +246,26 @@ async fn answer(settings: &Settings, stream: &mut UnixStream) -> Result<()> {
     let answer = match question(&asked.query, &mode, &asked.path_globs) {
         None => Answer::default(),
         Some(question) => {
-            let (files, objects) = tokio::join!(
-                file_places(settings, &question),
-                kubernetes_answer(settings, &question)
-            );
+            let work = async {
+                tokio::join!(
+                    file_places(settings, &question),
+                    kubernetes_answer(settings, &question)
+                )
+            };
+            // A client says nothing after its question, so the end of its side means
+            // that it left: stop reading the disk for it.
+            let (files, objects) = tokio::select! {
+                found = work => found,
+                _ = from_client.read_u8() => anyhow::bail!("nobody waits for the answer"),
+            };
             Answer {
                 places: [files.places, objects.places].concat(),
                 problems: [files.problems, objects.problems].concat(),
             }
         }
     };
-    stream.write_all(&serde_json::to_vec(&answer)?).await?;
-    stream.shutdown().await.context("finish answer")
+    to_client.write_all(&serde_json::to_vec(&answer)?).await?;
+    to_client.shutdown().await.context("finish answer")
 }
 
 /// Run the root service. Questions are answered one at a time to keep the disk load low.
@@ -433,6 +442,73 @@ mod tests {
         // This process can read both files, so its own scan shows them.
         assert!(ask(&socket, &asked).await.unwrap().places.is_empty());
         service.abort();
+    }
+
+    #[tokio::test]
+    async fn a_question_nobody_waits_for_is_dropped() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("pid");
+        let slow = format!(
+            "echo $$ > '{0}.new'; mv '{0}.new' '{0}'; exec sleep 20",
+            pid_file.display()
+        );
+        let settings = Settings {
+            socket: temp.path().join("s"),
+            client_uid: unsafe { libc::getuid() },
+            roots: vec![],
+            kubernetes: vec!["sh".into(), "-c".into(), slow],
+            timeout_ms: 20_000,
+        };
+        let socket = settings.socket.clone();
+        let service = tokio::spawn(serve(settings));
+        let soon = |what: &'static str, holds: Box<dyn Fn() -> bool>| async move {
+            for _ in 0..200 {
+                if holds() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("not in time: {what}");
+        };
+        let bound = socket.clone();
+        soon("the service listens", Box::new(move || bound.exists())).await;
+        let mut stream = UnixStream::connect(&socket).await.unwrap();
+        let asked = question(VALUE, &SearchMode::Ranked, &[]).unwrap();
+        let line = serde_json::to_string(&asked).unwrap() + "\n";
+        stream.write_all(line.as_bytes()).await.unwrap();
+        let started = pid_file.clone();
+        soon("the work starts", Box::new(move || started.exists())).await;
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        drop(stream);
+        soon(
+            "the work ends",
+            Box::new(move || unsafe { libc::kill(pid, 0) != 0 }),
+        )
+        .await;
+        service.abort();
+    }
+
+    #[tokio::test]
+    async fn the_longest_question_is_not_taken_for_a_client_that_left() {
+        let settings = Settings {
+            socket: PathBuf::new(),
+            client_uid: 0,
+            roots: vec![],
+            kubernetes: ["sh", "-c", "sleep 0.2; echo '{}'"]
+                .map(str::to_owned)
+                .into(),
+            timeout_ms: 5000,
+        };
+        let asked = question(VALUE, &SearchMode::Ranked, &[]).unwrap();
+        let line = serde_json::to_string(&asked).unwrap();
+        let line = format!("{line:<0$}\n", MAX_REQUEST_BYTES as usize - 1);
+        let (mut client, mut service) = UnixStream::pair().unwrap();
+        client.write_all(line.as_bytes()).await.unwrap();
+        answer(&settings, &mut service).await.unwrap();
     }
 
     async fn searched(socket: PathBuf, read_roots: Option<Vec<String>>) -> (Vec<String>, String) {
