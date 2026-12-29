@@ -1613,13 +1613,20 @@ impl MeshService {
                         "filesystem_acl": filesystem_acl,
                         "wait_ms": 1,
                     });
-                    let value = crate::peer_poll::ask_until_answered(
-                        deadline,
-                        crate::peer_poll::lost_on_the_way,
-                        || service.call_remote(&peer, "search_text", question.clone()),
-                    )
-                    .await?;
-                    let mut data = decode_tool_result::<Value>(value)?;
+                    let start = {
+                        let (service, peer) = (service.clone(), peer.clone());
+                        async move {
+                            crate::peer_poll::ask_until_answered(
+                                deadline,
+                                crate::peer_poll::lost_on_the_way,
+                                || service.call_remote(&peer, "search_text", question.clone()),
+                            )
+                            .await
+                        }
+                    };
+                    let mut there =
+                        crate::peer_cancel::PeerSearch::begin(service.clone(), peer.clone(), start);
+                    let mut data = there.first_page().await?;
                     let mut collected = Vec::new();
                     let mut cursor: Option<String> = None;
                     let mut index_done = false;
@@ -1684,7 +1691,10 @@ impl MeshService {
                         )
                         .await;
                         data = match page {
-                            Ok(page) => page,
+                            Ok(page) => {
+                                there.saw(&page);
+                                page
+                            }
                             Err(error) => {
                                 return Ok((
                                     collected,
@@ -1964,7 +1974,7 @@ impl MeshService {
         Ok((merged, statuses, partial, truncated))
     }
 
-    async fn call_remote(
+    pub(crate) async fn call_remote(
         &self,
         peer: &crate::topology::PeerConfig,
         tool: &str,

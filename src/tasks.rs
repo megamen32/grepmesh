@@ -74,6 +74,7 @@ fn progress_message(snapshot: &Value) -> String {
 fn status_of(state: &str) -> &'static str {
     match state {
         "running" => "working",
+        "cancelled" => "cancelled",
         "failed" | "lost" | "expired" => "failed",
         _ => "completed",
     }
@@ -188,6 +189,10 @@ mod tests {
         assert_eq!(task["status"], "completed");
         assert_eq!(task["resultType"], "complete");
         assert_eq!(task["result"], content);
+        let cancelled = json!({"state":"cancelled","pending_hosts":[]});
+        let task = get_task_result("job-1", &cancelled, 6000, None);
+        assert_eq!(task["status"], "cancelled");
+        assert!(task.get("result").is_none() && task.get("error").is_none());
         let running = json!({"state":"running"});
         let task = get_task_result("j", &running, 1, Some(content));
         assert!(task.get("result").is_none());

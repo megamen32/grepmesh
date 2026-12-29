@@ -4,6 +4,8 @@ mod archive_tests;
 pub mod backend;
 pub mod backup_catalog;
 pub mod body_refs;
+#[cfg(all(test, unix))]
+mod cancel_tests;
 pub mod cloud_export;
 mod cloud_transport;
 pub mod compute;
@@ -39,6 +41,7 @@ pub mod ocr;
 #[cfg(feature = "ocr")]
 mod ocr_png;
 mod old_copy;
+mod peer_cancel;
 mod peer_poll;
 pub(crate) mod placement_client;
 #[cfg(unix)]
