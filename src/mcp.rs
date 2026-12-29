@@ -636,7 +636,10 @@ impl MeshService {
         mut self,
         config: crate::cloud_contents::CloudContentsConfig,
     ) -> Self {
-        self.clouds = Arc::new(config);
+        let mut taken = self.live_host_ids();
+        taken.extend(self.archives.keys().cloned());
+        self.clouds =
+            Arc::new(config.without_names(|name| taken.iter().any(|machine| machine == name)));
         self
     }
 

@@ -2,7 +2,7 @@
 use super::{
     catalog::{Catalog, Pack, Row, State},
     kinds::{self, Kind},
-    listing::{is_inside, Listed, Listing},
+    listing::{is_inside, joined, Listed, Listing},
 };
 use globset::GlobSet;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -31,7 +31,14 @@ fn unchanged(row: &Row, file: &Listed, size: u64) -> bool {
         }
 }
 
-pub fn plan(old: &Catalog, listing: &Listing, exclude: &GlobSet, largest: u64) -> Plan {
+/// `folder` is the place of the listing on its cloud: `.aws` tells what `credentials` are.
+pub fn plan(
+    old: &Catalog,
+    listing: &Listing,
+    exclude: &GlobSet,
+    largest: u64,
+    folder: &str,
+) -> Plan {
     let by_path: HashMap<&str, &Row> = old.rows.iter().map(|row| (&*row.path, row)).collect();
     let by_hash: HashMap<(&str, u64), &State> = old
         .rows
@@ -45,7 +52,7 @@ pub fn plan(old: &Catalog, listing: &Listing, exclude: &GlobSet, largest: u64) -
         if exclude.is_match(&file.path) {
             continue;
         }
-        if let Kind::Leave(why) = kinds::kind(&file.path, file.size, largest) {
+        if let Kind::Leave(why) = kinds::kind(&joined(folder, &file.path), file.size, largest) {
             *left.entry(why.to_owned()).or_default() += 1;
             continue;
         }
@@ -230,7 +237,7 @@ mod tests {
             ("touched.txt", Some("5"), 9),
             ("waited.txt", Some("6"), 1),
         ]);
-        let plan = plan(&old, &now, &GlobSet::empty(), 100);
+        let plan = plan(&old, &now, &GlobSet::empty(), 100, "");
         assert_eq!(
             states(&plan),
             [
@@ -265,7 +272,7 @@ mod tests {
             row("c.docx", None, 1, broken.clone()),
         ]);
         let now = listing(&[("a.txt", None, 1), ("b.txt", None, 2), ("c.docx", None, 1)]);
-        let plan = plan(&old, &now, &GlobSet::empty(), 100);
+        let plan = plan(&old, &now, &GlobSet::empty(), 100, "");
         assert_eq!(
             states(&plan),
             [
@@ -292,7 +299,7 @@ mod tests {
             .add(globset::Glob::new("skip/**").unwrap())
             .build()
             .unwrap();
-        let plan = plan(&old, &now, &exclude, 100);
+        let plan = plan(&old, &now, &exclude, 100, "");
         assert_eq!(states(&plan), [("busy/a.txt", &text("d1"))]);
         assert_eq!(plan.left, BTreeMap::from([("archives".into(), 2)]));
     }
@@ -334,5 +341,29 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].id, "b");
         assert_eq!(kept[0].docs, ["doc of b"]);
+    }
+
+    #[test]
+    fn the_folder_of_the_remote_tells_which_files_hold_keys() {
+        let files = |path: &str| {
+            let file = Listed {
+                path: path.into(),
+                size: Some(10),
+                changed: 1,
+                hash: None,
+            };
+            Listing {
+                files: [(file.path.clone(), file)].into_iter().collect(),
+                ..Listing::default()
+            }
+        };
+        for (folder, path) in [
+            ("", "backup/.aws/credentials"),
+            ("backup/.aws", "credentials"),
+        ] {
+            let old = Catalog::default();
+            let plan = plan(&old, &files(path), &GlobSet::empty(), 100, folder);
+            assert!(plan.fetch.is_empty(), "{folder}/{path}");
+        }
     }
 }

@@ -134,9 +134,9 @@ fn answer(
             page(host, &asked, answer.hits, answer.truncated, status)
         }
         "find_paths" => {
-            let (hits, more) =
+            let (hits, more, problems) =
                 browse::paths(clouds, host, &asked.query, &asked.roots, limit, deadline)?;
-            page(host, &asked, hits, more, PerHostStatus::complete(host))
+            page(host, &asked, hits, more, with_problems(host, problems))
         }
         "read_text" => {
             let path = asked.path.to_string_lossy().into_owned();
@@ -148,13 +148,18 @@ fn answer(
             } else {
                 max_bytes / 2
             };
-            let (lines, more) = browse::read_lines(clouds, host, &path, lines, bytes, deadline)?;
-            Ok(json!(read_response(host, &asked, path, lines, more)))
+            let (lines, more, problems) =
+                browse::read_lines(clouds, host, &path, lines, bytes, deadline)?;
+            let status = with_problems(host, problems);
+            Ok(json!(read_response(
+                host, &asked, path, lines, more, status
+            )))
         }
         "list_directory" => {
             let path = asked.path.to_string_lossy();
-            let entries = browse::directory(clouds, host, &path, deadline)?;
-            Ok(listed(host, &asked, "entries", json!(entries)))
+            let (entries, problems) = browse::directory(clouds, host, &path, deadline)?;
+            let status = with_problems(host, problems);
+            Ok(listed(host, &asked, "entries", json!(entries), status))
         }
         "list_locations" => {
             let locations: Vec<Location> = clouds
@@ -166,7 +171,8 @@ fn answer(
                     path: root,
                 })
                 .collect();
-            Ok(listed(host, &asked, "locations", json!(locations)))
+            let status = PerHostStatus::complete(host);
+            Ok(listed(host, &asked, "locations", json!(locations), status))
         }
         "search_status" => Ok(state(clouds, host, &asked)),
         other => bail!("{other} does not work on a cloud disk"),
@@ -179,6 +185,14 @@ fn without_nulls(mut arguments: Value) -> Value {
         fields.retain(|_, value| !value.is_null());
     }
     arguments
+}
+
+/// An answer from an old catalog says so.
+fn with_problems(host: &str, problems: Vec<String>) -> PerHostStatus {
+    match problems.is_empty() {
+        true => PerHostStatus::complete(host),
+        false => PerHostStatus::partial(host, problems.join("; ")),
+    }
 }
 
 fn status(host: &str, coverage: &super::answer::Coverage) -> PerHostStatus {
@@ -217,6 +231,7 @@ fn read_response(
     path: String,
     lines: Vec<MatchLine>,
     truncated: bool,
+    status: PerHostStatus,
 ) -> ReadResponse {
     let first = asked.start_line.unwrap_or(1) as usize;
     let start_line = lines.first().map_or(first, |line| line.line_number);
@@ -228,7 +243,7 @@ fn read_response(
         hop_count: 1,
         host_id: host.to_owned(),
         target_host_id: host.to_owned(),
-        partial: false,
+        partial: !status.ok,
         truncated,
         path,
         start_line,
@@ -238,20 +253,20 @@ fn read_response(
             end_line,
             lines,
         }],
-        host_status: vec![PerHostStatus::complete(host)],
+        host_status: vec![status],
     }
 }
 
-fn listed(host: &str, asked: &Asked, field: &str, items: Value) -> Value {
+fn listed(host: &str, asked: &Asked, field: &str, items: Value, status: PerHostStatus) -> Value {
     json!({
         "request_id": asked.request_id,
         "origin_host": asked.origin_host,
         "hop_count": 1,
         "host_id": host,
         "target_host_id": host,
-        "partial": false,
+        "partial": !status.ok,
         "truncated": false,
-        "host_status": [PerHostStatus::complete(host)],
+        "host_status": [status],
         field: items,
     })
 }

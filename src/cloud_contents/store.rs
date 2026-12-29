@@ -78,6 +78,9 @@ impl Store {
 
     /// The bytes of one object of the index, from the cache if they are there.
     pub fn read(&self, folder: &str, name: &str, deadline: Option<Instant>) -> Result<Vec<u8>> {
+        if self.limit == 0 {
+            self.shrink();
+        }
         let cached = self.folder.join(folder).join(name);
         if let Ok(bytes) = fs::read(&cached) {
             if is_whole(folder, name, &bytes) {
@@ -109,10 +112,14 @@ impl Store {
     fn keep(&self, file: &Path, cached: &Path) -> Result<()> {
         fs::create_dir_all(cached.parent().context("a cache without a folder")?)?;
         fs::rename(file, cached)?;
+        self.shrink();
+        Ok(())
+    }
+
+    fn shrink(&self) {
         for path in surplus(self.cached_files(), self.limit) {
             let _ = fs::remove_file(path);
         }
-        Ok(())
     }
 
     fn cached_files(&self) -> Vec<Cached> {

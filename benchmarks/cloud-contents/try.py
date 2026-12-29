@@ -56,6 +56,8 @@ class Trial:
                 return self
             except OSError:
                 time.sleep(0.1)
+        self.server.kill()
+        self.server.wait()
         raise SystemExit("the server did not start")
 
     def __exit__(self, *_):

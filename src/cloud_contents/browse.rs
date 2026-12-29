@@ -19,7 +19,7 @@ pub fn read_lines(
     lines: std::ops::RangeInclusive<u64>,
     bytes: usize,
     deadline: Instant,
-) -> Result<(Vec<MatchLine>, bool)> {
+) -> Result<(Vec<MatchLine>, bool, Vec<String>)> {
     let place = [path.to_owned()];
     for disk in config.disks_of(host) {
         let root = disk.root();
@@ -27,7 +27,7 @@ pub fn read_lines(
             continue;
         }
         let store = Store::new(config, &disk.index);
-        let (catalog, _) = catalog(&store, disk, deadline)?;
+        let (catalog, problems) = catalog(&store, disk, deadline)?;
         let Some(row) = catalog
             .rows
             .iter()
@@ -50,7 +50,8 @@ pub fn read_lines(
                     .filter(|part| part.doc == *id),
             );
         }
-        return Ok(cut_out(parts, lines, bytes));
+        let (lines, more) = cut_out(parts, lines, bytes);
+        return Ok((lines, more, problems));
     }
     bail!("{path} is not in the index of this cloud disk")
 }
@@ -94,8 +95,9 @@ pub fn directory(
     host: &str,
     path: &str,
     deadline: Instant,
-) -> Result<Vec<DirectoryEntry>> {
+) -> Result<(Vec<DirectoryEntry>, Vec<String>)> {
     let path = path.trim_end_matches('/');
+    let mut known = None;
     for disk in config.disks_of(host) {
         let root = disk.root();
         let folder = match path.strip_prefix(&*root) {
@@ -104,10 +106,15 @@ pub fn directory(
             _ => continue,
         };
         let store = Store::new(config, &disk.index);
-        let (catalog, _) = catalog(&store, disk, deadline)?;
-        return Ok(children(&catalog.rows, &root, folder));
+        let (catalog, problems) = catalog(&store, disk, deadline)?;
+        let entries = children(&catalog.rows, &root, folder);
+        // Another disk may cover the same folder.
+        if !entries.is_empty() {
+            return Ok((entries, problems));
+        }
+        known.get_or_insert((entries, problems));
     }
-    bail!("{path} is not on a connected cloud disk")
+    known.with_context(|| format!("{path} is not on a connected cloud disk"))
 }
 
 fn children(rows: &[Row], root: &str, folder: &str) -> Vec<DirectoryEntry> {
@@ -149,15 +156,17 @@ pub fn paths(
     roots: &[String],
     limit: usize,
     deadline: Instant,
-) -> Result<(Vec<SearchHit>, bool)> {
+) -> Result<(Vec<SearchHit>, bool, Vec<String>)> {
     let mut hits = Vec::new();
+    let mut problems = Vec::new();
     for disk in config.disks_of(host) {
         let root = disk.root();
         let Some(scope) = Scope::new(&root, roots, &[])? else {
             continue;
         };
         let store = Store::new(config, &disk.index);
-        let (catalog, _) = catalog(&store, disk, deadline).context(root.clone())?;
+        let (catalog, problem) = catalog(&store, disk, deadline).context(root.clone())?;
+        problems.extend(problem);
         let found = catalog
             .rows
             .iter()
@@ -173,7 +182,7 @@ pub fn paths(
     }
     let more = hits.len() > limit;
     hits.truncate(limit);
-    Ok((hits, more))
+    Ok((hits, more, problems))
 }
 
 #[cfg(test)]

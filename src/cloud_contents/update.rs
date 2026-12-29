@@ -21,7 +21,10 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs,
     path::{Component, Path},
-    sync::{mpsc, Arc},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -33,8 +36,12 @@ const BATCH_BYTES: u64 = 256 << 20;
 /// Packs with less text than this are joined when there are many of them.
 const SMALL_PACK: u64 = 4 << 20;
 const MANY_SMALL: usize = 16;
-/// A long first run becomes searchable step by step, and loses at most this much when cut off.
+/// A long first run becomes searchable step by step, and loses about this much when cut off.
 const PUBLISH_EVERY: Duration = Duration::from_secs(30 * 60);
+/// New index files wait on this machine for that; its scratch folder may be in memory.
+const MOST_STAGED: u64 = 64 << 20;
+/// Readers that never end each hold a thread and a document.
+const MOST_STUCK: usize = 8;
 /// Clouds that answer "too many requests" need a moment.
 const LIST_AGAIN: [Duration; 3] = [
     Duration::from_secs(5),
@@ -131,7 +138,13 @@ fn update(config: &CloudContentsConfig, disk: &CloudDisk, reader: &Reader) -> Re
     ensure!(!nothing, "the cloud did not list {}", disk.root());
     let listing_seconds = started.elapsed().as_secs();
     let exclude = scope::globs(excludes.iter().map(String::as_str))?;
-    let plan = plan::plan(&old, &listing, &exclude, config.max_file_mib << 20);
+    let plan = plan::plan(
+        &old,
+        &listing,
+        &exclude,
+        config.max_file_mib << 20,
+        &disk.folder(),
+    );
     let mut run = Run {
         config,
         disk,
@@ -162,6 +175,7 @@ fn update(config: &CloudContentsConfig, disk: &CloudDisk, reader: &Reader) -> Re
     let same = plan.fetch.is_empty()
         && run.catalog.rows == old.rows
         && run.catalog.head.unlisted == old.head.unlisted
+        && run.catalog.head.unreadable == old.head.unreadable
         && run.catalog.head.left == old.head.left;
     if !same || old.head.number == 0 {
         run.join_small_packs()?;
@@ -233,7 +247,11 @@ impl Run<'_> {
                 tracing::warn!("nothing arrives any more; the rest waits for the next update");
                 break;
             }
-            if published.elapsed() >= PUBLISH_EVERY {
+            if self.reader.stuck.load(Ordering::Relaxed) >= MOST_STUCK {
+                tracing::warn!("too many documents never end; the rest waits for the next update");
+                break;
+            }
+            if published.elapsed() >= PUBLISH_EVERY || self.writer.stored() >= MOST_STAGED {
                 self.publish()?;
                 published = Instant::now();
             }
@@ -306,6 +324,7 @@ impl Run<'_> {
         }
         let text = match self.reader.text(file) {
             Ok(text) => text,
+            Err(why) if passes(&why) => return Ok(State::Waiting),
             Err(why) => return Ok(State::Unread { why }),
         };
         for (first_line, part) in pack::cut(&text, PACK_BYTES) {
@@ -392,6 +411,10 @@ impl Writer {
         })
     }
 
+    fn stored(&self) -> u64 {
+        self.packs.iter().map(|pack| pack.stored).sum()
+    }
+
     fn write(&self, folder: &str, name: &str, bytes: &[u8]) -> Result<()> {
         let folder = self.stage.path().join(folder);
         fs::create_dir_all(&folder)?;
@@ -467,6 +490,7 @@ impl Writer {
 struct Reader {
     app: Arc<AppConfig>,
     ocr: Arc<Option<OcrEngine>>,
+    stuck: AtomicUsize,
 }
 
 impl Reader {
@@ -480,6 +504,7 @@ impl Reader {
         Self {
             app: Arc::new(app),
             ocr: Arc::new(ocr.flatten()),
+            stuck: AtomicUsize::new(0),
         }
     }
 
@@ -500,10 +525,18 @@ impl Reader {
             Ok(Ok(Some(text))) => Ok(text),
             Ok(Ok(None)) => Err(NOT_TEXT.to_owned()),
             Ok(Err(error)) => Err(short_reason(&error)),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err("reading it takes too long".to_owned()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.stuck.fetch_add(1, Ordering::Relaxed);
+                Err("reading it takes too long".to_owned())
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => Err("it breaks the reader".to_owned()),
         }
     }
+}
+
+/// No free OCR worker says nothing about the document: the next update asks again.
+fn passes(why: &str) -> bool {
+    why.starts_with("mesh OCR deferred")
 }
 
 /// The innermost error only: the outer ones name the scratch file.
@@ -529,6 +562,12 @@ mod tests {
         ] {
             assert_eq!(is_plain(path), expected, "{path}");
         }
+    }
+
+    #[test]
+    fn only_a_missing_ocr_worker_is_asked_again() {
+        assert!(passes("mesh OCR deferred: no available OCR worker"));
+        assert!(!passes("bad zip"));
     }
 
     #[test]

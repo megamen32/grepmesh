@@ -62,6 +62,13 @@ impl CloudDisk {
         crate::disk_usage::cloud::root(&self.remote)
     }
 
+    /// The folder of the cloud that is searched, empty for all of it.
+    pub fn folder(&self) -> String {
+        let root = self.root();
+        let folder = root.split_once(':').map_or("", |(_, folder)| folder);
+        folder.trim_matches('/').to_owned()
+    }
+
     /// The name of the place among the machines: `yadisk`.
     pub fn host(&self) -> &str {
         self.remote.split(':').next().unwrap_or(&self.remote)
@@ -71,6 +78,18 @@ impl CloudDisk {
 impl CloudContentsConfig {
     pub fn disks_of<'a>(&'a self, host: &'a str) -> impl Iterator<Item = &'a CloudDisk> {
         self.disks.iter().filter(move |disk| disk.host() == host)
+    }
+
+    /// Without the disks whose name already belongs to a machine: the machine keeps it.
+    pub fn without_names(mut self, taken: impl Fn(&str) -> bool) -> Self {
+        self.disks.retain(|disk| {
+            let clash = taken(disk.host());
+            if clash {
+                tracing::error!("{} is not searched: a host has this name", disk.remote);
+            }
+            !clash
+        });
+        self
     }
 
     pub fn hosts(&self) -> std::collections::BTreeSet<String> {
@@ -108,5 +127,30 @@ mod tests {
         assert_eq!(Vec::from_iter(config.hosts()), ["box", "other"]);
         let roots: Vec<_> = config.disks_of("box").map(CloudDisk::root).collect();
         assert_eq!(roots, ["box:/a", "box:/b"]);
+    }
+
+    fn disk(remote: &str) -> CloudDisk {
+        CloudDisk {
+            remote: remote.into(),
+            index: "box:index".into(),
+            exclude_globs: vec![],
+        }
+    }
+
+    #[test]
+    fn a_machine_keeps_its_name() {
+        let config = CloudContentsConfig {
+            disks: vec![disk("box:docs"), disk("other:")],
+            ..CloudContentsConfig::default()
+        };
+        let left = config.without_names(|name| name == "box");
+        assert_eq!(left.disks, [disk("other:")]);
+    }
+
+    #[test]
+    fn the_folder_of_a_disk_has_no_outer_slashes() {
+        assert_eq!(disk("box:").folder(), "");
+        assert_eq!(disk("box:/a/b/").folder(), "a/b");
+        assert_eq!(disk("box:a").folder(), "a");
     }
 }

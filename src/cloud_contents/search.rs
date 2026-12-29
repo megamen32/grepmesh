@@ -156,6 +156,10 @@ fn settle(results: Vec<Read>, limit: usize) -> Answer {
     answer
         .hits
         .sort_by(|a, b| (&a.path, a.line_number).cmp(&(&b.path, b.line_number)));
+    // A text that was stored twice is still one place.
+    answer
+        .hits
+        .dedup_by(|a, b| (&a.path, a.line_number, a.column) == (&b.path, b.line_number, b.column));
     answer.truncated |= answer.hits.len() > limit;
     answer.hits.truncate(limit);
     if let Some(why) = failed.first() {
@@ -267,7 +271,8 @@ fn hits(
         for found in query.lines(part, question.limit + 1) {
             let context = context(part, &found, question.context_lines);
             let (text, at) = shortened(&part.text[found.span.clone()], found.at);
-            hits.extend(rows.iter().map(|row| SearchHit {
+            let room = question.limit + 1 - hits.len();
+            hits.extend(rows.iter().take(room).map(|row| SearchHit {
                 host_id: disk.host().to_owned(),
                 path: shown(&root, &row.path),
                 line_number: found.line as usize,

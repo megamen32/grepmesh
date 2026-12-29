@@ -244,6 +244,17 @@ mod tests {
     }
 
     #[test]
+    fn a_json_line_names_the_machine_that_holds_the_file() {
+        let hit = |source: Value| json!({"host_id": "a", "source_host": source, "path": "/x", "line_number": 3, "text": "t"});
+        let line = |host| json!({"host": host, "path": "/x", "line": 3, "text": "t"});
+        assert_eq!(json_hit(&hit(json!("b"))), line("b"));
+        assert_eq!(json_hit(&hit(Value::Null)), line("a"));
+        let mut without = hit(Value::Null);
+        without.as_object_mut().unwrap().remove("source_host");
+        assert_eq!(json_hit(&without), line("a"));
+    }
+
+    #[test]
     fn errors_and_notes_name_their_host() {
         let data = json!({"host_status": [
             {"host_id": "a", "ok": true, "error": null},

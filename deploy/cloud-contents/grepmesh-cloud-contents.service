@@ -20,5 +20,5 @@ MemoryMax=4G
 MemorySwapMax=1G
 TasksMax=256
 # The first run of a disk with a million files takes most of a day. A run that is cut off
-# loses at most half an hour: the next one goes on from there.
+# loses about half an hour: the next one goes on from there.
 TimeoutStartSec=2d
