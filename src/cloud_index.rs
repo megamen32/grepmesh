@@ -33,6 +33,7 @@ pub struct CloudIndex {
     remotes: Vec<String>,
     rclone: PathBuf,
     config: CloudContentIndexConfig,
+    exclude_globs: globset::GlobSet,
     database: PathBuf,
     refresh_lock: Arc<Mutex<()>>,
 }
@@ -80,11 +81,20 @@ impl CloudIndex {
         fs::create_dir_all(&state_dir)
             .with_context(|| format!("create cloud index state {}", state_dir.display()))?;
         let database = state_dir.join("index.sqlite3");
+        let mut excludes =
+            crate::config::default_exclude_globs_for(app.redaction.index_secret_files);
+        excludes.extend(app.exclude_globs.iter().cloned());
+        excludes.extend(app.limits.index_activity.exclude_globs.iter().cloned());
+        let mut exclude_builder = GlobSetBuilder::new();
+        for pattern in excludes {
+            exclude_builder.add(Glob::new(&pattern)?);
+        }
         let index = Arc::new(Self {
             app: app.clone(),
             remotes: config.remotes.clone(),
             rclone: config.rclone.clone(),
             config: config.content_index.clone(),
+            exclude_globs: exclude_builder.build()?,
             database,
             refresh_lock: Arc::new(Mutex::new(())),
         });
@@ -228,6 +238,13 @@ impl CloudIndex {
                     break;
                 }
                 seen += 1;
+                if self.exclude_globs.is_match(&object.path)
+                    || self
+                        .exclude_globs
+                        .is_match(remote_path(remote, &object.path))
+                {
+                    continue;
+                }
                 let outcome = self.index_object(&mut db, remote, &object, epoch, deadline)?;
                 report.files_read += outcome.0;
                 report.bytes_read += outcome.1;
