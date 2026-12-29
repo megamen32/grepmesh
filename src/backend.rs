@@ -1306,17 +1306,18 @@ impl LocalBackend {
         {
             let query = query.to_owned();
             let globs = path_globs.clone();
+            let remote_mode = snapshot_mode.clone();
             pages.push(
                 async move {
                     let hits = tokio::task::spawn_blocking(move || match read_roots {
                         Some(allowed) => store.search_filtered_authorized(
                             &query,
                             limit,
-                            &snapshot_mode,
+                            &remote_mode,
                             &globs,
                             &allowed,
                         ),
-                        None => store.search_filtered(&query, limit, &snapshot_mode, &globs),
+                        None => store.search_filtered(&query, limit, &remote_mode, &globs),
                     })
                     .await??;
                     Ok(SearchOutcome {
