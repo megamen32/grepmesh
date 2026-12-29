@@ -58,7 +58,7 @@ fn by_age(names: Vec<String>) -> Vec<String> {
 
 /// Packs and filters are named after their bytes.
 fn is_whole(folder: &str, name: &str, bytes: &[u8]) -> bool {
-    folder == CATALOGS || name.split('.').next() == Some(&pack::id(bytes))
+    folder == CATALOGS || name.split('.').next() == Some(pack::id(bytes).as_str())
 }
 
 impl Store {
