@@ -123,9 +123,13 @@ impl CloudIndex {
     }
 
     pub fn is_remote_root(&self, value: &str) -> bool {
-        self.remotes
-            .iter()
-            .any(|remote| value == remote || value == remote_path(remote, ""))
+        self.remote_for_root(value).is_some()
+    }
+
+    fn remote_for_root(&self, value: &str) -> Option<&str> {
+        self.remotes.iter().find_map(|remote| {
+            (value == remote || value == remote_path(remote, "")).then_some(remote.as_str())
+        })
     }
 
     pub fn is_cloud_path(&self, path: &Path) -> bool {
@@ -490,7 +494,7 @@ impl CloudIndex {
             roots
                 .iter()
                 .filter(|root| self.is_remote_root(root))
-                .map(|root| root.trim_end_matches(':').to_owned()),
+                .filter_map(|root| self.remote_for_root(root).map(str::to_owned)),
         );
         let mut rows = statement.query(rusqlite::params_from_iter(values.iter()))?;
         let regex = matches!(mode, SearchMode::Regex)
