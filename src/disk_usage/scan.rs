@@ -61,7 +61,8 @@ pub fn run(config: &DiskUsageConfig) -> Result<()> {
 }
 
 fn scan_disk(config: &DiskUsageConfig, root: &Path, exclude: &GlobSet) -> Result<()> {
-    let mut turn = || pace::wait_for_turn(config.pause_io_pressure, config.stop_io_pressure);
+    let host = Path::new(pace::HOST_PRESSURE);
+    let mut turn = || pace::wait_for_turn(host, config.pause_io_pressure, config.stop_io_pressure);
     ensure!(turn(), "stopped: the host is busy");
     let started = now();
     let (entries, totals) = walk::walk(root, exclude, config.min_kib, &mut turn)?;

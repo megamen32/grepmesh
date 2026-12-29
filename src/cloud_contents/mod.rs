@@ -41,8 +41,10 @@ pub struct CloudContentsConfig {
     /// Read scanned PDFs with this host's `ocr` settings.
     pub ocr: bool,
     /// An update waits before each batch of downloads while this share of time, in percent,
-    /// everything on the host stands still for its disks (`full avg60` of the kernel).
+    /// everything counted in `pressure_file` stands still for its disks (`full avg60`).
     pub pause_io_pressure: u32,
+    /// The whole host, or the `io.pressure` of the cgroup of a service that must not suffer.
+    pub pressure_file: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +111,7 @@ impl Default for CloudContentsConfig {
             max_file_mib: 256,
             ocr: false,
             pause_io_pressure: 25,
+            pressure_file: PathBuf::from(crate::disk_usage::pace::HOST_PRESSURE),
         }
     }
 }
