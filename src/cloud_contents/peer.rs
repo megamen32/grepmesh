@@ -80,10 +80,23 @@ pub(crate) async fn call(
     max_bytes: usize,
 ) -> Result<Value> {
     let (host, tool) = (host.to_owned(), tool.to_owned());
-    let answer =
-        tokio::task::spawn_blocking(move || answer(&clouds, &host, &tool, arguments, max_bytes));
+    let answer = tokio::task::spawn_blocking(move || {
+        let answer = answer(&clouds, &host, &tool, arguments, max_bytes);
+        give_memory_back();
+        answer
+    });
     let text = serde_json::to_string(&answer.await.context("cloud search stopped")??)?;
     Ok(json!({"content": [{"type": "text", "text": text}], "isError": false}))
+}
+
+/// Packs are unpacked on many threads, and the allocator would keep hundreds of MiB of that
+/// for a next search that may come tomorrow.
+fn give_memory_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: it only returns free pages to the system and may be called at any time.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 fn answer(

@@ -96,6 +96,19 @@ def change(trial, folder):
     print("change: ok")
 
 
+def many_updates(trial, folder):
+    """Every update adds a small part to the index; when there are many, they become one."""
+    for n in range(18):
+        (folder / ("small-%d.txt" % n)).write_text("smallword%d here\n" % n)
+        report = trial.update()
+    (folder / "small-3.txt").unlink()
+    assert report["packs"] < 10, report
+    trial.update()
+    for n in range(18):
+        assert trial.find("smallword%d here" % n) == ([] if n == 3 else ["small-%d.txt" % n]), n
+    print("many updates: ok")
+
+
 def main(bin_dir, work, remote, index, answers, *flags):
     trial = Trial(bin_dir, work, remote, index)
     trial.update()
@@ -103,7 +116,9 @@ def main(bin_dir, work, remote, index, answers, *flags):
     with trial:
         failed = trial.check(answers)
         if not failed and "--change" in flags:
-            change(trial, pathlib.Path(answers.removesuffix("-answers.json")))
+            folder = pathlib.Path(answers.removesuffix("-answers.json"))
+            change(trial, folder)
+            many_updates(trial, folder)
     return failed
 
 
