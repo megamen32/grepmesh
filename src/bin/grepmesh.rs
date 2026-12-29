@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::time::Duration;
@@ -10,6 +10,8 @@ use std::time::Duration;
 #[derive(Debug, Parser)]
 #[command(name = "grepmesh")]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// The query is a regular expression.
     #[arg(long, conflicts_with = "ignore_case")]
     regex: bool,
@@ -26,7 +28,23 @@ struct Args {
     #[arg(long)]
     json: bool,
     #[arg(allow_hyphen_values = true)]
-    query: String,
+    query: Option<String>,
+}
+
+/// Invoke any read-only MCP question with the same JSON arguments.
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Invoke an MCP tool directly. The argument object is passed unchanged.
+    Tool {
+        /// MCP tool name, such as find_paths or disk_usage.
+        name: String,
+        /// JSON object accepted by that MCP tool.
+        #[arg(long, default_value = "{}")]
+        args: String,
+        /// Print one JSON answer.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn question(args: &Args) -> Value {
@@ -39,8 +57,33 @@ fn question(args: &Args) -> Value {
         [] => json!("*"),
         hosts => json!(hosts),
     };
-    json!({"query": args.query, "hosts": hosts, "roots": args.folders, "mode": mode,
+    json!({"query": args.query.as_deref().unwrap_or_default(), "hosts": hosts, "roots": args.folders, "mode": mode,
         "verbose": true, "wait_ms": 1})
+}
+
+fn tool_question(command: &Command) -> Result<(&str, Value, bool)> {
+    match command {
+        Command::Tool { name, args, json } => Ok((
+            name.as_str(),
+            serde_json::from_str(args).context("--args must be a JSON object")?,
+            *json,
+        )),
+    }
+}
+
+fn print_tool_answer(data: &Value, json_output: bool) -> Result<()> {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    if json_output {
+        writeln!(out, "{}", data)?;
+    } else if let Some(results) = data.get("results").and_then(Value::as_array) {
+        for result in results {
+            writeln!(out, "{}", result)?;
+        }
+    } else {
+        writeln!(out, "{}", data)?;
+    }
+    out.flush()?;
+    Ok(())
 }
 
 /// What each machine says about the limits of its answer.
@@ -126,7 +169,19 @@ fn call(
 
 fn run() -> Result<i32> {
     let args = Args::parse();
-    if args.query.trim().is_empty() {
+    if let Some(command) = &args.command {
+        let (name, arguments, json_output) = tool_question(command)?;
+        let url =
+            std::env::var("GREPMESH_URL").unwrap_or_else(|_| "http://127.0.0.1:9419/mcp".into());
+        let token = std::env::var("GREPMESH_PEER_TOKEN").ok();
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()?;
+        let data = call(&client, &url, token.as_deref(), name, arguments)?;
+        print_tool_answer(&data, json_output)?;
+        return Ok(0);
+    }
+    if args.query.as_deref().unwrap_or_default().trim().is_empty() {
         return Err(anyhow!("the query is empty"));
     }
     let url = std::env::var("GREPMESH_URL").unwrap_or_else(|_| "http://127.0.0.1:9419/mcp".into());
@@ -271,5 +326,21 @@ mod tests {
             &json!({"partial":true,"state":"running"}),
             true
         ));
+    }
+
+    #[test]
+    fn tool_question_preserves_the_mcp_request_object() {
+        let command = Command::Tool {
+            name: "find_paths".into(),
+            args: r#"{"pattern":"needle","hosts":["archive"],"max_matches":7}"#.into(),
+            json: true,
+        };
+        let (name, args, json) = tool_question(&command).unwrap();
+        assert_eq!(name, "find_paths");
+        assert_eq!(
+            args,
+            serde_json::json!({"pattern":"needle","hosts":["archive"],"max_matches":7})
+        );
+        assert!(json);
     }
 }
