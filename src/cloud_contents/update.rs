@@ -261,7 +261,8 @@ impl Run<'_> {
 
     fn wait_for_the_disks(&mut self) {
         let started = Instant::now();
-        pace::wait_for_turn(self.config.pause_io_pressure, NEVER_GIVE_UP);
+        let file = &self.config.pressure_file;
+        pace::wait_for_turn(file, self.config.pause_io_pressure, NEVER_GIVE_UP);
         self.report.waited_seconds += started.elapsed().as_secs();
     }
 

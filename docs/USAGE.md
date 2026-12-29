@@ -178,7 +178,8 @@ What the settings mean:
 | `parallel` | 8 | files moved at once |
 | `max_file_mib` | 256 | larger text files and documents are not searched |
 | `ocr` | false | read scanned PDFs with this host's `ocr` settings |
-| `pause_io_pressure` | 25 | an update waits while the host is this busy with its disks, in percent (`full avg60` in `/proc/pressure/io`) |
+| `pause_io_pressure` | 25 | an update waits while the host is this busy with its disks, in percent (`full avg60` in `pressure_file`) |
+| `pressure_file` | `/proc/pressure/io` | what counts as busy. On a host that is always busy name the service that must not suffer, for example `/sys/fs/cgroup/system.slice/postgresql.service/io.pressure` |
 
 Both the downloads of an update and the cache lie in `cache_dir`. On a host whose disk is busy point it to a folder in RAM such as `/dev/shm/grepmesh-cloud-contents`: an update needs about 1 GiB there, and after a restart the cache just fills again.
 
