@@ -29,6 +29,7 @@ pub(crate) struct SyncStats {
     pub downloaded_files: u64,
     pub downloaded_bytes: u64,
     pub skipped_files: u64,
+    pub not_searched_files: u64,
     pub partial: bool,
     pub errors: Vec<String>,
 }
@@ -100,7 +101,8 @@ impl CloudIndex {
         let mut connection = open(&self.config.path)?;
         if !force && !stale(&connection, self.config.refresh_ms)? {
             return Ok(SyncStats {
-                partial: has_partial(&connection)?,
+                partial: has_listing_error(&connection)?,
+                not_searched_files: not_searched_files(&connection)?,
                 ..SyncStats::default()
             });
         }
@@ -124,7 +126,8 @@ impl CloudIndex {
             "INSERT INTO cloud_meta(key,value) VALUES ('last_sync_ms',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![now_ms()],
         )?;
-        total.partial |= has_partial(&connection)?;
+        total.partial |= has_listing_error(&connection)?;
+        total.not_searched_files = not_searched_files(&connection)?;
         Ok(total)
     }
 
@@ -176,16 +179,22 @@ impl CloudIndex {
             }
         }
         found.sort_by(|a, b| a.remote.cmp(&b.remote).then(a.path.cmp(&b.path)));
-        Ok((found, has_partial(&connection)?))
+        Ok((found, has_listing_error(&connection)?))
+    }
+
+    pub(crate) fn has_unsearched(&self) -> Result<bool> {
+        Ok(not_searched_files(&open(&self.config.path)?)? > 0)
     }
 
     pub(crate) fn search_cli(&self, request: &CliQuery) -> Result<serde_json::Value> {
         self.sync(false)?;
         let (hits, partial) =
             self.search(&request.query, Some(&request.path), request.regex, 1_000)?;
+        let not_searched_files = not_searched_files(&open(&self.config.path)?)?;
         Ok(json!({
             "paths": hits.into_iter().map(|hit| format!("{}{}", cloud_root(&hit.remote), hit.path)).collect::<Vec<_>>(),
             "complete": !partial,
+            "not_searched_files": not_searched_files,
         }))
     }
 
@@ -219,6 +228,7 @@ impl SyncStats {
         self.downloaded_files += other.downloaded_files;
         self.downloaded_bytes += other.downloaded_bytes;
         self.skipped_files += other.skipped_files;
+        self.not_searched_files += other.not_searched_files;
         self.partial |= other.partial;
         self.errors.extend(other.errors);
     }
@@ -253,12 +263,7 @@ fn stale(connection: &Connection, refresh_ms: u64) -> Result<bool> {
     Ok(last.is_none_or(|last| now_ms().saturating_sub(last) >= refresh_ms))
 }
 
-fn has_partial(connection: &Connection) -> Result<bool> {
-    let errors: i64 = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM cloud_files WHERE error IS NOT NULL)",
-        [],
-        |row| row.get(0),
-    )?;
+fn has_listing_error(connection: &Connection) -> Result<bool> {
     let listing_error: Option<String> = connection
         .query_row(
             "SELECT value FROM cloud_meta WHERE key LIKE 'remote:%:error' LIMIT 1",
@@ -266,7 +271,15 @@ fn has_partial(connection: &Connection) -> Result<bool> {
             |row| row.get(0),
         )
         .optional()?;
-    Ok(errors != 0 || listing_error.is_some())
+    Ok(listing_error.is_some())
+}
+
+fn not_searched_files(connection: &Connection) -> Result<u64> {
+    Ok(connection.query_row(
+        "SELECT COUNT(*) FROM cloud_files WHERE error IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 fn sync_remote(
@@ -312,7 +325,6 @@ fn sync_remote(
             }
             Err(error) => {
                 replace_body(connection, remote, &file, "", Some(&error.to_string()))?;
-                stats.partial = true;
                 stats.downloaded_files += 1;
                 stats.downloaded_bytes += file.size;
             }

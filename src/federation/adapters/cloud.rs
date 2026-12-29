@@ -43,10 +43,11 @@ impl SourceAdapter for Cloud {
             let page = tokio::task::spawn_blocking(move || {
                 index.sync(false)?;
                 let (hits, partial) = index.search(&query, root.as_deref(), regex, limit + 1)?;
-                Ok::<_, anyhow::Error>((hits, partial))
+                let not_searched = index.has_unsearched()?;
+                Ok::<_, anyhow::Error>((hits, partial, not_searched))
             })
             .await??;
-            let (hits, partial) = page;
+            let (hits, partial, not_searched) = page;
             let truncated = hits.len() > limit;
             Ok(Page {
                 hits: hits
@@ -66,6 +67,7 @@ impl SourceAdapter for Cloud {
                     .collect(),
                 partial,
                 truncated,
+                degraded: not_searched.then_some(vec!["not_searched"]).unwrap_or_default(),
                 ..Page::default()
             })
         })
