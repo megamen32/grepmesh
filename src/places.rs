@@ -236,6 +236,7 @@ async fn answer(settings: &Settings, stream: &mut UnixStream) -> Result<()> {
     let mut from_client = BufReader::new(from_client.take(MAX_REQUEST_BYTES));
     let mut line = String::new();
     from_client.read_line(&mut line).await?;
+    from_client.get_mut().set_limit(u64::MAX);
     let asked: Question = serde_json::from_str(&line).context("read question")?;
     // The client's word is not enough: the same rule holds on this side.
     let mode = match asked.ignore_case {
@@ -489,6 +490,25 @@ mod tests {
         )
         .await;
         service.abort();
+    }
+
+    #[tokio::test]
+    async fn the_longest_question_is_not_taken_for_a_client_that_left() {
+        let settings = Settings {
+            socket: PathBuf::new(),
+            client_uid: 0,
+            roots: vec![],
+            kubernetes: ["sh", "-c", "sleep 0.2; echo '{}'"]
+                .map(str::to_owned)
+                .into(),
+            timeout_ms: 5000,
+        };
+        let asked = question(VALUE, &SearchMode::Ranked, &[]).unwrap();
+        let line = serde_json::to_string(&asked).unwrap();
+        let line = format!("{line:<0$}\n", MAX_REQUEST_BYTES as usize - 1);
+        let (mut client, mut service) = UnixStream::pair().unwrap();
+        client.write_all(line.as_bytes()).await.unwrap();
+        answer(&settings, &mut service).await.unwrap();
     }
 
     async fn searched(socket: PathBuf, read_roots: Option<Vec<String>>) -> (Vec<String>, String) {

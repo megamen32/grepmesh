@@ -451,8 +451,11 @@ impl SearchJobs {
 
     fn keep_for_cancel(&self, job_id: &str, task: tokio::task::AbortHandle) {
         if let Ok(mut jobs) = self.inner.lock() {
-            if let Some(job) = jobs.get_mut(job_id) {
-                job.tasks.push(task);
+            match jobs.get_mut(job_id) {
+                // A repeated start knows the id already and may have cancelled it.
+                Some(job) if job.cancelled => task.abort(),
+                Some(job) => job.tasks.push(task),
+                None => {}
             }
         }
     }
@@ -472,11 +475,12 @@ impl SearchJobs {
         if !Self::mark_cancelled(job) {
             return Ok(());
         }
-        self.persist(job_id, job)?;
-        self.complete_telemetry(job_id, None, true, job.results.len(), "cancelled")?;
+        // The search has ended either way, so its readers hear of it before a full disk does.
         self.changes
             .send_modify(|revision| *revision = revision.wrapping_add(1));
-        Ok(())
+        let saved = self.persist(job_id, job);
+        self.complete_telemetry(job_id, None, true, job.results.len(), "cancelled")?;
+        saved
     }
 
     /// Whether there was anything left to cancel.

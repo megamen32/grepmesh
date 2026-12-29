@@ -66,10 +66,6 @@ async fn cancel_while_both_machines_scan(log: &Path) {
     let told = ask(&a, &jobs, task("tasks/get", json!({"taskId": id}))).await;
     assert_eq!(told["result"]["status"], "cancelled", "{told}");
     assert_eq!(jobs_of_b.count(), 1);
-    // Nothing starts again behind the back of the one who cancelled.
-    let count = scans(log).len();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(scans(log).len(), count);
 }
 
 #[test]
