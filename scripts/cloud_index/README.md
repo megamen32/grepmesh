@@ -115,6 +115,27 @@ unavailable scope or result limit remains explicit in partial/truncated flags.
 
 ## Source refresh without native SQLite
 
+### Any rclone remote
+
+`rclone_export.py` is the cloud edge adapter.  Give it any configured rclone
+remote (`yadisk:`, `drive:folder`, `alias:sample`, and so on); it lists files,
+copies only the selected source into the configured RAM root, and then invokes
+the same `grepmesh --cloud-export` extractor used for local sources.  The
+resulting JSONL is therefore consumed by the existing `refresh_source.py`
+publisher and reader rather than by a second search implementation.  A source
+policy can use it as its `command` in `refresh_fleet.py`:
+
+```json
+["python3", "scripts/cloud_index/rclone_export.py",
+ "--remote", "yadisk:grepmesh-index-check/sample-open-1",
+ "--root", "/dev/shm/grepmesh-cloud/source",
+ "--grepmesh", "/path/to/grepmesh-mcp", "--config", "/path/to/config.json"]
+```
+
+The adapter reports listing/copy failures to the existing refresh failure
+receipt, so the previous complete generation remains active.  It does not
+delete or overwrite the remote and works with rclone remotes by name.
+
 `grepmesh-mcp --config CONFIG --cloud-export-roots` streams configured source
 roots using the existing text/document/OCR/STT extractors. It does not open a
 native index. Pipe the JSONL stream into `refresh_source.py --host HOST
