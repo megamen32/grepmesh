@@ -368,7 +368,7 @@ fn download_and_extract(
     }
     let result = extract(&target, file.size, config.mode == CloudIndexMode::Full)?;
     let _ = fs::remove_file(&target);
-    result.map(|body| match body {
+    Ok(match result {
         Some(body) => Download::Body {
             body,
             bytes: file.size,
@@ -428,7 +428,7 @@ fn replace_body(
     body: &str,
     error: Option<&str>,
 ) -> Result<()> {
-    let previous = connection
+    let previous: Option<Option<i64>> = connection
         .query_row(
             "SELECT fts_rowid FROM cloud_files WHERE remote=?1 AND path=?2",
             params![remote, file.path],
