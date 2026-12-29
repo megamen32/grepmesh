@@ -19,6 +19,7 @@ mod console_stream;
 pub mod disk_usage;
 mod federation;
 mod hidden_spans;
+mod host_search;
 pub mod index;
 pub mod jobs;
 mod known_secrets;
