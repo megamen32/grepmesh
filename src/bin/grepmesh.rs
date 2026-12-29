@@ -71,17 +71,9 @@ fn tool_question(command: &Command) -> Result<(&str, Value, bool)> {
     }
 }
 
-fn print_tool_answer(data: &Value, json_output: bool) -> Result<()> {
+fn print_tool_answer(data: &Value, _json_output: bool) -> Result<()> {
     let mut out = io::BufWriter::new(io::stdout().lock());
-    if json_output {
-        writeln!(out, "{}", data)?;
-    } else if let Some(results) = data.get("results").and_then(Value::as_array) {
-        for result in results {
-            writeln!(out, "{}", result)?;
-        }
-    } else {
-        writeln!(out, "{}", data)?;
-    }
+    writeln!(out, "{}", data)?;
     out.flush()?;
     Ok(())
 }
@@ -177,9 +169,66 @@ fn run() -> Result<i32> {
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(120))
             .build()?;
-        let data = call(&client, &url, token.as_deref(), name, arguments)?;
+        let mut data = call(&client, &url, token.as_deref(), name, arguments)?;
+        let mut results = data
+            .get("results")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        loop {
+            let state = data.get("state").and_then(Value::as_str);
+            let running = state == Some("running");
+            let cursor = data.get("cursor").and_then(Value::as_str);
+            let Some(cursor) = cursor else {
+                break;
+            };
+            let job = data
+                .get("job_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("tool cursor has no job"))?;
+            if running
+                && data
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .map_or(true, |results| results.is_empty())
+            {
+                std::thread::sleep(Duration::from_millis(
+                    data.get("next_poll_after_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(200)
+                        .min(1000),
+                ));
+            }
+            data = call(
+                &client,
+                &url,
+                token.as_deref(),
+                "search_status",
+                json!({"job_id":job,"cursor":cursor,"page_size":64}),
+            )?;
+            if let Some(page) = data.get("results").and_then(Value::as_array) {
+                results.extend(page.iter().cloned());
+            }
+        }
+        if !results.is_empty() {
+            data["results"] = Value::Array(results.clone());
+            if data.get("matches").is_some() {
+                data["matches"] = Value::Array(results);
+            }
+        }
         print_tool_answer(&data, json_output)?;
-        return Ok(0);
+        return Ok(
+            if matches!(
+                data.get("state").and_then(Value::as_str),
+                Some("running" | "failed" | "lost" | "expired" | "cancelled")
+            ) || data.get("partial").and_then(Value::as_bool) == Some(true)
+                || data.get("truncated").and_then(Value::as_bool) == Some(true)
+            {
+                2
+            } else {
+                0
+            },
+        );
     }
     if args.query.as_deref().unwrap_or_default().trim().is_empty() {
         return Err(anyhow!("the query is empty"));

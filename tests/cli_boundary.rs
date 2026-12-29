@@ -30,9 +30,13 @@ fn run_tool(name: &str, arguments: Value) -> Value {
     let headers = String::from_utf8_lossy(&request[..body_start]);
     let length = headers
         .lines()
-        .find_map(|line| line.strip_prefix("Content-Length: "))
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then_some(value.trim())
+        })
         .unwrap()
-        .trim()
         .parse::<usize>()
         .unwrap();
     while request.len() < body_start + length {
