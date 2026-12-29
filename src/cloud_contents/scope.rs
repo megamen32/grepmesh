@@ -13,9 +13,12 @@ pub fn globs<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Result<GlobSet>
 }
 
 /// Folders that are left out on every machine, except for rules that make no sense in a
-/// cloud: `dev` or `run` is an ordinary folder there, and nobody else searches the logs.
+/// cloud: `dev` or `run` is an ordinary folder there, nobody else searches the logs, and
+/// `.tmp` in a copy of a machine holds work that was kept on purpose.
 fn usual_excludes() -> Vec<String> {
-    const ONLY_ON_MACHINES: &[&str] = &["proc", "sys", "dev", "run", "logs", "log"];
+    const ONLY_ON_MACHINES: &[&str] = &[
+        "proc", "sys", "dev", "run", "logs", "log", ".tmp", "tmp", "temp",
+    ];
     let meant = |glob: &String| {
         let name = glob.trim_start_matches("**/").trim_end_matches("/**");
         !ONLY_ON_MACHINES.contains(&name) && name != "*.log"
@@ -114,6 +117,16 @@ impl Scope {
             && !matches(&self.rejected)
     }
 
+    /// Places of the question that an update leaves out: nothing can be found there.
+    pub fn left_out(&self, excludes: &[String]) -> Result<Vec<String>> {
+        let excludes = globs(excludes.iter().map(String::as_str))?;
+        // `target/**` holds what is in the folder, not the folder.
+        let left = |at: &&String| {
+            !at.is_empty() && (excludes.is_match(at) || excludes.is_match(format!("{at}/x")))
+        };
+        Ok(self.folders.iter().filter(left).cloned().collect())
+    }
+
     /// Whether some file of this folder could belong to the question.
     pub fn touches(&self, folder: &str) -> bool {
         self.is_everything()
@@ -180,6 +193,9 @@ mod tests {
             ("a/backups/x.txt", false),
             ("logs/big.log", false),
             ("dev/plan.md", false),
+            ("a/.tmp/plan.md", false),
+            ("a/tmp/b/notes.txt", false),
+            ("temp/notes.txt", false),
             ("a/.env", false),
         ] {
             assert_eq!(left.is_match(path), expected, "{path}");
@@ -188,6 +204,26 @@ mod tests {
             excludes("box:a", "other:a", &[]).len(),
             usual_excludes().len()
         );
+    }
+
+    #[test]
+    fn a_question_about_a_folder_that_is_left_out_is_told_so() {
+        let left = excludes("box:", "box:grep", &strings(&["backups/**"]));
+        for (roots, expected) in [
+            (&["box:/a/target"][..], &["a/target"][..]),
+            (&["box:/a/target/debug/x.d"], &["a/target/debug/x.d"]),
+            (&["box:/backups", "box:/a"], &["backups"]),
+            (&["box:/a"], &[]),
+            (&["box:"], &[]),
+            (&[], &[]),
+        ] {
+            let scope = Scope::new("box:", &strings(roots), &[]).unwrap().unwrap();
+            assert_eq!(
+                scope.left_out(&left).unwrap(),
+                strings(expected),
+                "{roots:?}"
+            );
+        }
     }
 
     #[test]

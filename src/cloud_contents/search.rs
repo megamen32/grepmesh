@@ -127,7 +127,7 @@ fn search_disk(
         }
     });
     let mut answer = settle(results, question.limit);
-    let mut coverage = answer::coverage(&catalog, scope);
+    let mut coverage = answer::coverage(&catalog, scope, &disk.excludes())?;
     coverage.missing.extend(problems);
     coverage.missing.append(&mut answer.coverage.missing);
     Ok(Answer { coverage, ..answer })

@@ -3,6 +3,7 @@ use super::{
     catalog::{Catalog, State},
     scope::Scope,
 };
+use anyhow::Result;
 
 /// Names shown before "and N more".
 const NAMED: usize = 5;
@@ -44,7 +45,8 @@ pub fn date(unix: i64) -> String {
     format!("{year:04}-{month:02}-{of_month:02} {hour:02}:{minute:02} UTC")
 }
 
-pub fn coverage(catalog: &Catalog, scope: &Scope) -> Coverage {
+/// `excludes`: what an update of this disk leaves out, see `scope::excludes`.
+pub fn coverage(catalog: &Catalog, scope: &Scope, excludes: &[String]) -> Result<Coverage> {
     let head = &catalog.head;
     let rows = || catalog.rows.iter().filter(|row| scope.holds(&row.path));
     let waiting: Vec<String> = rows()
@@ -86,6 +88,14 @@ pub fn coverage(catalog: &Catalog, scope: &Scope) -> Coverage {
             head.unreadable
         ));
     }
+    let left_out = scope.left_out(excludes)?;
+    if !left_out.is_empty() {
+        let left_out: Vec<String> = left_out.iter().map(|at| format!("/{at}")).collect();
+        missing.push(format!(
+            "these places are left out of the index: {}",
+            named(&left_out)
+        ));
+    }
     let mut notes = vec![format!("files as of {}", date(head.listed))];
     if !unread.is_empty() {
         notes.push(format!(
@@ -108,8 +118,12 @@ pub fn coverage(catalog: &Catalog, scope: &Scope) -> Coverage {
             Vec::from_iter(kinds).join("; ")
         ));
     }
-    Coverage { missing, notes }
+    notes.push(LEFT_FOLDERS.to_owned());
+    Ok(Coverage { missing, notes })
 }
+
+const LEFT_FOLDERS: &str = "also left out: package, build and cache folders (node_modules, \
+    target, dist, build, cache and the like) and what `exclude_globs` of this disk names";
 
 pub const NOT_TEXT: &str = "not text";
 
@@ -157,7 +171,7 @@ mod tests {
             let scope = Scope::new("box:", &[root.to_owned()], &[])
                 .unwrap()
                 .unwrap();
-            coverage(&catalog, &scope)
+            coverage(&catalog, &scope, &["skipped/**".to_owned()]).unwrap()
         };
         let a = about("box:/a");
         assert!(a.missing.is_empty(), "{a:?}");
@@ -167,9 +181,12 @@ mod tests {
             "a/broken.docx (bad zip)",
             "no text: 1",
             "archives: 2",
+            "node_modules",
         ] {
             assert!(notes.contains(part), "{part} in {notes}");
         }
+        let skipped = about("box:/skipped/deep").missing.join("\n");
+        assert!(skipped.contains("/skipped/deep"), "{skipped}");
         let all = about("box:").missing.join("\n");
         assert!(all.contains("b/late.txt") && all.contains("/busy"), "{all}");
     }

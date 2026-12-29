@@ -71,6 +71,11 @@ impl CloudDisk {
         folder.trim_matches('/').to_owned()
     }
 
+    /// What an update leaves out and a search cannot find.
+    pub fn excludes(&self) -> Vec<String> {
+        scope::excludes(&self.remote, &self.index, &self.exclude_globs)
+    }
+
     /// The name of the place among the machines: `yadisk`.
     pub fn host(&self) -> &str {
         self.remote.split(':').next().unwrap_or(&self.remote)
