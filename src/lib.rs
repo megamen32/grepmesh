@@ -6,6 +6,7 @@ pub mod backup_catalog;
 pub mod body_refs;
 #[cfg(all(test, unix))]
 mod cancel_tests;
+pub mod cloud_contents;
 pub mod cloud_export;
 mod cloud_transport;
 pub mod compute;

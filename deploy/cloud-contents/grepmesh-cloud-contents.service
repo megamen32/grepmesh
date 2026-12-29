@@ -1,0 +1,24 @@
+[Unit]
+Description=Bring the GrepMesh text index of the cloud disks up to date
+
+[Service]
+Type=oneshot
+# Same user and config as grepmesh-mcp.service.
+User=roomhacker
+NoNewPrivileges=yes
+ProtectSystem=strict
+# rclone renews its token in its own config.
+ReadWritePaths=/var/lib/grepmesh-mcp /home/roomhacker/.config/rclone
+Environment=TMPDIR=/var/lib/grepmesh-mcp
+ExecStart=/usr/local/bin/grepmesh-mcp --config /etc/grepmesh-mcp/native.json --cloud-contents-update
+Nice=19
+IOSchedulingClass=idle
+IOWeight=20
+CPUQuota=100%
+MemoryHigh=3G
+MemoryMax=4G
+MemorySwapMax=1G
+TasksMax=256
+# The first run of a disk with a million files takes most of a day. A run that is cut off
+# loses about half an hour: the next one goes on from there.
+TimeoutStartSec=2d
