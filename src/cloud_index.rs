@@ -16,7 +16,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
@@ -229,50 +229,58 @@ impl CloudIndex {
             }
             let remote_seen = listing.0.len() as u64;
             report.files_seen += remote_seen;
-            let mut objects = listing.0.into_iter();
             let mut seen = 0u64;
             let mut remote_finished = true;
-            loop {
-                let mut batch = Vec::with_capacity(8);
-                let mut exhausted = false;
-                while batch.len() < 8 {
-                    let Some(object) = objects.next() else {
-                        exhausted = true;
-                        break;
-                    };
-                    seen += 1;
-                    if self.exclude_globs.is_match(&object.path)
-                        || self
-                            .exclude_globs
-                            .is_match(remote_path(remote, &object.path))
-                    {
-                        continue;
-                    }
-                    batch.push(object);
+            let mut pending = Vec::new();
+            for object in listing.0 {
+                seen += 1;
+                if self.exclude_globs.is_match(&object.path)
+                    || self
+                        .exclude_globs
+                        .is_match(remote_path(remote, &object.path))
+                {
+                    continue;
                 }
-                if !batch.is_empty() {
-                    if Instant::now() >= deadline {
-                        report.complete = false;
-                        refresh_finished = false;
-                        remote_finished = false;
-                        report.warning = Some("cloud index refresh deadline reached".into());
-                        break;
-                    }
+                pending.push(object);
+            }
+            if !pending.is_empty() {
+                if Instant::now() >= deadline {
+                    report.complete = false;
+                    refresh_finished = false;
+                    remote_finished = false;
+                    report.warning = Some("cloud index refresh deadline reached".into());
+                } else {
+                    let queue = Arc::new(Mutex::new(VecDeque::from(pending)));
+                    let workers = queue.lock().map(|queue| queue.len().min(8)).unwrap_or(0);
                     let outcomes = std::thread::scope(|scope| {
-                        batch
-                            .into_iter()
-                            .map(|object| {
+                        (0..workers)
+                            .map(|_| {
+                                let queue = Arc::clone(&queue);
                                 let remote = remote.to_owned();
-                                scope.spawn(move || {
+                                scope.spawn(move || -> Result<(u64, u64, u64)> {
                                     let mut worker_db = Connection::open(&self.database)?;
                                     worker_db.busy_timeout(Duration::from_secs(30))?;
-                                    self.index_object(
-                                        &mut worker_db,
-                                        &remote,
-                                        &object,
-                                        epoch,
-                                        deadline,
-                                    )
+                                    let mut totals = (0, 0, 0);
+                                    loop {
+                                        let object = queue
+                                            .lock()
+                                            .map_err(|_| {
+                                                anyhow!("cloud index queue lock poisoned")
+                                            })?
+                                            .pop_front();
+                                        let Some(object) = object else { break };
+                                        let outcome = self.index_object(
+                                            &mut worker_db,
+                                            &remote,
+                                            &object,
+                                            epoch,
+                                            deadline,
+                                        )?;
+                                        totals.0 += outcome.0;
+                                        totals.1 += outcome.1;
+                                        totals.2 += outcome.2;
+                                    }
+                                    Ok(totals)
                                 })
                             })
                             .collect::<Vec<_>>()
@@ -289,9 +297,16 @@ impl CloudIndex {
                         report.bytes_read += outcome.1;
                         report.skipped += outcome.2;
                     }
-                }
-                if exhausted {
-                    break;
+                    if !queue
+                        .lock()
+                        .map_err(|_| anyhow!("cloud index queue lock poisoned"))?
+                        .is_empty()
+                    {
+                        report.complete = false;
+                        refresh_finished = false;
+                        remote_finished = false;
+                        report.warning = Some("cloud index refresh deadline reached".into());
+                    }
                 }
             }
             if listing_complete && remote_finished && seen == remote_seen {
