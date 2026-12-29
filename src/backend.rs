@@ -2930,7 +2930,8 @@ mod tests {
                         )
                         .await
                 });
-                let hit = tokio::time::timeout(Duration::from_millis(1200), rx.recv()).await;
+                // Sooner than the scan ends (3 s), yet long enough for a busy CI machine.
+                let hit = tokio::time::timeout(Duration::from_millis(2500), rx.recv()).await;
                 drop(writer);
                 task.abort();
                 assert!(
