@@ -97,7 +97,13 @@ fn json_hit(hit: &Value) -> Value {
         Value::Null => &hit["host_id"],
         source => source,
     };
-    json!({"host": host, "path": hit["path"], "line": hit["line_number"], "text": hit["text"]})
+    let mut line =
+        json!({"host": host, "path": hit["path"], "line": hit["line_number"], "text": hit["text"]});
+    if hit["archive"] == true {
+        line["archive"] = json!(true);
+        line["archive_age_ms"] = hit["archive_age_ms"].clone();
+    }
+    line
 }
 
 fn format_hit(hit: &Value) -> Result<String> {
@@ -120,9 +126,18 @@ fn format_hit(hit: &Value) -> Result<String> {
         .filter(|n| *n > 0)
         .map(|n| format!(":{n}"))
         .unwrap_or_default();
+    let archive = if hit["archive"] == true {
+        match hit["archive_age_ms"].as_u64() {
+            Some(age) => format!(" [archive, {}s old]", age / 1000),
+            None => " [archive, age unknown]".into(),
+        }
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "{}:{}{}:{}",
+        "{}{}:{}{}:{}",
         host.replace(['\n', '\r'], " "),
+        archive,
         path.replace(['\n', '\r'], " "),
         line,
         text.replace(['\n', '\r'], " ")
@@ -382,6 +397,17 @@ mod tests {
         let mut without = hit(Value::Null);
         without.as_object_mut().unwrap().remove("source_host");
         assert_eq!(json_hit(&without), line("a"));
+    }
+
+    #[test]
+    fn archive_provenance_survives_cli_rendering() {
+        let hit = json!({"host_id":"reader","source_host":"machine","path":"/old",
+            "line_number":1,"text":"match","archive":true,"archive_age_ms":4000});
+        assert_eq!(json_hit(&hit)["archive_age_ms"], 4000);
+        assert_eq!(
+            format_hit(&hit).unwrap(),
+            "machine [archive, 4s old]:/old:1:match"
+        );
     }
 
     #[test]

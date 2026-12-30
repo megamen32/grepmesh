@@ -17,7 +17,37 @@ Polling works without notifications.
 are a possible future transport. They are experimental and client/hub
 forwarding has not been established, so GrepMesh does not depend on them.
 
-A small set of latency-sensitive named roots can use a separate hot index via
-`limits.hot_index_path` and `limits.hot_index_roots`. The main index can remain
-on slower storage; the hot index is maintained independently and both sources
-publish into the same result stream.
+## One live index and the archive
+
+\`limits.live_or_cloud\` replaces the second index settings. Set \`archive\`
+to the name of an existing signed archive route on a Unix source host
+with an owner connection. Leave it null (the default) to keep all
+eligible files live. No new archive is created by enabling handover.
+
+Recent files (7 days by default) and files in \`live_folders\` stay live.
+The default \`cloud_folders\` recognize backups, copies, releases, tools
+and build output; other files become candidates after 180 days. Main
+checkouts and Git worktrees, notes, settings, and program state stay live
+unless a cloud folder or an old-copy name identifies a copy. Both ages
+and both glob lists are machine settings. Lists replace their defaults
+when supplied. Existing index/search exclusions still apply.
+
+Age or a folder name alone never removes a file from FTS. A bounded
+background probe verifies the searchable archive's original host, path
+and content hash, and compares that hash with the current raw file bytes.
+The live row is removed atomically with recording the confirmed filesystem
+version. Missing, inaccessible, extracted-only or mismatched copies stay
+live. After an edit, the ordinary file event indexes the new version;
+ripgrep also checks the version before excluding it. The handover ledger
+is capped at 4,096 paths per host; at capacity, further files stay live.
+Removing or changing the route or rule clears incompatible entries and
+requests normal index recovery.
+
+An ordinary authenticated search asks both sources, returns live hits
+first, and labels historical hits with \`archive: true\` and
+\`archive_age_ms\` (time since the snapshot, omitted when unknown). An
+explicit foreground-only \`wait_ms: 0\` keeps its short live-only default.
+The archive's existing ACL still applies, so enable handover only where
+the intended readers can search the archive. The configured archive
+should retain handed-off versions; transport failures are reported in
+search coverage.

@@ -355,6 +355,7 @@ fn register_watch_pages(
 #[cfg(target_os = "linux")]
 mod deleted_paths;
 mod event_queue;
+mod handover;
 mod ranked_plan;
 pub(crate) mod recent;
 mod rename;
@@ -760,6 +761,7 @@ pub struct PersistentIndex {
     path: PathBuf,
     schema_initialized: Arc<Mutex<bool>>,
     source_policy: Option<Arc<SourcePolicy>>,
+    archived_versions: Arc<AtomicBool>,
 }
 
 struct ReadSnapshot<'a> {
@@ -1039,10 +1041,15 @@ impl PersistentIndex {
             recent: Arc::default(),
             writer: Arc::default(),
             source_policy: None,
+            archived_versions: Arc::default(),
         };
         // Keep one idle handle (no transaction) so SQLite doesn't rebuild
         // the WAL index on each last-close/reopen between requests.
         let wal = store.connection()?;
+        store.archived_versions.store(
+            handover::any_archived(&wal).map_err(|e| e.to_string())?,
+            Ordering::Relaxed,
+        );
         store.migrate_cache_update_trigger()?;
         store.migrate_document_rows()?;
         Ok((store, wal))
@@ -1061,6 +1068,7 @@ impl PersistentIndex {
             recent: Arc::default(),
             writer: Arc::default(),
             source_policy: None,
+            archived_versions: Arc::default(),
         };
         // Maintenance must coexist with the live index writer. The normal
         // connection helper re-runs schema DDL and PRAGMA journal_mode=WAL,
@@ -1173,6 +1181,7 @@ impl PersistentIndex {
                  END;",
                 )
                 .map_err(|error| error.to_string())?;
+            handover::schema(&connection).map_err(|error| error.to_string())?;
             ensure_content_hash_column(&connection)?;
             *schema_initialized = true;
         }
@@ -1769,6 +1778,16 @@ impl PersistentIndex {
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
+        // A rebuild can finish extracting immediately after a concurrent
+        // handover. Do not re-publish that same confirmed version.
+        if self.archived_versions.load(Ordering::Relaxed)
+            && document
+                .stamp
+                .as_deref()
+                .is_some_and(|stamp| handover::has_stamp(&transaction, &document.path, stamp))
+        {
+            return Ok(());
+        }
         let path = document.path.display().to_string();
         let commit = |tx: rusqlite::Transaction<'_>| -> Result<(), String> {
             if let Some(stamp) = &document.stamp {
@@ -2200,7 +2219,7 @@ impl PersistentIndex {
         connection: &mut Connection,
         path: &Path,
     ) -> Result<(), String> {
-        paced_write(|| self.remove_document_with_empty_on(connection, path, None))
+        paced_write(|| self.remove_document_with_empty_on(connection, path, None, None))
     }
 
     fn remove_document_with_empty(
@@ -2209,7 +2228,7 @@ impl PersistentIndex {
         empty: Option<(u64, u128)>,
     ) -> Result<(), String> {
         let mut connection = self.connection()?;
-        self.remove_document_with_empty_on(&mut connection, path, empty)
+        self.remove_document_with_empty_on(&mut connection, path, empty, None)
     }
 
     fn remove_document_with_empty_on(
@@ -2217,8 +2236,9 @@ impl PersistentIndex {
         connection: &mut Connection,
         path: &Path,
         empty: Option<(u64, u128)>,
+        retirement: Option<(&handover::Candidate, &str)>,
     ) -> Result<(), String> {
-        self.remove_document_if(connection, path, empty, |_| Ok(true))
+        self.remove_document_if(connection, path, empty, retirement, |_| Ok(true))
     }
 
     fn remove_document_if(
@@ -2226,6 +2246,7 @@ impl PersistentIndex {
         connection: &mut Connection,
         path: &Path,
         empty: Option<(u64, u128)>,
+        retirement: Option<(&handover::Candidate, &str)>,
         allowed: impl FnOnce(&Connection) -> Result<bool, String>,
     ) -> Result<(), String> {
         let _writer = self.write_lease()?;
@@ -2234,6 +2255,11 @@ impl PersistentIndex {
             .map_err(|error| error.to_string())?;
         if !allowed(&transaction)? {
             return Ok(());
+        }
+        if let Some((candidate, _)) = retirement {
+            if !handover::retirement_current(&transaction, candidate)? {
+                return Ok(());
+            }
         }
         let path = path.display().to_string();
         let was_shared = release_shared_path(&transaction, &path)?;
@@ -2276,14 +2302,14 @@ impl PersistentIndex {
         transaction
             .execute(
                 "DELETE FROM grepmesh_document_rows WHERE path=?1",
-                params![path],
+                params![&path],
             )
             .map_err(|error| error.to_string())?;
         mark_document_rows_ready(&transaction)?;
         transaction
             .execute(
                 "DELETE FROM grepmesh_pending_ocr WHERE path=?1",
-                params![path],
+                params![&path],
             )
             .map_err(|error| error.to_string())?;
         if let Some((size, mtime_ns)) = empty {
@@ -2292,6 +2318,10 @@ impl PersistentIndex {
                 return Err("OCR empty-result ledger is full".into());
             }
             transaction.execute("INSERT INTO grepmesh_ocr_empty_results(path,size,mtime_ns,disposition) VALUES (?1,?2,?3,?4) ON CONFLICT(path) DO UPDATE SET size=excluded.size,mtime_ns=excluded.mtime_ns,disposition=excluded.disposition",params![path,size as i64,mtime_ns.to_string(),if size==0 {"empty_input"} else {"empty_output"}]).map_err(|error|error.to_string())?;
+        }
+        handover::remember(&transaction, &path, retirement).map_err(|e| e.to_string())?;
+        if retirement.is_some() {
+            self.archived_versions.store(true, Ordering::Relaxed);
         }
         transaction.commit().map_err(|error| error.to_string())
     }
@@ -3129,7 +3159,6 @@ pub struct IndexManager {
     candidates: Arc<RwLock<BTreeMap<String, BTreeSet<PathBuf>>>>,
     ready_roots: Arc<RwLock<BTreeSet<PathBuf>>>,
     persistent: Option<PersistentIndex>,
-    hot_index: Option<Arc<IndexManager>>,
     enabled: bool,
     ocr: Option<Arc<OcrEngine>>,
     pending_store_error: Option<String>,
@@ -3169,7 +3198,6 @@ impl IndexManager {
             candidates: Arc::new(RwLock::new(BTreeMap::new())),
             ready_roots: Arc::new(RwLock::new(BTreeSet::new())),
             persistent: None,
-            hot_index: None,
             enabled: false,
             ocr: None,
             pending_store_error: None,
@@ -4103,19 +4131,10 @@ impl IndexManager {
             candidates,
             ready_roots,
             persistent,
-            hot_index: None,
             enabled: true,
             ocr: manager_ocr,
             pending_store_error,
         }
-    }
-
-    pub(crate) fn set_hot_index(&mut self, index: IndexManager) {
-        self.hot_index = Some(Arc::new(index));
-    }
-
-    pub(crate) fn hot_index(&self) -> Option<IndexManager> {
-        self.hot_index.as_deref().cloned()
     }
 
     pub fn status(&self) -> IndexSnapshot {
@@ -5026,7 +5045,10 @@ fn reconcile_event_paths(
         {
             continue;
         }
-        if scan_journal::unchanged(&batch_connection, path, &before).unwrap_or(false) {
+        if (persistent.archived_versions.load(Ordering::Relaxed)
+            && handover::still_archived(&batch_connection, path, &before))
+            || scan_journal::unchanged(&batch_connection, path, &before).unwrap_or(false)
+        {
             completed.insert(key);
             continue;
         }
@@ -5920,7 +5942,7 @@ fn configured_roots(ready: &Arc<RwLock<BTreeSet<PathBuf>>>) -> BTreeSet<PathBuf>
     ready.read().map(|roots| roots.clone()).unwrap_or_default()
 }
 
-fn unix_time_ms() -> u64 {
+pub(crate) fn unix_time_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -6161,6 +6183,15 @@ fn walk(
         return Ok(0);
     }
     if metadata.is_file() {
+        if context
+            .persistent
+            .is_some_and(|index| index.archived_versions.load(Ordering::Relaxed))
+            && context
+                .persistent_reader
+                .is_some_and(|c| handover::still_archived(c, path, &metadata))
+        {
+            return Ok(0);
+        }
         if !context.dispatch_mesh && context.ocr.is_some_and(|ocr| ocr.is_in_flight(path)) {
             return Ok(0);
         }
@@ -8018,6 +8049,7 @@ mod tests {
             recent: Arc::default(),
             writer: Arc::default(),
             source_policy: None,
+            archived_versions: Arc::default(),
         });
         assert_eq!(manager.database_bytes(), Some(21));
         std::fs::remove_file(dir.path().join("index.sqlite-wal")).unwrap();
