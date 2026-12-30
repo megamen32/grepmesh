@@ -1,5 +1,25 @@
 "use strict";
 const assert=require("node:assert/strict"),fs=require("node:fs"),test=require("node:test"),vm=require("node:vm");
+const {previewAfterClose}=require("./console.js");
+
+test("previewAfterClose only restores safe payloads and distinguishes loading from terminal messages", () => {
+  const match={text:"redacted match"}, document={text:"redacted document"}, secret={text:"revealed"};
+  const redacted={previewPayload:document,previewPayloads:{match,document},previewMode:"rendered"};
+  const revealed={previewPayload:secret,previewPayloads:{match:secret},previewMode:"source"};
+  const empty={previewPayload:null,previewPayloads:{},previewMode:"source"};
+  for (const [name, reveal, current, saved, loading, expected, unavailable] of [
+    ["safe cache", false, redacted, null, false, redacted, false],
+    ["reveal pending", true, empty, redacted, true, redacted, false],
+    ["reveal complete", true, revealed, redacted, false, redacted, false],
+    ["hide pending", false, empty, redacted, true, redacted, false],
+    ["no snapshot for revealed content", true, revealed, null, false, empty, true],
+    ["initial read pending", false, empty, null, true, empty, true],
+    ["terminal diagnostic", false, empty, null, false, empty, false],
+  ]) {
+    assert.deepEqual(previewAfterClose({reveal,...current,redactedPreview:saved},loading),{...expected,unavailable},name);
+  }
+});
+
 class Element {
   constructor(){this.children=[];this.dataset={};this.events=new Map();this.className="";this.textContent="";this.attributes={};this.hidden=false;this.open=false;this.classList={add:name=>{this.className+=" "+name;},remove:name=>{this.className=this.className.split(" ").filter(x=>x!==name).join(" ");},toggle:name=>{this.className.includes(name)?this.classList.remove(name):this.classList.add(name);}};}
   get firstChild(){const node=this;return {set nodeValue(value){node.textContent=value;}};}
@@ -328,8 +348,46 @@ test("Escape after a search preview loads returns the preview to Details without
   assert.equal(reads,1);
 });
 
-test("closing the viewer drops a pending reveal and never restores revealed content", async () => {
-  for(const finishesBeforeClose of [false,true]){
+test("closing the viewer retains a failed or unavailable preview explanation", async () => {
+  for (const [previewId, explanation] of [
+    ["p", /Preview unavailable: Demo peer timed out/],
+    ["", /server-issued preview ID/],
+  ]) {
+    const f=fixture({responses:{
+      "/api/search":{state:"complete",results:[{path:"/docs/example.txt",preview_id:previewId}]},
+      "/api/preview":()=>{throw new Error("Demo peer timed out");},
+    }});
+    await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();
+    rows(f)[0].click();await settle();
+    assert.match(content(f.nodes["file-editor-main"]),explanation);
+    const dialog=f.nodes["file-editor-dialog"];
+    dialog.close();dialog.dispatch("close");
+    assert.match(content(f.nodes.preview),explanation);
+    assert.doesNotMatch(content(f.nodes.preview),/Loading bounded file preview/);
+    assert.equal(f.requests.filter(request=>request.url==="/api/preview").length,previewId?1:0);
+  }
+});
+
+test("closing the viewer before the first preview arrives ends loading and ignores the late response", async () => {
+  let finish;
+  const pending=new Promise(resolve=>{finish=resolve;});
+  const f=fixture({responses:{
+    "/api/search":{state:"complete",results:[{path:"/docs/example.txt",preview_id:"p"}]},
+    "/api/preview":()=>pending,
+  }});
+  await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();
+  rows(f)[0].click();await settle();
+  assert.match(content(f.nodes["file-editor-main"]),/Loading bounded file preview/);
+  const dialog=f.nodes["file-editor-dialog"];
+  dialog.close();dialog.dispatch("close");
+  finish({text:"late file content"});await settle();
+  assert.match(content(f.nodes.preview),/Preview unavailable/);
+  assert.doesNotMatch(content(f.nodes.preview),/Loading bounded file preview|late file content/);
+  assert.equal(f.requests.filter(request=>request.url==="/api/preview").length,1);
+});
+
+for (const finishesBeforeClose of [false,true]) {
+  test(`closing the viewer restores redacted content when reveal ${finishesBeforeClose?"has finished":"is pending"}`, async () => {
     let finishReveal;
     const pendingReveal=new Promise(resolve=>{finishReveal=resolve;});
     const f=fixture({responses:{
@@ -349,9 +407,10 @@ test("closing the viewer drops a pending reveal and never restores revealed cont
     dialog.close();dialog.dispatch("close");
     finishReveal({text:"revealed secret"});await settle();
     assert.doesNotMatch(content(f.nodes.preview),/Loading bounded file preview|revealed secret/);
+    assert.match(content(f.nodes.preview),/redacted/);
     assert.equal(f.requests.filter(request=>request.url==="/api/preview").length,2);
-  }
-});
+  });
+}
 
 for (const [language, expectedLang, wanted, unwanted] of [
   ["en-US","en",["Where to search","by index","Not connected","Search incomplete","timed out","Details"],/\p{Script=Cyrillic}/u],

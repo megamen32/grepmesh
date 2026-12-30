@@ -1,6 +1,16 @@
 (() => {
   "use strict";
 
+  function previewAfterClose({reveal, previewPayload, previewPayloads, previewMode, redactedPreview}, loading) {
+    if (!reveal && previewPayload) return {previewPayload, previewPayloads, previewMode, unavailable:false};
+    if (redactedPreview) return {...redactedPreview, unavailable:false};
+    return {previewPayload:null, previewPayloads:{}, previewMode:"source", unavailable:reveal || loading};
+  }
+  if (typeof module === "object" && module.exports) {
+    module.exports = {previewAfterClose};
+    return;
+  }
+
   const api = Object.freeze({ catalog: "/api/catalog", browse: "/api/browse", search: "/api/search", searchEvents: "/api/search/events", preview: "/api/preview", settings: "/api/settings", backup: "/api/backup/availability", sources: "/api/sources", federated: "/api/federated/search" });
   const language = /^ru(?:-|$)/i.test(navigator.language) ? "ru" : "en";
   const tr = (en, ru) => language === "ru" ? ru : en;
@@ -25,7 +35,7 @@
     fileEditor: $("file-editor-dialog"), fileEditorTitle: $("file-editor-title"), fileEditorClose: $("file-editor-close"), fileEditorSidebar: $("file-editor-sidebar"), fileEditorMain: $("file-editor-main"),
     fileTable: $("file-table"), sourceResults: $("source-results"), sourcesSection: $("sources-section"), sourcesList: $("sources-sidebar"), sourceChipList: $("source-chips"),
   };
-  const state = { catalog: null, selected: null, selectedHost: "", selectedRoot: null, browseTarget: null, hostRootView: false, results: [], matches: [], matchIndex: -1, mode: "browse", sort: "name", direction: 1, history: [], historyIndex: -1, statuses: [], telemetry: [], bookmarks: readBookmarks(), viewVersion: 0, previewBody: null, previewEntry: null, previewPayload: null, previewPayloads: {}, previewMode: "source", previewRequest: null, redaction: { console: "reveal_on_request" }, reveal: false, sources: null, sourceCatalog: {}, sourceSelection: [], sourceChips: [] };
+  const state = { catalog: null, selected: null, selectedHost: "", selectedRoot: null, browseTarget: null, hostRootView: false, results: [], matches: [], matchIndex: -1, mode: "browse", sort: "name", direction: 1, history: [], historyIndex: -1, statuses: [], telemetry: [], bookmarks: readBookmarks(), viewVersion: 0, previewBody: null, previewEntry: null, previewPayload: null, previewPayloads: {}, previewMode: "source", redactedPreview: null, previewRequest: null, redaction: { console: "reveal_on_request" }, reveal: false, sources: null, sourceCatalog: {}, sourceSelection: [], sourceChips: [] };
 
   function localizePage() {
     document.documentElement.lang = language;
@@ -131,7 +141,7 @@
   }
   function resetPreview() {
     resetMatchNavigation();
-    state.previewBody = null; state.previewEntry = null; state.previewPayload = null; state.previewPayloads = {}; state.previewMode = "source";
+    state.previewBody = null; state.previewEntry = null; state.previewPayload = null; state.previewPayloads = {}; state.previewMode = "source"; state.redactedPreview = null;
     const preview = clear(dom.preview); preview.className = "preview-empty";
     preview.append(element("span", "file-icon folder large"), element("p", "", tr("No file selected.","Файл не выбран.")), element("small", "", tr("Choose a file or folder to inspect its details.","Выберите файл или папку, чтобы посмотреть сведения.")));
   }
@@ -169,7 +179,7 @@
   async function loadCatalog() { setConnection("", tr("Loading catalog…","Загрузка каталога…")); try { renderCatalog(await request(api.catalog)); } catch (error) { clear(dom.hosts).append(element("p", "sidebar-empty", tr("Catalog unavailable","Каталог недоступен"))); clear(dom.locations).append(element("p", "sidebar-empty", tr("Catalog unavailable","Каталог недоступен"))); clear(dom.results).append(element("div", "empty-results", tr(`Catalog unavailable: ${errorMessage(error)}`,`Каталог недоступен: ${errorMessage(error)}`))); setConnection("error", tr("Catalog unavailable","Каталог недоступен")); setSearchState("error", tr(`Catalog unavailable: ${errorMessage(error)}`,`Каталог недоступен: ${errorMessage(error)}`)); } }
   function normalizeEntries(payload, host) { const source = dataOf(payload); return (Array.isArray(source.entries) ? source.entries : []).map((entry, index) => ({ host: text(pick(entry, ["host_id", "host"], host)), name: text(pick(entry, ["name"], tr("Unnamed entry","Без названия"))), path: text(pick(entry, ["path"], "")), kind: text(pick(entry, ["kind"], "other")), previewId: text(pick(entry, ["preview_id"], "")), previewUnavailable: text(pick(entry, ["preview_unavailable"], "")), size: pick(entry, ["size"]), modified: pick(entry, ["modified_ms"]), created: pick(entry, ["created_ms"]), key: `${host}:${pick(entry, ["path"], index)}` })).filter((entry) => entry.path); }
   function browseEntryDetails(entry) {
-    state.previewBody = null; state.previewEntry = null; state.previewPayload = null; state.previewPayloads = {}; state.previewMode = "source";
+    state.previewBody = null; state.previewEntry = null; state.previewPayload = null; state.previewPayloads = {}; state.previewMode = "source"; state.redactedPreview = null;
     const content = clear(dom.preview); content.className = "preview-content";
     content.append(element("span", `file-icon ${entry.kind === "directory" ? "folder" : "file"} large`), element("h2", "inspector-name", entry.name || entry.path.split(/[\\/]/).pop()), element("p", "inspector-kind", entry.kind === "directory" ? tr("Folder","Папка") : tr("File","Файл")));
     if (entry.kind !== "directory") {
@@ -206,20 +216,19 @@
     renderFilePreview();
   }
   function closeFileEditor() { if(dom.fileEditor.open)dom.fileEditor.close(); }
-  function previewAfterClose(revealed, previewPayload, previewPayloads) {
-    return revealed ? {previewPayload:null,previewPayloads:{}} : {previewPayload,previewPayloads};
-  }
   function returnFilePreview() {
     if(dom.fileEditor.open)return;
     const body=state.previewBody;
     if(body?.parentElement===dom.fileEditorMain){
       state.previewRequest=null;
-      // Never return revealed content (or let a pending reveal repaint Details).
-      Object.assign(state,previewAfterClose(state.reveal,state.previewPayload,state.previewPayloads));
+      const {unavailable, ...preview}=previewAfterClose(state,Boolean(body.querySelector(".preview-loading")));
+      Object.assign(state,preview);
+      state.redactedPreview=null;
       state.reveal=false;
+      // Preserve an existing safe diagnostic when there is no payload to render.
       dom.preview.insertBefore(body,dom.preview.querySelector(".detail-panel"));
-      clear(body);
-      renderFilePreview();
+      if (unavailable) clear(body).append(element("p","preview-error",tr("Preview unavailable.","Предпросмотр недоступен.")));
+      else renderFilePreview();
     }
     clear(dom.fileEditorMain);
   }
@@ -421,10 +430,12 @@
     code.scrollTop=matchRow&&Number.isFinite(matchRow.offsetTop)&&Number.isFinite(code.clientHeight)?Math.max(0,matchRow.offsetTop-Math.floor(code.clientHeight/2)):0;
   }
   async function toggleSecrets() {
-    // previewEntry is a copy; loadFilePreview checks identity with state.selected.
     const entry = state.selected;
     if (!entry || !state.previewEntry) return;
-    state.reveal = !state.reveal;
+    const {reveal, previewPayload, previewPayloads, previewMode}=state;
+    // Keep the safe view separate from the cache populated by reveal requests.
+    if (!reveal && previewPayload) state.redactedPreview={previewPayload, previewPayloads, previewMode};
+    state.reveal = !reveal;
     state.previewPayload = null;
     state.previewPayloads = {};
     await loadFilePreview(entry);

@@ -208,7 +208,9 @@ test("source presentation localizes built-ins without rewriting source data", ()
   const cases = [
     [{ label: "Files", configured: true, description: "Search files." }, "en", { label: "Files", tooltip: "Search files." }],
     [{ label: "Files", configured: true, description: "Search files." }, "ru", { label: "Файлы", tooltip: "Поиск по тексту файлов на узлах GrepMesh; file_hosts и file_roots ограничивают область поиска." }],
-    [{ label: "Messages (UserIO)", configured: false }, "ru", { label: "Сообщения (UserIO)", tooltip: "Задайте GREPMESH_USERIO_MCP_URL и GREPMESH_USERIO_TOKEN." }],
+    [{ label: "Messages (UserIO)", configured: false, setup: "Set GREPMESH_USERIO_MCP_URL and GREPMESH_USERIO_TOKEN." }, "ru", { label: "Сообщения (UserIO)", tooltip: "Задайте GREPMESH_USERIO_MCP_URL и GREPMESH_USERIO_TOKEN." }],
+    [{ label: "Spacedrive", configured: false, setup: "Set GREPMESH_SPACEDRIVE_BIN to the absolute path to the nightly or beta sd CLI and run sd start." }, "ru", { label: "Spacedrive", tooltip: "Укажите в GREPMESH_SPACEDRIVE_BIN абсолютный путь к nightly- или beta-версии CLI sd и выполните sd start." }],
+    [{ label: "Spacedrive", configured: false, setup: "Needs the owner's own access." }, "ru", { label: "Spacedrive", tooltip: "Needs the owner's own access." }],
     [{ id: "custom", setup: "Contact an admin." }, "ru", { label: "custom", tooltip: "Contact an admin." }],
   ];
   for (const [source, language, expected] of cases) assert.deepEqual(S.sourcePresentation(source, language), expected);
