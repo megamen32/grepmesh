@@ -352,6 +352,8 @@ fn register_watch_pages(
     failures
 }
 
+#[cfg(all(test, unix))]
+mod deleted_paths;
 mod event_queue;
 mod ranked_plan;
 pub(crate) mod recent;
