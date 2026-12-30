@@ -12,6 +12,8 @@
 curl -fsSL https://raw.githubusercontent.com/megamen32/grepmesh/main/install.sh | bash
 ```
 
+支持 Linux (x86_64) 和 macOS (Apple silicon 与 Intel)。
+
 1. 打开 `http://127.0.0.1:9419/ui/`，检查正在搜索的文件夹。
 2. 将 [MCP 客户端](docs/CLIENTS.md)连接到 `http://127.0.0.1:9419/mcp`，搜索本机或可访问的数据源。
 

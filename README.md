@@ -12,6 +12,8 @@ Search once across your machines and connected sources to find files, code, and 
 curl -fsSL https://raw.githubusercontent.com/megamen32/grepmesh/main/install.sh | bash
 ```
 
+Linux (x86_64) and macOS (Apple silicon and Intel).
+
 1. Open `http://127.0.0.1:9419/ui/` and check the folders being searched.
 2. Connect an [MCP client](docs/CLIENTS.md) to `http://127.0.0.1:9419/mcp` and search across local or reachable sources.
 
