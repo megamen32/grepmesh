@@ -59,12 +59,12 @@ pub fn coverage(catalog: &Catalog, scope: &Scope, excludes: &[String]) -> Result
         .filter(|folder| scope.touches(folder))
         .map(|folder| format!("/{folder}"))
         .collect();
-    let mut unread: Vec<String> = Vec::new();
+    let mut unread: Vec<(String, String)> = Vec::new();
     let mut not_text = 0;
     for row in rows() {
         match &row.state {
             State::Unread { why } if why == NOT_TEXT => not_text += 1,
-            State::Unread { why } => unread.push(format!("{} ({why})", row.path)),
+            State::Unread { why } => unread.push((row.path.clone(), why.clone())),
             _ => {}
         }
     }
@@ -107,12 +107,18 @@ pub fn coverage(catalog: &Catalog, scope: &Scope, excludes: &[String]) -> Result
 }
 
 /// One short line, because every answer carries it. A few files are named, many are counted.
-fn left_unsearched(unread: &[String], not_text: usize, never: u64) -> String {
+fn left_unsearched(unread: &[(String, String)], not_text: usize, never: u64) -> String {
     let unread_line = match unread.len() {
         0 => None,
-        1..=UNREAD_NAMED => Some(format!("could not be read: {}", unread.join(", "))),
+        1..=UNREAD_NAMED => {
+            let named: Vec<String> = unread
+                .iter()
+                .map(|(path, why)| format!("{path} ({why})"))
+                .collect();
+            Some(format!("could not be read: {}", named.join(", ")))
+        }
         many => {
-            let scans = unread.iter().filter(|name| name.contains("OCR")).count();
+            let scans = unread.iter().filter(|(_, why)| why.contains("OCR")).count();
             Some(format!(
                 "{many} files could not be read, {scans} of them need OCR"
             ))
@@ -205,12 +211,28 @@ mod tests {
 
     #[test]
     fn many_unread_files_make_one_short_line() {
-        let unread: Vec<String> = (0..676)
-            .map(|n| format!("a/rather/long/path/to/scan-{n}.pdf (all 10 pages need OCR)"))
+        let unread: Vec<(String, String)> = (0..676)
+            .map(|n| {
+                (
+                    format!("a/rather/long/path/to/scan-{n}.pdf"),
+                    "all 10 pages need OCR".to_owned(),
+                )
+            })
             .collect();
         let line = left_unsearched(&unread, 9_567, 16_122);
         assert!(line.contains("676 files could not be read, 676 of them need OCR"));
         assert!(!line.contains("scan-") && line.len() < 250, "{line}");
+    }
+
+    #[test]
+    fn a_file_named_after_ocr_does_not_need_it() {
+        let unread =
+            [("OCR/notes.docx", "bad zip"); 3].map(|(path, why)| (path.to_owned(), why.to_owned()));
+        let line = left_unsearched(&unread, 0, 0);
+        assert!(
+            line.contains("3 files could not be read, 0 of them need OCR"),
+            "{line}"
+        );
     }
 
     #[test]
