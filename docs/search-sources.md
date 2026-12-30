@@ -49,7 +49,9 @@ capability does not work for a query, the adapter names it in `degraded`.
 
 ## Spacedrive
 
-Spacedrive is private. Setting `GREPMESH_SPACEDRIVE_BIN` to an absolute path
+Spacedrive is private: GrepMesh needs `GREPMESH_OWNER_KEY` (32 characters or
+more), and the caller sends it as `Authorization: Bearer`. Without it the source
+answers `owner_only`. Setting `GREPMESH_SPACEDRIVE_BIN` to an absolute path
 adds it to the owner's default federated searches. When unset, it is not
 searched by default. Start the daemon and select the library as the same
 user that runs GrepMesh:
