@@ -1,0 +1,44 @@
+name: Windows installer smoke
+
+on:
+  push:
+    branches: [test/readme-windows-install-smoke]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: readme-windows-install-smoke
+  cancel-in-progress: false
+
+jobs:
+  install:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - name: Install latest GrepMesh and GET /health
+        shell: powershell
+        run: |
+          Write-Host "Windows $([Environment]::OSVersion.Version); PowerShell $($PSVersionTable.PSVersion)"
+          $release = Invoke-RestMethod https://api.github.com/repos/megamen32/grepmesh/releases/latest
+          Write-Host "Latest release: $($release.tag_name) (grepmesh-windows-x86_64.zip)"
+          # Keep the generated config's indexing root small on the hosted VM.
+          Set-Variable -Name HOME -Scope Global -Force -Value (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ("grepmesh-home-" + [guid]::NewGuid()))).FullName
+          Invoke-Expression ((Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/megamen32/grepmesh/main/install.ps1).Content)
+          $binary = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'GrepMesh\grepmesh-mcp.exe')
+          Write-Host "Installed $($binary.FullName) ($($binary.Length) bytes)"
+          $uri = 'http://127.0.0.1:9419/health'
+          $deadline = (Get-Date).AddSeconds(60)
+          do {
+            try {
+              $response = Invoke-WebRequest -UseBasicParsing -Uri $uri -TimeoutSec 3
+              break
+            } catch {
+              if ((Get-Date) -ge $deadline) { throw }
+              Start-Sleep -Seconds 1
+            }
+          } while ($true)
+          Write-Host "GET $uri -> HTTP $($response.StatusCode) $($response.Content)"
+          if ($response.StatusCode -ne 200 -or -not ($response.Content | ConvertFrom-Json).ok) {
+            throw 'GrepMesh health check failed.'
+          }
