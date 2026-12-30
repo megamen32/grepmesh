@@ -8,6 +8,7 @@ import unittest
 
 from cloud_index import MemoryStore, Publisher, document, json_bytes
 from multi_cloud import MultiReader
+from superseded_cache import shards, superseded
 
 
 def snapshot(root, body):
@@ -20,6 +21,18 @@ def snapshot(root, body):
 
 def entry(scope):
     return {'scope': scope, 'source_root': '/src', 'source_host': 'h'}
+
+
+class Decisions(unittest.TestCase):
+    def test_only_cache_folders_of_scopes_not_served_are_superseded(self):
+        names = ['cache-new', 'cache-old', 'cache-new-2', 'work', 'old']
+        self.assertEqual(superseded(names, ['new']), ['cache-new-2', 'cache-old'])
+        self.assertEqual(superseded([], ['new']), [])
+
+    def test_only_shards_are_ours(self):
+        name = 'a' * 64
+        ours = [name + '.partial', name + '.sqlite']
+        self.assertEqual(shards([*ours, name, name + '.sqlite.bak', 'A' * 64 + '.sqlite', 'note.txt']), ours)
 
 
 class SupersededCache(unittest.TestCase):

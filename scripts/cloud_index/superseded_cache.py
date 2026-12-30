@@ -20,6 +20,11 @@ def superseded(names, scopes):
     return sorted(name for name in names if name.startswith(PREFIX) and name not in served)
 
 
+def shards(names):
+    """The verified copies among these file names; anything else is not ours."""
+    return sorted(name for name in names if SHARD.fullmatch(name))
+
+
 def drop(root, scopes):
     """Removes shard files of superseded folders; returns the bytes freed."""
     root = Path(root)
@@ -28,8 +33,8 @@ def drop(root, scopes):
         folder = root / name
         if folder.is_symlink() or not folder.is_dir():
             continue
-        for path in folder.iterdir():
-            if SHARD.fullmatch(path.name) and not path.is_symlink() and path.is_file():
+        for path in [folder / file for file in shards([path.name for path in folder.iterdir()])]:
+            if not path.is_symlink() and path.is_file():
                 size = path.stat().st_size
                 path.unlink()
                 freed += size
