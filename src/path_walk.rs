@@ -410,4 +410,28 @@ mod tests {
         assert_eq!(late.paths.len(), 3, "what was found stays found");
         assert!(late.problem.unwrap().contains("timed out"));
     }
+
+    #[test]
+    fn a_reached_limit_is_not_a_timeout() {
+        let home = tempfile::Builder::new().prefix("home").tempdir().unwrap();
+        for at in 0..5 {
+            std::fs::create_dir_all(home.path().join(format!("project-{at}/deeper"))).unwrap();
+        }
+        let walk = Walk {
+            roots: vec![home.path().to_path_buf()],
+            wanted: Wanted::new("project-*"),
+            limit: 3,
+            max_bytes: 0,
+            kinds: Kinds::All,
+            levels: None,
+            excludes: Arc::new(CompiledExclusions::new(&[])),
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+        };
+        let gathered = Mutex::new(Gathered::default());
+        read_levels(&walk, &AtomicBool::new(false), &gathered);
+        let found = answer(gathered.into_inner().unwrap(), walk.limit, 0);
+        assert_eq!(found.paths.len(), 3);
+        assert!(found.truncated);
+        assert_eq!(found.problem, None);
+    }
 }

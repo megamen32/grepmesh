@@ -2477,7 +2477,7 @@ fn normalize_absolute_path_any(roots: &[PathBuf], path: &Path) -> Result<PathBuf
 // Directory browsing checks many siblings; compile each rule once per listing.
 pub(crate) struct CompiledExclusions(Vec<globset::GlobMatcher>);
 impl CompiledExclusions {
-    fn new(patterns: &[String]) -> Self {
+    pub(crate) fn new(patterns: &[String]) -> Self {
         Self(
             patterns
                 .iter()
