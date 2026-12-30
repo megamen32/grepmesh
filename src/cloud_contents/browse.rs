@@ -157,7 +157,8 @@ pub fn paths(
     limit: usize,
     deadline: Instant,
 ) -> Result<(Vec<SearchHit>, bool, Vec<String>)> {
-    let mut hits = Vec::new();
+    let wanted = crate::path_walk::Wanted::new(pattern);
+    let mut hits: Vec<SearchHit> = Vec::new();
     let mut problems = Vec::new();
     for disk in config.disks_of(host) {
         let root = disk.root();
@@ -172,14 +173,15 @@ pub fn paths(
             .iter()
             .filter(|row| scope.holds(&row.path))
             .map(|row| shown(&root, &row.path))
-            .filter(|path| crate::backend::path_query_matches(pattern, path))
+            .filter(|path| wanted.fit(path).is_some())
             .map(|path| SearchHit {
                 host_id: host.to_owned(),
                 path,
                 ..SearchHit::default()
             });
-        hits.extend(found.take(limit + 1));
+        hits.extend(found);
     }
+    hits.sort_by_cached_key(|hit| (wanted.place(&hit.path), hit.path.clone()));
     let more = hits.len() > limit;
     hits.truncate(limit);
     Ok((hits, more, problems))
