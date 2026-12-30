@@ -96,34 +96,46 @@ pub fn coverage(catalog: &Catalog, scope: &Scope, excludes: &[String]) -> Result
             named(&left_out)
         ));
     }
-    let mut notes = vec![format!("files as of {}", date(head.listed))];
-    if !unread.is_empty() {
-        notes.push(format!(
-            "not searched, because they could not be read: {}",
-            named(&unread)
-        ));
-    }
-    if not_text > 0 {
-        notes.push(format!(
-            "not searched, because they hold no text: {not_text}"
-        ));
-    }
-    if !head.left.is_empty() {
-        let kinds = head
-            .left
-            .iter()
-            .map(|(why, count)| format!("{why}: {count}"));
-        notes.push(format!(
-            "never searched on this disk: {}",
-            Vec::from_iter(kinds).join("; ")
-        ));
-    }
-    notes.push(LEFT_FOLDERS.to_owned());
-    Ok(Coverage { missing, notes })
+    let never: u64 = head.left.values().map(|count| *count as u64).sum();
+    Ok(Coverage {
+        missing,
+        notes: vec![
+            format!("files as of {}", date(head.listed)),
+            left_unsearched(&unread, not_text, never),
+        ],
+    })
 }
 
-const LEFT_FOLDERS: &str = "also left out: package, build and cache folders (node_modules, \
-    target, dist, build, cache and the like) and what `exclude_globs` of this disk names";
+/// One short line, because every answer carries it. A few files are named, many are counted.
+fn left_unsearched(unread: &[String], not_text: usize, never: u64) -> String {
+    let unread_line = match unread.len() {
+        0 => None,
+        1..=UNREAD_NAMED => Some(format!("could not be read: {}", unread.join(", "))),
+        many => {
+            let scans = unread.iter().filter(|name| name.contains("OCR")).count();
+            Some(format!(
+                "{many} files could not be read, {scans} of them need OCR"
+            ))
+        }
+    };
+    let counted = |count: u64, what: &str| (count > 0).then(|| format!("{count} {what}"));
+    let parts: Vec<String> = [
+        unread_line,
+        counted(not_text as u64, "files without text"),
+        counted(
+            never,
+            "archives, pictures, programs, possible keys and the like",
+        ),
+        Some("build and cache folders".to_owned()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    format!("not searched: {}", parts.join("; "))
+}
+
+/// Up to this many unread files are named with the reason.
+const UNREAD_NAMED: usize = 2;
 
 pub const NOT_TEXT: &str = "not text";
 
@@ -179,9 +191,9 @@ mod tests {
         for part in [
             "1970",
             "a/broken.docx (bad zip)",
-            "no text: 1",
-            "archives: 2",
-            "node_modules",
+            "1 files without text",
+            "2 archives",
+            "cache folders",
         ] {
             assert!(notes.contains(part), "{part} in {notes}");
         }
@@ -189,6 +201,16 @@ mod tests {
         assert!(skipped.contains("/skipped/deep"), "{skipped}");
         let all = about("box:").missing.join("\n");
         assert!(all.contains("b/late.txt") && all.contains("/busy"), "{all}");
+    }
+
+    #[test]
+    fn many_unread_files_make_one_short_line() {
+        let unread: Vec<String> = (0..676)
+            .map(|n| format!("a/rather/long/path/to/scan-{n}.pdf (all 10 pages need OCR)"))
+            .collect();
+        let line = left_unsearched(&unread, 9_567, 16_122);
+        assert!(line.contains("676 files could not be read, 676 of them need OCR"));
+        assert!(!line.contains("scan-") && line.len() < 250, "{line}");
     }
 
     #[test]

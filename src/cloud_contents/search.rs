@@ -54,7 +54,7 @@ pub fn search(config: &CloudContentsConfig, host: &str, question: &Question) -> 
             Ok(answer) => {
                 let tell = |texts: Vec<String>| {
                     let some = !texts.is_empty();
-                    some.then(|| format!("{root}: {}", texts.join("; ")))
+                    some.then(|| format!("{}: {}", root.trim_end_matches(':'), texts.join("; ")))
                 };
                 let Coverage { missing, notes } = answer.coverage;
                 all.hits.extend(answer.hits);
