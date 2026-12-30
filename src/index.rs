@@ -352,6 +352,7 @@ fn register_watch_pages(
 }
 
 mod event_queue;
+mod ranked_plan;
 pub(crate) mod recent;
 mod rename;
 mod scan_journal;
@@ -4020,14 +4021,17 @@ impl IndexManager {
 
     /// Ranked retrieval is deliberately separate from the literal reader.
     /// Only authorized paths reach `visit`; bodies never determine admission.
+    /// `visit` says whether the document answers the query; with `limit` of
+    /// them the weaker documents are left out.
     pub(crate) fn visit_ranked_documents(
         &self,
         terms: &[String],
         roots: &[PathBuf],
         path_globs: &[String],
         exclude_globs: &[String],
+        limit: usize,
         deadline: Instant,
-        mut visit: impl FnMut(PathBuf, String),
+        mut visit: impl FnMut(PathBuf, String) -> bool,
     ) -> Result<Option<bool>, String> {
         let Some(store) = self.persistent.as_ref() else {
             return Ok(None);
@@ -4067,20 +4071,28 @@ impl IndexManager {
         let mut bytes = 0usize;
         let mut complete = true;
         let mut body = connection.prepare("SELECT body FROM grepmesh_documents WHERE rowid=?1 AND length(CAST(body AS BLOB))<=?2").map_err(|e| e.to_string())?;
+        let words = ranked_plan::words(terms);
+        let mut scopes = Vec::new();
         for root in roots {
-            if !indexed_root_has_documents(&connection, root)? {
-                continue;
+            if indexed_root_has_documents(&connection, root)? {
+                let scope = ranked_plan::Scope::new(&root.to_string_lossy());
+                let named = ranked_plan::named_files(&connection, &words, &scope, &positive)?;
+                scopes.push((root, scope, named));
             }
-            let stem = root.to_string_lossy();
-            let separator = std::path::MAIN_SEPARATOR;
-            let prefix = format!("{}{separator}", stem.trim_end_matches(separator));
-            let upper = format!(
-                "{}{}",
-                stem.trim_end_matches(separator),
-                char::from_u32(separator as u32 + 1).unwrap()
-            );
-            let (sql, arguments) =
-                ranked_candidate_query(&connection, terms, &stem, &prefix, &upper, &positive)?;
+        }
+        let mut found = 0usize;
+        let questions = ranked_plan::ROUNDS
+            .iter()
+            .flat_map(|round| scopes.iter().map(move |scope| (*round, scope)));
+        for (round, (root, scope, named)) in questions {
+            let (sql, arguments) = match named {
+                Some(named) if round == ranked_plan::Round::AllWords => named.clone(),
+                Some(_) => continue,
+                None if round.is_needed(words.len(), found, limit) => {
+                    ranked_plan::question(round, &words, scope)
+                }
+                None => continue,
+            };
             let mut statement = connection.prepare(&sql).map_err(|e| e.to_string())?;
             let mut rows = statement
                 .query(rusqlite::params_from_iter(arguments))
@@ -4120,10 +4132,12 @@ impl IndexManager {
                     .optional()
                     .map_err(|e| e.to_string())?;
                 let Some(text) = text else {
-                    return Ok(Some(false));
+                    // One large document says nothing about those after it.
+                    complete = false;
+                    continue;
                 };
                 bytes += text.len();
-                visit(path, text);
+                found += usize::from(visit(path, text));
             }
         }
         Ok(Some(complete))
@@ -6202,91 +6216,6 @@ fn extract_index_text(path: &Path, bytes: Vec<u8>) -> Option<String> {
 
 fn fts_literal_query(query: &str) -> String {
     format!("\"{}\"", query.replace('\"', "\"\""))
-}
-
-// Repeated basenames such as README.md can be dense. A bounded prefilter
-// makes the rowid-constrained FTS lookup worthwhile only for small sets.
-const RANKED_EXACT_CANDIDATE_LIMIT: usize = 128;
-
-fn ranked_candidate_query(
-    connection: &Connection,
-    terms: &[String],
-    stem: &str,
-    prefix: &str,
-    upper: &str,
-    positive_globs: &[String],
-) -> Result<(String, Vec<rusqlite::types::Value>), String> {
-    let query = terms
-        .iter()
-        .map(|term| fts_literal_query(term))
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    let path_clauses = terms
-        .iter()
-        .enumerate()
-        .map(|(i, _)| format!("lower(path) LIKE ?{} ESCAPE '\\'", i + 5))
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    let mut arguments: Vec<rusqlite::types::Value> = vec![
-        query.into(),
-        stem.to_owned().into(),
-        prefix.to_owned().into(),
-        upper.to_owned().into(),
-    ];
-    arguments.extend(terms.iter().map(|term| {
-        format!(
-            "%{}%",
-            term.replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        )
-        .into()
-    }));
-
-    if let Some(names) = exact_glob_basenames(positive_globs) {
-        let ordinary_argument_count = arguments.len();
-        let mut suffix_clauses = Vec::new();
-        for name in names {
-            arguments.push(format!("{}{name}", std::path::MAIN_SEPARATOR).into());
-            let parameter = arguments.len();
-            suffix_clauses.push(format!("substr(path,-length(?{parameter}))=?{parameter}"));
-        }
-        let suffix_clauses = suffix_clauses.join(" OR ");
-        let candidates = format!(
-            "SELECT DISTINCT fts_rowid,path FROM grepmesh_document_paths WHERE (path=?2 OR (path>=?3 AND path<?4)) AND ({suffix_clauses})"
-        );
-        // Both reads use the same pinned ReadSnapshot. Bound the preflight
-        // rather than the actual results, so dense names never omit matches.
-        let count_sql = format!(
-            "SELECT count(*) FROM ({candidates} LIMIT {})",
-            RANKED_EXACT_CANDIDATE_LIMIT + 1
-        );
-        let count: usize = connection
-            .query_row(
-                &count_sql,
-                rusqlite::params_from_iter(arguments.iter()),
-                |row| row.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if count <= RANKED_EXACT_CANDIDATE_LIMIT {
-            // Exact basenames are only a conservative prefilter. Keep the same
-            // body/filename term predicate before spending the candidate budget.
-            let sql = format!(
-                "WITH candidates AS MATERIALIZED ({candidates}) \
-                 SELECT fts_rowid,path FROM candidates WHERE ({path_clauses}) OR EXISTS(SELECT 1 FROM grepmesh_documents WHERE rowid=candidates.fts_rowid AND body MATCH ?1) ORDER BY 2"
-            );
-            return Ok((sql, arguments));
-        }
-        // Dense names use the unchanged general reader rather than doing
-        // thousands of correlated FTS lookups.
-        arguments.truncate(ordinary_argument_count);
-    }
-    let sql = format!(
-        "SELECT d.fts_rowid,d.path FROM grepmesh_documents f JOIN grepmesh_document_paths d ON d.fts_rowid=f.rowid WHERE f.body MATCH ?1 AND (d.path=?2 OR (d.path>=?3 AND d.path<?4)) \
-         UNION SELECT fts_rowid,path FROM grepmesh_document_paths WHERE (path=?2 OR (path>=?3 AND path<?4)) AND ({path_clauses}) \
-         ORDER BY 2"
-    );
-    Ok((sql, arguments))
 }
 
 fn exact_glob_basenames(globs: &[String]) -> Option<BTreeSet<String>> {

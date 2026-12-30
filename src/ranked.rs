@@ -207,11 +207,12 @@ impl LocalBackend {
                 &roots,
                 &request.path_globs,
                 &backend.exclude_globs,
+                backend.limits.result_limit(Some(request.limit)),
                 deadline,
                 |path, indexed_body| {
                     if Instant::now() >= deadline {
                         outcome.partial = true;
-                        return;
+                        return false;
                     }
                     // Plain-text citations are verified against current bytes. Extracted
                     // PDF/OCR text cannot claim physical source line numbers.
@@ -222,15 +223,15 @@ impl LocalBackend {
                     });
                     let Ok(bytes) = current else {
                         outcome.partial = true;
-                        return;
+                        return false;
                     };
                     if bytes.len() as u64 > max_file_bytes || bytes.contains(&0) {
                         outcome.partial = true;
-                        return;
+                        return false;
                     }
                     let Ok(body) = String::from_utf8(bytes) else {
                         outcome.partial = true;
-                        return;
+                        return false;
                     };
                     if body != indexed_body {
                         outcome.partial = true;
@@ -243,18 +244,19 @@ impl LocalBackend {
                                 .warnings
                                 .push("changed source omitted until index catches up".into());
                         }
-                        return;
+                        return false;
                     }
-                    if let Some(hit) = score_document(
+                    let hit = score_document(
                         &backend.host_id,
                         &path,
                         &body,
                         &terms,
                         request.context_lines.min(12),
                         snapshot.generation,
-                    ) {
-                        outcome.hits.push(hit);
-                    }
+                    );
+                    let answers = hit.is_some();
+                    outcome.hits.extend(hit);
+                    answers
                 },
             );
             match result {
@@ -1361,6 +1363,54 @@ mod tests {
         assert_eq!(result.hits[0].score, isolated.hits[0].score);
         assert_eq!(result.hits[1].path, partial.display().to_string());
         assert_eq!(result.hits[1].score, isolated.hits[1].score);
+    }
+
+    #[tokio::test]
+    async fn documents_with_every_word_are_found_among_thousands_with_a_common_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let wanted = temp.path().join("zz-design.md");
+        let documents: Vec<_> = (0..4200)
+            .map(|i| {
+                (
+                    temp.path().join(format!("a{i:04}.md")),
+                    format!("the plan {i}\n"),
+                )
+            })
+            .chain([(wanted.clone(), "exmanager architecture plan\n".to_owned())])
+            .collect();
+        for (path, body) in &documents {
+            fs::write(path, body).unwrap();
+        }
+        let refs: Vec<_> = documents
+            .iter()
+            .map(|(p, b)| (p.as_path(), b.as_str()))
+            .collect();
+        let backend = fixture_backend(temp.path(), &refs);
+        let mut asked = request(temp.path(), "exmanager architecture plan");
+        asked.path_globs = vec!["*.md".into()];
+        let result = backend.ranked_search_bounded(asked).await.unwrap();
+        assert!(!result.partial, "{:?}", result.warnings);
+        assert_eq!(result.hits[0].path, wanted.display().to_string());
+    }
+
+    #[tokio::test]
+    async fn a_document_too_large_to_rank_does_not_end_the_search() {
+        let temp = tempfile::tempdir().unwrap();
+        let large = temp.path().join("a.md");
+        let small = temp.path().join("b.md");
+        let body = "index repair\n".repeat(90_000);
+        fs::write(&large, &body).unwrap();
+        fs::write(&small, "index repair\n").unwrap();
+        let backend = fixture_backend(
+            temp.path(),
+            &[(&large, body.as_str()), (&small, "index repair\n")],
+        );
+        let mut asked = request(temp.path(), "index repair");
+        asked.path_globs = vec!["*.md".into()];
+        let result = backend.ranked_search_bounded(asked).await.unwrap();
+        assert!(result.partial);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].path, small.display().to_string());
     }
 
     #[tokio::test]

@@ -1132,7 +1132,7 @@ impl LocalBackend {
                 path_globs: path_globs.clone(),
                 limit,
                 context_lines,
-                overall_timeout: index_budget,
+                overall_timeout: index_reading.saturating_duration_since(Instant::now()),
             };
             Some(
                 async move {
