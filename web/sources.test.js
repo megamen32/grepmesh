@@ -79,16 +79,16 @@ test("searchPlan: preview sources go to files, other chosen sources go remote, u
   }
 });
 
-test("badges show true capabilities in order, with Russian labels and catalog tooltips", () => {
+test("badges show true capabilities in order, with English labels and catalog tooltips", () => {
   const catalog = { indexed: "Searches a prebuilt index.", semantic: "Finds by meaning." };
   const cases = [
-    [files, catalog, [{ name: "по индексу", meaning: "Searches a prebuilt index." }]],
-    [web, catalog, [{ name: "по смыслу", meaning: "Finds by meaning." }]],
-    [agent, {}, [{ name: "живой", meaning: "" }, { name: "с ответом LLM", meaning: "" }]],
+    [files, catalog, [{ name: "by index", meaning: "Searches a prebuilt index." }]],
+    [web, catalog, [{ name: "by meaning", meaning: "Finds by meaning." }]],
+    [agent, {}, [{ name: "live", meaning: "" }, { name: "with LLM summary", meaning: "" }]],
     [src("none"), catalog, []],
     [src("all", { capabilities: { indexed: true, live: true, semantic: true, summary: true, external: true } }), undefined, [
-      { name: "по индексу", meaning: "" }, { name: "живой", meaning: "" }, { name: "по смыслу", meaning: "" },
-      { name: "с ответом LLM", meaning: "" }, { name: "внешний", meaning: "" },
+      { name: "by index", meaning: "" }, { name: "live", meaning: "" }, { name: "by meaning", meaning: "" },
+      { name: "with LLM summary", meaning: "" }, { name: "external", meaning: "" },
     ]],
   ];
   for (const [source, catalogArg, expected] of cases) assert.deepEqual(S.badges(source, catalogArg), expected, source.id);
@@ -97,12 +97,12 @@ test("badges show true capabilities in order, with Russian labels and catalog to
 test("chips appear only for capabilities that some source has, and active chips are kept only when available", () => {
   const cases = [
     [sources, { semantic: "Finds by meaning." }, [
-      { capability: "semantic", name: "по смыслу", meaning: "Finds by meaning." },
-      { capability: "indexed", name: "по индексу", meaning: "" },
-      { capability: "summary", name: "с ответом LLM", meaning: "" },
+      { capability: "semantic", name: "by meaning", meaning: "Finds by meaning." },
+      { capability: "indexed", name: "by index", meaning: "" },
+      { capability: "summary", name: "with LLM summary", meaning: "" },
     ]],
     [[src("plain", { capabilities: { search: true } })], {}, []],
-    [[web], {}, [{ capability: "semantic", name: "по смыслу", meaning: "" }]],
+    [[web], {}, [{ capability: "semantic", name: "by meaning", meaning: "" }]],
   ];
   for (const [list, catalog, expected] of cases) assert.deepEqual(S.chips(list, catalog), expected);
   const active = [
@@ -116,12 +116,12 @@ test("chips appear only for capabilities that some source has, and active chips 
 
 test("statusText gives short Russian status for each source state", () => {
   const cases = [
-    [{ state: "ok", hits: 3 }, "3 найдено"],
-    [{ state: "ok" }, "0 найдено"],
-    [{ state: "ok", hits: 2, degraded: ["semantic"] }, "2 найдено, поиск по смыслу недоступен"],
-    [{ state: "ok", hits: 2, partial: true }, "2 найдено, неполно"],
-    [{ state: "ok", hits: 1, partial: true, degraded: ["semantic"] }, "1 найдено, поиск по смыслу недоступен, неполно"],
-    [{ state: "ok", hits: 1, degraded: ["summary"] }, "1 найдено"],
+    [{ state: "ok", hits: 3 }, "Найдено: 3"],
+    [{ state: "ok" }, "Найдено: 0"],
+    [{ state: "ok", hits: 2, degraded: ["semantic"] }, "Найдено: 2, поиск по смыслу недоступен"],
+    [{ state: "ok", hits: 2, partial: true }, "Найдено: 2, неполно"],
+    [{ state: "ok", hits: 1, partial: true, degraded: ["semantic"] }, "Найдено: 1, поиск по смыслу недоступен, неполно"],
+    [{ state: "ok", hits: 1, degraded: ["summary"] }, "Найдено: 1"],
     [{ state: "timeout" }, "не успел ответить"],
     [{ state: "error", message: "connection refused" }, "ошибка: connection refused"],
     [{ state: "error" }, "ошибка: неизвестно"],
@@ -131,7 +131,7 @@ test("statusText gives short Russian status for each source state", () => {
     [{ state: "unknown" }, "недоступен"],
     [undefined, "недоступен"],
   ];
-  for (const [status, expected] of cases) assert.equal(S.statusText(status), expected, JSON.stringify(status));
+  for (const [status, expected] of cases) assert.equal(S.statusText(status, "ru"), expected, JSON.stringify(status));
 });
 
 test("sourceOutcome reads one source from a federated answer; failedOutcome carries the error", () => {
@@ -155,7 +155,7 @@ test("remoteFooter counts hits and reports sources that did not answer fully", (
     [[ok(2), { status: { state: "timeout" }, hits: [], summary: "" }], { kind: "partial", count: 2, text: "не ответили полностью: 1 из 2" }],
     [[{ status: { state: "ok", partial: true }, hits: [{}], summary: "" }], { kind: "partial", count: 1, text: "не ответили полностью: 1 из 1" }],
   ];
-  for (const [outcomes, expected] of cases) assert.deepEqual(S.remoteFooter(outcomes), expected);
+  for (const [outcomes, expected] of cases) assert.deepEqual(S.remoteFooter(outcomes, "ru"), expected);
 });
 
 test("httpUrl accepts only http and https locator URLs", () => {
@@ -201,4 +201,16 @@ test("remote request names one source and carries only the options that are on",
   assert.deepEqual(S.remoteRequest("q", "herder"), { query: "q", sources: ["herder"], limit: 20 });
   assert.deepEqual(S.remoteRequest("q", "herder", { reveal: true, chips: ["summary"] }), { query: "q", sources: ["herder"], limit: 20, reveal: true, summarize: true });
   assert.deepEqual(S.remoteRequest("q", "herder", { reveal: false, chips: ["semantic"] }), { query: "q", sources: ["herder"], limit: 20 });
+});
+
+
+test("source presentation localizes built-ins without rewriting source data", () => {
+  const cases = [
+    [{ label: "Files", configured: true, description: "Search files." }, "en", { label: "Files", tooltip: "Search files." }],
+    [{ label: "Files", configured: true, description: "Search files." }, "ru", { label: "Файлы", tooltip: "Поиск по тексту файлов на узлах GrepMesh; file_hosts и file_roots ограничивают область поиска." }],
+    [{ label: "Messages (UserIO)", configured: false }, "ru", { label: "Сообщения (UserIO)", tooltip: "Задайте GREPMESH_USERIO_MCP_URL и GREPMESH_USERIO_TOKEN." }],
+    [{ id: "custom", setup: "Contact an admin." }, "ru", { label: "custom", tooltip: "Contact an admin." }],
+  ];
+  for (const [source, language, expected] of cases) assert.deepEqual(S.sourcePresentation(source, language), expected);
+  assert.deepEqual(S.badges(files, {}, "ru"), [{ name: "по индексу", meaning: "Ищет по готовому индексу." }]);
 });

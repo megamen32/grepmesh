@@ -2,31 +2,53 @@
 const assert=require("node:assert/strict"),fs=require("node:fs"),test=require("node:test"),vm=require("node:vm");
 class Element {
   constructor(){this.children=[];this.dataset={};this.events=new Map();this.className="";this.textContent="";this.attributes={};this.hidden=false;this.open=false;this.classList={add:name=>{this.className+=" "+name;},remove:name=>{this.className=this.className.split(" ").filter(x=>x!==name).join(" ");},toggle:name=>{this.className.includes(name)?this.classList.remove(name):this.classList.add(name);}};}
+  get firstChild(){const node=this;return {set nodeValue(value){node.textContent=value;}};}
   get firstElementChild(){return this.children[0];}get lastElementChild(){return this.children.at(-1);}get isConnected(){return Boolean(this.connected||this.parentElement?.isConnected);}get offsetTop(){return this.isConnected&&this.parentElement?this.parentElement.children.indexOf(this)*20:0;}get clientHeight(){return this.className.includes("preview-code")?80:0;}
-  append(...children){children.forEach(child=>child.parentElement=this);this.children.push(...children);}
+  append(...children){for(const child of children)this.insertBefore(child,null);}
+  insertBefore(child,before){
+    if(child.parentElement)child.parentElement.children.splice(child.parentElement.children.indexOf(child),1);
+    child.parentElement=this;this.children.splice(before?this.children.indexOf(before):this.children.length,0,child);
+  }
   showModal(){this.open=true;}close(){this.open=false;}
-  replaceChildren(...children){this.children=[];this.append(...children);}
-  addEventListener(name,listener){this.events.set(name,listener);}setAttribute(key,value){this.attributes[key]=value;}
+  replaceChildren(...children){this.children.forEach(child=>child.parentElement=null);this.children=[];this.append(...children);}
+  querySelector(selector){return this.children.find(child=>child.className.split(" ").includes(selector.slice(1)))||null;}
+  addEventListener(name,listener){this.events.set(name,listener);}setAttribute(key,value){this.attributes[key]=value;}getAttribute(key){return this.attributes[key]??null;}
   dispatch(name,target=this,key){return this.events.get(name)?.({target,key,preventDefault(){}});}click(){return this.dispatch("click");}
   closest(selector){for(let node=this;node;node=node.parentElement)if(node.className.split(" ").includes(selector.slice(1)))return node;return null;}
   querySelectorAll(selector){const found=[];const visit=node=>{for(const child of node.children){if(selector==="details"&&child.tagName==="DETAILS")found.push(child);visit(child);}};visit(this);return found;}
   contains(candidate){for(let node=candidate;node;node=node.parentElement)if(node===this)return true;return false;}focus(){}
 }
 const entries=[{name:"zeta.txt",path:"/etc/zeta.txt",kind:"file",size:100,modified_ms:3000,created_ms:null},{name:"alpha.txt",path:"/etc/alpha.txt",kind:"file",size:3,modified_ms:1000,created_ms:2000},{name:"folder",path:"/etc/folder",kind:"directory",size:null,modified_ms:2000,created_ms:1000}];
+// Use the checked-in markup for labels and attributes; browser interactions
+// below still use the small console DOM double.
+function staticLabels(html,nodes){
+  const labels=[];
+  for(const [,markup,body] of html.matchAll(/<[a-z][\w-]*\b([^>]*)>([^<]*)/g)){
+    const attrs=Object.fromEntries([...markup.matchAll(/([\w-]+)="([^"]*)"/g)].map(([,name,value])=>[name,value]));
+    const localized=Object.keys(attrs).some(key=>key.startsWith("data-ru"));
+    if(!localized&&!body.trim()&&!attrs["aria-label"]&&!attrs.title&&!attrs.placeholder)continue;
+    const node=(localized&&nodes[attrs.id])||new Element();
+    node.attributes=attrs;node.dataset.ru=attrs["data-ru"];node.textContent=body;
+    labels.push(node);
+  }
+  return labels;
+}
 function fixture(options={}){
-  const ids=[...fs.readFileSync("web/index.html","utf8").matchAll(/id="([^"]+)"/g)].map(x=>x[1]);const nodes=Object.fromEntries(ids.map(id=>{const node=new Element();node.connected=true;return[id,node];}));
+  const html=fs.readFileSync("web/index.html","utf8");
+  const ids=[...html.matchAll(/id="([^"]+)"/g)].map(x=>x[1]);const nodes=Object.fromEntries(ids.map(id=>{const node=new Element();node.connected=true;return[id,node];}));
+  const labels=staticLabels(html,nodes);
   nodes.connection.append(new Element(),new Element());nodes["search-state"].append(new Element(),new Element());nodes["search-button"].append(new Element());
   const sorts=["name","size","modified","created"].map(key=>{const node=new Element();node.dataset.sort=key;node.append(new Element());return node;});
   const storage=options.storage || new Map(),requests=[],window=new Element();
-  const document={hidden:false,getElementById:id=>nodes[id],createElement:name=>{const node=new Element();node.tagName=String(name).toUpperCase();return node;},querySelector:()=>window,querySelectorAll:selector=>selector==="[data-sort]"?sorts:selector===".result.selected"?nodes.results.children.filter(node=>node.className.includes("result")&&node.className.includes("selected")):[]};
+  const document={hidden:false,documentElement:{lang:html.match(/<html lang="([^"]+)"/)[1]},getElementById:id=>nodes[id],createElement:name=>{const node=new Element();node.tagName=String(name).toUpperCase();return node;},querySelector:()=>window,querySelectorAll:selector=>selector.startsWith("[data-ru")?labels.filter(node=>node.getAttribute(selector.slice(1,-1))!==null):selector==="[data-sort]"?sorts:selector===".result.selected"?nodes.results.children.filter(node=>node.className.includes("result")&&node.className.includes("selected")):[]};
   const catalog=options.catalog || {hosts:[{id:"server-100",roots:["/etc"],health:"healthy"}],roots:["/etc"]};
   const responses={"/api/catalog":catalog,"/api/browse":{entries},"/api/host-status":{nodes:[{host_id:"server-100",roots:["/etc"],index_state:"Ready",index_db_bytes:32768,indexed_files:3}]},"/api/telemetry":{records:[{job_id:"j1",query_shape:"1 words, 6 characters",started_ms:1000,duration_ms:15,status:"complete",result_count:2,host_timings:[{host_id:"server-100",duration_ms:12,status:"complete",result_count:2}]}],retention:{max_records:500,max_age_days:30}},"/api/search":{state:"complete",results:[]},"/api/backup/availability":{state:"unconfigured"},...options.responses};
   if(options.catalog && !options.responses?.["/api/host-status"])responses["/api/host-status"]={nodes:options.catalog.hosts.filter(host=>host.health!=="offline").map(host=>({host_id:host.id,roots:(host.roots || []).map(root=>typeof root==="string"?root:root.path),index_state:"Ready",index_db_bytes:32768,indexed_files:3}))};
   const fetch=async(url,opts={})=>{requests.push({url,options:opts});const body=typeof responses[url]==="function"?await responses[url](opts):responses[url] || {};if(url==="/api/search/events"){let sent=false;return{ok:true,status:200,body:{getReader:()=>({read:async()=>{if(sent)return{done:true};sent=true;await new Promise(resolve=>setTimeout(resolve,110));return{done:false,value:new TextEncoder().encode(`data: ${JSON.stringify(body)}\n\n`)};},cancel:async()=>{}})}};}return{ok:true,status:200,text:async()=>JSON.stringify(body)};};
   let interval;
   const markdownit=options=>({options,render:source=>`<h1>${source.replace(/^#\s*/gm,"").replace(/</g,"&lt;").replace(/>/g,"&gt;")}</h1>`});
-  vm.runInNewContext(fs.readFileSync("web/sources.js","utf8")+"\n"+fs.readFileSync("web/console.js","utf8"),{document,fetch,Error,console,markdownit,TextDecoder,setTimeout,setInterval:callback=>{interval=callback;},localStorage:{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value)}});
-  return{nodes,sorts,requests,storage,pollStatus:()=>interval()};
+  vm.runInNewContext(fs.readFileSync("web/sources.js","utf8")+"\n"+fs.readFileSync("web/console.js","utf8"),{document,navigator:{language:options.language||"en-US"},fetch,Error,console,markdownit,TextDecoder,setTimeout,setInterval:callback=>{interval=callback;},localStorage:{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value)}});
+  return{document,labels,nodes,sorts,requests,storage,pollStatus:()=>interval()};
 }
 const settle=async()=>{await new Promise(resolve=>setImmediate(resolve));await new Promise(resolve=>setImmediate(resolve));};
 function content(node){return[node.textContent,...node.children.map(content)].join(" ");}
@@ -102,7 +124,7 @@ test("late search response cannot replace a newer directory view",async()=>{let 
 test("changing location clears stale search rows while the directory request is pending",async()=>{let finishBrowse;const f=fixture({responses:{"/api/search":{state:"complete",results:[{path:"/etc/needle.txt",preview_id:"needle",host_id:"server-100",line_number:1,snippet:"needle"}]},"/api/browse":()=>new Promise(resolve=>finishBrowse=resolve)}});await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();assert.deepEqual(names(f),["needle.txt"]);const root=f.nodes["locations-sidebar"].children[0];f.nodes["locations-sidebar"].dispatch("click",root.children[1]);await settle();assert.deepEqual(names(f),[]);assert.match(content(f.nodes.results),/Loading folder/);finishBrowse({entries});await settle();assert.deepEqual(names(f),["alpha.txt","folder","zeta.txt"]);});
 test("empty views have visible instructions, not text hidden in class names",async()=>{const f=fixture();await settle();assert.match(content(f.nodes.results),/Select a Location to browse/);await browse(f);assert.match(content(f.nodes.preview),/No file selected/);assert.match(content(f.nodes.preview),/Choose a file or folder/);});
 test("full breadcrumb remains visible but ancestors outside indexed roots cannot navigate",async()=>{const f=fixture({catalog:{hosts:[{id:"server-100",roots:["/Users/operator/projects"]}]}});await browse(f);const crumbs=f.nodes.breadcrumbs.children;assert.match(content(f.nodes.breadcrumbs),/Users.*operator.*projects/);for(const name of ["/","Users","operator"]){const crumb=crumbs.find(node=>node.textContent===name);assert.equal(crumb.disabled,true);assert.match(crumb.title,/outside indexed locations/);const before=f.requests.length;crumb.click();assert.equal(f.requests.length,before);}const root=crumbs.find(node=>node.textContent==="projects");assert.equal(root.disabled,false);root.click();await settle();assert.equal(JSON.parse(f.requests.filter(x=>x.url==="/api/browse").at(-1).options.body).path,"/Users/operator/projects");});
-test("pending search streams completion and keeps host errors visible",async()=>{const f=fixture({responses:{"/api/search":{job_id:"j",state:"running",partial:true,pending_hosts:["server-100"],host_status:[{host_id:"server-44",ok:false,error:"Timed out"}]},"/api/search/events":{state:"complete",results:[]}}});await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();assert.match(f.nodes["search-state"].className,/running/);assert.match(content(f.nodes["search-state"]),/ожидает узлов: 1/);assert.match(content(f.nodes["host-failures"]),/Timed out/);assert.equal(f.nodes["host-failures"].open,false);assert.match(content(f.nodes.results),/Идёт поиск/);await new Promise(resolve=>setTimeout(resolve,150));assert.match(content(f.nodes.results),/No matching files/);assert.equal(f.requests.filter(r=>r.url==="/api/search/events").length,1);assert.equal(f.requests.filter(r=>r.url==="/api/search/status").length,0);});
+test("pending search streams completion and keeps host errors visible",async()=>{const f=fixture({responses:{"/api/search":{job_id:"j",state:"running",partial:true,pending_hosts:["server-100"],host_status:[{host_id:"server-44",ok:false,error:"Timed out"}]},"/api/search/events":{state:"complete",results:[]}}});await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();assert.match(f.nodes["search-state"].className,/running/);assert.match(content(f.nodes["search-state"]),/pending hosts: 1/);assert.match(content(f.nodes["host-failures"]),/Timed out/);assert.equal(f.nodes["host-failures"].open,false);assert.match(content(f.nodes.results),/Searching/);await new Promise(resolve=>setTimeout(resolve,150));assert.match(content(f.nodes.results),/No matching files/);assert.equal(f.requests.filter(r=>r.url==="/api/search/events").length,1);assert.equal(f.requests.filter(r=>r.url==="/api/search/status").length,0);});
 test("a finished search shows what a cloud disk never searches",async()=>{const f=fixture({responses:{"/api/search":{state:"complete",results:[],host_status:[{host_id:"yadisk",ok:true,note:"not searched: a/broken.docx"}]}}});await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();assert.equal(f.nodes["host-failures"].hidden,false);assert.match(content(f.nodes["host-failures"]),/yadisk.*broken\.docx/s);assert.doesNotMatch(content(f.nodes["host-failures"]),/Mesh errors/);assert.match(f.nodes["search-state"].className,/complete/);});
 test("many host errors are summarized below the file table and scroll inside the disclosure",async()=>{
   const failures=Array.from({length:18},(_,index)=>({host_id:`server-${index}`,ok:false,error:`Connection timed out ${index}`}));
@@ -113,7 +135,7 @@ test("many host errors are summarized below the file table and scroll inside the
   assert.ok(html.indexOf('id="host-failures"')>html.indexOf('id="file-table"'));
   assert.match(css,/\.host-failures-list[^}]*max-height:[^;}]+;[^}]*overflow:auto/s);
 });
-test("search metadata drives sorting and inspector alongside bounded preview",async()=>{const f=fixture({responses:{"/api/search":{state:"complete",results:[{path:"/etc/b.txt",preview_id:"b",host_id:"server-100",size:100,modified_ms:3000,created_ms:2000},{path:"/etc/a.txt",preview_id:"a",host_id:"server-100",size:200,modified_ms:1000,created_ms:null}]},"/api/preview":{text:"Preview text"}}});await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();f.sorts[1].click();assert.deepEqual(names(f),["b.txt","a.txt"]);assert.equal(rows(f)[0].children[1].textContent,"100 B");assert.notEqual(rows(f)[0].children[3].textContent,"—");assert.equal(rows(f)[1].children[3].textContent,"—");rows(f)[0].click();await settle();assert.match(content(f.nodes.preview),/100 B/);assert.match(content(f.nodes.preview),/Preview text/);f.sorts[2].click();assert.deepEqual(names(f),["a.txt","b.txt"]);});
+test("search metadata drives sorting and inspector alongside bounded preview",async()=>{const f=fixture({responses:{"/api/search":{state:"complete",results:[{path:"/etc/b.txt",preview_id:"b",host_id:"server-100",size:100,modified_ms:3000,created_ms:2000},{path:"/etc/a.txt",preview_id:"a",host_id:"server-100",size:200,modified_ms:1000,created_ms:null}]},"/api/preview":{text:"Preview text"}}});await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();f.sorts[1].click();assert.deepEqual(names(f),["b.txt","a.txt"]);assert.equal(rows(f)[0].children[1].textContent,"100 B");assert.notEqual(rows(f)[0].children[3].textContent,"—");assert.equal(rows(f)[1].children[3].textContent,"—");rows(f)[0].click();await settle();assert.match(content(f.nodes.preview),/100 B/);assert.match(content(f.nodes["file-editor-main"]),/Preview text/);f.sorts[2].click();assert.deepEqual(names(f),["a.txt","b.txt"]);});
 test("binary files without an indexed OCR match explain why text preview is unavailable",async()=>{
   const f=fixture({responses:{"/api/browse":{entries:[{name:"scan.pdf",path:"/docs/scan.pdf",kind:"file",preview_id:"pdf"}]},"/api/preview":{text:"should not be requested"}}});
   await browse(f);rows(f)[0].click();await settle();
@@ -158,12 +180,12 @@ test("selecting a match opens its line and previous/next walks every match in th
   const second=rows(f).find(row=>row.title.includes("/docs/guide.txt:19"));second.click();await settle();
   assert.equal(JSON.parse(f.requests.filter(request=>request.url==="/api/preview").at(-1).options.body).view,"window");
   assert.equal(f.nodes["match-navigation"].hidden,false);assert.equal(f.nodes["match-position"].textContent,"Match 2 of 3 · line 19");
-  let matchLine=descendants(f.nodes.preview).find(node=>node.className.includes("preview-match"));assert.equal(matchLine.dataset.line,"19");assert.match(content(matchLine),/second match/);assert.equal(descendants(f.nodes.preview).find(node=>node.className.includes("preview-code")).scrollTop,0);
+  let matchLine=descendants(f.nodes["file-editor-main"]).find(node=>node.className.includes("preview-match"));assert.equal(matchLine.dataset.line,"19");assert.match(content(matchLine),/second match/);assert.equal(descendants(f.nodes["file-editor-main"]).find(node=>node.className.includes("preview-code")).scrollTop,0);
   assert.equal(f.nodes["previous-match"].disabled,false);assert.equal(f.nodes["next-match"].disabled,false);
   f.nodes["previous-match"].click();await settle();assert.equal(JSON.parse(f.requests.filter(request=>request.url==="/api/preview").at(-1).options.body).preview_id,"first");assert.equal(f.nodes["match-position"].textContent,"Match 1 of 3 · line 7");assert.equal(f.nodes["previous-match"].disabled,true);
   f.nodes["next-match"].click();await settle();assert.equal(JSON.parse(f.requests.filter(request=>request.url==="/api/preview").at(-1).options.body).preview_id,"second");
   f.nodes["next-match"].click();await settle();assert.equal(JSON.parse(f.requests.filter(request=>request.url==="/api/preview").at(-1).options.body).preview_id,"third");assert.equal(f.nodes["match-position"].textContent,"Match 3 of 3 · line 42");
-  matchLine=descendants(f.nodes.preview).find(node=>node.className.includes("preview-match"));assert.equal(matchLine.dataset.line,"42");assert.match(content(matchLine),/third match/);assert.match(content(f.nodes.preview),/bounded search context instead/);assert.equal(f.nodes["next-match"].disabled,true);
+  matchLine=descendants(f.nodes["file-editor-main"]).find(node=>node.className.includes("preview-match"));assert.equal(matchLine.dataset.line,"42");assert.match(content(matchLine),/third match/);assert.match(content(f.nodes["file-editor-main"]),/bounded search context instead/);assert.equal(f.nodes["next-match"].disabled,true);
   f.nodes["previous-match"].click();await settle();assert.equal(JSON.parse(f.requests.filter(request=>request.url==="/api/preview").at(-1).options.body).preview_id,"second");assert.equal(f.nodes["match-position"].textContent,"Match 2 of 3 · line 19");assert.equal(f.nodes["previous-match"].disabled,false);
   rows(f).find(row=>row.title.includes("/docs/other.txt:3")).click();await settle();assert.equal(f.nodes["match-position"].textContent,"Match 1 of 1 · line 3");assert.equal(f.nodes["previous-match"].disabled,true);assert.equal(f.nodes["next-match"].disabled,true);
 });
@@ -171,7 +193,7 @@ test("source preview scrolls the selected match into view after attachment",asyn
   const lines=Array.from({length:50},(_,index)=>`${index+1} ${index===36?"needle":"surrounding text"}`);
   const f=fixture({responses:{"/api/search":{state:"complete",results:[{path:"/docs/long.txt",preview_id:"long",host_id:"server-100",line_number:37,snippet:"needle"}]},"/api/preview":{start_line:1,text:lines.join("\n")}}});
   await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();rows(f)[0].click();await settle();
-  const code=descendants(f.nodes.preview).find(node=>node.className.includes("preview-code")),match=descendants(code).find(node=>node.className.includes("preview-match"));
+  const code=descendants(f.nodes["file-editor-main"]).find(node=>node.className.includes("preview-code")),match=descendants(code).find(node=>node.className.includes("preview-match"));
   assert.equal(match.dataset.line,"37");assert.ok(match.offsetTop-code.scrollTop>=0&&match.offsetTop-code.scrollTop<=code.clientHeight,"selected match should scroll into the visible preview window");
 });
 test("browse selection previews Markdown, JSON and HTML with source mode and bounded safe rendering",async()=>{
@@ -198,17 +220,17 @@ test("browse selection previews Markdown, JSON and HTML with source mode and bou
 test("search match opens at its line and rendered Markdown loads the document from line one",async()=>{
   const f=fixture({responses:{"/api/search":{state:"complete",results:[{path:"/docs/guide.md",preview_id:"guide",host_id:"server-100",line_number:43,snippet:"needle"}]},"/api/preview":options=>JSON.parse(options.body).view==="document"?{start_line:1,text:"# Guide\n\nSection\n\nneedle appears here"}:{start_line:43,lines:[{line_number:43,text:"43 needle"}],text:"43 needle"}}});
   await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();rows(f)[0].click();await settle();
-  assert.match(content(f.nodes.preview),/match at line 43/);assert.match(content(f.nodes.preview),/43.*needle/);assert.equal(descendants(f.nodes.preview).find(node=>node.className.includes("preview-match")).dataset.line,"43");
+  assert.match(content(f.nodes["file-editor-main"]),/match at line 43/);assert.match(content(f.nodes["file-editor-main"]),/43.*needle/);assert.equal(descendants(f.nodes["file-editor-main"]).find(node=>node.className.includes("preview-match")).dataset.line,"43");
   const sourceRequest=JSON.parse(f.requests.filter(request=>request.url==="/api/preview").at(-1).options.body);assert.equal(sourceRequest.view,"window");
-  const rendered=descendants(f.nodes.preview).find(node=>node.className.includes("preview-tabs")).children.find(button=>button.textContent==="Rendered");rendered.click();await settle();
+  const rendered=descendants(f.nodes["file-editor-main"]).find(node=>node.className.includes("preview-tabs")).children.find(button=>button.textContent==="Rendered");rendered.click();await settle();
   const requests=f.requests.filter(request=>request.url==="/api/preview");assert.equal(JSON.parse(requests.at(-1).options.body).view,"document");
-  const frame=descendants(f.nodes.preview).find(node=>node.tagName==="IFRAME");assert.match(frame.srcdoc,/<h1>Guide/);assert.match(content(f.nodes.preview),/Source opens at the selected match/);
+  const frame=descendants(f.nodes["file-editor-main"]).find(node=>node.tagName==="IFRAME");assert.match(frame.srcdoc,/<h1>Guide/);assert.match(content(f.nodes["file-editor-main"]),/Source opens at the selected match/);
 });
 test("oversized document rendering falls back to the bounded match context",async()=>{
   const f=fixture({responses:{"/api/search":{state:"complete",results:[{path:"/docs/guide.md",preview_id:"guide",host_id:"server-100",line_number:43,snippet:"needle"}]},"/api/preview":options=>JSON.parse(options.body).view==="document"?{start_line:41,lines:[{line_number:41,text:"41 before"},{line_number:43,text:"43 needle"}],text:"41 before\n43 needle",document_fallback:true}:{start_line:41,lines:[{line_number:41,text:"41 before"},{line_number:43,text:"43 needle"}],text:"41 before\n43 needle"}}});
   await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();rows(f)[0].click();await settle();
-  descendants(f.nodes.preview).find(node=>node.className.includes("preview-tabs")).children.find(button=>button.textContent==="Rendered").click();await settle();
-  assert.match(content(f.nodes.preview),/full document hit a safe read limit/);assert.match(content(f.nodes.preview),/43.*needle/);assert.ok(descendants(f.nodes.preview).some(node=>node.className.includes("preview-code")));assert.equal(descendants(f.nodes.preview).some(node=>node.tagName==="IFRAME"),false);
+  descendants(f.nodes["file-editor-main"]).find(node=>node.className.includes("preview-tabs")).children.find(button=>button.textContent==="Rendered").click();await settle();
+  assert.match(content(f.nodes["file-editor-main"]),/full document hit a safe read limit/);assert.match(content(f.nodes["file-editor-main"]),/43.*needle/);assert.ok(descendants(f.nodes["file-editor-main"]).some(node=>node.className.includes("preview-code")));assert.equal(descendants(f.nodes["file-editor-main"]).some(node=>node.tagName==="IFRAME"),false);
 });
 test("status polling recovers offline host health and locations without replacing active files",async()=>{let status={nodes:[],host_status:[{host_id:"server-100",ok:false,error:"Offline"}]};const f=fixture({catalog:{hosts:[{id:"server-100",health:"offline",roots:[]}]},responses:{"/api/host-status":()=>status}});await settle();assert.match(content(f.nodes["host-sidebar"]),/offline/);status={nodes:[{host_id:"server-100",roots:["/etc"],index_state:"Building",index_db_bytes:4096}],host_status:[{host_id:"server-100",ok:true}]};f.pollStatus();await settle();assert.match(content(f.nodes["host-sidebar"]),/healthy.*Building/);assert.doesNotMatch(content(f.nodes["host-sidebar"]),/offline/);assert.match(content(f.nodes["locations-sidebar"]),/etc/);await browse(f);const before=names(f);f.pollStatus();await settle();assert.deepEqual(names(f),before);status={nodes:status.nodes,host_status:[{host_id:"server-100",ok:false,error:"Timeout"}]};f.pollStatus();await settle();assert.match(content(f.nodes["host-sidebar"]),/offline/);assert.doesNotMatch(content(f.nodes["host-sidebar"]),/Building|4 KB/);});
 test("older recovered node without roots requests one catalog refresh",async()=>{let catalogs=0;const f=fixture({responses:{"/api/catalog":()=>{catalogs++;return{hosts:[{id:"server-100",health:"offline",roots:catalogs>1 ? ["/etc"] : []}]};},"/api/host-status":{nodes:[{host_id:"server-100",index_state:"Ready"}],host_status:[{host_id:"server-100",ok:true}]}}});await settle();await settle();assert.equal(catalogs,2);assert.match(content(f.nodes["locations-sidebar"]),/etc/);assert.match(content(f.nodes["host-sidebar"]),/healthy/);f.pollStatus();await settle();assert.equal(catalogs,2);});
@@ -245,14 +267,14 @@ test("basic view groups service sources under one physical device", async () => 
 test("an unfinished search says that it is incomplete, with and without matches",async()=>{
   const run=async(results,extra={})=>{const f=fixture({responses:{"/api/search":{state:"complete",results,partial:true,host_status:[{host_id:"server-100-cloud-full",ok:false,state:"partial",error:"Поиск неполный: не просмотрено частей архива: 20 из 30"}],...extra}}});await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();return f;};
   const hit={path:"/docs/result.txt",preview_id:"result",host_id:"server-100",line_number:3,snippet:"needle"};
-  for(const extra of [{},{truncated:true}]){const f=await run([hit],extra);assert.match(content(f.nodes["search-state"]),/Поиск неполный.*server-100-cloud-full/);assert.match(content(f.nodes["host-failures"]),/20 из 30/);}
+  for(const extra of [{},{truncated:true}]){const f=await run([hit],extra);assert.match(content(f.nodes["search-state"]),/Search incomplete.*server-100-cloud-full/);assert.match(content(f.nodes["host-failures"]),/20 из 30/);}
   const empty=await run([]);
-  assert.match(content(empty.nodes.results),/поиск неполный/i);assert.doesNotMatch(content(empty.nodes.results),/No matching files/);
+  assert.match(content(empty.nodes.results),/search is incomplete/i);assert.doesNotMatch(content(empty.nodes.results),/No matching files/);
 });
 test("a search with one preview source and one other calls both endpoints",async()=>{
   const sources=[
-    {id:"files",label:"Файлы",description:"Local files",configured:true,default:true,capabilities:{search:true,indexed:true,preview:true}},
-    {id:"web",label:"Веб",description:"Web search",configured:true,default:true,capabilities:{search:true,semantic:true,preview:false}}
+    {id:"files",label:"Files",description:"Local files",configured:true,default:true,capabilities:{search:true,indexed:true,preview:true}},
+    {id:"web",label:"Web",description:"Web search",configured:true,default:true,capabilities:{search:true,semantic:true,preview:false}}
   ];
   const f=fixture({responses:{
     "/api/sources":{sources,capabilities:{semantic:"Finds by meaning."}},
@@ -267,7 +289,7 @@ test("a search with one preview source and one other calls both endpoints",async
   assert.equal(federated.length,1);
   assert.deepEqual(JSON.parse(federated[0].options.body),{query:"needle",sources:["web"],limit:20});
   assert.equal(f.nodes["source-results"].hidden,false);
-  assert.match(content(f.nodes["source-results"]),/Веб · 1 найдено/);
+  assert.match(content(f.nodes["source-results"]),/Web · Found: 1/);
   assert.match(content(f.nodes["source-results"]),/needle appears here/);
   const link=descendants(f.nodes["source-results"]).find(node=>node.textContent==="Example page");
   assert.equal(link.href,"https://example.com/a");assert.equal(link.target,"_blank");assert.equal(link.rel,"noopener noreferrer");
@@ -284,3 +306,71 @@ test("a failed /api/sources leaves file search working",async()=>{
   assert.equal(f.nodes["source-results"].hidden,true);
   assert.equal(f.requests.filter(request=>request.url==="/api/federated/search").length,0);
 });
+
+test("Escape after a search preview loads returns the preview to Details without another request", async () => {
+  let reads=0;
+  const f=fixture({responses:{
+    "/api/search":{state:"complete",results:[{path:"/docs/example.txt",preview_id:"p",host_id:"server-100",line_number:1,snippet:"needle"}]},
+    "/api/preview":()=>++reads===1?{text:"needle in the example file"}:new Promise(()=>{}),
+  }});
+  await settle();
+  f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();
+  rows(f)[0].click();await settle();
+  const dialog=f.nodes["file-editor-dialog"];
+  assert.equal(dialog.open,true);
+  assert.match(content(f.nodes["file-editor-main"]),/needle in the example file/);
+  dialog.close();dialog.dispatch("close"); // The browser's default Escape action closes the dialog.
+  await settle();
+  assert.doesNotMatch(content(f.nodes.preview),/Loading bounded file preview/);
+  assert.match(content(f.nodes.preview),/needle in the example file/);
+  assert.equal(reads,1);
+});
+
+test("closing the viewer drops a pending reveal and never restores revealed content", async () => {
+  for(const finishesBeforeClose of [false,true]){
+    let finishReveal;
+    const pendingReveal=new Promise(resolve=>{finishReveal=resolve;});
+    const f=fixture({responses:{
+      "/api/search":{state:"complete",results:[{path:"/docs/example.txt",preview_id:"p",host_id:"server-100",line_number:1}]},
+      "/api/preview":options=>JSON.parse(options.body).reveal?pendingReveal:{text:"redacted"},
+    }});
+    await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();
+    rows(f)[0].click();await settle();
+    const main=f.nodes["file-editor-main"],dialog=f.nodes["file-editor-dialog"];
+    descendants(main).find(node=>node.textContent==="Show secrets").click();
+    if(finishesBeforeClose){
+      finishReveal({text:"revealed secret"});await settle();
+      assert.match(content(main),/revealed secret/);
+    }else{
+      assert.match(content(main),/Loading bounded file preview/);
+    }
+    dialog.close();dialog.dispatch("close");
+    finishReveal({text:"revealed secret"});await settle();
+    assert.doesNotMatch(content(f.nodes.preview),/Loading bounded file preview|revealed secret/);
+    assert.equal(f.requests.filter(request=>request.url==="/api/preview").length,2);
+  }
+});
+
+for (const [language, expectedLang, wanted, unwanted] of [
+  ["en-US","en",["Where to search","by index","Not connected","Search incomplete","timed out","Details"],/\p{Script=Cyrillic}/u],
+  ["fr-CA","en",["Where to search","by index","Not connected","Search incomplete","timed out","Details"],/\p{Script=Cyrillic}/u],
+  ["ru-RU","ru",["Где искать","по индексу","не подключён","Поиск неполный","не успел ответить","Сведения"],/Where to search|by index|Not connected|Search incomplete|timed out|Details/],
+]) {
+  test(`rendered source and partial-search labels follow ${language}`, async () => {
+    const f=fixture({language,responses:{
+      "/api/sources":{sources:[
+        {id:"files",label:"Files",configured:true,default:true,capabilities:{indexed:true,preview:true}},
+        {id:"archive",label:"Archive",configured:false,capabilities:{indexed:true}},
+        {id:"remote",label:"Demo",configured:true,default:true,capabilities:{semantic:true}},
+      ]},
+      "/api/search":{state:"complete",partial:true,results:[]},
+      "/api/federated/search":{source_status:{remote:{state:"timeout"}}},
+    }});
+    await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();
+    const displayCopy=node=>[node.textContent,node.title,node.getAttribute("aria-label"),node.getAttribute("title"),node.getAttribute("placeholder")];
+    const rendered=[...f.labels,...Object.values(f.nodes).flatMap(descendants)].flatMap(displayCopy).join(" ");
+    for(const label of wanted)assert.ok(rendered.includes(label),`Missing ${label}: ${rendered}`);
+    assert.doesNotMatch(rendered,unwanted);
+    assert.equal(f.document.documentElement.lang,expectedLang);
+  });
+}
