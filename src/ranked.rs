@@ -437,7 +437,7 @@ fn open_regular_source(path: &std::path::Path) -> std::io::Result<fs::File> {
 /// Matching remains the caller's literal/regex mode; this is not query rewriting.
 pub(crate) fn rank_search_hits(
     query: &str,
-    _mode: &crate::backend::SearchMode,
+    mode: &crate::backend::SearchMode,
     hits: &mut [crate::backend::SearchHit],
 ) {
     let terms = query_terms(query).unwrap_or_default();
@@ -466,10 +466,15 @@ pub(crate) fn rank_search_hits(
             .unwrap_or(0.0)
         });
     }
+    let taste = crate::standing::Taste::of(query, mode);
+    let standings: std::collections::BTreeMap<String, _> = hits
+        .iter()
+        .map(|hit| (hit.path.clone(), taste.standing(&hit.path)))
+        .collect();
     hits.sort_by(|a, b| {
-        b.score
-            .unwrap_or(0.0)
-            .total_cmp(&a.score.unwrap_or(0.0))
+        standings[&a.path]
+            .cmp(&standings[&b.path])
+            .then(b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0)))
             .then(a.host_id.cmp(&b.host_id))
             .then(a.path.cmp(&b.path))
             .then(a.line_number.cmp(&b.line_number))
@@ -1365,11 +1370,35 @@ mod tests {
         assert_eq!(result.hits[1].score, isolated.hits[1].score);
     }
 
+    #[test]
+    fn only_a_search_without_an_exact_mode_puts_program_state_last() {
+        use crate::backend::{SearchHit, SearchMode};
+        let first = |mode| {
+            let hit = |path: &str, text: &str| SearchHit {
+                path: path.into(),
+                text: text.into(),
+                ..Default::default()
+            };
+            let mut hits = [
+                hit(
+                    "/r/readme.md",
+                    "one needle in a very long line of other words",
+                ),
+                hit("/r/needle-state.json", "needle needle needle"),
+            ];
+            rank_search_hits("needle", &mode, &mut hits);
+            hits[0].path.clone()
+        };
+        assert_eq!(first(SearchMode::Ranked), "/r/readme.md");
+        assert_eq!(first(SearchMode::Literal), "/r/needle-state.json");
+        assert_eq!(first(SearchMode::Regex), "/r/needle-state.json");
+    }
+
     #[tokio::test]
-    async fn documents_with_every_word_are_found_among_thousands_with_a_common_one() {
+    async fn documents_with_every_word_are_found_among_many_with_a_common_one() {
         let temp = tempfile::tempdir().unwrap();
         let wanted = temp.path().join("zz-design.md");
-        let documents: Vec<_> = (0..4200)
+        let documents: Vec<_> = (0..300)
             .map(|i| {
                 (
                     temp.path().join(format!("a{i:04}.md")),

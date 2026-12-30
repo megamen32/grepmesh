@@ -322,6 +322,20 @@ fn compact_search_results(
     several_hosts: bool,
 ) -> Vec<CompactSearchResult> {
     let show_host = several_hosts || hits.iter().any(|hit| hit.host_id != hits[0].host_id);
+    // The hits come in the order they are to be read. Lines of one file are joined, and the
+    // file stands where its first line stood.
+    let mut order = BTreeMap::new();
+    for hit in &hits {
+        let next = order.len();
+        order
+            .entry((
+                hit.live_rg,
+                hit.host_id.clone(),
+                hit.source_host.clone(),
+                hit.path.clone(),
+            ))
+            .or_insert(next);
+    }
     hits.sort_by(|a, b| {
         a.live_rg
             .cmp(&b.live_rg)
@@ -385,18 +399,15 @@ fn compact_search_results(
         }
     }
 
-    // Compact/merge physical ranges first, then restore relevance ordering.
-    // Otherwise rendering silently changes ranked hits back to path order.
-    if ranges.iter().any(|range| range.score.is_some()) {
-        ranges.sort_by(|a, b| {
-            a.live_rg
-                .cmp(&b.live_rg)
-                .then(b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0)))
-                .then(a.host_id.cmp(&b.host_id))
-                .then(a.path.cmp(&b.path))
-                .then(a.start_line.cmp(&b.start_line))
-        });
-    }
+    ranges.sort_by_cached_key(|range| {
+        let file = (
+            range.live_rg,
+            range.host_id.clone(),
+            range.source_host.clone(),
+            range.path.clone(),
+        );
+        (range.live_rg, order.get(&file).copied(), range.start_line)
+    });
     // Files in use first; the sort is stable, so the order above stays within each part.
     ranges.sort_by_key(|range| crate::old_copy::is_old_copy(&range.path));
     ranges
@@ -2650,9 +2661,9 @@ mod tests {
         assert_eq!(
             rendered["results"],
             serde_json::json!([
+                {"host": "B", "path": "/same.rs", "data": "line 204\nline 205\nline 206\nline 207", "loc": "204-207"},
                 {"host": "A", "path": "/other.rs", "data": "only line", "loc": "9"},
-                {"host": "A", "path": "/same.rs", "data": "line 16\nline 17", "loc": "16-17"},
-                {"host": "B", "path": "/same.rs", "data": "line 204\nline 205\nline 206\nline 207", "loc": "204-207"}
+                {"host": "A", "path": "/same.rs", "data": "line 16\nline 17", "loc": "16-17"}
             ])
         );
         assert!(rendered.get("matches").is_none());
@@ -2824,14 +2835,14 @@ mod rank_optout_tests {
     }
 
     #[test]
-    fn compact_output_preserves_rank_and_opt_out() {
+    fn compact_output_keeps_the_order_it_gets() {
         let ranked = compact_search_results(
-            vec![fixture("/a.txt", Some(1.0)), fixture("/z.txt", Some(9.0))],
+            vec![fixture("/z.txt", Some(9.0)), fixture("/a.txt", Some(1.0))],
             false,
         );
         assert_eq!(ranked[0].path, "/z.txt");
         let exact = compact_search_results(
-            vec![fixture("/z.txt", None), fixture("/a.txt", None)],
+            vec![fixture("/a.txt", None), fixture("/z.txt", None)],
             false,
         );
         assert_eq!(exact[0].path, "/a.txt");
