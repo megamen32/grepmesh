@@ -99,10 +99,12 @@ test("preview continuation stops when the selected file changes",async()=>{
 test("same cloud path on different source hosts stays separate in preview navigation",async()=>{
   const f=fixture({responses:{"/api/search":{state:"complete",results:[
     {path:"/shared/a.txt",preview_id:"first",host_id:"cloud",source_host:"server-100",line_number:1,snippet:"first"},
-    {path:"/shared/a.txt",preview_id:"second",host_id:"cloud",source_host:"server-88",line_number:1,snippet:"second"}
+    {path:"/shared/a.txt",preview_id:"second",host_id:"cloud",source_host:"server-88",archive:true,archive_age_ms:4000,line_number:1,snippet:"second"}
   ]},"/api/preview":options=>({start_line:1,text:JSON.parse(options.body).preview_id})}});
   await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();
-  const row=rows(f).find(item=>item.title.startsWith("server-88"));row.click();await settle();
+  const row=rows(f).find(item=>item.title.startsWith("server-88"));
+  assert.equal(rows(f).at(-1),row);assert.match(content(row),/Archive · 4s old/);
+  row.click();await settle();
   assert.equal(JSON.parse(f.requests.filter(item=>item.url==="/api/preview").at(-1).options.body).preview_id,"second");
   assert.equal(f.nodes["next-match"].disabled,true);
   assert.match(content(f.nodes["file-editor-sidebar"]),/server-88/);

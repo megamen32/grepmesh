@@ -212,11 +212,9 @@ pub struct LimitsConfig {
     /// Skip nested live scan roots when an ancestor covers the same filesystem.
     #[serde(default)]
     pub search_live_deduplicate_roots: bool,
-    /// Optional small, independently maintained index for latency-sensitive roots.
+    /// One live index; exact, confirmed historical versions can leave it.
     #[serde(default)]
-    pub hot_index_path: Option<PathBuf>,
-    #[serde(default)]
-    pub hot_index_roots: Vec<String>,
+    pub live_or_cloud: crate::live_or_cloud::LiveOrCloudConfig,
     /// Signed loopback cloud bridges serve historical corpora whose bounded
     /// scan can exceed a LAN peer's interactive budget. This deadline is
     /// independent of peer_timeout_ms so a slow corpus is reported as a slow
@@ -403,8 +401,7 @@ impl Default for LimitsConfig {
             search_live_exclude_globs: Vec::new(),
             search_places_socket: None,
             search_live_deduplicate_roots: false,
-            hot_index_path: None,
-            hot_index_roots: Vec::new(),
+            live_or_cloud: Default::default(),
             cloud_timeout_ms: default_cloud_timeout_ms(),
             max_file_bytes: default_max_file_bytes(),
             search_job_timeout_ms: default_search_job_timeout_ms(),
@@ -1012,15 +1009,7 @@ impl AppConfig {
                 "unknown local index root {name}"
             );
         }
-        for name in &cfg.limits.hot_index_roots {
-            anyhow::ensure!(
-                cfg.roots.contains_key(name),
-                "unknown hot index root {name}"
-            );
-        }
-        if let Some(path) = &cfg.limits.hot_index_path {
-            anyhow::ensure!(path.is_absolute(), "hot_index_path must be absolute");
-        }
+        crate::live_or_cloud::Rule::new(&cfg.limits.live_or_cloud)?;
         if !cfg.index_enabled {
             cfg.index_path = None;
         } else if cfg.index_path.is_none() {

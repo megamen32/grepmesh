@@ -294,6 +294,10 @@ struct CompactSearchResult {
     /// The path looks like a kept old copy, not the file in use.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     old_copy: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    archive: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_age_ms: Option<u64>,
     /// How many other files hold the same text, and some of them.
     #[serde(skip_serializing_if = "Option::is_none")]
     copies: Option<u64>,
@@ -303,6 +307,8 @@ struct CompactSearchResult {
 
 #[derive(Debug)]
 struct CompactSearchRange {
+    archive: bool,
+    archive_age_ms: Option<u64>,
     live_rg: bool,
     score: Option<f64>,
     host_id: String,
@@ -386,6 +392,8 @@ fn compact_search_results(
             }
             ranges.push(CompactSearchRange {
                 live_rg: hit.live_rg,
+                archive: hit.archive,
+                archive_age_ms: hit.archive_age_ms,
                 score: hit.score,
                 host_id: hit.host_id,
                 source_host: hit.source_host,
@@ -409,11 +417,13 @@ fn compact_search_results(
         (range.live_rg, order.get(&file).copied(), range.start_line)
     });
     // Files in use first; the sort is stable, so the order above stays within each part.
-    ranges.sort_by_key(|range| crate::old_copy::is_old_copy(&range.path));
+    ranges.sort_by_key(|range| (range.archive, crate::old_copy::is_old_copy(&range.path)));
     ranges
         .into_iter()
         .map(|range| CompactSearchResult {
             old_copy: crate::old_copy::is_old_copy(&range.path),
+            archive: range.archive,
+            archive_age_ms: range.archive_age_ms,
             host: (show_host || range.source_host.is_some()).then_some(range.host_id),
             source_host: range.source_host,
             path: range.path,
@@ -894,7 +904,7 @@ impl MeshService {
                     .then(a.line_number.cmp(&b.line_number))
             });
         }
-        results.sort_by_key(|hit| hit.live_rg);
+        results.sort_by_key(|hit| (hit.archive, hit.live_rg));
         results = dedup_hits(results, SearchHit::location);
         truncated |= results.len() > limit;
         results.truncate(limit);
@@ -1681,6 +1691,8 @@ impl MeshService {
                     let mut there =
                         crate::peer_cancel::PeerSearch::begin(service.clone(), peer.clone(), start);
                     let mut data = there.first_page().await?;
+                    let from_archive = service.archives.contains_key(&target);
+                    let now_ms = crate::index::unix_time_ms();
                     let mut collected = Vec::new();
                     let mut cursor: Option<String> = None;
                     let mut index_done = false;
@@ -1689,7 +1701,11 @@ impl MeshService {
                             let hits = rows
                                 .iter()
                                 .filter_map(|row| {
-                                    serde_json::from_value::<SearchHit>(row.clone()).ok()
+                                    let mut row = row.clone();
+                                    if from_archive {
+                                        crate::live_or_cloud::annotate_hit(&mut row, now_ms);
+                                    }
+                                    serde_json::from_value::<SearchHit>(row).ok()
                                 })
                                 .collect::<Vec<_>>();
                             if let Some(publish) = &publish {

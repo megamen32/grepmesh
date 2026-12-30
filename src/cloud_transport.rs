@@ -2,13 +2,13 @@
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use hmac::{Hmac, Mac};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, time::Duration};
 
 /// The full archive answers from cloud storage: it needs longer than a live host.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Route {
     url: String,
     secret_env: String,
@@ -19,6 +19,10 @@ pub(crate) struct Route {
 }
 
 impl Route {
+    pub(crate) fn covers(&self, path: &std::path::Path) -> bool {
+        self.read_roots.iter().any(|root| path.starts_with(root))
+    }
+
     pub(crate) fn as_peer(&self, host_id: &str) -> crate::topology::PeerConfig {
         crate::topology::PeerConfig {
             host_id: host_id.to_owned(),

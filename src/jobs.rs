@@ -722,7 +722,14 @@ impl SearchJobs {
             .iter()
             .any(|hit| hit.live_rg && !job.pending_index_hosts.contains(&hit.host_id));
         let visible = if !job.index_window_closed && !ready_live {
-            job.results.partition_point(|hit| !hit.live_rg)
+            job.results
+                .partition_point(|hit| !hit.live_rg && !hit.archive)
+        } else {
+            job.results.len()
+        };
+        // Do not put an archive page in front of live hits still in flight.
+        let visible = if running {
+            visible.min(job.results.partition_point(|hit| !hit.archive))
         } else {
             job.results.len()
         };
@@ -796,7 +803,7 @@ impl SearchJobs {
             "host_status": host_status,
             "pending_hosts": job.pending_hosts.iter().cloned().collect::<Vec<_>>(),
             "index_complete": job.pending_index_hosts.is_empty(),
-            "index_results_pending": end < job.results.partition_point(|hit| !hit.live_rg),
+            "index_results_pending": end < job.results.partition_point(|hit| !hit.live_rg && !hit.archive),
         });
         if running || partial {
             data["artifact_id"] = Value::String(job_id.into());
@@ -852,8 +859,10 @@ impl SearchJobs {
                     .iter_mut()
                     .find(|entry| entry.location() == key);
                 if let Some(known) = known {
-                    if (known.live_rg && !hit.live_rg)
-                        || (known.live_rg == hit.live_rg && known.score.is_none())
+                    if (known.archive && !hit.archive)
+                        || (known.archive == hit.archive
+                            && ((known.live_rg && !hit.live_rg)
+                                || (known.live_rg == hit.live_rg && known.score.is_none())))
                     {
                         *known = hit;
                     }
@@ -881,14 +890,16 @@ impl SearchJobs {
             job.results[shown..].sort_by(|a, b| {
                 let standing = |hit: &SearchHit| standings.get(&hit.path);
                 let score = |hit: &SearchHit| hit.score.unwrap_or(0.0);
-                a.live_rg
-                    .cmp(&b.live_rg)
+                a.archive
+                    .cmp(&b.archive)
+                    .then(a.live_rg.cmp(&b.live_rg))
                     .then(standing(a).cmp(&standing(b)))
                     .then(score(b).total_cmp(&score(a)))
             });
         } else {
             job.results[shown..].sort_by(|a, b| {
-                (a.live_rg, &a.host_id, &a.path, a.line_number).cmp(&(
+                (a.archive, a.live_rg, &a.host_id, &a.path, a.line_number).cmp(&(
+                    b.archive,
                     b.live_rg,
                     &b.host_id,
                     &b.path,
