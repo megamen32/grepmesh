@@ -10,6 +10,8 @@ use std::{
 };
 
 const PAGE_SIZE: usize = 256;
+/// Rows removed per transaction; the writer lease is held that long.
+const BATCH: usize = 32;
 const PAGE_INTERVAL: Duration = Duration::from_secs(2);
 const PASS_INTERVAL: Duration = Duration::from_secs(300);
 const CURSOR: &str = "deleted_path_cursor_v1";
@@ -81,6 +83,7 @@ impl Sweeper {
             rows.collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(sql_error)?
         };
+        let mut gone = Vec::new();
         for name in &paths {
             let path = Path::new(name);
             // Gather effects first; the pure policy below decides whether the
@@ -102,18 +105,32 @@ impl Sweeper {
             if !missing_on_device(root, path, evidence) {
                 continue;
             }
+            gone.push(Gone {
+                name,
+                root,
+                stamp,
+                evidence,
+            });
+        }
+        for batch in gone.chunks(BATCH) {
             // Revalidate against the writer snapshot. In particular a newer
             // extraction or scan gap must not be deleted on stale evidence.
             paced_write(|| {
-                index.remove_document_if(c, path, None, None, |tx| {
-                    if stamp_of(tx, name).map_err(sql_error)? != stamp {
-                        return Ok(false);
-                    }
-                    let is_skipped = skipped(tx, &self.roots, path).map_err(sql_error)?;
-                    let renaming = renaming(tx, root, path).map_err(sql_error)?;
-                    let still_missing = missing_on_device(root, path, evidence);
-                    Ok(should_delete(is_skipped, renaming, still_missing))
-                })
+                index.remove_documents_if(
+                    c,
+                    batch,
+                    |row| Path::new(row.name),
+                    |tx, row| {
+                        let path = Path::new(row.name);
+                        if stamp_of(tx, row.name).map_err(sql_error)? != row.stamp {
+                            return Ok(false);
+                        }
+                        let is_skipped = skipped(tx, &self.roots, path).map_err(sql_error)?;
+                        let renaming = renaming(tx, row.root, path).map_err(sql_error)?;
+                        let still_missing = missing_on_device(row.root, path, row.evidence);
+                        Ok(should_delete(is_skipped, renaming, still_missing))
+                    },
+                )
             })?;
         }
         // A crash mid-page repeats at most one page. Committed removals and
@@ -140,6 +157,14 @@ impl Sweeper {
             Progress::Done
         })
     }
+}
+
+/// A row whose file was seen to be missing.
+struct Gone<'a> {
+    name: &'a str,
+    root: &'a Path,
+    stamp: Option<String>,
+    evidence: Evidence,
 }
 
 /// What a missing file must show before its row goes.

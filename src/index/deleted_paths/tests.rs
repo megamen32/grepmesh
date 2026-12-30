@@ -392,3 +392,41 @@ fn the_sweep_goes_on_while_one_event_page_is_still_being_extracted() {
     }
     drop(held);
 }
+
+// One transaction per row made the trigram index write about 2 MB for each on
+// the live disk; the sweep then needed weeks under its 1 MB/s pace.
+#[test]
+fn a_page_of_deleted_files_is_forgotten_in_few_transactions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap().join("files");
+    fs::create_dir_all(&root).unwrap();
+    let index = PersistentIndex::open(root.with_file_name("index.sqlite")).unwrap();
+    let mut c = index.connection().unwrap();
+    scan_journal::begin(&mut c, "unfinished", 1).unwrap();
+    scan_journal::seed(&mut c, &root, std::slice::from_ref(&root)).unwrap();
+    for i in 0..100 {
+        let path = root.join(format!("{i:03}.txt"));
+        fs::write(&path, "batchedfiletoken").unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        index
+            .replace_indexed_document(&IndexedDocument {
+                path: path.clone(),
+                body: "batchedfiletoken".into(),
+                size: metadata.len(),
+                mtime_ns: metadata_mtime_ns(&metadata),
+                stamp: Some(scan_journal::fingerprint(&metadata)),
+            })
+            .unwrap();
+        fs::remove_file(&path).unwrap();
+    }
+    let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&commits);
+    c.commit_hook(Some(move || {
+        counted.fetch_add(1, Ordering::Relaxed);
+        false
+    }));
+    Sweeper::new(vec![root]).page(&index, &mut c).unwrap();
+    assert!(index.candidates("batchedfiletoken").unwrap().is_empty());
+    let commits = commits.load(Ordering::Relaxed);
+    assert!(commits <= 5, "{commits} transactions for one page");
+}
