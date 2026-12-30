@@ -25,20 +25,20 @@ impl Sweeper {
     }
 
     pub(super) fn tick(&mut self, index: &PersistentIndex, now: Instant) {
-        if self.next.is_some_and(|next| now < next) {
+        if !schedule(self.next, now, None).run {
             return;
         }
         let result = index
             .connection()
             .and_then(|mut c| self.page(index, &mut c));
-        let progress = match result {
-            Ok(progress) => progress,
+        let outcome = match result {
+            Ok(progress) => PageOutcome::Progress(progress),
             Err(error) => {
                 tracing::warn!(%error, "deleted path sweep deferred");
-                Progress::More
+                PageOutcome::Failed
             }
         };
-        self.next = Some(Instant::now() + page_interval(progress));
+        self.next = schedule(self.next, Instant::now(), Some(outcome)).next;
     }
 
     fn page(&self, index: &PersistentIndex, c: &mut Connection) -> Result<Progress, String> {
@@ -169,6 +169,38 @@ fn should_delete(skipped: bool, missing_on_stamped_device: bool) -> bool {
 enum Progress {
     More,
     Done,
+}
+
+#[derive(Clone, Copy)]
+enum PageOutcome {
+    Progress(Progress),
+    Failed,
+}
+
+struct Schedule {
+    run: bool,
+    next: Option<Instant>,
+}
+
+// Pure scheduler policy: observations and outcomes enter here; the adapter
+// performs page I/O and applies the returned deadline.
+fn schedule(previous: Option<Instant>, now: Instant, outcome: Option<PageOutcome>) -> Schedule {
+    if previous.is_some_and(|deadline| now < deadline) {
+        return Schedule {
+            run: false,
+            next: previous,
+        };
+    }
+    let next = outcome
+        .map(|outcome| {
+            let delay = match outcome {
+                PageOutcome::Progress(progress) => page_interval(progress),
+                PageOutcome::Failed => PAGE_INTERVAL,
+            };
+            now + delay
+        })
+        .or(previous);
+    Schedule { run: true, next }
 }
 
 fn next_cursor(len: usize, tail: Option<&str>) -> Option<&str> {
@@ -348,6 +380,41 @@ mod policy_tests {
             (Other, true, Keep),
         ] {
             assert_eq!(deletion_step(3, entry, below_root), expected);
+        }
+    }
+
+    #[test]
+    fn scheduler_preserves_due_and_retry_transitions() {
+        let now = Instant::now();
+        let future = now + Duration::from_secs(10);
+        for (previous, at, outcome, run, next) in [
+            (Some(future), now, None, false, Some(future)),
+            (None, now, None, true, None),
+            (
+                None,
+                now,
+                Some(PageOutcome::Failed),
+                true,
+                Some(now + PAGE_INTERVAL),
+            ),
+            (
+                None,
+                now,
+                Some(PageOutcome::Progress(Progress::More)),
+                true,
+                Some(now + PAGE_INTERVAL),
+            ),
+            (
+                None,
+                now,
+                Some(PageOutcome::Progress(Progress::Done)),
+                true,
+                Some(now + PASS_INTERVAL),
+            ),
+        ] {
+            let decision = schedule(previous, at, outcome);
+            assert_eq!(decision.run, run);
+            assert_eq!(decision.next, next);
         }
     }
 
