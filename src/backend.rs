@@ -1181,12 +1181,8 @@ impl LocalBackend {
         } else {
             None
         };
-        // A typed password is looked for everywhere alike, settings included.
-        let preferred =
-            matches!(mode, SearchMode::Ranked) && !crate::secret_search::looks_like_a_secret(query);
-        let project = preferred
-            .then(|| crate::standing::project_name(query))
-            .flatten();
+        let taste = crate::standing::Taste::of(query, &mode);
+        let (preferred, project) = (taste.prefers(), taste.project);
         let mut literal_pages = Vec::new();
         let mut literal_indexes = vec![(self.index.clone(), roots.clone())];
         if let Some(hot) = self.index.hot_index() {
@@ -1230,6 +1226,7 @@ impl LocalBackend {
                                     project.as_deref(),
                                     std::slice::from_ref(&root),
                                     exclusions,
+                                    index_reading,
                                 )
                                 .await;
                             let preference = preferred.then_some(Preference { project, folders });
@@ -1698,10 +1695,13 @@ impl LocalBackend {
         project: Option<&str>,
         roots: &[PathBuf],
         excludes: std::sync::Arc<CompiledExclusions>,
+        reading_ends: Instant,
     ) -> Vec<PathBuf> {
         let Some(project) = project else {
             return Vec::new();
         };
+        let now = Instant::now();
+        let left = reading_ends.saturating_duration_since(now);
         let found = path_walk::find(Walk {
             roots: roots.to_vec(),
             wanted: path_walk::Wanted::in_any_case(project),
@@ -1710,7 +1710,7 @@ impl LocalBackend {
             kinds: Kinds::Folders,
             levels: Some(PROJECT_LEVELS),
             excludes,
-            deadline: Instant::now() + PROJECT_BUDGET,
+            deadline: now + crate::standing::time_for_folders(left),
         })
         .await;
         found
@@ -2077,7 +2077,6 @@ const TOP_LEVELS: usize = 3;
 /// A search first looks for a few folders with the name asked for, close to the roots.
 const PROJECT_FOLDERS: usize = 16;
 const PROJECT_LEVELS: usize = 3;
-const PROJECT_BUDGET: Duration = Duration::from_secs(1);
 
 /// How many files one ripgrep process gets by name: a command line has a size limit.
 const NAMED_FILES: usize = 2_000;

@@ -1,6 +1,7 @@
 //! Which files a person or an agent most likely looks for: those of a project named like the
 //! query, then documents and code, then the rest, and last what programs write for themselves.
 
+use crate::backend::SearchMode;
 use regex::Regex;
 use std::{path::Path, sync::LazyLock, time::Duration};
 
@@ -20,6 +21,7 @@ pub(crate) enum Standing {
 const SHORTEST_PROJECT_NAME: usize = 4;
 /// How long an index search looks for better files before it takes what programs wrote.
 const PREFER_FOR: Duration = Duration::from_secs(3);
+const FOLDERS_FOR: Duration = Duration::from_secs(1);
 
 const DOCUMENTS: &[&str] = &[
     "md", "rst", "txt", "adoc", "org", "html", "pdf", "docx", "odt", "rs", "py", "ts", "tsx", "js",
@@ -71,6 +73,42 @@ pub(crate) fn standing(path: &str, project: Option<&str>) -> Standing {
     }
 }
 
+/// How one search orders files. Literal and regex searches and typed passwords treat all alike.
+#[derive(Default)]
+pub(crate) struct Taste {
+    prefers: bool,
+    /// The project named by the query, in small letters.
+    pub project: Option<String>,
+}
+
+impl Taste {
+    pub(crate) fn of(query: &str, mode: &SearchMode) -> Self {
+        let prefers =
+            matches!(mode, SearchMode::Ranked) && !crate::secret_search::looks_like_a_secret(query);
+        Self {
+            prefers,
+            project: prefers.then(|| project_name(query)).flatten(),
+        }
+    }
+
+    pub(crate) fn standing(&self, path: &str) -> Standing {
+        if self.prefers {
+            standing(path, self.project.as_deref())
+        } else {
+            Standing::default()
+        }
+    }
+
+    pub(crate) fn prefers(&self) -> bool {
+        self.prefers
+    }
+}
+
+/// How long the project's folders may be looked for, so that most of the time is left to read.
+pub(crate) fn time_for_folders(left: Duration) -> Duration {
+    (left / 4).min(FOLDERS_FOR)
+}
+
 /// Whether an index search has looked long enough for something better.
 pub(crate) fn is_patience_over(searched: Duration) -> bool {
     searched >= PREFER_FOR
@@ -100,6 +138,23 @@ mod tests {
             assert_eq!(standing(path, Some("exmanager")), expected, "{path}");
         }
         assert_eq!(standing("/a/exmanager/x.md", None), Standing::Document);
+    }
+
+    #[test]
+    fn exact_searches_and_passwords_treat_all_files_alike() {
+        let state = "/home/me/exmanager/run.log";
+        let of = |query: &str, mode| Taste::of(query, &mode).standing(state);
+        assert_eq!(of("exmanager", SearchMode::Ranked), Standing::Service);
+        assert_eq!(of("exmanager", SearchMode::Literal), Standing::Other);
+        assert_eq!(of("exmanager", SearchMode::Regex), Standing::Other);
+        let password = "Xy7fakepass9Q1w2e3r4t5y6u7";
+        assert_eq!(of(password, SearchMode::Ranked), Standing::Other);
+    }
+
+    #[test]
+    fn looking_for_folders_leaves_most_of_the_time() {
+        let of = |ms| time_for_folders(Duration::from_millis(ms)).as_millis();
+        assert_eq!((of(100), of(0), of(45_000)), (25, 0, 1000));
     }
 
     #[test]

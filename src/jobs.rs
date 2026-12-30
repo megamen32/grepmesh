@@ -1,4 +1,4 @@
-use crate::standing::Standing;
+use crate::standing::{Standing, Taste};
 use crate::{
     backend::{HostSearchState, PerHostStatus, SearchHit},
     config::LimitsConfig,
@@ -104,13 +104,12 @@ struct SearchJob {
 struct Order {
     /// By relevance; without it by host, path and line.
     ranked: bool,
-    /// The project named by the query, in small letters.
-    project: Option<String>,
+    taste: Taste,
     /// Remembered, because every new result sorts the others again.
     standings: BTreeMap<String, Standing>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct PersistedSearchJob {
     created_ms: u64,
     host_id: String,
@@ -250,7 +249,7 @@ impl SearchJobs {
                     shown: 0,
                     order: Order {
                         ranked: args.rank,
-                        project: crate::standing::project_name(&args.query),
+                        taste: Taste::of(&args.query, &args.mode),
                         standings: BTreeMap::new(),
                     },
                 },
@@ -869,15 +868,14 @@ impl SearchJobs {
     fn arrange(job: &mut SearchJob) {
         let Order {
             ranked,
-            project,
+            taste,
             standings,
         } = &mut job.order;
         let shown = job.shown.min(job.results.len());
         if *ranked {
             for hit in &job.results[shown..] {
                 if !standings.contains_key(&hit.path) {
-                    let standing = crate::standing::standing(&hit.path, project.as_deref());
-                    standings.insert(hit.path.clone(), standing);
+                    standings.insert(hit.path.clone(), taste.standing(&hit.path));
                 }
             }
             job.results[shown..].sort_by(|a, b| {
@@ -971,6 +969,7 @@ impl SearchJobs {
             if let Some(evicted) = job.results.pop() {
                 job.seen_results.remove(&evicted.location());
             }
+            job.shown = job.shown.min(job.results.len());
             job.truncated = true;
         }
     }
@@ -1630,6 +1629,34 @@ mod tests {
         assert_eq!(status["partial"], true);
         assert_eq!(status["host_status"][0]["state"], "partial");
         assert_eq!(status["results"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_repeated_result_survives_that_the_store_dropped_shown_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let limits = LimitsConfig {
+            search_job_max_bytes: 4096,
+            ..Default::default()
+        };
+        let jobs = SearchJobs::persistent(temp.path().to_path_buf(), &limits).unwrap();
+        let hits = json!({"results": [
+            {"host_id":"A","path":"/a","line_number":1,"context":[],"text":"x".repeat(1790)},
+            {"host_id":"A","path":"/b","line_number":1,"context":[],"text":"x".repeat(1790)}
+        ]});
+        let mut job = PersistedSearchJob {
+            created_ms: now_ms(),
+            host_id: "A".into(),
+            limit: 10,
+            ..Default::default()
+        }
+        .into_job();
+        SearchJobs::merge_result(&mut job, hits.clone());
+        job.shown = 2;
+        job.host_id = "A".repeat(1000);
+        jobs.persist("job-deadbeef-5", &mut job).unwrap();
+        assert_eq!(job.results.len(), 1, "one result had to go");
+        SearchJobs::merge_result(&mut job, hits);
+        assert_eq!(job.results.len(), 2);
     }
 
     #[cfg(target_os = "macos")]

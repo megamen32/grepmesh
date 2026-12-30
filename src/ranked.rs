@@ -437,7 +437,7 @@ fn open_regular_source(path: &std::path::Path) -> std::io::Result<fs::File> {
 /// Matching remains the caller's literal/regex mode; this is not query rewriting.
 pub(crate) fn rank_search_hits(
     query: &str,
-    _mode: &crate::backend::SearchMode,
+    mode: &crate::backend::SearchMode,
     hits: &mut [crate::backend::SearchHit],
 ) {
     let terms = query_terms(query).unwrap_or_default();
@@ -466,13 +466,10 @@ pub(crate) fn rank_search_hits(
             .unwrap_or(0.0)
         });
     }
-    let project = crate::standing::project_name(query);
+    let taste = crate::standing::Taste::of(query, mode);
     let standings: std::collections::BTreeMap<String, _> = hits
         .iter()
-        .map(|hit| {
-            let standing = crate::standing::standing(&hit.path, project.as_deref());
-            (hit.path.clone(), standing)
-        })
+        .map(|hit| (hit.path.clone(), taste.standing(&hit.path)))
         .collect();
     hits.sort_by(|a, b| {
         standings[&a.path]
@@ -1371,6 +1368,30 @@ mod tests {
         assert_eq!(result.hits[0].score, isolated.hits[0].score);
         assert_eq!(result.hits[1].path, partial.display().to_string());
         assert_eq!(result.hits[1].score, isolated.hits[1].score);
+    }
+
+    #[test]
+    fn only_a_search_without_an_exact_mode_puts_program_state_last() {
+        use crate::backend::{SearchHit, SearchMode};
+        let first = |mode| {
+            let hit = |path: &str, text: &str| SearchHit {
+                path: path.into(),
+                text: text.into(),
+                ..Default::default()
+            };
+            let mut hits = [
+                hit(
+                    "/r/readme.md",
+                    "one needle in a very long line of other words",
+                ),
+                hit("/r/needle-state.json", "needle needle needle"),
+            ];
+            rank_search_hits("needle", &mode, &mut hits);
+            hits[0].path.clone()
+        };
+        assert_eq!(first(SearchMode::Ranked), "/r/readme.md");
+        assert_eq!(first(SearchMode::Literal), "/r/needle-state.json");
+        assert_eq!(first(SearchMode::Regex), "/r/needle-state.json");
     }
 
     #[tokio::test]

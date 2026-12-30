@@ -2590,7 +2590,7 @@ impl PersistentIndex {
             .map_err(|e| e.to_string())?;
         let recent_count = queries.len() - normal_queries;
         // Reads one file and shows it; false ends the search.
-        let mut read = |id: i64, path: PathBuf, recent: bool| -> Result<bool, String> {
+        let mut read = |id: i64, path: PathBuf, turn: Turn| -> Result<bool, String> {
             if !path.starts_with(root)
                 || !self.source_allows_file(&path)
                 || !allow(&path)
@@ -2601,12 +2601,25 @@ impl PersistentIndex {
             if seen.len() >= 20_000 {
                 return Err("indexed search candidate budget".into());
             }
-            let largest = if recent { 65536 } else { BODY_BUDGET };
+            let largest = if turn == Turn::Recent {
+                65536
+            } else {
+                BODY_BUDGET
+            };
             let text: Option<String> = body
                 .query_row(params![id, largest as i64], |r| r.get(0))
                 .optional()
                 .map_err(|e| e.to_string())?;
-            if recent && !text.as_ref().is_some_and(|s| s.contains(query)) {
+            // Taken without asking for the text: what lacks it must not hide a copy of itself.
+            let has_it = match turn {
+                Turn::Usual => true,
+                Turn::Recent => text.as_ref().is_some_and(|s| s.contains(query)),
+                Turn::Preferred => {
+                    text.as_ref().is_some_and(|s| s.contains(query))
+                        || path.to_string_lossy().contains(query)
+                }
+            };
+            if !has_it {
                 return Ok(true);
             }
             seen.insert(id);
@@ -2619,7 +2632,7 @@ impl PersistentIndex {
         let project = preference.and_then(|preference| preference.project.as_deref());
         for folder in preference.map_or(&[][..], |preference| &preference.folders) {
             for (id, path) in preferred_files(connection, folder, project)? {
-                if !read(id, path, false)? {
+                if !read(id, path, Turn::Preferred)? {
                     return Ok(false);
                 }
             }
@@ -2635,7 +2648,12 @@ impl PersistentIndex {
                 }
                 let id: i64 = row.get(0).map_err(|e| e.to_string())?;
                 let path = PathBuf::from(row.get::<_, String>(1).map_err(|e| e.to_string())?);
-                if !read(id, path, position < recent_count)? {
+                let turn = if position < recent_count {
+                    Turn::Recent
+                } else {
+                    Turn::Usual
+                };
+                if !read(id, path, turn)? {
                     return Ok(false);
                 }
             }
@@ -2647,8 +2665,19 @@ impl PersistentIndex {
     }
 }
 
-/// The first `most` lines of a file with the needle, or its path when only that has it.
-/// Nothing when the time ran out.
+/// Why an index search reads a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// Written a moment ago.
+    Recent,
+    /// In a folder that the query names.
+    Preferred,
+    /// The index says that it matches.
+    Usual,
+}
+
+/// The first `most` lines of a file with the needle, or its path when only that has it, and
+/// whether the time ran out before the end.
 fn lines_with(
     needle: &str,
     case_sensitive: bool,
@@ -2657,7 +2686,7 @@ fn lines_with(
     context_lines: usize,
     most: usize,
     expired: impl Fn() -> bool,
-) -> Option<Vec<IndexTextHit>> {
+) -> (Vec<IndexTextHit>, bool) {
     let has_needle = |text: &str| {
         if case_sensitive {
             text.contains(needle)
@@ -2669,10 +2698,10 @@ fn lines_with(
     let mut found = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         if found.len() >= most {
-            return Some(found);
+            return (found, false);
         }
         if expired() {
-            return None;
+            return (found, true);
         }
         if has_needle(line) {
             let start = index.saturating_sub(context_lines);
@@ -2696,7 +2725,7 @@ fn lines_with(
             context: Vec::new(),
         });
     }
-    Some(found)
+    (found, false)
 }
 
 /// What a search without an exact order shows first.
@@ -4429,7 +4458,7 @@ impl IndexManager {
                 };
                 let room = limit - list.len();
                 let expired = || Instant::now() >= deadline;
-                match lines_with(
+                let (found, late) = lines_with(
                     &needle,
                     case_sensitive,
                     &path,
@@ -4437,10 +4466,9 @@ impl IndexManager {
                     context_lines,
                     room,
                     expired,
-                ) {
-                    Some(found) => list.extend(found),
-                    None => parse_deadline = true,
-                }
+                );
+                list.extend(found);
+                parse_deadline = late;
                 service_full.set(service.len() >= limit);
                 filled.store(hits.len() + service.len() >= limit, Ordering::Relaxed);
                 !parse_deadline && hits.len() < limit
@@ -10572,6 +10600,53 @@ mod content_hash_tests {
             stored_content_hashes(&index),
             vec![Some(shared), Some(body_content_hash("changed other body")),]
         );
+    }
+
+    #[test]
+    fn lines_found_before_the_time_ran_out_are_kept() {
+        let looks = std::cell::Cell::new(0);
+        let expired = || {
+            looks.set(looks.get() + 1);
+            looks.get() > 2
+        };
+        let body = "needle one\nother\nneedle two";
+        let (found, late) = lines_with("needle", true, Path::new("/a"), body, 0, 9, expired);
+        assert!(late);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].text, "needle one");
+    }
+
+    #[test]
+    fn a_preferred_file_without_the_text_does_not_hide_its_copy() {
+        let dir = tempfile::Builder::new().prefix("home").tempdir().unwrap();
+        let folder = dir.path().join("exmanager");
+        let (named, other) = (folder.join("a-ExManager.conf"), folder.join("z.md"));
+        let body = "unrelated text";
+        let index = IndexManager::cached_test_index(
+            dir.path(),
+            dir.path().join("index.sqlite"),
+            &[(&named, body), (&other, body)],
+        );
+        let preference = Preference {
+            project: Some("exmanager".into()),
+            folders: vec![folder],
+        };
+        let page = index
+            .search_text_hits_preferring(
+                Some(&preference),
+                "ExManager",
+                dir.path(),
+                10,
+                0,
+                true,
+                &[],
+                &[],
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap()
+            .unwrap();
+        let paths: Vec<_> = page.hits.into_iter().map(|hit| hit.path).collect();
+        assert_eq!(paths, [named]);
     }
 
     #[test]
