@@ -1,6 +1,7 @@
 mod files;
 mod github;
 mod hindsight;
+mod spacedrive;
 mod transcripts;
 
 use crate::mcp::MeshService;
@@ -99,7 +100,7 @@ impl Search {
     }
 }
 
-const SOURCE_IDS: [&str; 4] = ["transcripts", "hindsight", "github", "files"];
+const SOURCE_IDS: [&str; 5] = ["transcripts", "hindsight", "github", "files", "spacedrive"];
 
 fn adapters(
     service: &MeshService,
@@ -108,18 +109,20 @@ fn adapters(
     hindsight::Hindsight<'_>,
     github::Github<'_>,
     files::Files<'_>,
+    spacedrive::Spacedrive,
 ) {
     (
         transcripts::Transcripts::from_env(),
         hindsight::Hindsight(&service.client),
         github::Github(&service.client),
         files::Files(service),
+        spacedrive::Spacedrive::from_env(),
     )
 }
 
 pub(super) fn list(service: &MeshService) -> Value {
-    let (transcripts, hindsight, github, files) = adapters(service);
-    let sources: [&dyn SourceAdapter; 4] = [&transcripts, &hindsight, &github, &files];
+    let (transcripts, hindsight, github, files, spacedrive) = adapters(service);
+    let sources: [&dyn SourceAdapter; 5] = [&transcripts, &hindsight, &github, &files, &spacedrive];
     json!({"sources":sources.iter().map(|source| json!({
         "id":source.id(),"capabilities":source.capabilities()
     })).collect::<Vec<_>>()})
@@ -144,8 +147,12 @@ pub(super) fn search_schema() -> Value {
 
 pub(super) async fn call(service: &MeshService, arguments: Value) -> Result<Value> {
     let request = serde_json::from_value(arguments)?;
-    let (transcripts, hindsight, github, files) = adapters(service);
-    search(&[&transcripts, &hindsight, &github, &files], &request).await
+    let (transcripts, hindsight, github, files, spacedrive) = adapters(service);
+    search(
+        &[&transcripts, &hindsight, &github, &files, &spacedrive],
+        &request,
+    )
+    .await
 }
 
 /// A short single-line excerpt: whitespace collapsed, at most 240 characters.
