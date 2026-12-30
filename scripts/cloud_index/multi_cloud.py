@@ -12,6 +12,7 @@ from pathlib import Path
 from gram_filter import query_bits
 from shard_scan import Here, ScanPool
 from shards_ahead import SECTIONS_AHEAD
+from superseded_cache import drop as drop_superseded
 from cloud_index import CloudStore, Reader, sre_literal_required, incomplete_note, SharedShardCache, ensure_tmpfs, safe_scope, serve, MIB, MAX_RESULTS, HOST, \
     compile_bounded_regex, regex_match_positions
 from oversize_support import OversizeIndex, oversize_pointer_key
@@ -75,6 +76,7 @@ class MultiReader:
         if not 1 <= len(scopes) <= 128:
             raise ValueError('An explicit list of 1..128 scopes is required')
         self.store=store
+        self.root=Path(root)
         self.scope='cloud-text-federation'
         self.readers=[]
         self.limit=cache_mib*MIB
@@ -151,6 +153,11 @@ class MultiReader:
         # A failed manifest or hash aborts startup rather than dropping coverage.
         with ThreadPoolExecutor(max_workers=min(4,len(self.readers))) as pool:
             manifests=list(pool.map(start_reader,self.readers))
+        # Every scope loaded, so nobody goes back to an older generation.
+        try:
+            freed=drop_superseded(self.root,[reader.scope for reader in self.readers])
+            if freed:print(f'freed {freed>>20} MiB of superseded archive caches',flush=True)
+        except OSError as error:print(f'superseded archive caches stay: {error}',flush=True)
         self.manifest={
             'scope':self.scope,'source_root':'/',
             'source_host':'multiple','documents':sum(x['documents'] for x in manifests),
