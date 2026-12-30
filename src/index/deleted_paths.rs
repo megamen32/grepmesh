@@ -1,11 +1,11 @@
-//! A bounded pass over stamped paths, independent of walk completion and of
+//! A bounded pass over indexed paths, independent of walk completion and of
 //! which events the durable queue can currently dispatch.
 use super::*;
 use std::{
     ffi::{CString, OsStr},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+        unix::ffi::OsStrExt,
     },
 };
 
@@ -54,28 +54,21 @@ impl Sweeper {
         let paths = {
             let mut query = c
                 .prepare_cached(
-                    "SELECT v.path, v.stamp,
-                         EXISTS(SELECT 1 FROM grepmesh_document_rows WHERE path=v.path)
-                         OR EXISTS(SELECT 1 FROM grepmesh_path_bodies WHERE path=v.path)
-                     FROM grepmesh_file_versions AS v WHERE v.path>?1 ORDER BY v.path LIMIT ?2",
+                    "SELECT path FROM grepmesh_document_rows WHERE path>?1
+                     UNION SELECT path FROM grepmesh_path_bodies WHERE path>?1
+                     ORDER BY path LIMIT ?2",
                 )
                 .map_err(sql_error)?;
             let rows = query
                 .query_map(
                     params![cursor.as_deref().unwrap_or(""), PAGE_SIZE as i64],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, bool>(2)?,
-                        ))
-                    },
+                    |r| r.get::<_, String>(0),
                 )
                 .map_err(sql_error)?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(sql_error)?
         };
-        for (name, stamp, indexed) in &paths {
+        for name in &paths {
             let path = Path::new(name);
             // Gather effects first; the pure policy below decides whether the
             // observed row is eligible for the more expensive safe traversal.
@@ -83,40 +76,36 @@ impl Sweeper {
                 fs::symlink_metadata(path),
                 Err(error) if error.kind() == ErrorKind::NotFound
             );
-            let root = containing_root(&self.roots, path);
-            let device = stamp_device(stamp);
-            let Candidate::Verify(root, device) =
-                candidate_decision(*indexed, absent, root, device)
-            else {
+            let Some(root) = containing_root(&self.roots, path).filter(|_| absent) else {
                 continue;
             };
-            if !missing_on_device(&root, path, device) {
+            let stamp = stamp_of(c, name).map_err(sql_error)?;
+            let stamped = stamp.as_deref().and_then(stamp_device);
+            let current = fs::symlink_metadata(root).ok().as_ref().and_then(device_id);
+            let mount = mount_device(c, root).map_err(sql_error)?;
+            let Some(evidence) = evidence_needed(stamped, mount, current) else {
+                continue;
+            };
+            if !missing_on_device(root, path, evidence) {
                 continue;
             }
             // Revalidate against the writer snapshot. In particular a newer
             // extraction or scan gap must not be deleted on stale evidence.
             paced_write(|| {
-                index.remove_document_if(c, path, None, |tx| {
-                    let current = tx
-                        .query_row(
-                            "SELECT stamp FROM grepmesh_file_versions WHERE path=?1",
-                            [name],
-                            |r| r.get::<_, String>(0),
-                        )
-                        .optional()
-                        .map_err(sql_error)?;
-                    if current.as_ref() != Some(stamp) {
+                index.remove_document_if(c, path, None, None, |tx| {
+                    if stamp_of(tx, name).map_err(sql_error)? != stamp {
                         return Ok(false);
                     }
                     let is_skipped = skipped(tx, &self.roots, path).map_err(sql_error)?;
-                    let still_missing = missing_on_device(&root, path, device);
-                    Ok(should_delete(is_skipped, still_missing))
+                    let renaming = renaming(tx, root, path).map_err(sql_error)?;
+                    let still_missing = missing_on_device(root, path, evidence);
+                    Ok(should_delete(is_skipped, renaming, still_missing))
                 })
             })?;
         }
         // A crash mid-page repeats at most one page. Committed removals and
         // their body-reference updates are already safe to replay.
-        let end = paths.last().map(|(name, _, _)| name.as_str());
+        let end = paths.last().map(String::as_str);
         let next = next_cursor(paths.len(), end);
         if cursor.as_deref() != next {
             let _lease = index.write_lease()?;
@@ -140,29 +129,35 @@ impl Sweeper {
     }
 }
 
-enum Candidate {
-    Ignore,
-    Verify(PathBuf, u64),
+/// What a missing file must show before its row goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Evidence {
+    /// The filesystem the file was on; every folder above it must be there.
+    device: u64,
+    /// The last existing folder must still hold something, because an empty
+    /// one may be the mount point of a disk that is not there.
+    company: bool,
 }
 
-/// Pure sweep policy: only indexed, absent paths with a containing root and a
-/// usable device stamp qualify for filesystem revalidation.
-fn candidate_decision(
-    indexed: bool,
-    absent: bool,
-    root: Option<&Path>,
-    device: Option<u64>,
-) -> Candidate {
-    match (indexed, absent, root, device) {
-        (true, true, Some(root), Some(device)) => Candidate::Verify(root.to_path_buf(), device),
-        _ => Candidate::Ignore,
-    }
+/// A version stamp names the file's own filesystem. Rows from before stamps
+/// have only the root's: the one recorded at the scan, else the present one.
+fn evidence_needed(
+    stamped: Option<u64>,
+    mount: Option<u64>,
+    current: Option<u64>,
+) -> Option<Evidence> {
+    let (device, company) = match stamped {
+        Some(device) => (device, false),
+        None => (mount.or(current)?, true),
+    };
+    Some(Evidence { device, company })
 }
 
 /// Deletion is permitted only when the writer-snapshot evidence remains
-/// unskipped and the path is still missing on the stamped device.
-fn should_delete(skipped: bool, missing_on_stamped_device: bool) -> bool {
-    !skipped && missing_on_stamped_device
+/// unskipped, no rename still has to carry the row away and the path is still
+/// missing on its device.
+fn should_delete(skipped: bool, renaming: bool, missing: bool) -> bool {
+    !skipped && !renaming && missing
 }
 
 #[derive(Clone, Copy)]
@@ -230,13 +225,46 @@ fn stamp_device(stamp: &str) -> Option<u64> {
         .flatten()
 }
 
+fn stamp_of(c: &Connection, path: &str) -> rusqlite::Result<Option<String>> {
+    c.prepare_cached("SELECT stamp FROM grepmesh_file_versions WHERE path=?1")?
+        .query_row([path], |row| row.get(0))
+        .optional()
+}
+
+fn has_table(c: &Connection, name: &str) -> rusqlite::Result<bool> {
+    c.prepare_cached("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1)")?
+        .query_row([name], |row| row.get(0))
+}
+
+fn mount_device(c: &Connection, root: &Path) -> rusqlite::Result<Option<u64>> {
+    if !has_table(c, "grepmesh_scan_mounts")? {
+        return Ok(None);
+    }
+    let device = c
+        .prepare_cached("SELECT device FROM grepmesh_scan_mounts WHERE root=?1")?
+        .query_row([root.to_str()], |row| row.get::<_, String>(0))
+        .optional()?;
+    Ok(device.and_then(|device| device.parse().ok()))
+}
+
+/// The path, or a folder above it, is the old name of a rename still in the queue.
+fn renaming(c: &Connection, root: &Path, path: &Path) -> rusqlite::Result<bool> {
+    if !has_table(c, "grepmesh_renames")? {
+        return Ok(false);
+    }
+    let mut query =
+        c.prepare_cached("SELECT EXISTS(SELECT 1 FROM grepmesh_renames WHERE source=?1)")?;
+    for parent in path.ancestors().take_while(|parent| *parent != root) {
+        if query.query_row([parent.to_str()], |row| row.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn skipped(c: &Connection, roots: &[PathBuf], path: &Path) -> rusqlite::Result<bool> {
     // A first build has no journal yet.
-    if !c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='grepmesh_scan_skipped')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )? {
+    if !has_table(c, "grepmesh_scan_skipped")? {
         return Ok(false);
     }
     let mut query = c.prepare_cached(
@@ -302,15 +330,30 @@ fn observe(result: &std::io::Result<fs::File>) -> Entry {
     }
 }
 
-fn missing_on_device(root: &Path, path: &Path, device: u64) -> bool {
+/// Opens the root one name at a time, so no link on the way leads elsewhere.
+fn open_root(root: &Path) -> std::io::Result<fs::File> {
+    let mut directory = fs::File::open("/")?;
+    for component in root.components() {
+        match component {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(name) => directory = open_child(&directory, name)?,
+            _ => return Err(ErrorKind::InvalidInput.into()),
+        }
+    }
+    Ok(directory)
+}
+
+fn holds_something(directory: &fs::File) -> bool {
+    fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+        .is_ok_and(|mut entries| entries.next().is_some())
+}
+
+fn missing_on_device(root: &Path, path: &Path, evidence: Evidence) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
         return false;
     };
-    let root_dir = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(DIRECTORY_FLAGS)
-        .open(root);
-    if deletion_step(device, observe(&root_dir), false) != Step::Descend {
+    let root_dir = open_root(root);
+    if deletion_step(evidence.device, observe(&root_dir), false) != Step::Descend {
         return false;
     }
     let Ok(mut directory) = root_dir else {
@@ -324,9 +367,9 @@ fn missing_on_device(root: &Path, path: &Path, device: u64) -> bool {
         // For a removed worktree the first missing component is a directory.
         // A present file (ENOTDIR) or symlink is not evidence of deletion.
         let child = open_child(&directory, name);
-        match (deletion_step(device, observe(&child), true), child) {
+        match (deletion_step(evidence.device, observe(&child), true), child) {
             (Step::Descend, Ok(next)) => directory = next,
-            (Step::Delete, _) => return true,
+            (Step::Delete, _) => return !evidence.company || holds_something(&directory),
             _ => return false,
         }
     }
@@ -334,247 +377,4 @@ fn missing_on_device(root: &Path, path: &Path, device: u64) -> bool {
 }
 
 #[cfg(test)]
-mod policy_tests {
-    use super::*;
-
-    #[test]
-    fn candidate_and_delete_policies_require_all_safety_evidence() {
-        let root = Path::new("/root");
-        for (indexed, absent, root, device, verifies) in [
-            (true, true, Some(root), Some(7), true),
-            (false, true, Some(root), Some(7), false),
-            (true, false, Some(root), Some(7), false),
-            (true, true, None, Some(7), false),
-            (true, true, Some(root), None, false),
-        ] {
-            assert_eq!(
-                matches!(
-                    candidate_decision(indexed, absent, root, device),
-                    Candidate::Verify(_, _)
-                ),
-                verifies,
-            );
-        }
-        for (skipped, missing, expected) in [
-            (false, true, true),
-            (true, true, false),
-            (false, false, false),
-            (true, false, false),
-        ] {
-            assert_eq!(should_delete(skipped, missing), expected);
-        }
-    }
-
-    #[test]
-    fn only_a_missing_entry_below_verified_directories_is_deletion() {
-        use Entry::*;
-        use Step::*;
-        for (entry, below_root, expected) in [
-            (Directory(Some(3)), false, Descend),
-            (Directory(Some(3)), true, Descend),
-            (Directory(Some(4)), false, Keep),
-            (Directory(Some(4)), true, Keep),
-            (Directory(None), true, Keep),
-            (Missing, false, Keep),
-            (Missing, true, Delete),
-            (Other, true, Keep),
-        ] {
-            assert_eq!(deletion_step(3, entry, below_root), expected);
-        }
-    }
-
-    #[test]
-    fn scheduler_preserves_due_and_retry_transitions() {
-        let now = Instant::now();
-        let future = now + Duration::from_secs(10);
-        for (previous, at, outcome, run, next) in [
-            (Some(future), now, None, false, Some(future)),
-            (None, now, None, true, None),
-            (
-                None,
-                now,
-                Some(PageOutcome::Failed),
-                true,
-                Some(now + PAGE_INTERVAL),
-            ),
-            (
-                None,
-                now,
-                Some(PageOutcome::Progress(Progress::More)),
-                true,
-                Some(now + PAGE_INTERVAL),
-            ),
-            (
-                None,
-                now,
-                Some(PageOutcome::Progress(Progress::Done)),
-                true,
-                Some(now + PASS_INTERVAL),
-            ),
-        ] {
-            let decision = schedule(previous, at, outcome);
-            assert_eq!(decision.run, run);
-            assert_eq!(decision.next, next);
-        }
-    }
-
-    #[test]
-    fn pages_resume_at_the_last_path_until_the_end() {
-        for (len, tail, expected) in [
-            (0, None, None),
-            (PAGE_SIZE - 1, Some("/x"), None),
-            (PAGE_SIZE, Some("/x"), Some("/x")),
-        ] {
-            assert_eq!(next_cursor(len, tail), expected);
-        }
-        for (progress, delay) in [(Progress::More, 2), (Progress::Done, 300)] {
-            assert_eq!(page_interval(progress), Duration::from_secs(delay));
-        }
-    }
-
-    #[test]
-    fn deepest_root_controls_deletion() {
-        let roots = [PathBuf::from("/files"), PathBuf::from("/files/mount")];
-        for (path, expected) in [
-            ("/files/mount/x", Some("/files/mount")),
-            ("/files/mount-neighbor/x", Some("/files")),
-            ("/files-neighbor/x", None),
-        ] {
-            assert_eq!(
-                containing_root(&roots, Path::new(path)),
-                expected.map(Path::new)
-            );
-        }
-    }
-
-    #[test]
-    fn only_stamped_unix_paths_supply_a_device() {
-        for (stamp, device) in [
-            ("12:1:0:0:0:0", Some(12)),
-            ("bad:1:0:0:0:0", None),
-            ("12:a:b", None),
-            ("", None),
-        ] {
-            assert_eq!(stamp_device(stamp), device);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::index::*;
-
-    #[test]
-    fn deleted_worktree_rows_go_before_queue_or_full_scan_finishes() {
-        let temp = tempfile::tempdir().unwrap();
-        let base = temp.path().canonicalize().unwrap();
-        let root = base.join("files");
-        let worktree = root.join("worktree");
-        let nested = worktree.join("nested");
-        let skipped = root.join("skipped_mount");
-        let detached = root.join("detached_mount");
-        for directory in [&nested, &skipped, &detached] {
-            fs::create_dir_all(directory).unwrap();
-        }
-        let db = base.join("index.sqlite");
-        let index = PersistentIndex::open(db.clone()).unwrap();
-        let mut c = index.connection().unwrap();
-        let generation = scan_journal::begin(&mut c, "unfinished", 1).unwrap();
-        scan_journal::seed(&mut c, &root, std::slice::from_ref(&root)).unwrap();
-        let device = device_id(&fs::symlink_metadata(&root).unwrap()).unwrap();
-        assert!(scan_journal::same_mount(&c, &root, Some(device)).unwrap());
-
-        let seed = |path: PathBuf, body: &str| {
-            fs::write(&path, body).unwrap();
-            let metadata = fs::symlink_metadata(&path).unwrap();
-            index
-                .replace_indexed_document(&IndexedDocument {
-                    path,
-                    body: body.into(),
-                    size: metadata.len(),
-                    mtime_ns: metadata_mtime_ns(&metadata),
-                    stamp: Some(scan_journal::fingerprint(&metadata)),
-                })
-                .unwrap();
-        };
-        for i in 0..192 {
-            seed(nested.join(format!("{i:03}.txt")), "deletedworktreetoken");
-        }
-        let neighbor = root.join("worktree-neighbor.txt");
-        let skipped_file = skipped.join("note.txt");
-        let detached_file = detached.join("note.txt");
-        seed(neighbor.clone(), "neighbortoken");
-        seed(skipped_file.clone(), "skippedmounttoken");
-        seed(detached_file.clone(), "detachedmounttoken");
-        assert_eq!(index.candidates("deletedworktreetoken").unwrap().len(), 192);
-        // Model a previously indexed device whose now-empty mountpoint is on
-        // the root device. A skipped mount may also reappear empty.
-        scan_journal::remember(&c, &detached_file, &format!("{}:1:0:0:0:0", device ^ 1)).unwrap();
-        scan_journal::skip(&index, &c, &root, &skipped, "mount unavailable").unwrap();
-        fs::remove_file(&skipped_file).unwrap();
-        fs::remove_file(&detached_file).unwrap();
-        // Removal happens during downtime: there is no event for this subtree.
-        fs::remove_dir_all(&worktree).unwrap();
-
-        event_queue::init(&c).unwrap();
-        c.execute(
-            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<300100)
-             INSERT INTO grepmesh_events(path,count,subtree,renamed,priority,created,attempts,due)
-             SELECT ?1||i,1,0,0,1,1,26,1 FROM n",
-            [root.join("old-locks").join("lock-").to_str().unwrap()],
-        )
-        .unwrap();
-        // A real indexed event is a barrier: observe the service draining a
-        // page, without relying on elapsed time to guess that it has run.
-        let barrier = root.join("barrier.txt");
-        fs::write(&barrier, "eventbarriertoken").unwrap();
-        event_queue::enqueue(
-            &mut c,
-            &BTreeMap::from([(
-                barrier.clone(),
-                PendingIndexEvent {
-                    count: 1,
-                    renamed: true,
-                    ..Default::default()
-                },
-            )]),
-            2,
-        )
-        .unwrap();
-        let index = IndexManager::start_with_guard(
-            BTreeMap::from([("docs".into(), vec![root.clone()])]),
-            vec![],
-            1 << 20,
-            86_400_000,
-            RebuildGuardConfig {
-                min_free_percent: 100.,
-                max_io_pressure_percent: 0.,
-            },
-            Default::default(),
-            Some(db),
-            Default::default(),
-            Default::default(),
-        );
-        let candidates = |token| index.candidate_paths(token, &root).unwrap_or_default();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while candidates("eventbarriertoken") != [barrier.clone()] {
-            assert!(Instant::now() < deadline, "event barrier was not indexed");
-            thread::park_timeout(Duration::from_millis(10));
-        }
-        assert!(event_queue::backlog(&c).unwrap().0 >= 300_000);
-        assert!(index.status().maintenance.last_full_rebuild_ms.is_none());
-        assert_eq!(
-            c.query_row("SELECT generation FROM grepmesh_scan WHERE id=1", [], |r| r
-                .get::<_, u64>(0))
-                .unwrap(),
-            generation
-        );
-        assert_eq!(candidates("neighbortoken"), [neighbor]);
-        assert_eq!(candidates("skippedmounttoken"), [skipped_file]);
-        assert_eq!(candidates("detachedmounttoken"), [detached_file]);
-        assert!(
-            candidates("deletedworktreetoken").is_empty(),
-            "a deleted worktree still has indexed rows after an event page"
-        );
-    }
-}
+mod tests;
