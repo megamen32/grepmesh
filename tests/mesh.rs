@@ -515,7 +515,6 @@ fn write_config(path: &PathBuf, cfg: &AppConfig) {
 fn test_limits() -> grepmesh::config::LimitsConfig {
     grepmesh::config::LimitsConfig {
         full_rebuild_min_free_percent: 0.0,
-        full_rebuild_max_io_pressure_percent: 0.0,
         ..Default::default()
     }
 }
@@ -980,7 +979,6 @@ async fn remote_partial_status_and_local_results_survive_fanout() {
             peer_timeout_ms: 500,
             overall_timeout_ms: 1000,
             full_rebuild_min_free_percent: 0.0,
-            full_rebuild_max_io_pressure_percent: 0.0,
             ..Default::default()
         },
         exclude_globs: vec![],
@@ -1113,7 +1111,6 @@ async fn stalled_peer_body_keeps_completed_local_results() {
             peer_timeout_ms: 150,
             overall_timeout_ms: 500,
             full_rebuild_min_free_percent: 0.0,
-            full_rebuild_max_io_pressure_percent: 0.0,
             ..Default::default()
         },
         exclude_globs: vec![],
@@ -1241,7 +1238,6 @@ async fn async_search_status_returns_a_bounded_final_page() {
             overall_timeout_ms: 50,
             max_results: 10,
             full_rebuild_min_free_percent: 0.0,
-            full_rebuild_max_io_pressure_percent: 0.0,
             ..Default::default()
         },
         exclude_globs: vec![],

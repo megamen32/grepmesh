@@ -215,15 +215,22 @@ fn restore_watch(
     root: &Path,
     excludes: &GlobSet,
     watch: &mut impl FnMut(&Path) -> notify::Result<()>,
+    io: Option<&BackgroundIo>,
 ) -> bool {
     watch(start).is_ok()
-        && register_watch_subtree(start, root, excludes, &mut |path| {
-            if path == start {
-                Ok(())
-            } else {
-                watch(path)
-            }
-        })
+        && register_watch_subtree(
+            start,
+            root,
+            excludes,
+            &mut |path| {
+                if path == start {
+                    Ok(())
+                } else {
+                    watch(path)
+                }
+            },
+            io,
+        )
         .is_empty()
 }
 
@@ -247,6 +254,8 @@ fn register_root_backend(
     excludes: &GlobSet,
     native_recursive: bool,
     mut watch: impl FnMut(&Path, RecursiveMode) -> notify::Result<()>,
+    io: Option<&BackgroundIo>,
+    cache: Option<(&mut watch_cache::WatchCache, &mut watch_cache::WatchCache)>,
 ) -> Vec<(PathBuf, notify::Error)> {
     // notify 6 restarts FSEvents and clones every subscription on each watch().
     if native_recursive && !excluded(root, root, excludes) {
@@ -254,17 +263,24 @@ fn register_root_backend(
             return Vec::new();
         }
     }
-    register_watch_root(root, excludes, &mut |path| {
-        watch(path, RecursiveMode::NonRecursive)
-    })
+    register_watch_pages(
+        root,
+        root,
+        excludes,
+        &mut |path| watch(path, RecursiveMode::NonRecursive),
+        MAX_WATCH_RECOVERY_UNITS,
+        io,
+        cache,
+    )
 }
 
+#[cfg(test)]
 fn register_watch_root(
     root: &Path,
     excludes: &GlobSet,
     watch: &mut impl FnMut(&Path) -> notify::Result<()>,
 ) -> Vec<(PathBuf, notify::Error)> {
-    register_watch_subtree(root, root, excludes, watch)
+    register_watch_subtree(root, root, excludes, watch, None)
 }
 
 fn watch_path_not_found(error: &notify::Error) -> bool {
@@ -280,8 +296,17 @@ fn register_watch_subtree(
     root: &Path,
     excludes: &GlobSet,
     watch: &mut impl FnMut(&Path) -> notify::Result<()>,
+    io: Option<&BackgroundIo>,
 ) -> Vec<(PathBuf, notify::Error)> {
-    register_watch_pages(start, root, excludes, watch, MAX_WATCH_RECOVERY_UNITS)
+    register_watch_pages(
+        start,
+        root,
+        excludes,
+        watch,
+        MAX_WATCH_RECOVERY_UNITS,
+        io,
+        None,
+    )
 }
 
 fn register_watch_pages(
@@ -290,14 +315,22 @@ fn register_watch_pages(
     excludes: &GlobSet,
     watch: &mut impl FnMut(&Path) -> notify::Result<()>,
     page_size: usize,
+    io: Option<&BackgroundIo>,
+    mut cache: Option<(&mut watch_cache::WatchCache, &mut watch_cache::WatchCache)>,
 ) -> Vec<(PathBuf, notify::Error)> {
     let mut failures = Vec::new();
     let mut remaining = VecDeque::from([start.to_path_buf()]);
+    if let Some(io) = io {
+        io.metadata();
+    }
     let root_device = fs::symlink_metadata(root)
         .ok()
         .and_then(|meta| device_id(&meta));
     let mut attempted = 0;
     while let Some(unit) = remaining.pop_front() {
+        if let Some(io) = io {
+            io.metadata();
+        }
         let meta = match fs::symlink_metadata(&unit) {
             Ok(meta) => meta,
             Err(error) => {
@@ -331,27 +364,52 @@ fn register_watch_pages(
             // user's watches inside node_modules or build output.
             failures.push((unit.clone(), error));
         }
-        match fs::read_dir(&unit) {
-            Ok(children) => remaining.extend(children.filter_map(|entry| {
-                match entry.and_then(|e| Ok((e.file_type()?, e.path()))) {
-                    Ok((kind, path)) => kind.is_dir().then_some(path),
+        let cached = cache
+            .as_mut()
+            .and_then(|(previous, _)| previous.take_unchanged(&unit, &meta));
+        let children = cached.map_or_else(
+            || {
+                let entries = match fs::read_dir(&unit) {
+                    Ok(entries) => entries,
                     Err(error) => {
-                        if error.kind() != ErrorKind::NotFound {
+                        if unit == root || error.kind() != ErrorKind::NotFound {
                             failures.push((unit.clone(), notify::Error::io(error)));
                         }
-                        None
+                        return None;
+                    }
+                };
+                let mut children = Vec::new();
+                let mut complete = true;
+                for entry in entries {
+                    if let Some(io) = io {
+                        io.metadata();
+                    }
+                    match entry.and_then(|e| Ok((e.file_type()?, e.path()))) {
+                        Ok((kind, path)) if kind.is_dir() => children.push(path),
+                        Ok(_) => (),
+                        Err(error) => {
+                            complete = false;
+                            if error.kind() != ErrorKind::NotFound {
+                                failures.push((unit.clone(), notify::Error::io(error)));
+                            }
+                        }
                     }
                 }
-            })),
-            Err(error) if unit == root || error.kind() != ErrorKind::NotFound => {
-                failures.push((unit, notify::Error::io(error)))
+                Some((children, complete))
+            },
+            |children| Some((children, true)),
+        );
+        if let Some((children, complete)) = children {
+            remaining.extend(children.iter().cloned());
+            if let Some((_, discovered)) = cache.as_mut().filter(|_| complete) {
+                discovered.record(unit, &meta, children);
             }
-            Err(_) => (),
         }
     }
     failures
 }
 
+mod background_io;
 #[cfg(target_os = "linux")]
 mod deleted_paths;
 mod event_queue;
@@ -360,6 +418,9 @@ mod ranked_plan;
 pub(crate) mod recent;
 mod rename;
 mod scan_journal;
+mod watch_cache;
+
+use background_io::BackgroundIo;
 
 #[derive(Default, Debug, Clone)]
 struct PendingIndexEvent {
@@ -726,6 +787,7 @@ struct RebuildState<'a> {
     persistent: Option<&'a PersistentIndex>,
     /// Rows already serve search, so the pass only checks and never rebuilds.
     serving_existing: bool,
+    background_io: Option<&'a BackgroundIo>,
 }
 
 struct ScanContext<'a> {
@@ -739,6 +801,7 @@ struct ScanContext<'a> {
     ocr: Option<&'a OcrEngine>,
     persistent: Option<&'a PersistentIndex>,
     persistent_reader: Option<&'a Connection>,
+    background_io: Option<&'a BackgroundIo>,
     metadata_only: Option<&'a GlobSet>,
 }
 
@@ -762,6 +825,7 @@ pub struct PersistentIndex {
     schema_initialized: Arc<Mutex<bool>>,
     source_policy: Option<Arc<SourcePolicy>>,
     archived_versions: Arc<AtomicBool>,
+    background_io: Option<Arc<BackgroundIo>>,
 }
 
 struct ReadSnapshot<'a> {
@@ -975,16 +1039,20 @@ impl PersistentIndex {
     fn start_fts_maintenance(&self, c: Connection) {
         let writer = Arc::downgrade(&self.writer);
         let path = self.path.clone();
+        let background_io = self.background_io.clone();
         thread::spawn(move || {
             let mut delay = Duration::from_secs(1);
             let mut checkpoint = Instant::now();
             loop {
                 thread::sleep(delay);
+                if writer.strong_count() == 0 {
+                    break;
+                }
+                if background_io.as_ref().is_some_and(|io| io.paused()) {
+                    continue;
+                }
                 // PASSIVE can sync the database while intake appends to the WAL.
                 if checkpoint.elapsed() >= Duration::from_secs(5) {
-                    if writer.strong_count() == 0 {
-                        break;
-                    }
                     let mut wal = path.as_os_str().to_owned();
                     wal.push("-wal");
                     let bytes = fs::metadata(wal).map_or(0, |m| m.len());
@@ -1042,6 +1110,7 @@ impl PersistentIndex {
             writer: Arc::default(),
             source_policy: None,
             archived_versions: Arc::default(),
+            background_io: None,
         };
         // Keep one idle handle (no transaction) so SQLite doesn't rebuild
         // the WAL index on each last-close/reopen between requests.
@@ -1069,6 +1138,7 @@ impl PersistentIndex {
             writer: Arc::default(),
             source_policy: None,
             archived_versions: Arc::default(),
+            background_io: None,
         };
         // Maintenance must coexist with the live index writer. The normal
         // connection helper re-runs schema DDL and PRAGMA journal_mode=WAL,
@@ -1400,11 +1470,32 @@ impl PersistentIndex {
         let _gate = DOCUMENT_COUNT_GATE
             .read()
             .map_err(|error| error.to_string())?;
-        self.connection()?
-            .query_row("SELECT (SELECT count(*) FROM grepmesh_document_rows) + (SELECT count(*) FROM grepmesh_path_bodies)", [], |row| {
-                row.get(0)
-            })
-            .map_err(|error| error.to_string())
+        let c = self.connection()?;
+        let count = || -> rusqlite::Result<usize> {
+            let mut total = 0;
+            for table in ["grepmesh_document_rows", "grepmesh_path_bodies"] {
+                let mut page = c.prepare(&format!(
+                    "SELECT COALESCE(max(rowid),?1), count(*) FROM (
+                        SELECT rowid FROM {table} WHERE rowid>?1 ORDER BY rowid LIMIT 128
+                    )"
+                ))?;
+                let mut after = i64::MIN;
+                loop {
+                    if let Some(io) = &self.background_io {
+                        io.charge(64 * 1024);
+                    }
+                    let (next, count): (i64, usize) =
+                        page.query_row([after], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                    total += count;
+                    after = next;
+                    if count < 128 {
+                        break;
+                    }
+                }
+            }
+            Ok(total)
+        };
+        count().map_err(|error| error.to_string())
     }
 
     fn request_watch_recovery(&self) -> Result<(), String> {
@@ -1439,7 +1530,7 @@ impl PersistentIndex {
         }
     }
 
-    fn mark_full_rebuild_ms(&self, now_ms: u64) -> Result<(), String> {
+    fn mark_full_rebuild_ms(&self, now_ms: u64, scope: &str) -> Result<(), String> {
         let _writer = self.write_lease()?;
         let mut connection = self.connection()?;
         let transaction = connection
@@ -1453,8 +1544,8 @@ impl PersistentIndex {
         }
         transaction
             .execute(
-                "INSERT INTO grepmesh_metadata(key, value) VALUES ('last_full_rebuild_ms', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params![now_ms.to_string()],
+                "INSERT INTO grepmesh_metadata(key, value) VALUES ('last_full_rebuild_ms', ?1), ('last_scan_scope', ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![now_ms.to_string(), scope],
             )
             .map_err(|error| error.to_string())?;
         transaction
@@ -2872,6 +2963,7 @@ pub struct MaintenanceStatus {
     pub last_full_rebuild_ms: Option<u64>,
     pub ocr_failed: Option<u64>,
     pub watch_coverage: Option<String>,
+    pub background_io_paused: bool,
     pub inaccessible_paths: usize,
     #[serde(skip)]
     scan_gaps: usize,
@@ -3196,6 +3288,7 @@ pub struct IndexManager {
     enabled: bool,
     ocr: Option<Arc<OcrEngine>>,
     pending_store_error: Option<String>,
+    background_io: Option<Arc<BackgroundIo>>,
 }
 
 impl IndexManager {
@@ -3235,6 +3328,7 @@ impl IndexManager {
             enabled: false,
             ocr: None,
             pending_store_error: None,
+            background_io: None,
         }
     }
 
@@ -3359,6 +3453,14 @@ impl IndexManager {
                 return manager;
             }
         }
+        let background_io = Arc::new(BackgroundIo::new(
+            activity_config.background_read_bytes_per_second,
+            activity_config.background_io_pressure_path.clone(),
+        ));
+        if let Some(index) = &mut persistent {
+            index.background_io = Some(Arc::clone(&background_io));
+        }
+        let worker_io = Arc::clone(&background_io);
         let persistent_state = persistent.clone();
         let limits =
             crate::media_limits::Limits::new(&ocr_config, &Default::default(), &stt_config);
@@ -3446,6 +3548,8 @@ impl IndexManager {
             let (watch_events, watch_rx) = mpsc::sync_channel(MAX_WATCH_RECOVERY_UNITS);
             let watch_state = Arc::clone(&state);
             let recovery_index = persistent_state.clone();
+            let watch_io = Arc::clone(&worker_io);
+            let cache_index = index_storage_path.clone();
             thread::spawn(move || {
                 let gap = || {
                     if let Ok(mut snapshot) = watch_state.write() {
@@ -3578,6 +3682,11 @@ impl IndexManager {
                     )
                 };
                 let mut recursive_roots = BTreeSet::new();
+                let mut previous = cache_index
+                    .as_deref()
+                    .filter(|_| !cfg!(target_os = "macos"))
+                    .map(|index| watch_cache::WatchCache::load(index, &watch_io));
+                let mut discovered = watch_cache::WatchCache::default();
                 for root in &watch_roots {
                     for (path, error) in register_root_backend(
                         root,
@@ -3590,9 +3699,21 @@ impl IndexManager {
                             }
                             Ok(())
                         },
+                        Some(&watch_io),
+                        previous.as_mut().map(|cache| (cache, &mut discovered)),
                     ) {
                         tracing::error!(root = %root.display(), path = %path.display(), error = ?error, "watch GrepMesh root failed");
                         gap();
+                    }
+                }
+                if previous
+                    .as_ref()
+                    .is_some_and(watch_cache::WatchCache::changed)
+                {
+                    if let Some(index) = cache_index.as_deref() {
+                        if let Err(error) = discovered.save(index) {
+                            tracing::warn!(%error, "could not save index watch directory cache");
+                        }
                     }
                 }
                 let incomplete = watch_state
@@ -3626,9 +3747,13 @@ impl IndexManager {
                                     .filter(|root| path.starts_with(root))
                                     .max_by_key(|root| root.components().count())
                                     .is_some_and(|root| {
-                                        restore_watch(path, root, &watch_excludes, &mut |p| {
-                                            watcher.watch(p, mode)
-                                        })
+                                        restore_watch(
+                                            path,
+                                            root,
+                                            &watch_excludes,
+                                            &mut |p| watcher.watch(p, mode),
+                                            Some(&watch_io),
+                                        )
                                     }),
                                 Ok(m) if m.is_dir() => watcher.watch(path, mode).is_ok(),
                                 Err(e) => e.kind() == ErrorKind::NotFound,
@@ -3677,28 +3802,27 @@ impl IndexManager {
                         .filter(|root| path.starts_with(root))
                         .max_by_key(|root| root.components().count())
                     {
-                        for (path, error) in
-                            register_watch_subtree(&path, root, &watch_excludes, &mut |path| {
-                                match watcher.watch(path, RecursiveMode::NonRecursive) {
-                                    Err(error)
-                                        if matches!(
-                                            error.kind,
-                                            notify::ErrorKind::MaxFilesWatch
-                                        ) =>
-                                    {
-                                        missing.push_back((path.to_owned(), false));
-                                        gap();
-                                        if missing.len() == 1 {
-                                            if let Some(index) = &recovery_index {
-                                                let _ = index.request_watch_recovery();
-                                            }
+                        for (path, error) in register_watch_subtree(
+                            &path,
+                            root,
+                            &watch_excludes,
+                            &mut |path| match watcher.watch(path, RecursiveMode::NonRecursive) {
+                                Err(error)
+                                    if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) =>
+                                {
+                                    missing.push_back((path.to_owned(), false));
+                                    gap();
+                                    if missing.len() == 1 {
+                                        if let Some(index) = &recovery_index {
+                                            let _ = index.request_watch_recovery();
                                         }
-                                        Ok(())
                                     }
-                                    result => result,
+                                    Ok(())
                                 }
-                            })
-                        {
+                                result => result,
+                            },
+                            Some(&watch_io),
+                        ) {
                             tracing::error!(root = %root.display(), path = %path.display(), error = ?error, "watch new GrepMesh subtree failed");
                             gap();
                             if let Some(index) = &recovery_index {
@@ -3921,6 +4045,7 @@ impl IndexManager {
                             ready_roots: &ready_root_state,
                             persistent: None,
                             serving_existing: false,
+                            background_io: Some(&worker_io),
                         },
                         None,
                         &mut generation,
@@ -3951,6 +4076,7 @@ impl IndexManager {
                     }
                 }
                 if wake.is_ok() || hot_deadline.is_some() || persistent_state.is_some() {
+                    worker_io.wait_for_pressure();
                     let batch_start = Instant::now();
                     let normal = batch_start + Duration::from_secs(2);
                     let debounce_deadline = hot_deadline.map_or(normal, |due| due.min(normal));
@@ -4168,6 +4294,7 @@ impl IndexManager {
             enabled: true,
             ocr: manager_ocr,
             pending_store_error,
+            background_io: Some(background_io),
         }
     }
 
@@ -4190,6 +4317,10 @@ impl IndexManager {
         if snapshot.state != IndexState::Building {
             snapshot.current_path = None;
         }
+        snapshot.maintenance.background_io_paused = self
+            .background_io
+            .as_ref()
+            .is_some_and(|io| io.observed_pause());
         snapshot.maintenance.sqlite_write_retries =
             WRITE_RETRIES.load(std::sync::atomic::Ordering::Relaxed);
         snapshot.maintenance.inaccessible_paths += snapshot.maintenance.scan_gaps;
@@ -4613,10 +4744,16 @@ fn storage_candidate(path: &Path, index: &Path) -> bool {
     };
     let bytes = name.as_encoded_bytes();
     bytes.starts_with(b".grepmesh-activity-guard-")
+        || bytes.starts_with(b".grepmesh-watch-dirs-")
         || Some(name) == index.with_extension("activity-guard.json").file_name()
         || bytes
             .strip_prefix(base.as_encoded_bytes())
-            .is_some_and(|tail| matches!(tail, b"" | b"-wal" | b"-shm" | b"-journal"))
+            .is_some_and(|tail| {
+                matches!(
+                    tail,
+                    b"" | b"-wal" | b"-shm" | b"-journal" | b".watch-dirs.json"
+                )
+            })
 }
 
 fn is_index_storage_path(path: &Path, index_path: &Path) -> bool {
@@ -4642,6 +4779,7 @@ fn is_index_storage_path(path: &Path, index_path: &Path) -> bool {
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with(".grepmesh-activity-guard-"));
     normalized_path == normalized_index
+        || watch_cache::is_cache_file(&normalized_path, &normalized_index)
         || normalized_path == normalize(&guard_path)
         || is_guard_temp
         || ["-wal", "-shm", "-journal"].iter().any(|suffix| {
@@ -4688,6 +4826,9 @@ fn expand_directory(
     let mut children = Vec::new();
     let mut eof = false;
     for _ in 0..128 {
+        if let Some(io) = &persistent.background_io {
+            io.metadata();
+        }
         let Some(entry) = entries.next() else {
             eof = true;
             break;
@@ -4745,6 +4886,9 @@ fn reconcile_new_subtrees(
         return done;
     };
     for (path, version) in paths {
+        if let Some(io) = &persistent.background_io {
+            io.metadata();
+        }
         match expand_directory(
             path,
             &configured,
@@ -4818,6 +4962,9 @@ fn reconcile_event_paths(
     // remains current even if one document converter is slow.
     let mut buckets = BTreeMap::new();
     for raw_path in paths {
+        if let Some(io) = &persistent.background_io {
+            io.metadata();
+        }
         let occurrences = event_counts.get(raw_path).copied().unwrap_or(1);
         let Some((root, canonical_root)) = configured_roots
             .iter()
@@ -5098,6 +5245,7 @@ fn reconcile_event_paths(
             metadata_only.as_ref(),
             false,
             Some(&batch_connection),
+            None,
         ) {
             Ok((_, _, documents, _)) if documents.is_empty() => {
                 if ocr.is_some_and(|engine| engine.is_deferred(path))
@@ -5264,6 +5412,7 @@ fn retry_ocr_path(
         Some(persistent),
         metadata_only.as_ref(),
         true,
+        None,
         None,
     ) {
         Ok((_, _, documents, _)) => {
@@ -5433,15 +5582,25 @@ fn reconcile_loop(
     ready_roots: &Arc<RwLock<BTreeSet<PathBuf>>>,
 ) {
     let mut last = index.last_full_rebuild_ms().ok().flatten();
-    // inotify has no history. Finish any interrupted generation before revisiting
-    // directories that were already checked when the previous process stopped.
-    let mut restart_gap = job.serving_existing.then(unix_time_ms);
-    let mut cycle_start = last.and_then(|_| {
-        index
-            .connection()
-            .ok()
-            .and_then(|c| scan_journal::cycle_start(&c).ok().flatten())
-    });
+    // A restart is not a lost-event notification. Offline edits are covered by
+    // the next scheduled pass; an interrupted pass keeps its durable cursor.
+    let scope = scan_scope(
+        &job.roots,
+        &job.excludes,
+        job.max_file_bytes,
+        &job.activity_config,
+    );
+    let (previous_start, interrupted, previous_scope) =
+        index.connection().ok().map_or((None, false, None), |c| {
+            (
+                scan_journal::cycle_start(&c).ok().flatten(),
+                scan_journal::has_active_cycle(&c).unwrap_or(false),
+                scan_journal::completed_scope(&c).ok().flatten(),
+            )
+        });
+    let mut scope_changed = previous_scope.is_some_and(|old| old != scope);
+    let mut interrupted = interrupted;
+    let mut cycle_start = previous_start.filter(|_| last.is_some()).or(last);
     if let Ok(mut snapshot) = state.write() {
         snapshot.maintenance.last_full_rebuild_ms = last;
     }
@@ -5451,7 +5610,8 @@ fn reconcile_loop(
     thread::sleep(job.initial_delay);
     loop {
         let watch_recovery = index.watch_recovery();
-        let recovery_required = restart_gap.is_some()
+        let recovery_required = interrupted
+            || scope_changed
             || !matches!(watch_recovery, Ok(None))
             || index.ocr_recovery_full_scan_required().unwrap_or(false);
         if let Ok(mut current) = state.write() {
@@ -5469,7 +5629,8 @@ fn reconcile_loop(
             thread::sleep(RECONCILE_TICK);
             continue;
         }
-        // The first build of an empty database is not background load.
+        // Preserve the existing disk-reserve admission policy; even a first
+        // build still uses the shared read budget and PSI gate.
         let guarded = job.serving_existing || last.is_some();
         if let Some(reason) = guarded
             .then(|| block_reason_for_path(&index.path, job.rebuild_guard))
@@ -5497,13 +5658,14 @@ fn reconcile_loop(
                 ready_roots,
                 persistent: Some(&index),
                 serving_existing,
+                background_io: index.background_io.as_deref(),
             },
             interval_ms,
             &mut generation,
         );
         if succeeded {
             let completed_ms = unix_time_ms();
-            if let Err(error) = index.mark_full_rebuild_ms(completed_ms) {
+            if let Err(error) = index.mark_full_rebuild_ms(completed_ms, &scope) {
                 if let Ok(mut current) = state.write() {
                     current.state = IndexState::Degraded;
                     current.last_error =
@@ -5512,14 +5674,31 @@ fn reconcile_loop(
                 return;
             }
             last = Some(completed_ms);
-            restart_gap = restart_gap.filter(|started| generation < *started);
-            cycle_start = serving_existing.then_some(generation);
+            interrupted = false;
+            scope_changed = false;
+            cycle_start = Some(if serving_existing {
+                generation
+            } else {
+                completed_ms
+            });
             if let Ok(mut snapshot) = state.write() {
                 snapshot.maintenance.last_full_rebuild_ms = last;
             }
         }
         thread::sleep(RECONCILE_TICK);
     }
+}
+
+fn scan_scope(
+    roots: &BTreeMap<String, Vec<PathBuf>>,
+    excludes: &[String],
+    max_file_bytes: u64,
+    activity_config: &IndexActivityConfig,
+) -> String {
+    format!(
+        "{roots:?}:{excludes:?}:{max_file_bytes}:{:?}",
+        activity_config.metadata_only_globs
+    )
 }
 
 /// One pass over every root. True only when each accessible directory was
@@ -5625,10 +5804,7 @@ fn rebuild_pass(
         false
     };
     if let (Some(index), Some(c)) = (journal, writer.as_mut()) {
-        let scope = format!(
-            "{roots:?}:{excludes:?}:{max_file_bytes}:{:?}",
-            activity_config.metadata_only_globs
-        );
+        let scope = scan_scope(roots, excludes, max_file_bytes, activity_config);
         match index.write_lease().and_then(|_lease| {
             scan_journal::begin(c, &scope, unix_time_ms()).map_err(|e| e.to_string())
         }) {
@@ -5648,6 +5824,9 @@ fn rebuild_pass(
         }
     }
     for root in ordered_roots(roots) {
+        if let Some(io) = rebuild.background_io {
+            io.metadata();
+        }
         let mut units: VecDeque<_> = if let (Some(index), Some(c)) = (journal, writer.as_mut()) {
             let mounted = match fs::symlink_metadata(&root) {
                 Ok(m) => index.write_lease().and_then(|_lease| {
@@ -5681,7 +5860,7 @@ fn rebuild_pass(
             }
             VecDeque::new()
         } else {
-            match root_units(&root) {
+            match root_units(&root, rebuild.background_io) {
                 Ok(units) => units.into(),
                 Err(error) => {
                     if let Ok(mut current) = rebuild.snapshot.write() {
@@ -5704,6 +5883,9 @@ fn rebuild_pass(
                 }
             }
             let Some(unit) = units.pop_front() else { break };
+            if let Some(io) = rebuild.background_io {
+                io.metadata();
+            }
             if let Some(reason) =
                 journal.and_then(|index| crate::rebuild_guard::disk_block(&index.path))
             {
@@ -5802,6 +5984,7 @@ fn rebuild_pass(
                     metadata_only.as_ref(),
                     false,
                     writer.as_ref(),
+                    rebuild.background_io,
                 )
             };
             let (unit_count, next, documents, children) = match result {
@@ -6007,6 +6190,7 @@ fn build_root_index(
         ocr: None,
         persistent: None,
         persistent_reader: None,
+        background_io: None,
         metadata_only: None,
     };
     let count = walk(&root.to_path_buf(), &context, &mut map, &mut documents)?;
@@ -6025,8 +6209,11 @@ fn scan_directory_unit(
     metadata_only: Option<&GlobSet>,
     dispatch_mesh: bool,
     persistent_reader: Option<&Connection>,
+    background_io: Option<&BackgroundIo>,
 ) -> Result<DirectoryScan, String> {
-    if persistent.is_some_and(|index| !index.source_allows_unit(unit)) {
+    if persistent.is_some_and(|index| {
+        !index.source_allows_unit(unit) || is_index_storage_path(unit, &index.path)
+    }) {
         return Ok((0, BTreeMap::new(), Vec::new(), Vec::new()));
     }
     let root_device = device_id(
@@ -6064,6 +6251,8 @@ fn scan_directory_unit(
             ocr,
             persistent,
             persistent_reader,
+            background_io: background_io
+                .or_else(|| persistent.and_then(|index| index.background_io.as_deref())),
             metadata_only,
         };
         let count = walk(&unit.to_path_buf(), &context, &mut map, &mut documents)?;
@@ -6074,7 +6263,12 @@ fn scan_directory_unit(
     }
     let children = match fs::read_dir(unit) {
         Ok(entries) => entries
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter_map(|entry| {
+                if let Some(io) = background_io {
+                    io.metadata();
+                }
+                entry.ok().map(|entry| entry.path())
+            })
             .collect(),
         Err(error)
             if matches!(
@@ -6089,10 +6283,15 @@ fn scan_directory_unit(
     Ok((0, map, Vec::new(), children))
 }
 
-fn root_units(root: &Path) -> Result<Vec<PathBuf>, String> {
+fn root_units(root: &Path, io: Option<&BackgroundIo>) -> Result<Vec<PathBuf>, String> {
     let mut units: Vec<_> = fs::read_dir(root)
         .map_err(|error| format!("{}: {error}", root.display()))?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter_map(|entry| {
+            if let Some(io) = io {
+                io.metadata();
+            }
+            entry.ok().map(|entry| entry.path())
+        })
         .collect();
     units.sort_by_key(|path| {
         let name = path
@@ -6299,7 +6498,15 @@ fn walk(
                 return Ok(1);
             }
         }
+        // Native decoders open the source themselves. Reserve its input size
+        // before dispatch, just as the chunked reader does for ordinary files.
+        let reserve_media = || {
+            if let Some(io) = context.background_io {
+                io.charge(metadata.len().min(usize::MAX as u64) as usize);
+            }
+        };
         let text = if let Some(stt) = context.stt.filter(|stt| stt.is_media(path)) {
+            reserve_media();
             match stt.transcribe(path) {
                 Ok(text) if !text.trim().is_empty() => text,
                 Ok(_) => return Ok(0),
@@ -6327,6 +6534,7 @@ fn walk(
                 ocr.defer_path(path).map_err(|error| error.to_string())?;
                 return Ok(0);
             }
+            reserve_media();
             match ocr.extract_image(path) {
                 Ok(text) if !text.trim().is_empty() => text,
                 Ok(_) => return complete_empty_ocr(path, context, ocr, Some(&metadata)),
@@ -6355,7 +6563,10 @@ fn walk(
                 }
                 return Ok(0);
             }
-            let bytes = match fs::read(path) {
+            let bytes = match context
+                .background_io
+                .map_or_else(|| fs::read(path), |io| io.read(path))
+            {
                 Ok(bytes) => bytes,
                 Err(error) if context.persistent.is_some() => {
                     return Err(format!("file read: {}: {error}", path.display()))
@@ -6379,6 +6590,7 @@ fn walk(
                     ocr.defer_path(path).map_err(|error| error.to_string())?;
                     return Ok(0);
                 }
+                reserve_media();
                 match ocr.extract_pdf(path) {
                     Ok(text) if !text.trim().is_empty() => text,
                     Ok(_) => match extracted {
@@ -6563,10 +6775,16 @@ mod tests {
         let child = root.join("gap/child");
         fs::create_dir_all(&child).unwrap();
         let mut watched = Vec::new();
-        assert!(restore_watch(root, root, &Default::default(), &mut |p| {
-            watched.push(p.to_owned());
-            Ok(())
-        }));
+        assert!(restore_watch(
+            root,
+            root,
+            &Default::default(),
+            &mut |p| {
+                watched.push(p.to_owned());
+                Ok(())
+            },
+            None
+        ));
         assert!(watched.contains(&child));
     }
 
@@ -6711,11 +6929,11 @@ mod tests {
         let mut c = index.connection().unwrap();
         let pending = index.watch_recovery().unwrap();
         assert_eq!(scan_journal::begin(&mut c, "docs", 2).unwrap(), 1);
-        index.mark_full_rebuild_ms(3).unwrap();
+        index.mark_full_rebuild_ms(3, "docs").unwrap();
         assert!(pending.is_some());
         assert_eq!(index.watch_recovery().unwrap(), pending);
         assert_eq!(scan_journal::begin(&mut c, "docs", 4).unwrap(), 4);
-        index.mark_full_rebuild_ms(5).unwrap();
+        index.mark_full_rebuild_ms(5, "docs").unwrap();
         assert_eq!(index.watch_recovery().unwrap(), None);
     }
     // Fast integration (<2s, max 20s): a wide directory yields before the next page.
@@ -6847,6 +7065,8 @@ mod tests {
                 )
             },
             2,
+            None,
+            None,
         );
         assert!(failures.is_empty());
         assert_eq!(attempts.len(), 4);
@@ -6871,6 +7091,8 @@ mod tests {
                 Ok(())
             },
             2,
+            None,
+            None,
         );
         assert_eq!(seen.len(), 7);
         assert!(errors.is_empty());
@@ -6956,14 +7178,14 @@ mod tests {
         assert!(first.is_some());
         scan_journal::begin(&mut index.connection().unwrap(), "docs", 1).unwrap();
         index.request_watch_recovery().unwrap();
-        index.mark_full_rebuild_ms(2).unwrap();
+        index.mark_full_rebuild_ms(2, "docs").unwrap();
         drop(index);
         let index = PersistentIndex::open(db).unwrap();
         let second = index.watch_recovery().unwrap();
         assert!(second.is_some());
         assert_ne!(first, second);
         scan_journal::begin(&mut index.connection().unwrap(), "docs", 3).unwrap();
-        index.mark_full_rebuild_ms(4).unwrap();
+        index.mark_full_rebuild_ms(4, "docs").unwrap();
         assert_eq!(index.watch_recovery().unwrap(), None);
     }
 
@@ -7274,6 +7496,7 @@ mod tests {
                 None,
                 false,
                 None,
+                None,
             )
             .unwrap();
             for document in documents {
@@ -7300,6 +7523,7 @@ mod tests {
             Some(&index),
             None,
             false,
+            None,
             None,
         )
         .unwrap();
@@ -7750,6 +7974,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         )
         .unwrap();
         assert!(documents.is_empty());
@@ -7768,6 +7993,7 @@ mod tests {
             Some(&store),
             None,
             false,
+            None,
             None,
         )
         .unwrap();
@@ -7815,6 +8041,7 @@ mod tests {
             ocr: Some(&ocr),
             persistent: Some(&store),
             persistent_reader: None,
+            background_io: None,
             metadata_only: None,
         };
         complete_empty_ocr(&path, &context, &ocr, Some(&before)).unwrap();
@@ -7854,6 +8081,7 @@ mod tests {
             Some(&store),
             Some(&metadata),
             false,
+            None,
             None,
         )
         .unwrap();
@@ -7897,6 +8125,7 @@ mod tests {
                 Some(&index),
                 None,
                 false,
+                None,
                 None,
             )
             .unwrap();
@@ -8050,6 +8279,7 @@ mod tests {
             Some(&metadata),
             false,
             None,
+            None,
         )
         .unwrap();
         assert!(
@@ -8084,6 +8314,7 @@ mod tests {
             writer: Arc::default(),
             source_policy: None,
             archived_versions: Arc::default(),
+            background_io: None,
         });
         assert_eq!(manager.database_bytes(), Some(21));
         std::fs::remove_file(dir.path().join("index.sqlite-wal")).unwrap();
@@ -8244,7 +8475,7 @@ mod tests {
             .persistent
             .as_ref()
             .unwrap()
-            .mark_full_rebuild_ms(unix_time_ms())
+            .mark_full_rebuild_ms(unix_time_ms(), "docs")
             .unwrap();
         let hits = manager
             .search_text_hits_filtered(
@@ -8305,7 +8536,7 @@ mod tests {
         let surviving = root.path().join("z-surviving.txt");
         fs::write(&disappearing, "temporary generated content").unwrap();
         fs::write(&surviving, "SURVIVING_INDEX_TOKEN").unwrap();
-        let units = root_units(root.path()).unwrap();
+        let units = root_units(root.path(), None).unwrap();
         assert!(units.contains(&disappearing));
         fs::remove_file(&disappearing).unwrap();
         let excludes = compile_excludes(&[]).unwrap();
@@ -8324,6 +8555,7 @@ mod tests {
                 None,
                 false,
                 None,
+                None,
             )
             .unwrap();
             count += unit_count;
@@ -8334,7 +8566,7 @@ mod tests {
         assert_eq!(documents.len(), 1);
         assert_eq!(documents[0].path, surviving);
         assert!(documents[0].body.contains("SURVIVING_INDEX_TOKEN"));
-        assert!(root_units(&root.path().join("missing-configured-root")).is_err());
+        assert!(root_units(&root.path().join("missing-configured-root"), None).is_err());
     }
 
     #[test]
@@ -8392,7 +8624,7 @@ mod tests {
             .unwrap();
         assert_eq!(index.load_pending_ocr().unwrap(), (Vec::new(), false));
         assert!(index.ocr_recovery_full_scan_required().unwrap());
-        index.mark_full_rebuild_ms(unix_time_ms()).unwrap();
+        index.mark_full_rebuild_ms(unix_time_ms(), "docs").unwrap();
         assert!(!index.ocr_recovery_full_scan_required().unwrap());
     }
 
@@ -8427,6 +8659,7 @@ mod tests {
             ocr: Some(&ocr),
             persistent: Some(&index),
             persistent_reader: None,
+            background_io: None,
             metadata_only: None,
         };
         let connection = index.connection().unwrap();
@@ -9248,13 +9481,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("nested")).unwrap();
         let mut calls = Vec::new();
-        assert!(
-            register_root_backend(dir.path(), &GlobSet::default(), true, |path, mode| {
+        assert!(register_root_backend(
+            dir.path(),
+            &GlobSet::default(),
+            true,
+            |path, mode| {
                 calls.push((path.to_owned(), mode));
                 Ok(())
-            })
-            .is_empty()
-        );
+            },
+            None,
+            None
+        )
+        .is_empty());
         assert_eq!(calls, [(dir.path().to_owned(), RecursiveMode::Recursive)]);
     }
 
@@ -9463,7 +9701,8 @@ mod tests {
                 candidates: &Arc::default(),
                 ready_roots: &Arc::default(),
                 persistent: Some(&index),
-                serving_existing: false
+                serving_existing: false,
+                background_io: None,
             },
             None,
             &mut 0
@@ -9504,6 +9743,7 @@ mod tests {
                     ready_roots: &ready_roots,
                     persistent: Some(&index),
                     serving_existing: false,
+                    background_io: None,
                 },
                 None,
                 &mut generation,
@@ -10021,7 +10261,6 @@ mod tests {
                 604_800_000,
                 RebuildGuardConfig {
                     min_free_percent: 0.,
-                    max_io_pressure_percent: 0.,
                 },
                 Default::default(),
                 Some(db),
@@ -10150,6 +10389,7 @@ mod tests {
             Some(&persistent),
             None,
             false,
+            None,
             None,
         )
         .unwrap();

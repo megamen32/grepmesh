@@ -269,7 +269,6 @@ fn configured_index_path_receives_scanned_documents_and_reconciles_deletes() {
         root.path(),
         LimitsConfig {
             full_rebuild_min_free_percent: 0.0,
-            full_rebuild_max_io_pressure_percent: 0.0,
             ..Default::default()
         },
         BTreeMap::new(),
@@ -319,7 +318,6 @@ fn full_rebuild_is_deferred_when_the_resource_guard_blocks_it() {
         root.path(),
         LimitsConfig {
             full_rebuild_min_free_percent: 100.0,
-            full_rebuild_max_io_pressure_percent: 0.0,
             ..Default::default()
         },
         BTreeMap::new(),
@@ -394,7 +392,6 @@ fn hot_directories_keep_full_text_and_report_activity() {
     fs::create_dir(&hot).unwrap();
     let limits = LimitsConfig {
         full_rebuild_min_free_percent: 0.0,
-        full_rebuild_max_io_pressure_percent: 0.0,
         index_activity: IndexActivityConfig {
             hot_event_threshold: 1,
             hot_changed_bytes_threshold: u64::MAX,
@@ -507,7 +504,6 @@ fn manual_activity_policy_applies_during_full_rebuild() {
     .unwrap();
     let limits = LimitsConfig {
         full_rebuild_min_free_percent: 0.0,
-        full_rebuild_max_io_pressure_percent: 0.0,
         index_activity: IndexActivityConfig {
             metadata_only_globs: vec!["downloads/**".into()],
             exclude_globs: vec!["scratch/**".into()],

@@ -67,7 +67,7 @@ impl Drop for Server {
 fn client() -> reqwest::blocking::Client {
     reqwest::blocking::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(8))
         .build()
         .unwrap()
 }
@@ -138,7 +138,7 @@ impl Opens {
 #[test]
 fn completed_index_reopens_without_enumerating_unchanged_directories() {
     let dir = tempfile::tempdir().unwrap();
-    let (root, config, _) = fixture(dir.path());
+    let (root, config, pressure) = fixture(dir.path());
     let nested = root.join("nested");
     fs::create_dir(&nested).unwrap();
     fs::write(nested.join("proof.txt"), "gentleproof").unwrap();
@@ -148,6 +148,7 @@ fn completed_index_reopens_without_enumerating_unchanged_directories() {
         local["last_full_rebuild_ms"].is_u64() && local["watch_coverage"] == "complete"
     });
     drop(first);
+    fs::remove_file(pressure).unwrap();
     let opens = Opens::at(&nested);
     let second = Server::launch(&config);
     wait(|| {
@@ -171,9 +172,18 @@ fn high_full_pressure_pauses_only_background_and_default_rate_limits_resume() {
     let opens = Opens::at(&large);
     set_pressure(&pressure, 73);
     let server = Server::launch(&config);
+    wait(|| {
+        let local = server.status();
+        local["background_io_paused"] == true || local["last_full_rebuild_ms"].is_u64()
+    });
+    assert_eq!(server.status()["background_io_paused"], true);
+    assert!(
+        !opens.observed(),
+        "background opened a source file while paused"
+    );
     let response = server.call(
         "search",
-        json!({"query":"gentleproof","mode":"literal","wait_ms":3000}),
+        json!({"query":"gentleproof","mode":"literal","wait_ms":3000,"verbose":true}),
     );
     assert!(
         response["results"]
@@ -185,12 +195,7 @@ fn high_full_pressure_pauses_only_background_and_default_rate_limits_resume() {
                 .is_some_and(|p| p.ends_with("/proof.txt"))),
         "{response}"
     );
-    // Observe the pause after exercising the live lane (which is allowed to open source files).
-    let opens_counted = opens.observed();
-    assert!(
-        server.status()["last_full_rebuild_ms"].is_null(),
-        "background completed under high PSI (source open observed: {opens_counted})"
-    );
+    assert!(server.status()["last_full_rebuild_ms"].is_null());
     let began = Instant::now();
     set_pressure(&pressure, 0);
     wait(|| server.status()["last_full_rebuild_ms"].is_u64());

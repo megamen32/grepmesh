@@ -195,7 +195,27 @@ Image OCR is enabled by default because the bilingual model set is small. GrepMe
 
 For PDFs, AnyDoc remains the fast first path. If the extracted text layer contains fewer than 64 alphanumeric characters, GrepMesh renders pages with `pdftoppm` and runs OCR instead. The default cap is 200 pages at 180 DPI and can be changed under `ocr` settings.
 
-Extracted document, OCR, and STT bodies are cached persistently by file size and modification time. Watcher reconciliations reuse unchanged content instead of rerunning AnyDoc, OCR, or remote transcription. Incremental watcher updates remain immediate; full reconciliations are only a safety sweep and run at most once per `limits.full_rebuild_min_interval_ms` (seven days by default). The last successful pass is stored in the host's SQLite index, so restarts do not bypass the limit. Set a different value in each host's own config only when its storage or reconciliation requirements justify the extra work.
+GrepMesh serves a healthy persistent index immediately after restart. A restart
+does not schedule a new full reconciliation: the previous scan marker and any
+interrupted scan's journal are kept. On platforms using per-directory watchers,
+GrepMesh restores watches from its local directory-listing cache, rechecking
+directory metadata but only opening new or changed directories. A missing or
+unreadable cache is rebuilt at the background pace. The regular scan (seven days
+by default, \`limits.full_rebuild_min_interval_ms\`) still catches changes made
+while the service was offline. Live search can find them before that scan.
+
+Background index workers share \`limits.index_activity.background_read_bytes_per_second\`
+(default **1,000,000**, decimal bytes/s; a positive 32-bit integer). Regular file
+content is read in chunks; directory/metadata operations and native decoder
+inputs are charged to the same budget. The budget limits application reads,
+not kernel read-ahead or physical device bandwidth. On Linux, workers pause at
+\`full avg60 > 15%\` and continue at or below 15%. They observe
+\`limits.index_activity.background_io_pressure_path\` (absolute path, defaults to
+\`/proc/pressure/io\`); if the PSI input is missing, the byte budget still applies.
+This replaces the old start-of-rebuild I/O pressure setting. The separate disk
+reserve is unchanged. Interactive searches use neither the background byte
+budget nor the PSI gate. Cached extracted bodies still avoid rerunning document,
+OCR and STT extraction.
 
 Persistent indexing is enabled by default. A relay-only node that should search
 locally with ripgrep must set top-level `"index_enabled": false`; omitting

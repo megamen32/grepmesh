@@ -40,7 +40,9 @@ impl Sweeper {
     }
 
     fn tick(&mut self, index: &PersistentIndex, now: Instant) {
-        if !schedule(self.next, now, None).run {
+        if !schedule(self.next, now, None).run
+            || index.background_io.as_ref().is_some_and(|io| io.paused())
+        {
             return;
         }
         let result = index
@@ -85,6 +87,9 @@ impl Sweeper {
         };
         let mut gone = Vec::new();
         for name in &paths {
+            if let Some(io) = &index.background_io {
+                io.metadata();
+            }
             let path = Path::new(name);
             // Gather effects first; the pure policy below decides whether the
             // observed row is eligible for the more expensive safe traversal.
