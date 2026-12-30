@@ -247,6 +247,9 @@ fn deleted_worktree_rows_go_before_queue_or_full_scan_finishes() {
     assert_eq!(candidates("skippedmounttoken"), [skipped_file]);
     assert_eq!(candidates("detachedmounttoken"), [detached_file]);
     assert_eq!(candidates("unpluggedtoken"), [unplugged_file]);
+    // The manager outlives the test; left with the backlog it takes a core
+    // from the tests that run beside it.
+    c.execute("DELETE FROM grepmesh_events", []).unwrap();
 }
 
 #[test]
