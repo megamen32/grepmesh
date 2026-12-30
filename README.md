@@ -12,6 +12,10 @@ Search once across your machines and connected sources to find files, code, and 
 curl -fsSL https://raw.githubusercontent.com/megamen32/grepmesh/main/install.sh | bash
 ```
 
+```powershell
+iwr https://raw.githubusercontent.com/megamen32/grepmesh/main/install.ps1 | iex
+```
+
 Linux (x86_64) and macOS (Apple silicon and Intel).
 
 1. Open `http://127.0.0.1:9419/ui/` and check the folders being searched.

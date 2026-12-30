@@ -12,6 +12,10 @@
 curl -fsSL https://raw.githubusercontent.com/megamen32/grepmesh/main/install.sh | bash
 ```
 
+```powershell
+iwr https://raw.githubusercontent.com/megamen32/grepmesh/main/install.ps1 | iex
+```
+
 Linux (x86_64) и macOS (Apple silicon и Intel).
 
 1. Откройте `http://127.0.0.1:9419/ui/` и проверьте индексируемые папки.

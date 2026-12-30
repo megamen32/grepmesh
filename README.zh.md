@@ -12,6 +12,10 @@
 curl -fsSL https://raw.githubusercontent.com/megamen32/grepmesh/main/install.sh | bash
 ```
 
+```powershell
+iwr https://raw.githubusercontent.com/megamen32/grepmesh/main/install.ps1 | iex
+```
+
 支持 Linux (x86_64) 和 macOS (Apple silicon 与 Intel)。
 
 1. 打开 `http://127.0.0.1:9419/ui/`，检查正在搜索的文件夹。
