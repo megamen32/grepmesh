@@ -31,6 +31,7 @@ from pathlib import Path
 
 STATE_PATH = Path("/var/lib/grepmesh-monitor/state.json")
 ENV_PATHS = ("/run/atv-ha/runtime.env", "/etc/default/autotelegramviews")
+SEVERITY = "important"  # the highest one this token may send
 PAUSES_PATH = Path("/etc/grepmesh-mcp/monitor-pauses.json")
 LOG_PATH = Path("/var/log/nginx/access.log")
 WINDOW_SECONDS = 300
@@ -252,22 +253,26 @@ def check_nginx_aborts():
     return None, user_aborts + relay_churn
 
 
+def notice(kind, title, detail, env):
+    """The event for Notice Place; a recovery closes the incident with the same dedup_key."""
+    about = {
+        "schema": "notify.event.v1",
+        "project": env.get("NOTIFY_CENTER_PROJECT", "grepmesh"),
+        "recipient": env.get("NOTIFY_CENTER_RECIPIENT", "me"),
+        "dedup_key": "grepmesh-health",
+    }
+    if kind == "good":
+        return {**about, "action": "resolve"}
+    return {**about, "kind": "incident", "event_type": "service_check",
+            "severity": SEVERITY, "title": title, "body": detail[:4000]}
+
+
 def send_incident(kind, title, detail, env, since):
     token = env.get("NOTIFY_CENTER_TOKEN", "")
     if not token:
         print(f"no NOTIFY_CENTER_TOKEN; alert not sent: {title}", file=sys.stderr)
         return False
-    body = json.dumps({
-        "schema": "notify.event.v1",
-        "kind": "incident" if kind == "bad" else "recovery",
-        "event_type": "health.degraded" if kind == "bad" else "health.recovered",
-        "severity": "critical" if kind == "bad" else "info",
-        "project": env.get("NOTIFY_CENTER_PROJECT", "grepmesh"),
-        "recipient": env.get("NOTIFY_CENTER_RECIPIENT", "me"),
-        "title": title,
-        "body": detail[:4000],
-        "dedup_key": "grepmesh-health",
-    })
+    body = json.dumps(notice(kind, title, detail, env))
     request = urllib.request.Request(
         env.get("NOTIFY_CENTER_EVENT_URL", "https://notify.bezrabotnyi.com/v1/events"),
         data=body.encode(),
@@ -281,6 +286,10 @@ def send_incident(kind, title, detail, env, since):
     try:
         with urllib.request.urlopen(request, timeout=15) as response:
             return 200 <= response.status < 300
+    except urllib.error.HTTPError as error:
+        reason = error.read(300).decode(errors="replace")
+        print(f"alert delivery failed: {error}: {reason}", file=sys.stderr)
+        return False
     except Exception as error:
         print(f"alert delivery failed: {error}", file=sys.stderr)
         return False
