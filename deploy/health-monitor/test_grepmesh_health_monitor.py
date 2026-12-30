@@ -14,6 +14,17 @@ import grepmesh_health_monitor as monitor
 MAC = 'mac-mini: GrepMesh service unavailable via meshd'
 
 
+def refusal(body):
+    """Why Notice Place answers 401 or 400 to this token's event, or None."""
+    if body.get('action') == 'resolve':
+        return None if body.get('dedup_key') else (400, 'dedup_key is required')
+    if body.get('kind') != 'incident':
+        return 400, 'unsupported kind'
+    if body.get('severity') not in ('info', 'important'):
+        return 401, 'token is not allowed for this severity'
+    return None
+
+
 class MonitorRun(unittest.TestCase):
     def setUp(self):
         self.events, self.status = [], 200
@@ -22,9 +33,12 @@ class MonitorRun(unittest.TestCase):
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-                case.events.append((body['kind'], self.headers['Authorization'], self.headers['Idempotency-Key']))
-                self.send_response(case.status)
+                refused = refusal(body)
+                case.events.append((body.get('action') or body['kind'], self.headers['Authorization'], self.headers['Idempotency-Key']))
+                self.send_response(refused[0] if refused else case.status)
                 self.end_headers()
+                if refused:
+                    self.wfile.write(json.dumps({'detail': refused[1]}).encode())
 
             def log_message(self, *args):
                 pass
@@ -50,8 +64,9 @@ class MonitorRun(unittest.TestCase):
         with mock.patch.multiple(monitor, check_unit=lambda: None, check_peers=lambda: peers,
                                  check_console=lambda: None, check_nginx_aborts=lambda: (None, 0)), \
                 mock.patch.object(monitor.time, 'time', lambda: now), \
-                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
             self.code = monitor.main()
+        self.errors = err.getvalue()
         return out.getvalue()
 
     def kinds(self):
@@ -60,8 +75,21 @@ class MonitorRun(unittest.TestCase):
     def test_quoted_settings_deliver_one_incident_and_one_recovery(self):
         for peers in ([MAC], [MAC], [MAC, 'server-44: HTTP 500'], None, None):
             self.run_monitor(peers)
-        self.assertEqual(self.kinds(), ['incident', 'recovery'])
+        self.assertEqual(self.kinds(), ['incident', 'resolve'])
         self.assertEqual(self.events[0][1], 'Bearer secret')
+
+    def test_recovery_closes_the_same_incident(self):
+        bad, good = (monitor.notice(kind, 'title', 'detail', {}) for kind in ('bad', 'good'))
+        for field in ('project', 'recipient', 'dedup_key'):
+            self.assertEqual(bad[field], good[field])
+        # health.* incidents wait for a source check, which this monitor has not.
+        self.assertFalse(bad['event_type'].startswith('health.'))
+
+    def test_a_refusal_names_its_reason(self):
+        with mock.patch.object(monitor, 'SEVERITY', 'critical', create=True):
+            self.run_monitor([MAC])
+        self.assertIn('401', self.errors)
+        self.assertIn('not allowed for this severity', self.errors)
 
     def test_undelivered_incident_is_retried_with_the_same_key(self):
         self.status = 503
