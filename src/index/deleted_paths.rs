@@ -77,19 +77,20 @@ impl Sweeper {
         };
         for (name, stamp, indexed) in &paths {
             let path = Path::new(name);
-            // Live files cost just one stat, with no writer lease.
-            if !indexed
-                || !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound)
-            {
-                continue;
-            }
-            let Some(root) = containing_root(&self.roots, path) else {
+            // Gather effects first; the pure policy below decides whether the
+            // observed row is eligible for the more expensive safe traversal.
+            let absent = matches!(
+                fs::symlink_metadata(path),
+                Err(error) if error.kind() == ErrorKind::NotFound
+            );
+            let root = containing_root(&self.roots, path);
+            let device = stamp_device(stamp);
+            let Candidate::Verify(root, device) =
+                candidate_decision(*indexed, absent, root, device)
+            else {
                 continue;
             };
-            let Some(device) = stamp_device(stamp) else {
-                continue;
-            };
-            if !missing_on_device(root, path, device) {
+            if !missing_on_device(&root, path, device) {
                 continue;
             }
             // Revalidate against the writer snapshot. In particular a newer
@@ -107,8 +108,9 @@ impl Sweeper {
                     if current.as_ref() != Some(stamp) {
                         return Ok(false);
                     }
-                    Ok(!skipped(tx, &self.roots, path).map_err(sql_error)?
-                        && missing_on_device(root, path, device))
+                    let is_skipped = skipped(tx, &self.roots, path).map_err(sql_error)?;
+                    let still_missing = missing_on_device(&root, path, device);
+                    Ok(should_delete(is_skipped, still_missing))
                 })
             })?;
         }
@@ -136,6 +138,31 @@ impl Sweeper {
             Progress::Done
         })
     }
+}
+
+enum Candidate {
+    Ignore,
+    Verify(PathBuf, u64),
+}
+
+/// Pure sweep policy: only indexed, absent paths with a containing root and a
+/// usable device stamp qualify for filesystem revalidation.
+fn candidate_decision(
+    indexed: bool,
+    absent: bool,
+    root: Option<&Path>,
+    device: Option<u64>,
+) -> Candidate {
+    match (indexed, absent, root, device) {
+        (true, true, Some(root), Some(device)) => Candidate::Verify(root.to_path_buf(), device),
+        _ => Candidate::Ignore,
+    }
+}
+
+/// Deletion is permitted only when the writer-snapshot evidence remains
+/// unskipped and the path is still missing on the stamped device.
+fn should_delete(skipped: bool, missing_on_stamped_device: bool) -> bool {
+    !skipped && missing_on_stamped_device
 }
 
 #[derive(Clone, Copy)]
@@ -277,6 +304,34 @@ fn missing_on_device(root: &Path, path: &Path, device: u64) -> bool {
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+
+    #[test]
+    fn candidate_and_delete_policies_require_all_safety_evidence() {
+        let root = Path::new("/root");
+        for (indexed, absent, root, device, verifies) in [
+            (true, true, Some(root), Some(7), true),
+            (false, true, Some(root), Some(7), false),
+            (true, false, Some(root), Some(7), false),
+            (true, true, None, Some(7), false),
+            (true, true, Some(root), None, false),
+        ] {
+            assert_eq!(
+                matches!(
+                    candidate_decision(indexed, absent, root, device),
+                    Candidate::Verify(_, _)
+                ),
+                verifies,
+            );
+        }
+        for (skipped, missing, expected) in [
+            (false, true, true),
+            (true, true, false),
+            (false, false, false),
+            (true, false, false),
+        ] {
+            assert_eq!(should_delete(skipped, missing), expected);
+        }
+    }
 
     #[test]
     fn only_a_missing_entry_below_verified_directories_is_deletion() {
