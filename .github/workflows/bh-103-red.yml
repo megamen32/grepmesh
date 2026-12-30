@@ -1,0 +1,20 @@
+name: GrepMesh gentle start RED
+on:
+  push:
+    branches: [test/bh-103-grepmesh-gentle-start-red]
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run stock service against new contracts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ripgrep
+          cargo test --locked --no-default-features --test gentle_start -- --nocapture
