@@ -1,0 +1,19 @@
+name: Deleted worktree regression (red baseline)
+on: push
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: unit
+      - run: cargo test --locked --no-default-features --lib index::deleted_paths::tests::deleted_worktree_rows_go_before_queue_or_full_scan_finishes -- --exact --nocapture
