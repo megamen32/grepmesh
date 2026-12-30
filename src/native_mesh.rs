@@ -5,6 +5,17 @@ use crate::{jobs::SearchJobs, mcp::MeshService};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
 
+/// meshd waits this long for the answer to one question.
+#[cfg(unix)]
+const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How long a question that is answered in one go may look, in milliseconds. What it
+/// has found by then must still be written and sent.
+#[cfg(unix)]
+fn time_to_look(configured_ms: u64) -> u64 {
+    configured_ms.min(ANSWER_WITHIN.as_millis() as u64 * 4 / 5)
+}
+
 #[derive(Clone)]
 pub(crate) struct Mesh {
     client: reqwest::Client,
@@ -103,7 +114,7 @@ pub(crate) async fn attach(service: &mut MeshService, jobs: SearchJobs) -> Resul
             let (local, jobs, grants) = (local.clone(), jobs.clone(), inbound.clone());
             tokio::spawn(async move {
                 let _slot = slot;
-                let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                let _ = tokio::time::timeout(ANSWER_WITHIN, async {
                     let mut buf = Vec::new();
                     (&mut stream).take(131073).read_to_end(&mut buf).await?;
                     ensure!(buf.len() <= 131072, "oversized mesh request");
@@ -186,8 +197,15 @@ async fn dispatch(
     let body = &req["body"];
     match body["name"].as_str().unwrap_or_default() {
         "hello" => Ok(json!({"host":local.local.host_id})),
-        "search_text" | "search_status" | "read_text" | "list_locations" | "list_directory"
-        | "find_paths" => crate::server::call_tool(local, jobs, body.clone()).await,
+        "find_paths" => {
+            let mut hurried = local.clone();
+            let limits = &mut hurried.local.limits;
+            limits.overall_timeout_ms = time_to_look(limits.overall_timeout_ms);
+            crate::server::call_tool(&hurried, jobs, body.clone()).await
+        }
+        "search_text" | "search_status" | "read_text" | "list_locations" | "list_directory" => {
+            crate::server::call_tool(local, jobs, body.clone()).await
+        }
         _ => anyhow::bail!("not a peer read operation"),
     }
 }
@@ -478,6 +496,32 @@ pub(crate) mod tests {
         let places = found.data["results"].as_array().unwrap().len();
         assert!(places > 0, "{:?}", found.host_status);
         assert!(found.partial);
+    }
+
+    #[test]
+    fn looking_ends_before_the_answer_is_due() {
+        assert_eq!(time_to_look(20_000), 2_400);
+        assert_eq!(time_to_look(500), 500);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn folders_found_on_a_big_machine_arrive_before_the_mesh_gives_up() {
+        let ([_a, files_b, _wire], a, _) = machine_a(|_, _| Fault::None).await;
+        std::fs::create_dir(files_b.path().join("cedar-project")).unwrap();
+        // More folders than can be read in the time of one mesh answer.
+        for number in 0..200 {
+            for inner in 0..200 {
+                let folder = files_b.path().join(format!("other/{number}/{inner}"));
+                std::fs::create_dir_all(folder).unwrap();
+            }
+        }
+        let question = json!({"pattern":"*cedar-project*","hosts":["B"]});
+        let found = a
+            .call_find_paths(serde_json::from_value(question).unwrap())
+            .await
+            .unwrap();
+        let paths = found.data["results"].to_string();
+        assert!(paths.contains("cedar-project/"), "{:?}", found.host_status);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

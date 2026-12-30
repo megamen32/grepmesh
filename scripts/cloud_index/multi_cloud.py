@@ -24,6 +24,24 @@ def in_view(path, root, authorized_roots, path_globs):
             and (not path_globs or any(fnmatch.fnmatchcase(path,g) for g in path_globs)))
 
 
+def phrase_search(query, glob, regex):
+    # Keep the existing routing for path, regex and short text searches.
+    return not (glob or regex) and len(query)<=2048 and len(query.split(None,2)) == 3
+
+
+def partition_candidates(parts, cached):
+    # Partition by observed cache residency, stably.
+    warm,cold=[],[]
+    for part in parts:
+        (warm if part['sha256'] in cached else cold).append(part)
+    return warm,cold
+
+
+def phrase_hits(results):
+    # Prefer verified text matches to path-only matches.
+    return sorted(results,key=lambda hit: hit['line_number'] == 0)
+
+
 def route_frozen_readers(readers, path):
     """Narrow only complete, explicitly identified frozen partition sets.
 
@@ -354,25 +372,28 @@ class MultiReader:
         if not selected and roots:
             raise ValueError('Requested root is outside the cloud corpus set')
         results=[];seen=set();warnings=[];truncated=False;cloud_fetches=0
-        total=missed=unopened=0
+        total=missed=unopened=skipped=0
         started=time.monotonic()
-        def read_scope(reader,budget):
+        prefer_warm=phrase_search(query,glob,regex)
+        def read_scope(reader,budget,parts=None):
             try:
                 result=reader.query(
                     query,limit=limit+1,glob=glob,case_sensitive=case_sensitive,
                     roots=None if not roots or any(x in ('local','*',self.scope) for x in roots) else roots,
                     path_globs=path_globs,deadline_seconds=budget,
-                    authorized_roots=authorized_roots,regex=regex)
+                    authorized_roots=authorized_roots,regex=regex,candidate_parts=parts)
                 return reader.scope,result
             except Exception as error:
                 return reader.scope,error
-        def add_result(name,out):
-            nonlocal cloud_fetches,truncated,total,missed,unopened
+        def add_result(name,out,parts=None):
+            nonlocal cloud_fetches,truncated,total,missed,unopened,skipped
             if isinstance(out,Exception):
-                unopened+=1
+                if parts is None:unopened+=1
+                else:total+=len(parts);missed+=len(parts)
                 warnings.append(name+': '+type(out).__name__+': '+str(out)[:160])
                 return
             total+=out.get('shards_total',0);missed+=out.get('shards_missed',0)
+            skipped+=out.get('shards_skipped_at_limit',0)
             cloud_fetches+=out['cloud_fetches']
             truncated |= bool(out['truncated'])
             if out['partial']:
@@ -381,11 +402,11 @@ class MultiReader:
                 ident=(hit['source_host'],hit['path'])
                 if ident not in seen:
                     seen.add(ident);results.append(hit)
-        def read_with_shared_deadline(reader):
+        def read_with_shared_deadline(reader,parts=None):
             budget=deadline_seconds-(time.monotonic()-started)
             if budget<=0:
                 return reader.scope,TimeoutError('Global cloud text deadline; scope not searched')
-            return read_scope(reader,budget)
+            return read_scope(reader,budget,parts)
         if selected:
             # Sections download side by side and are searched one at a time. Each receives the
             # remaining global budget, never a fresh per-scope deadline.
@@ -395,6 +416,31 @@ class MultiReader:
                 for reader in selected:
                     name,out=read_with_shared_deadline(reader)
                     add_result(name,out)
+            elif prefer_warm:
+                # Do not download or unpack cold shards while RAM can already
+                # supply the requested hits. The normal verification path still
+                # handles a warm candidate evicted before it is searched.
+                warm,cold=[],[]
+                for reader in selected:
+                    parts=reader.candidates(reader.manifest,query,False)
+                    resident,missing=partition_candidates(parts,reader.cache)
+                    if resident:warm.append((reader,resident))
+                    if missing:cold.append((reader,missing))
+                planned=sum(len(parts) for _,parts in warm+cold)
+                considered=0
+                def scan_plan(item):
+                    reader,parts=item
+                    return parts,read_with_shared_deadline(reader,parts)
+                pool=ThreadPoolExecutor(max_workers=min(SECTIONS_AHEAD,len(selected)))
+                try:
+                    for wave in (warm,cold):
+                        if len(results)>limit:break
+                        for parts,(name,out) in pool.map(scan_plan,wave):
+                            considered+=len(parts)
+                            add_result(name,out,parts)
+                            if len(results)>limit:break
+                finally:pool.shutdown(wait=False,cancel_futures=True)
+                skipped+=planned-considered
             else:
                 # Results keep scope order, so once there are enough of them the
                 # scopes still waiting cannot change the answer.
@@ -442,6 +488,10 @@ class MultiReader:
                             ident=(hit['source_host'],hit['path'])
                             if ident not in seen:
                                 seen.add(ident);results.append(hit)
+        if prefer_warm:
+            results=phrase_hits(results)
+            if skipped:
+                warnings.insert(0,f'Hit limit reached; results from {skipped} candidate archive shards not included')
         note=incomplete_note(missed,total,unopened)
         if note:warnings.insert(0,note)
         elapsed_ms=round((time.monotonic()-started)*1000,2)
