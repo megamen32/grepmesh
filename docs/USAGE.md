@@ -185,7 +185,7 @@ Both the downloads of an update and the cache lie in `cache_dir`. On a host whos
 
 - An update lists the disk and downloads only contents it has not seen. With checksums (Yandex, Google Drive and most others) a renamed, copied or touched file is not downloaded again; without them the date and size decide.
 - Read are text and code in UTF-8, PDF and Office documents, and files of an unknown kind up to 1 MiB if they turn out to be text. Not read are archives, media, databases and disk images, files that look like passwords or keys, and the package, build and cache folders that the index of a machine leaves out too. Logs and `tmp` folders are read. A question about a place that is left out gets a `partial` answer that says so.
-- Every answer carries a `note` in `host_status`: how old the index is, which files could not be read and how many are never searched. It is `partial` when something that should have been searched was not: a folder that the cloud did not list, a file not downloaded yet, an index part that did not arrive within 55 seconds.
+- Every answer carries a `note` in `host_status`: how old the index is, how many files could not be read (one or two are named, so ask for one folder to see them) and how many are never searched. It is `partial` when something that should have been searched was not: a folder that the cloud did not list, a file not downloaded yet, an index part that did not arrive within 55 seconds.
 - The update only adds files to the index folder. Old parts are not deleted. To start anew choose another folder; to switch the search off remove the entry from `disks`.
 - One disk needs one updater: do not run updates of the same index on two machines.
 
