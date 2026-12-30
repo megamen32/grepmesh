@@ -8,6 +8,7 @@ use crate::live_args::Target;
 use crate::rebuild_guard::RebuildGuardConfig;
 use crate::{
     index::Preference,
+    path_facts,
     path_walk::{self, Kinds, Walk},
     standing::{standing, Standing},
 };
@@ -1731,7 +1732,11 @@ impl LocalBackend {
         // Ends a little before the callers stop waiting, so that the paths found still arrive.
         // The clock starts here: what is prepared below takes its share of the time.
         let budget = Duration::from_millis(self.limits.overall_timeout_ms);
-        let deadline = Instant::now() + budget - (budget / 10).min(Duration::from_secs(2));
+        let (end, spare) = (
+            Instant::now() + budget,
+            (budget / 10).min(Duration::from_secs(2)),
+        );
+        let deadline = end - spare;
         let total_roots = roots.len();
         let mut readable = Vec::new();
         let mut first_root_error = None;
@@ -1767,7 +1772,8 @@ impl LocalBackend {
                 ..Default::default()
             })
             .collect();
-        self.enrich_search_metadata(&mut hits);
+        let told_by = end - spare / 2;
+        path_facts::add_until(&mut hits, told_by, |path| fs::metadata(path).ok()).await;
         let partial_error = found.problem.or_else(|| {
             (failed_roots > 0)
                 .then(|| format!("{failed_roots} of {total_roots} selected search roots failed"))
@@ -1917,14 +1923,7 @@ impl LocalBackend {
                 .entry(hit.path.clone())
                 .or_insert_with(|| fs::metadata(&hit.path).ok());
             if let Some(meta) = meta {
-                hit.size = meta.is_file().then_some(meta.len());
-                let millis = |time: std::io::Result<SystemTime>| {
-                    time.ok()
-                        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                        .and_then(|duration| u64::try_from(duration.as_millis()).ok())
-                };
-                hit.modified_ms = millis(meta.modified());
-                hit.created_ms = millis(meta.created());
+                path_facts::note(hit, meta);
             }
         }
     }
