@@ -15,6 +15,7 @@
     ["Local transcripts", ["Локальные журналы", "Журналы сеансов агентов на этом узле: сообщения со всеми словами запроса, один результат на сеанс.", "Журналы сеансов не найдены. Задайте GREPMESH_TRANSCRIPT_ROOTS."]],
     ["Web (Keenable)", ["Веб (Keenable)", "Общедоступные веб-страницы. Запрос отправляется внешнему сервису, поэтому поиск выполняется только при явном выборе."]],
     ["GitHub", ["GitHub", "Репозитории, задачи и запросы на слияние."]],
+    ["Spacedrive", ["Spacedrive", "Файлы из настроенной библиотеки Spacedrive через её локальный сервер MCP.", "Укажите в GREPMESH_SPACEDRIVE_BIN абсолютный путь к nightly- или beta-версии CLI sd и выполните sd start."]],
     ["Hindsight", ["Hindsight", "Долговременные заметки, сохранённые агентами.", "Задайте GREPMESH_HINDSIGHT_API_URL и, при необходимости, GREPMESH_HINDSIGHT_TOKEN."]],
     ["Agent sessions (herder)", ["Сеансы агентов (herder)", "Сообщения агентов и людей во всех сеансах agent-herder.", "Задайте GREPMESH_HERDER_MCP_URL и GREPMESH_HERDER_TOKEN."]],
     ["Messages (UserIO)", ["Сообщения (UserIO)", "Чаты и почта владельца: Telegram, VK, WhatsApp, Matrix, электронная почта и другие.", "Задайте GREPMESH_USERIO_MCP_URL и GREPMESH_USERIO_TOKEN."]],
