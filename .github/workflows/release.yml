@@ -10,6 +10,12 @@ on:
 permissions:
   contents: write
 
+# Keep scheduled/manual runs on the same ref from cancelling one another while
+# the serial platform matrix is producing its release artifacts.
+concurrency:
+  group: build-release-assets-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     name: ${{ matrix.target }}
