@@ -1,0 +1,122 @@
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\n  \"available_filters\": [\n    \"Hidden\",\n    \"SizeRange\",\n    \"DateRange\",\n    \"FileTypes\",\n    \"ContentTypes\",\n    \"Tags\"\n  ],\n  \"execution_time_ms\": 6,\n  \"facets\": {\n    \"date_ranges\": {\n      \"Today\": 1\n    },\n    \"file_types\": {\n      \"txt\": 1\n    },\n    \"kinds\": {\n      \"text\": 1\n    },\n    \"size_ranges\": {\n      \"< 1 KB\": 1\n    },\n    \"tags\": {}\n  },\n  \"files\": [\n    {\n      \"accessed_at\": null,\n      \"alternate_paths\": [],\n      \"audio_media_data\": null,\n      \"content_identity\": null,\n      \"content_kind\": \"text\",\n      \"content_kind_name\": null,\n      \"created_at\": \"2026-12-30T04:50:44Z\",\n      \"duration_seconds\": null,\n      \"extension\": \"txt\",\n      \"id\": \"01a2c54b-bd77-7a30-a861-db9b93f3884e\",\n      \"image_media_data\": null,\n      \"is_local\": true,\n      \"kind\": \"File\",\n      \"modified_at\": \"2026-12-30T04:50:44Z\",\n      \"name\": \"grepmesh-spacedrive-canary\",\n      \"sd_path\": {\n        \"Physical\": {\n          \"device_slug\": \"linux-canary\",\n          \"path\": \"/tmp/spacedrive-canary/files/grepmesh-spacedrive-canary.txt\"\n        }\n      },\n      \"size\": 28,\n      \"tags\": [],\n      \"thumbnail_path\": null,\n      \"video_media_data\": null\n    }\n  ],\n  \"pagination\": {\n    \"current_page\": 0,\n    \"has_next\": false,\n    \"has_previous\": false,\n    \"limit\": 20,\n    \"offset\": 0,\n    \"total_pages\": 1\n  },\n  \"results\": [\n    {\n      \"file\": {\n        \"accessed_at\": null,\n        \"alternate_paths\": [],\n        \"audio_media_data\": null,\n        \"content_identity\": null,\n        \"content_kind\": \"text\",\n        \"content_kind_name\": null,\n        \"created_at\": \"2026-12-30T04:50:44Z\",\n        \"duration_seconds\": null,\n        \"extension\": \"txt\",\n        \"id\": \"01a2c54b-bd77-7a30-a861-db9b93f3884e\",\n        \"image_media_data\": null,\n        \"is_local\": true,\n        \"kind\": \"File\",\n        \"modified_at\": \"2026-12-30T04:50:44Z\",\n        \"name\": \"grepmesh-spacedrive-canary\",\n        \"sd_path\": {\n          \"Physical\": {\n            \"device_slug\": \"linux-canary\",\n            \"path\": \"/tmp/spacedrive-canary/files/grepmesh-spacedrive-canary.txt\"\n          }\n        },\n        \"size\": 28,\n        \"tags\": [],\n        \"thumbnail_path\": null,\n        \"video_media_data\": null\n      },\n      \"highlights\": [],\n      \"matched_content\": null,\n      \"score\": 1.0,\n      \"score_breakdown\": {\n        \"final_score\": 1.0,\n        \"metadata_score\": 0.0,\n        \"recency_boost\": 0.0,\n        \"semantic_score\": null,\n        \"temporal_score\": 1.0,\n        \"user_preference_boost\": 0.0\n      }\n    }\n  ],\n  \"search_id\": \"904324d0-8817-4a1c-b0f9-14d50aec1f63\",\n  \"suggestions\": [],\n  \"total_found\": 1,\n  \"total_is_exact\": true\n}"
+      }
+    ],
+    "structuredContent": {
+      "available_filters": [
+        "Hidden",
+        "SizeRange",
+        "DateRange",
+        "FileTypes",
+        "ContentTypes",
+        "Tags"
+      ],
+      "execution_time_ms": 6,
+      "facets": {
+        "date_ranges": {
+          "Today": 1
+        },
+        "file_types": {
+          "txt": 1
+        },
+        "kinds": {
+          "text": 1
+        },
+        "size_ranges": {
+          "< 1 KB": 1
+        },
+        "tags": {}
+      },
+      "files": [
+        {
+          "accessed_at": null,
+          "alternate_paths": [],
+          "audio_media_data": null,
+          "content_identity": null,
+          "content_kind": "text",
+          "content_kind_name": null,
+          "created_at": "2026-12-30T04:50:44Z",
+          "duration_seconds": null,
+          "extension": "txt",
+          "id": "01a2c54b-bd77-7a30-a861-db9b93f3884e",
+          "image_media_data": null,
+          "is_local": true,
+          "kind": "File",
+          "modified_at": "2026-12-30T04:50:44Z",
+          "name": "grepmesh-spacedrive-canary",
+          "sd_path": {
+            "Physical": {
+              "device_slug": "linux-canary",
+              "path": "/tmp/spacedrive-canary/files/grepmesh-spacedrive-canary.txt"
+            }
+          },
+          "size": 28,
+          "tags": [],
+          "thumbnail_path": null,
+          "video_media_data": null
+        }
+      ],
+      "pagination": {
+        "current_page": 0,
+        "has_next": false,
+        "has_previous": false,
+        "limit": 20,
+        "offset": 0,
+        "total_pages": 1
+      },
+      "results": [
+        {
+          "file": {
+            "accessed_at": null,
+            "alternate_paths": [],
+            "audio_media_data": null,
+            "content_identity": null,
+            "content_kind": "text",
+            "content_kind_name": null,
+            "created_at": "2026-12-30T04:50:44Z",
+            "duration_seconds": null,
+            "extension": "txt",
+            "id": "01a2c54b-bd77-7a30-a861-db9b93f3884e",
+            "image_media_data": null,
+            "is_local": true,
+            "kind": "File",
+            "modified_at": "2026-12-30T04:50:44Z",
+            "name": "grepmesh-spacedrive-canary",
+            "sd_path": {
+              "Physical": {
+                "device_slug": "linux-canary",
+                "path": "/tmp/spacedrive-canary/files/grepmesh-spacedrive-canary.txt"
+              }
+            },
+            "size": 28,
+            "tags": [],
+            "thumbnail_path": null,
+            "video_media_data": null
+          },
+          "highlights": [],
+          "matched_content": null,
+          "score": 1.0,
+          "score_breakdown": {
+            "final_score": 1.0,
+            "metadata_score": 0.0,
+            "recency_boost": 0.0,
+            "semantic_score": null,
+            "temporal_score": 1.0,
+            "user_preference_boost": 0.0
+          }
+        }
+      ],
+      "search_id": "904324d0-8817-4a1c-b0f9-14d50aec1f63",
+      "suggestions": [],
+      "total_found": 1,
+      "total_is_exact": true
+    },
+    "isError": false
+  }
+}

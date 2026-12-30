@@ -80,6 +80,10 @@ trait SourceAdapter: Send + Sync {
     fn configured(&self) -> bool {
         true
     }
+    /// An adapter may opt into implicit searches only when usable by this caller.
+    fn default_on(&self, declared: bool, _available: bool) -> bool {
+        declared
+    }
     fn search<'a>(&'a self, request: &'a Search, budget: Duration) -> BoxFuture<'a, Result<Page>>;
 }
 
@@ -130,17 +134,27 @@ pub(super) fn list(service: &MeshService) -> Value {
             } else {
                 (!adapter.configured()).then_some(source.setup)
             };
-            describe(source, capabilities, setup)
+            describe(
+                source,
+                capabilities,
+                setup,
+                adapter.default_on(source.default_on, setup.is_none()),
+            )
         })
         .collect();
     json!({"sources":sources,"capabilities":Capabilities::catalog()})
 }
 
 /// `setup` says what is missing; `None` means the source is ready.
-fn describe(source: &Source, capabilities: Capabilities, setup: Option<&str>) -> Value {
+fn describe(
+    source: &Source,
+    capabilities: Capabilities,
+    setup: Option<&str>,
+    default_on: bool,
+) -> Value {
     let mut entry = json!({
         "id":source.id,"label":source.label,"description":source.description,
-        "capabilities":capabilities,"configured":setup.is_none(),"default":source.default_on,
+        "capabilities":capabilities,"configured":setup.is_none(),"default":default_on,
         "budget_ms":source.budget_ms
     });
     if let Some(setup) = setup {
@@ -151,11 +165,6 @@ fn describe(source: &Source, capabilities: Capabilities, setup: Option<&str>) ->
 
 pub(super) fn search_schema() -> Value {
     let ids: Vec<_> = adapters::ALL.iter().map(|source| source.id).collect();
-    let defaults: Vec<_> = adapters::ALL
-        .iter()
-        .filter(|source| source.default_on)
-        .map(|source| source.id)
-        .collect();
     let known: Vec<_> = adapters::ALL
         .iter()
         .map(|source| format!("{}: {}", source.id, source.description))
@@ -165,7 +174,7 @@ pub(super) fn search_schema() -> Value {
         "properties":{
             "query":{"type":"string","description":"Words to find. Each source interprets them its own way."},
             "sources":{"type":"array","uniqueItems":true,"items":{"type":"string","enum":ids},
-                "description":format!("Where to search. Default: {}. {}", defaults.join(", "), known.join(" "))},
+                "description":format!("Where to search. If omitted, uses the defaults shown by federated_sources. {}", known.join(" "))},
             "require":{"type":"array","uniqueItems":true,"items":{"type":"string","enum":Capabilities::names()},
                 "description":"Search only sources that declare all these capabilities; federated_sources lists them."},
             "summarize":{"type":"boolean","default":false,
@@ -232,13 +241,18 @@ async fn search(sources: &[Connected<'_>], owner: bool, request: &Search) -> Res
     anyhow::ensure!(!request.query.trim().is_empty(), "query must not be empty");
     let candidates: Vec<_> = sources
         .iter()
-        .map(|(source, adapter)| Candidate {
-            id: source.id,
-            default_on: source.default_on,
-            budget_ms: source.budget_ms,
-            configured: adapter.configured(),
-            owner,
-            capabilities: adapter.capabilities(),
+        .map(|(source, adapter)| {
+            let configured = adapter.configured();
+            let capabilities = adapter.capabilities();
+            let available = configured && plan::may_search(capabilities, owner);
+            Candidate {
+                id: source.id,
+                default_on: adapter.default_on(source.default_on, available),
+                budget_ms: source.budget_ms,
+                configured,
+                owner,
+                capabilities,
+            }
         })
         .collect();
     let steps = plan::plan(
@@ -444,9 +458,9 @@ mod tests {
 
     #[test]
     fn unconfigured_source_says_how_to_switch_it_on() {
-        let off = describe(&OK, Capabilities::NONE, Some(OK.setup));
+        let off = describe(&OK, Capabilities::NONE, Some(OK.setup), false);
         assert_eq!(off["setup"], "set STUB_URL");
-        assert!(describe(&OK, Capabilities::NONE, None)
+        assert!(describe(&OK, Capabilities::NONE, None, true)
             .get("setup")
             .is_none());
     }
