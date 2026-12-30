@@ -8,15 +8,17 @@ Search once across your machines and connected sources to find files, code, and 
 
 ## Install
 
+Linux (x86_64) and macOS (Apple silicon and Intel):
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/megamen32/grepmesh/main/install.sh | bash
 ```
 
-```powershell
-iwr https://raw.githubusercontent.com/megamen32/grepmesh/main/install.ps1 | iex
-```
+Windows (x86_64), in PowerShell:
 
-Linux (x86_64) and macOS (Apple silicon and Intel).
+```powershell
+Invoke-Expression ((Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/megamen32/grepmesh/main/install.ps1).Content)
+```
 
 1. Open `http://127.0.0.1:9419/ui/` and check the folders being searched.
 2. Connect an [MCP client](docs/CLIENTS.md) to `http://127.0.0.1:9419/mcp` and search across local or reachable sources.

@@ -8,15 +8,17 @@
 
 ## 安装
 
+Linux (x86_64) 和 macOS (Apple silicon 与 Intel)：
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/megamen32/grepmesh/main/install.sh | bash
 ```
 
-```powershell
-iwr https://raw.githubusercontent.com/megamen32/grepmesh/main/install.ps1 | iex
-```
+Windows (x86_64)，在 PowerShell 中运行：
 
-支持 Linux (x86_64) 和 macOS (Apple silicon 与 Intel)。
+```powershell
+Invoke-Expression ((Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/megamen32/grepmesh/main/install.ps1).Content)
+```
 
 1. 打开 `http://127.0.0.1:9419/ui/`，检查正在搜索的文件夹。
 2. 将 [MCP 客户端](docs/CLIENTS.md)连接到 `http://127.0.0.1:9419/mcp`，搜索本机或可访问的数据源。
