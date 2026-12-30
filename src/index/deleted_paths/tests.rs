@@ -374,14 +374,16 @@ fn the_sweep_goes_on_while_one_event_page_is_still_being_extracted() {
         },
         Default::default(),
     );
-    let (held, _) = converter.accept().unwrap();
+    let (accepted, connection) = std::sync::mpsc::channel();
+    thread::spawn(move || accepted.send(converter.accept()));
+    let (held, _) = connection
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the event never reached the converter")
+        .unwrap();
     fs::remove_file(&doomed).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !index
-        .candidate_paths("doomedfiletoken", &root)
-        .unwrap_or_default()
-        .is_empty()
-    {
+    // A lookup that fails proves nothing about the row.
+    while index.candidate_paths("doomedfiletoken", &root) != Some(Vec::new()) {
         assert!(
             Instant::now() < deadline,
             "a deleted file keeps its row while an event is being extracted"
