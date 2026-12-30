@@ -1728,6 +1728,10 @@ impl LocalBackend {
         roots: Vec<PathBuf>,
         kinds: Kinds,
     ) -> Result<SearchOutcome> {
+        // Ends a little before the callers stop waiting, so that the paths found still arrive.
+        // The clock starts here: what is prepared below takes its share of the time.
+        let budget = Duration::from_millis(self.limits.overall_timeout_ms);
+        let deadline = Instant::now() + budget - (budget / 10).min(Duration::from_secs(2));
         let total_roots = roots.len();
         let mut readable = Vec::new();
         let mut first_root_error = None;
@@ -1743,8 +1747,6 @@ impl LocalBackend {
         if let Some(error) = first_root_error.filter(|_| readable.is_empty()) {
             anyhow::bail!("all selected search roots failed: {error}");
         }
-        // Ends a little before the callers stop waiting, so that the paths found still arrive.
-        let budget = Duration::from_millis(self.limits.overall_timeout_ms);
         let found = path_walk::find(Walk {
             roots: readable,
             wanted: path_walk::Wanted::new(query),
@@ -1753,7 +1755,7 @@ impl LocalBackend {
             kinds,
             levels: None,
             excludes: std::sync::Arc::new(CompiledExclusions::new(&self.exclude_globs)),
-            deadline: Instant::now() + budget - (budget / 10).min(Duration::from_secs(2)),
+            deadline,
         })
         .await;
         let mut hits: Vec<SearchHit> = found
