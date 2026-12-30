@@ -352,6 +352,8 @@ fn register_watch_pages(
     failures
 }
 
+#[cfg(target_os = "linux")]
+mod deleted_paths;
 mod event_queue;
 mod handover;
 mod ranked_plan;
@@ -2236,10 +2238,24 @@ impl PersistentIndex {
         empty: Option<(u64, u128)>,
         retirement: Option<(&handover::Candidate, &str)>,
     ) -> Result<(), String> {
+        self.remove_document_if(connection, path, empty, retirement, |_| Ok(true))
+    }
+
+    fn remove_document_if(
+        &self,
+        connection: &mut Connection,
+        path: &Path,
+        empty: Option<(u64, u128)>,
+        retirement: Option<(&handover::Candidate, &str)>,
+        allowed: impl FnOnce(&Connection) -> Result<bool, String>,
+    ) -> Result<(), String> {
         let _writer = self.write_lease()?;
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
+        if !allowed(&transaction)? {
+            return Ok(());
+        }
         if let Some((candidate, _)) = retirement {
             if !handover::retirement_current(&transaction, candidate)? {
                 return Ok(());
@@ -3848,6 +3864,8 @@ impl IndexManager {
             let mut pending = persistent_state.is_none();
             let mut draining = false;
             let mut sweep_cursor = 0;
+            #[cfg(target_os = "linux")]
+            let mut deleted_paths = deleted_paths::Sweeper::new(ordered_roots(&roots));
             let mut cursors = DirectoryCursors::new();
             let mut hot_batches = HotBatches::new();
             let mut generation = 0;
@@ -3932,6 +3950,8 @@ impl IndexManager {
                     let mut jobs = BTreeMap::new();
                     let mut sweep = BTreeMap::new();
                     if let Some(index) = persistent_state.as_ref() {
+                        #[cfg(target_os = "linux")]
+                        deleted_paths.tick(index, Instant::now());
                         let staged = {
                             let now = unix_time_ms();
                             event_queue::stage(index, &queue, &mut event_batch, now).and_then(|c| {
