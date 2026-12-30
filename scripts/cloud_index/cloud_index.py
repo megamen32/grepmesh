@@ -879,7 +879,7 @@ class Reader:
              quadgram_might_match(self.quadgram_filters[part['sha256']],literal)) and
             (part['sha256'] not in self.gram_filters or
              gram_filter.may_contain(self.gram_filters[part['sha256']],wanted)))]
-    def query(self,query,limit=20,glob=False,case_sensitive=False,roots=None,path_globs=None,deadline_seconds=25,authorized_roots=None,regex=False):
+    def query(self,query,limit=20,glob=False,case_sensitive=False,roots=None,path_globs=None,deadline_seconds=25,authorized_roots=None,regex=False,*,candidate_parts=None):
         if not query or len(query)>2048:raise ValueError('Query must be 1..2048 characters')
         limit=max(1,min(limit,MAX_RESULTS));hits=[];incomplete=[];started=time.monotonic();reads0=self.store.gets
         if regex:
@@ -924,7 +924,7 @@ class Reader:
                     'cloud_fetches':self.store.gets-reads0,
                     'elapsed_ms':round((time.monotonic()-started)*1000,2),
                     'complete_for_policy':m['complete_for_policy']}
-        candidates=self.candidates(m,gram_source,glob)
+        candidates=self.candidates(m,gram_source,glob) if candidate_parts is None else candidate_parts
         ask=shard_scan.Ask(query,gram_source,glob,case_sensitive,regex,permitted,authorized_roots,path_globs,
                            started+deadline_seconds,limit,m['source_host'],m['generated_at'])
         searched=0;pending=collections.deque()
@@ -956,7 +956,9 @@ class Reader:
                 if len(pending)>=self.scans.ahead:finish()
                 if len(hits)>limit:break
         while pending and len(hits)<=limit:finish()
-        return {'shards_total':len(candidates),'shards_missed':len(candidates)-searched if incomplete else 0,'results':hits[:limit],'partial':bool(incomplete),'truncated':len(hits)>limit,'warnings':incomplete,'content_indexed':True,'scope':self.scope,'source_documents':m['documents'],'cache_bytes':self.used,'cache_limit_bytes':self.limit,'cloud_fetches':self.store.gets-reads0,'elapsed_ms':round((time.monotonic()-started)*1000,2),'complete_for_policy':m['complete_for_policy']}
+        return {'shards_total':len(candidates),'shards_missed':len(candidates)-searched if incomplete else 0,
+            'shards_skipped_at_limit':len(candidates)-searched if len(hits)>limit and not incomplete else 0,
+            'results':hits[:limit],'partial':bool(incomplete),'truncated':len(hits)>limit,'warnings':incomplete,'content_indexed':True,'scope':self.scope,'source_documents':m['documents'],'cache_bytes':self.used,'cache_limit_bytes':self.limit,'cloud_fetches':self.store.gets-reads0,'elapsed_ms':round((time.monotonic()-started)*1000,2),'complete_for_policy':m['complete_for_policy']}
 
 
 def incomplete_note(missed,total,unopened):
