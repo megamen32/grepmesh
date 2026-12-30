@@ -44,6 +44,7 @@ pub mod ocr;
 #[cfg(feature = "ocr")]
 mod ocr_png;
 mod old_copy;
+mod path_walk;
 mod peer_cancel;
 mod peer_poll;
 pub(crate) mod placement_client;

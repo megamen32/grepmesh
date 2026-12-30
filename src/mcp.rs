@@ -947,11 +947,13 @@ impl MeshService {
         let (mut results, host_status, partial, mut truncated) = self
             .find_paths_across(&normalized, &query, limit, roots, filesystem_acl)
             .await?;
-        results.sort_by(|a, b| {
-            a.host_id
-                .cmp(&b.host_id)
-                .then(a.path.cmp(&b.path))
-                .then(a.line_number.cmp(&b.line_number))
+        let wanted = crate::path_walk::Wanted::new(&query);
+        results.sort_by_cached_key(|hit| {
+            (
+                wanted.place(&hit.path),
+                hit.host_id.clone(),
+                hit.path.clone(),
+            )
         });
         results = dedup_hits(results, |item| {
             (
@@ -972,7 +974,7 @@ impl MeshService {
                 let mut path = json!({
                     "host": item.host_id,
                     "path": item.path,
-                    "kind": "file",
+                    "kind": if item.path.ends_with('/') { "folder" } else { "file" },
                 });
                 if let Some(source) = &item.source_host {
                     path["source_host"] = json!(source);
@@ -1844,18 +1846,22 @@ impl MeshService {
                         .local
                         .find_paths_bounded(&query, limit, roots.clone())
                         .await?;
+                    let mut status = if outcome.partial {
+                        PerHostStatus::partial(
+                            target.clone(),
+                            outcome
+                                .partial_error
+                                .unwrap_or_else(|| "host returned a partial result".to_string()),
+                        )
+                    } else {
+                        PerHostStatus::complete(target.clone())
+                    };
+                    status.note = outcome
+                        .truncated
+                        .then(|| crate::path_walk::CUT_NOTE.to_owned());
                     Ok((
                         outcome.hits,
-                        vec![if outcome.partial {
-                            PerHostStatus::partial(
-                                target.clone(),
-                                outcome.partial_error.unwrap_or_else(|| {
-                                    "host returned a partial result".to_string()
-                                }),
-                            )
-                        } else {
-                            PerHostStatus::complete(target.clone())
-                        }],
+                        vec![status],
                         outcome.partial,
                         outcome.truncated,
                     ))

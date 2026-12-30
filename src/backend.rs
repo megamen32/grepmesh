@@ -1666,83 +1666,62 @@ impl LocalBackend {
         limit: usize,
         root_names: Vec<String>,
     ) -> Result<SearchOutcome> {
-        let host_id = self.host_id.clone();
         let roots = self.selected_roots(&root_names)?;
-        let query = query.to_string();
-        let exclude_globs = self.exclude_globs.clone();
-        let max_response_bytes = self.limits.max_response_bytes;
-        let deadline = Instant::now() + Duration::from_millis(self.limits.overall_timeout_ms);
+        self.walk_paths(query, limit, roots, false).await
+    }
+
+    async fn walk_paths(
+        &self,
+        query: &str,
+        limit: usize,
+        roots: Vec<PathBuf>,
+        files_only: bool,
+    ) -> Result<SearchOutcome> {
         let total_roots = roots.len();
-        let mut hits = Vec::new();
-        let mut truncated = false;
-        let mut partial = false;
-        let mut partial_error = None;
-        let mut successful_roots = 0usize;
-        let mut failed_roots = 0usize;
+        let mut readable = Vec::new();
         let mut first_root_error = None;
         for root in roots {
-            let remaining = limit.saturating_sub(hits.len());
-            if remaining == 0 {
-                truncated = true;
-                break;
-            }
-            if deadline.saturating_duration_since(Instant::now()).is_zero() {
-                failed_roots += 1;
-                first_root_error
-                    .get_or_insert_with(|| "local rg path search timed out".to_string());
-                partial = true;
-                break;
-            }
-            let outcome = find_paths_impl(
-                &host_id,
-                &root,
-                &query,
-                remaining,
-                &exclude_globs,
-                max_response_bytes,
-                deadline,
-            )
-            .await;
-            let outcome = match outcome {
-                Ok(outcome) => {
-                    successful_roots += 1;
-                    outcome
+            match ensure_search_root_listable(&root, "find paths") {
+                Ok(()) => readable.push(root),
+                Err(error) => {
+                    first_root_error.get_or_insert_with(|| error.to_string());
                 }
-                Err(err) => {
-                    failed_roots += 1;
-                    first_root_error.get_or_insert_with(|| err.to_string());
-                    partial = true;
-                    continue;
-                }
-            };
-            hits.extend(outcome.hits);
-            partial |= outcome.partial;
-            if partial_error.is_none() {
-                partial_error = outcome.partial_error;
-            }
-            if outcome.truncated {
-                truncated = true;
-                break;
             }
         }
-        if successful_roots == 0 && failed_roots > 0 {
-            return Err(anyhow!(
-                "all selected search roots failed: {}",
-                first_root_error.unwrap_or_else(|| "unknown root error".to_string())
-            ));
+        let failed_roots = total_roots - readable.len();
+        if let Some(error) = first_root_error.filter(|_| readable.is_empty()) {
+            anyhow::bail!("all selected search roots failed: {error}");
         }
-        if failed_roots > 0 && partial_error.is_none() {
-            partial_error = Some(format!(
-                "{failed_roots} of {total_roots} selected search roots failed"
-            ));
-        }
-        hits.sort_by(|a, b| a.path.cmp(&b.path));
-        hits.truncate(limit);
+        // Ends a little before the callers stop waiting, so that the paths found still arrive.
+        let budget = Duration::from_millis(self.limits.overall_timeout_ms);
+        let found = crate::path_walk::find(crate::path_walk::Walk {
+            roots: readable,
+            wanted: crate::path_walk::Wanted::new(query),
+            limit,
+            max_bytes: self.limits.max_response_bytes,
+            files_only,
+            excludes: CompiledExclusions::new(&self.exclude_globs),
+            deadline: Instant::now() + budget - (budget / 10).min(Duration::from_secs(2)),
+        })
+        .await;
+        let mut hits: Vec<SearchHit> = found
+            .paths
+            .into_iter()
+            .map(|path| SearchHit {
+                host_id: self.host_id.clone(),
+                path,
+                ..Default::default()
+            })
+            .collect();
         self.enrich_search_metadata(&mut hits);
+        let partial_error = found.problem.or_else(|| {
+            (failed_roots > 0)
+                .then(|| format!("{failed_roots} of {total_roots} selected search roots failed"))
+        });
         Ok(SearchOutcome {
             hits,
-            truncated,
-            partial,
+            truncated: found.truncated,
+            partial: partial_error.is_some(),
             partial_error,
             failed: false,
         })
@@ -1769,14 +1748,8 @@ impl LocalBackend {
             .into_iter()
             .filter_map(|root| fs::canonicalize(root).ok())
             .collect::<Vec<_>>();
-        let mut truncated = false;
-        let mut partial = false;
-        let mut hits = Vec::new();
-        if requested_paths.is_empty() {
-            let result = self.find_paths_bounded("", max_files, root_names).await?;
-            hits = result.hits;
-            truncated = result.truncated;
-            partial = result.partial;
+        let searched = if requested_paths.is_empty() {
+            configured_roots
         } else {
             let mut canonical_paths = BTreeSet::new();
             for requested in requested_paths {
@@ -1793,31 +1766,14 @@ impl LocalBackend {
                 anyhow::ensure!(path.is_dir(), "duplicate scan path must be a directory");
                 canonical_paths.insert(path);
             }
-            let deadline = Instant::now() + Duration::from_millis(self.limits.overall_timeout_ms);
-            for root in canonical_paths {
-                let remaining = max_files.saturating_sub(hits.len());
-                if remaining == 0 {
-                    truncated = true;
-                    break;
-                }
-                let result = find_paths_impl(
-                    &self.host_id,
-                    &root,
-                    "",
-                    remaining,
-                    &self.exclude_globs,
-                    self.limits.max_response_bytes,
-                    deadline,
-                )
-                .await?;
-                hits.extend(result.hits);
-                partial |= result.partial;
-                if result.truncated {
-                    truncated = true;
-                    break;
-                }
-            }
-        }
+            canonical_paths.into_iter().collect()
+        };
+        let SearchOutcome {
+            hits,
+            truncated,
+            partial,
+            ..
+        } = self.walk_paths("", max_files, searched, true).await?;
         let mut files = Vec::new();
         let mut bytes_hashed = 0u64;
         let mut skipped_oversized = 0usize;
@@ -2353,6 +2309,8 @@ fn ensure_search_root_listable(root: &Path, operation: &str) -> Result<()> {
     fs::read_dir(root).with_context(|| format!("{operation} in {}", root.display()))?;
     fs::canonicalize(root.join("."))
         .with_context(|| format!("{operation} in {}", root.display()))?;
+    // Names can be read here, but nothing below can be opened.
+    fs::metadata(root.join(".")).with_context(|| format!("{operation} in {}", root.display()))?;
     Ok(())
 }
 
@@ -2408,197 +2366,6 @@ async fn search_hit_from_rg_line(
     Ok(crate::secret_search::visible_hit(hit, query, mode))
 }
 
-async fn find_paths_impl(
-    host_id: &str,
-    root: &Path,
-    query: &str,
-    limit: usize,
-    exclude_globs: &[String],
-    max_response_bytes: usize,
-    deadline: Instant,
-) -> Result<SearchOutcome> {
-    ensure_search_root_listable(root, "run rg --files")?;
-    let Some(mut command) = rg_command() else {
-        return Err(anyhow!(
-            "path search requires rg; install ripgrep (text search falls back to grep)"
-        ));
-    };
-    command
-        .arg("--files")
-        .arg("--hidden")
-        .arg("--no-ignore")
-        .arg("--one-file-system");
-    for glob in exclude_globs {
-        command.arg("--glob").arg(format!("!{glob}"));
-    }
-    let mut child = command
-        .arg(".")
-        .current_dir(root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| "run rg --files")?;
-    let Some(mut stdout) = child.stdout.take() else {
-        terminate_child(&mut child).await;
-        return Err(anyhow!("rg --files did not provide stdout"));
-    };
-    let Some(mut stderr) = child.stderr.take() else {
-        terminate_child(&mut child).await;
-        return Err(anyhow!("rg --files did not provide stderr"));
-    };
-    let stderr_task = tokio::spawn(async move {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).await.map(|_| bytes)
-    });
-    let mut hits = Vec::new();
-    let mut pending = Vec::new();
-    let mut stdout_bytes = 0usize;
-    let byte_limit = (max_response_bytes != 0).then_some(max_response_bytes);
-    let mut stopped_early = limit == 0;
-    let mut buffer = [0u8; 8192];
-
-    while !stopped_early {
-        let read_size = match byte_limit {
-            Some(byte_limit) => {
-                let remaining_bytes = byte_limit.saturating_sub(stdout_bytes);
-                if remaining_bytes == 0 {
-                    stopped_early = true;
-                    break;
-                }
-                remaining_bytes.min(buffer.len())
-            }
-            None => buffer.len(),
-        };
-        let read = match timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            stdout.read(&mut buffer[..read_size]),
-        )
-        .await
-        {
-            Ok(Ok(read)) => read,
-            Ok(Err(err)) => {
-                terminate_child(&mut child).await;
-                return Err(err).context("read rg path output");
-            }
-            Err(_) => {
-                terminate_child(&mut child).await;
-                return Err(anyhow!("rg path search timed out"));
-            }
-        };
-        if read == 0 {
-            break;
-        }
-        stdout_bytes = stdout_bytes.saturating_add(read);
-        pending.extend_from_slice(&buffer[..read]);
-
-        while let Some(line_end) = pending.iter().position(|byte| *byte == b'\n') {
-            let line = pending.drain(..=line_end).collect::<Vec<_>>();
-            if let Some(hit) = path_hit_from_rg_line(host_id, root, query, &line) {
-                hits.push(hit);
-            }
-            if hits.len() >= limit {
-                stopped_early = true;
-                break;
-            }
-        }
-    }
-
-    if !stopped_early && !pending.is_empty() {
-        if let Some(hit) = path_hit_from_rg_line(host_id, root, query, &pending) {
-            hits.push(hit);
-        }
-    }
-
-    drop(stdout);
-    if stopped_early {
-        terminate_child(&mut child).await;
-    } else {
-        let status = match timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            child.wait(),
-        )
-        .await
-        {
-            Ok(Ok(status)) => status,
-            Ok(Err(err)) => return Err(err).context("wait for rg --files"),
-            Err(_) => {
-                terminate_child(&mut child).await;
-                return Err(anyhow!("rg path search timed out"));
-            }
-        };
-        let stderr = stderr_task
-            .await
-            .context("collect rg --files diagnostics")??;
-        if status.code() == Some(2) {
-            if !permission_only_traversal_diagnostic(&stderr) {
-                let diagnostic = non_readable_traversal_diagnostic(&stderr).ok_or_else(|| {
-                    anyhow!(
-                        "rg --files failed with {}: {}",
-                        status,
-                        String::from_utf8_lossy(&stderr).trim()
-                    )
-                })?;
-                return Ok(SearchOutcome {
-                    hits,
-                    truncated: false,
-                    partial: true,
-                    partial_error: Some(diagnostic),
-                    failed: true,
-                });
-            }
-        } else if !status.success() && status.code() != Some(1) {
-            return Err(anyhow!("rg --files failed with {}", status));
-        }
-    }
-    Ok(SearchOutcome {
-        hits,
-        truncated: stopped_early,
-        partial: false,
-        partial_error: None,
-        failed: false,
-    })
-}
-
-fn path_hit_from_rg_line(
-    host_id: &str,
-    root: &Path,
-    query: &str,
-    raw_line: &[u8],
-) -> Option<SearchHit> {
-    let line = String::from_utf8_lossy(raw_line);
-    let line = line.strip_suffix('\n').unwrap_or(&line);
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    if !path_query_matches(query, line) {
-        return None;
-    }
-    let reported_path = Path::new(strip_current_dir_prefix(line));
-    let abs = if reported_path.is_absolute() {
-        reported_path.to_path_buf()
-    } else {
-        root.join(reported_path)
-    };
-    Some(SearchHit {
-        score: None,
-        host_id: host_id.to_string(),
-        path: abs.display().to_string(),
-        line_number: 0,
-        context: Vec::new(),
-        text: String::new(),
-        column: 0,
-        ..Default::default()
-    })
-}
-
-pub(crate) fn path_query_matches(pattern: &str, path: &str) -> bool {
-    if pattern.contains('*') || pattern.contains('?') {
-        return Glob::new(pattern)
-            .map(|glob| glob.compile_matcher().is_match(path))
-            .unwrap_or(false);
-    }
-    path.contains(pattern)
-}
-
 fn parse_rg_line(line: &str) -> Option<(&str, usize, &str)> {
     let (path, rest) = line.split_once('\0')?;
     let (line_no, text) = rest.split_once(':')?;
@@ -2649,7 +2416,7 @@ fn normalize_absolute_path_any(roots: &[PathBuf], path: &Path) -> Result<PathBuf
 }
 
 // Directory browsing checks many siblings; compile each rule once per listing.
-struct CompiledExclusions(Vec<globset::GlobMatcher>);
+pub(crate) struct CompiledExclusions(Vec<globset::GlobMatcher>);
 impl CompiledExclusions {
     fn new(patterns: &[String]) -> Self {
         Self(
@@ -2672,7 +2439,7 @@ impl CompiledExclusions {
         })
     }
 
-    fn matches(&self, relative: &Path) -> bool {
+    pub(crate) fn matches(&self, relative: &Path) -> bool {
         let path = relative.to_string_lossy().replace('\\', "/");
         self.0.iter().any(|matcher| matcher.is_match(&path))
     }

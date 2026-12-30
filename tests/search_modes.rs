@@ -663,3 +663,35 @@ fn wait_until_persistent_missing(db: &std::path::Path, query: &str) {
     }
     panic!("persistent index did not remove {query}");
 }
+
+#[tokio::test]
+async fn a_project_is_found_by_its_name_behind_thousands_of_other_files() {
+    let root = tempfile::tempdir().unwrap();
+    for folder in 0..60 {
+        let folder = root
+            .path()
+            .join(format!("a-{folder:02}/some-rather-long-folder-name"));
+        fs::create_dir_all(&folder).unwrap();
+        for file in 0..60 {
+            fs::write(folder.join(format!("unrelated-file-number-{file}.txt")), "").unwrap();
+        }
+    }
+    let project = root.path().join("projects/exmanager");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(project.join("src/main.rs"), "").unwrap();
+    let backend = LocalBackend::new("A", root.path(), LimitsConfig::default());
+    let outcome = backend
+        .find_paths_bounded("*exmanager*", 64, vec![])
+        .await
+        .unwrap();
+    assert!(!outcome.truncated && !outcome.partial);
+    let found: Vec<_> = outcome.hits.iter().map(|hit| hit.path.clone()).collect();
+    assert_eq!(
+        found,
+        [
+            format!("{}/", project.display()),
+            format!("{}/", project.join("src").display()),
+            project.join("src/main.rs").display().to_string(),
+        ]
+    );
+}
