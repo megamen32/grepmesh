@@ -139,3 +139,80 @@ mod tests {
         assert_eq!(largest(Target::Tops(3)), 16 << 20);
     }
 }
+
+/// Extra globs for directory scans are read from a private rg config (one
+/// argument per line), not exec's size-limited argv. Include caller globs in
+/// that same ordered stream: the last match, the exact exclusion, wins.
+pub(crate) fn archive_globs(
+    root: &std::path::Path,
+    archived: &std::collections::BTreeSet<std::path::PathBuf>,
+    included: &[String],
+    excluded: &[String],
+) -> Result<Option<String>, &'static str> {
+    let literal = |path: &std::path::Path| {
+        let rel = path.strip_prefix(root).ok()?.to_str()?;
+        if rel.is_empty() || rel.contains(['\n', '\r']) {
+            return None;
+        }
+        let mut glob = String::new();
+        for ch in rel.chars() {
+            if matches!(ch, '\\' | '*' | '?' | '[' | ']' | '{' | '}') {
+                glob.push('\\');
+            }
+            // Keep whitespace in a one-argument-per-line config, including
+            // trailing spaces in actual filenames.
+            if ch == ' ' || ch == '\t' {
+                glob.extend(['[', ch, ']']);
+            } else {
+                glob.push(ch);
+            }
+        }
+        Some(format!("--glob=!/{glob}\n"))
+    };
+    let negatives = archived
+        .iter()
+        .filter_map(|path| literal(path))
+        .collect::<String>();
+    if negatives.is_empty() {
+        return Ok(None);
+    }
+    if included
+        .iter()
+        .chain(excluded)
+        .any(|g| g.trim() != g || g.contains(['\n', '\r']))
+    {
+        return Err("cannot combine this path glob with archive exclusions");
+    }
+    let mut args = String::new();
+    for glob in included {
+        args.push_str(&format!("--glob={glob}\n"));
+    }
+    for glob in excluded {
+        args.push_str(&format!("--glob=!{glob}\n"));
+    }
+    args.push_str(&negatives);
+    Ok(Some(args))
+}
+
+#[cfg(test)]
+#[test]
+fn archive_globs_are_exact_nested_and_last() {
+    use std::path::{Path, PathBuf};
+    let set = ["/docs/backups/copy [1].txt", "/docs2/other.txt"]
+        .map(PathBuf::from)
+        .into();
+    assert_eq!(
+        archive_globs(
+            Path::new("/docs"),
+            &set,
+            &["*.txt".into()],
+            &["*.log".into()]
+        )
+        .unwrap()
+        .unwrap(),
+        "--glob=*.txt\n--glob=!*.log\n--glob=!/backups/copy[ ]\\[1\\].txt\n"
+    );
+    assert!(archive_globs(Path::new("/other"), &set, &[], &[])
+        .unwrap()
+        .is_none());
+}

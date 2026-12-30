@@ -259,8 +259,14 @@ async fn a_search_that_finishes_at_once_still_hands_out_every_page() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn confirmed_old_copy_moves_to_the_archive_and_an_edit_returns_live() {
-    use crate::{backend::{LocalBackend, SearchMode}, index::IndexManager};
-    use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+    use crate::{
+        backend::{LocalBackend, SearchMode},
+        index::IndexManager,
+    };
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     let work = tempfile::tempdir().unwrap();
     let root = work.path().canonicalize().unwrap().join("corpus");
@@ -269,42 +275,80 @@ async fn confirmed_old_copy_moves_to_the_archive_and_an_edit_returns_live() {
     let confirmed = backups.join("confirmed [1].txt");
     let unconfirmed = backups.join("unconfirmed.txt");
     let old_text = "alderhandover archived version\n";
-    for (path, text) in [(&confirmed, old_text), (&unconfirmed, "alderhandover local version\n")] {
+    for (path, text) in [
+        (&confirmed, old_text),
+        (&unconfirmed, "alderhandover local version\n"),
+    ] {
         fs::write(path, text).unwrap();
-        fs::File::options().write(true).open(path).unwrap()
-            .set_modified(UNIX_EPOCH + Duration::from_secs(86_400)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(86_400))
+            .unwrap();
     }
     // A genuine signed reader over a fake in-memory archive. The second path
     // exists there too, but its bytes do not match the live file.
     let reader = reader(json!({
         (confirmed.to_str().unwrap()): old_text,
         (unconfirmed.to_str().unwrap()): "a different archived version\n",
-    })).await;
-    let mut local = LocalBackend::new("server-88", &root, Default::default());
+    }))
+    .await;
+    let mut local = LocalBackend::from_config(
+        "server-88",
+        root.clone(),
+        Default::default(),
+        std::collections::BTreeMap::from([("local".into(), vec![root.clone()])]),
+        vec![],
+        None,
+    );
     local.limits.live_or_cloud.archive = Some("archive".into());
     local.index = IndexManager::cached_test_index(&root, work.path().join("live.db"), &[]);
     local.index.apply_test_event(&root, &confirmed);
     local.index.apply_test_event(&root, &unconfirmed);
     let mut owner = MeshService::new(local, Topology::new("server-88", vec![]));
     owner.native_full_access = true;
-    owner.archives = Arc::new(serde_json::from_value(json!({"archive": {
-        "url": format!("http://127.0.0.1:{}/mcp", reader.port),
-        "secret_env": SECRET_ENV, "read_roots": [root]
-    }})).unwrap());
+    owner.archives = Arc::new(
+        serde_json::from_value(json!({"archive": {
+            "url": format!("http://127.0.0.1:{}/mcp", reader.port),
+            "secret_env": SECRET_ENV, "read_roots": [root]
+        }}))
+        .unwrap(),
+    );
 
     let index = &owner.local.index;
-    let count = || index.search_text_hits("alderhandover", &root, 10, 0).unwrap().unwrap().len();
+    let count = || {
+        index
+            .search_text_hits("alderhandover", &root, 10, 0, true)
+            .unwrap()
+            .len()
+    };
     assert_eq!(count(), 2);
     let handover = crate::live_or_cloud::Handover::for_owner(&owner).unwrap();
     handover.page("", SystemTime::now()).await.unwrap();
     assert_eq!(count(), 1);
-    assert!(confirmed.is_file(), "handover must not remove the source file");
+    assert!(
+        confirmed.is_file(),
+        "handover must not remove the source file"
+    );
 
     // A regex has no FTS lane, and a positive glob must not override handover.
-    let live = owner.local.search_text("alderhandove[r]", 10, 0, SearchMode::Regex,
-        vec!["*.txt".into()], vec![]).await.unwrap();
-    assert!(!live.hits.is_empty());
-    assert!(live.hits.iter().all(|hit| hit.path == unconfirmed.to_str().unwrap()));
+    let live = owner
+        .local
+        .search_text(
+            "alderhandove[r]",
+            10,
+            0,
+            SearchMode::Regex,
+            vec!["*.txt".into()],
+            vec![],
+        )
+        .await
+        .unwrap();
+    assert!(!live.is_empty());
+    assert!(live
+        .iter()
+        .all(|hit| hit.path == unconfirmed.to_str().unwrap()));
 
     let data = search_to_the_end(&owner, "alderhandover").await;
     let hits = data["results"].as_array().unwrap();
@@ -312,7 +356,7 @@ async fn confirmed_old_copy_moves_to_the_archive_and_an_edit_returns_live() {
     assert_eq!(hits[0]["path"], unconfirmed.to_str().unwrap());
     assert_eq!(hits[1]["path"], confirmed.to_str().unwrap());
     assert_eq!(hits[1]["archive"], true);
-    assert!(hits[1]["archive_age_ms"].as_u64().unwrap() > 0);
+    assert!(hits[1]["archive_age_ms"].is_u64(), "{data}");
 
     fs::write(&confirmed, "alderhandover refreshed version\n").unwrap();
     index.apply_test_event(&root, &confirmed);

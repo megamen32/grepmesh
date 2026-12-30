@@ -24,6 +24,7 @@ pub mod index;
 pub mod jobs;
 mod known_secrets;
 mod live_args;
+pub mod live_or_cloud;
 mod long_lines;
 pub mod mcp;
 mod media_limits;
