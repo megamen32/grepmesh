@@ -15,6 +15,9 @@ impl OcrEngine {
     ) -> Result<bool> {
         Ok(false)
     }
+    pub(crate) fn queued_count(&self) -> usize {
+        0
+    }
     pub(crate) fn is_in_flight(&self, _path: &Path) -> bool {
         false
     }
@@ -30,6 +33,7 @@ impl OcrEngine {
     ) -> std::result::Result<(), String> {
         Ok(())
     }
+    pub(crate) fn register_retry_worker(&self, _wake: std::sync::mpsc::SyncSender<()>) {}
     pub(crate) fn retry_poll_interval(&self) -> std::time::Duration {
         std::time::Duration::from_secs(30)
     }
@@ -68,6 +72,13 @@ impl OcrEngine {
     }
     pub fn new(_config: OcrConfig) -> Option<Self> {
         None
+    }
+
+    pub(crate) fn with_limits(
+        config: OcrConfig,
+        _limits: crate::media_limits::Limits,
+    ) -> Option<Self> {
+        Self::new(config)
     }
 
     pub fn is_image(&self, _path: &Path) -> bool {

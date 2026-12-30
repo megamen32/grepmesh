@@ -10,7 +10,7 @@ use std::{
 };
 
 pub(crate) const CLASS: &str = "ocr:image";
-const MAX_BYTES: usize = 32 * 1024 * 1024;
+use crate::media_limits::ByteLimit;
 
 #[derive(Debug)]
 pub(crate) struct OutcomeUnknown;
@@ -48,7 +48,9 @@ pub(crate) fn plan<'a>(
     hold: Option<(String, Option<String>)>,
 ) -> OcrStep<'a> {
     match hold {
-        Some((id, result)) if id == task => result.map_or(OcrStep::Held, OcrStep::Reuse),
+        // OCR is side-effect free. A lost response can require recomputation.
+        Some((id, None)) if id == task => socket.map_or(OcrStep::Held, OcrStep::Submit),
+        Some((id, Some(result))) if id == task => OcrStep::Reuse(result),
         _ => socket
             .filter(|s| !s.is_empty())
             .map_or(OcrStep::Peers, OcrStep::Submit),
@@ -69,23 +71,121 @@ pub(crate) fn stable_task_id(bytes: &[u8]) -> String {
     format!("ocr-{:x}", hash.finalize())
 }
 
-pub(crate) fn submit(socket: &Path, bytes: &[u8]) -> Result<String> {
-    submit_with_timeout(socket, bytes, Duration::from_secs(31))
+fn fits_batch(count: usize, total: usize, next: usize) -> bool {
+    count < 8 && total.saturating_add(next) <= 8 * 1024 * 1024
 }
 
-fn submit_with_timeout(socket: &Path, bytes: &[u8], timeout: Duration) -> Result<String> {
-    if bytes.is_empty() || bytes.len() > MAX_BYTES {
-        return Err(anyhow!("OCR task input exceeds 32 MiB limit"));
+fn batch_text(rows: &serde_json::Value, id: &str) -> Result<String> {
+    let mut matching = rows
+        .as_array()
+        .context("invalid batch")?
+        .iter()
+        .filter(|row| row["id"] == id);
+    let row = matching.next().context("missing OCR result")?;
+    anyhow::ensure!(
+        matching.next().is_none() && row.get("error").is_none(),
+        "duplicate or failed OCR result"
+    );
+    Ok(row["text"].as_str().context("invalid OCR text")?.to_owned())
+}
+
+struct Input {
+    data: Vec<u8>,
+    reply: std::sync::mpsc::Sender<Result<String>>,
+}
+
+#[derive(Default)]
+pub(crate) struct Batch(std::sync::Mutex<Vec<Input>>);
+
+impl Batch {
+    pub(crate) fn run(&self, socket: &Path, data: Vec<u8>, limit: ByteLimit) -> Result<String> {
+        let (reply, receive) = std::sync::mpsc::channel();
+        let leader = {
+            let mut queue = self
+                .0
+                .lock()
+                .map_err(|_| anyhow!("OCR batch unavailable"))?;
+            if !fits_batch(
+                queue.len(),
+                queue.iter().map(|x| x.data.len()).sum(),
+                data.len(),
+            ) {
+                drop(queue);
+                return submit(socket, &data, limit);
+            }
+            queue.push(Input { data, reply });
+            queue.len() == 1
+        };
+        if leader {
+            std::thread::sleep(Duration::from_millis(25));
+            self.flush(socket, limit)?;
+        }
+        receive
+            .recv_timeout(Duration::from_secs(35))
+            .context(OutcomeUnknown)?
+    }
+
+    fn flush(&self, socket: &Path, limit: ByteLimit) -> Result<()> {
+        let inputs = std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .map_err(|_| anyhow!("OCR batch unavailable"))?,
+        );
+        if inputs.len() == 1 {
+            let _ = inputs[0].reply.send(submit(socket, &inputs[0].data, limit));
+            return Ok(());
+        }
+        let unique = inputs
+            .iter()
+            .map(|x| (stable_task_id(&x.data), &x.data))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let items = unique
+            .iter()
+            .map(|(id, data)| serde_json::json!({"id":id,"data":STANDARD.encode(data)}))
+            .collect::<Vec<_>>();
+        let payload = format!("GMOCR1\n{}", serde_json::Value::Array(items));
+        let result = submit(socket, payload.as_bytes(), limit)
+            .and_then(|text| Ok(serde_json::from_str(&text)?));
+        for input in inputs {
+            let answer = match &result {
+                Ok(rows) => batch_text(rows, &stable_task_id(&input.data)),
+                Err(e) if e.is::<NotDispatched>() => Err(anyhow!(NotDispatched)),
+                Err(e) => Err(anyhow!("{e}").context(OutcomeUnknown)),
+            };
+            let _ = input.reply.send(answer);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn submit(socket: &Path, bytes: &[u8], limit: ByteLimit) -> Result<String> {
+    submit_with_timeout(socket, bytes, limit, Duration::from_secs(31))
+}
+
+fn submit_with_timeout(
+    socket: &Path,
+    bytes: &[u8],
+    limit: ByteLimit,
+    timeout: Duration,
+) -> Result<String> {
+    if bytes.is_empty() {
+        return Err(anyhow!("OCR task input is empty"));
     }
     let body = serde_json::json!({
         "task": {"task_id": stable_task_id(bytes), "class": CLASS, "deadline_s": 30, "max_attempts": 3},
         "input_base64": STANDARD.encode(bytes), "mode": "auto"
     }).to_string();
     let mut stream = UnixStream::connect(socket).context(NotDispatched)?;
-    submit_connected(&mut stream, &body, timeout).context(OutcomeUnknown)
+    submit_connected(&mut stream, &body, limit, timeout).context(OutcomeUnknown)
 }
 
-fn submit_connected(stream: &mut UnixStream, body: &str, timeout: Duration) -> Result<String> {
+fn submit_connected(
+    stream: &mut UnixStream,
+    body: &str,
+    limit: ByteLimit,
+    timeout: Duration,
+) -> Result<String> {
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     write!(stream, "POST /v1/task/run HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)?;
@@ -101,9 +201,8 @@ fn submit_connected(stream: &mut UnixStream, body: &str, timeout: Duration) -> R
             Ok(0) => break,
             Ok(count) => {
                 response.extend_from_slice(&buffer[..count]);
-                if response.len() > MAX_BYTES * 2 {
-                    return Err(anyhow!("mesh-core OCR response too large"));
-                }
+                ByteLimit::new(limit.key, limit.base64_bytes().saturating_add(4096))
+                    .check(response.len() as u64)?;
             }
             Err(error)
                 if error.kind() == std::io::ErrorKind::WouldBlock
@@ -134,19 +233,39 @@ fn submit_connected(stream: &mut UnixStream, body: &str, timeout: Duration) -> R
     let encoded = parsed
         .result_base64
         .ok_or_else(|| anyhow!("mesh-core OCR result missing"))?;
-    String::from_utf8(STANDARD.decode(encoded).context("decode OCR result")?)
-        .context("mesh-core OCR result is not UTF-8")
+    let decoded = STANDARD.decode(encoded).context("decode OCR result")?;
+    limit.check(decoded.len() as u64)?;
+    String::from_utf8(decoded).context("mesh-core OCR result is not UTF-8")
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn batch_matches_by_content_and_rejects_missing_or_duplicate_results() {
+        let rows = serde_json::json!([{"id":"b","error":"busy"},{"id":"a","text":"ok"},{"id":"c","text":"1"},{"id":"c","text":"2"}]);
+        assert_eq!(batch_text(&rows, "a").unwrap(), "ok");
+        for id in ["b", "c", "d"] {
+            assert!(batch_text(&rows, id).is_err());
+        }
+        assert!(!fits_batch(8, 0, 1));
+        assert!(!fits_batch(1, 8 * 1024 * 1024, 1));
+    }
     use super::*;
+    const LIMIT: ByteLimit = ByteLimit::new("ocr.max_response_bytes", 1024);
     use std::{os::unix::net::UnixListener, thread};
     #[test]
     fn planner_respects_content_even_without_socket() {
         assert_eq!(plan(Some("socket"), "a", None), OcrStep::Submit("socket"));
         assert_eq!(plan(None, "a", Some(("a".into(), None))), OcrStep::Held);
         assert_eq!(plan(None, "b", Some(("a".into(), None))), OcrStep::Peers);
+        assert_eq!(
+            plan(Some("socket"), "a", Some(("a".into(), None))),
+            OcrStep::Submit("socket")
+        );
+        assert_eq!(
+            plan(Some("socket"), "a", Some(("a".into(), Some("text".into())))),
+            OcrStep::Reuse("text".into())
+        );
         assert_eq!(
             plan(None, "a", Some(("a".into(), Some("ok".into())))),
             OcrStep::Reuse("ok".into())
@@ -203,16 +322,49 @@ mod tests {
     }
 
     #[test]
+    fn one_task_serves_two_inputs_with_partial_failure() {
+        let rows = serde_json::json!([{"id":stable_task_id(b"second"),"error":"busy"},{"id":stable_task_id(b"first"),"text":"ok"}]);
+        let encoded = STANDARD.encode(rows.to_string());
+        let (_dir, socket) = fake_response(&format!(
+            r#"{{"status":"completed","result_base64":"{encoded}"}}"#
+        ));
+        let (reply, receive) = std::sync::mpsc::channel();
+        let batch = Batch::default();
+        // Seed the waiting item, then exercise the same flush as a leader.
+        let first = Input {
+            data: b"first".to_vec(),
+            reply,
+        };
+        let (reply, failed) = std::sync::mpsc::channel();
+        let second = Input {
+            data: b"second".to_vec(),
+            reply,
+        };
+        batch.0.lock().unwrap().extend([first, second]);
+        batch.flush(&socket, LIMIT).unwrap();
+        assert_eq!(receive.recv().unwrap().unwrap(), "ok");
+        assert!(failed.recv().unwrap().is_err());
+    }
+
+    #[test]
     fn completed_task_decodes_result_and_error_is_returned() {
         let encoded = STANDARD.encode(b"fixture text");
         let (dir, socket) = fake_response(&format!(
             r#"{{"status":"completed","result_base64":"{encoded}"}}"#
         ));
-        assert_eq!(submit(&socket, b"image").unwrap(), "fixture text");
+        assert_eq!(submit(&socket, b"image", LIMIT).unwrap(), "fixture text");
         drop(dir);
         let (dir, socket) = fake_response(r#"{"status":"error"}"#);
-        assert!(submit(&socket, b"image").is_err());
+        assert!(submit(&socket, b"image", LIMIT).is_err());
         drop(dir);
+    }
+
+    #[test]
+    fn response_limit_preserves_unknown_outcome() {
+        let (_dir, socket) = fake_response(r#"{"status":"completed","result_base64":"YWJj"}"#);
+        let err = submit(&socket, b"image", ByteLimit::new(LIMIT.key, 2)).unwrap_err();
+        assert!(err.is::<OutcomeUnknown>());
+        assert!(err.is::<crate::media_limits::LimitExceeded>());
     }
 
     #[test]
@@ -225,7 +377,7 @@ mod tests {
             thread::sleep(Duration::from_millis(250));
         });
         let started = std::time::Instant::now();
-        assert!(submit_with_timeout(&socket, b"image", Duration::from_millis(40)).is_err());
+        assert!(submit_with_timeout(&socket, b"image", LIMIT, Duration::from_millis(40)).is_err());
         assert!(started.elapsed() < Duration::from_millis(200));
     }
 }

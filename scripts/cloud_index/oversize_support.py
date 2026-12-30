@@ -17,13 +17,17 @@ that share one line number on read, so no line is fabricated, split or
 lost. ``ends_mid_line`` means "the next chunk continues this logical line".
 """
 from __future__ import annotations
-import base64, bisect, hashlib, json, os, re, threading, time, zlib
+import base64, bisect, collections, contextlib, hashlib, itertools, json, os, re, threading, time, zlib
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path as P
+import gram_filter as grams
 from cloud_index import MAX_DOCUMENT, MIB, valid_key, json_bytes, digest, \
+    put_gram_filters, get_gram_filters, \
     regex_match_positions, regex_can_span_newlines
 
 CHUNK_TARGET_BYTES = 512 * 1024
 MAX_CHUNK_BYTES = 8 * MIB
+CHUNKS_AHEAD = 12
 MAX_OVERSIZE_DOCUMENT = 64 * MIB
 MAX_OVERSIZE_MANIFEST = 48 * MIB
 MAX_POINTER_BYTES = 65536
@@ -115,7 +119,15 @@ def oversize_pointer_key(host,snapshot):
                      _ident(snapshot,'snapshot')+'/latest.json')
 
 
-def publish_oversize(store,host,snapshot,docs,chunk_bytes=CHUNK_TARGET_BYTES):
+def filter_scope(host,snapshot):
+    return 'oversize-'+host+'-'+snapshot
+
+
+def body_filter(body):
+    return grams.build([body],grams.document_size(len(body.encode('utf-8'))))
+
+
+def publish_oversize(store,host,snapshot,docs,chunk_bytes=CHUNK_TARGET_BYTES,gram_filter=False):
     """Publish immutable chunk objects plus one oversize index manifest.
 
     docs is an iterable of {'path','sha256','body'} for oversized rows.
@@ -127,7 +139,7 @@ def publish_oversize(store,host,snapshot,docs,chunk_bytes=CHUNK_TARGET_BYTES):
     host=_ident(host,'host');snapshot=_ident(snapshot,'snapshot')
     if not 1<=chunk_bytes<=MAX_CHUNK_BYTES:
         raise ValueError('Invalid oversize chunk bound')
-    records=[];raw_total=0;packed_total=0;chunk_total=0
+    records=[];raw_total=0;packed_total=0;chunk_total=0;filters={}
     for doc in docs:
         path=doc.get('path');body=doc.get('body')
         if (not isinstance(path,str) or not path.startswith('/') or
@@ -166,6 +178,7 @@ def publish_oversize(store,host,snapshot,docs,chunk_bytes=CHUNK_TARGET_BYTES):
             record['chunks'].append(descriptor)
             store.put(descriptor['key'],packed)
         records.append(record)
+        if gram_filter and body_sha not in filters:filters[body_sha]=body_filter(body)
         raw_total+=len(raw)
         packed_total+=sum(x['packed_bytes'] for x in record['chunks'])
         chunk_total+=len(record['chunks'])
@@ -184,7 +197,8 @@ def publish_oversize(store,host,snapshot,docs,chunk_bytes=CHUNK_TARGET_BYTES):
              'host':host,'snapshot':snapshot}
     pointer_key=oversize_pointer_key(host,snapshot)
     store.put(pointer_key,json_bytes(pointer))
-    return {'pointer_key':pointer_key,'manifest_key':manifest_key,
+    spec=put_gram_filters(store,filter_scope(host,snapshot),digest(blob),sorted(filters),filters) if filters else None
+    return {'gram_filter':spec,'pointer_key':pointer_key,'manifest_key':manifest_key,
             'manifest_sha256':digest(blob),'documents':len(records),
             'chunks':chunk_total,'raw_bytes':raw_total,
             'packed_bytes':packed_total}
@@ -225,16 +239,59 @@ def _chunk_key(host,snapshot,body_sha,index):
                      '/chunk-'+format(index,'04d')+'.zlib')
 
 
+def load_chunk(store,chunk):
+    """Fetch, verify and decode one chunk; integrity failures are loud."""
+    packed=store.get(chunk['key'],chunk['packed_bytes']+1)
+    if len(packed)!=chunk['packed_bytes'] or \
+            digest(packed)!=chunk['packed_sha256']:
+        raise RuntimeError('Historical oversize chunk integrity failure')
+    decoder=zlib.decompressobj()
+    raw=decoder.decompress(packed,chunk['raw_bytes']+1)
+    if (not decoder.eof or len(raw)!=chunk['raw_bytes'] or
+            decoder.unused_data or digest(raw)!=chunk['sha256']):
+        raise RuntimeError('Historical oversize chunk integrity failure')
+    try:payload=raw.decode('utf-8')
+    except UnicodeDecodeError:
+        raise RuntimeError('Historical oversize chunk integrity failure')
+    return payload
+
+
+class ChunksAhead:
+    """Fetches the next chunks of a scan side by side, keeping their order.
+
+    A cloud read costs about a second whatever its size, so one at a time a scan
+    gets through some fifty chunks before its deadline.
+    """
+    def __init__(self,load,chunks,window=CHUNKS_AHEAD):
+        self.load=load;self.rest=iter(chunks);self.window=window
+        self.pool=ThreadPoolExecutor(window,thread_name_prefix='grepmesh-oversize')
+        self.queue=collections.deque();self.fill()
+    def fill(self):
+        for chunk in itertools.islice(self.rest,self.window-len(self.queue)):
+            self.queue.append((chunk['key'],self.pool.submit(self.load,chunk)))
+    def take(self,chunk,deadline):
+        """The chunk's text; chunks before it belong to bodies already decided."""
+        while self.queue:
+            key,future=self.queue.popleft();self.fill()
+            if key!=chunk['key']:
+                future.cancel();continue
+            try:return future.result(max(deadline-time.monotonic(),0))
+            except FutureTimeout:raise TimeoutError('Historical oversize scan deadline')
+        return self.load(chunk)
+    def close(self):self.pool.shutdown(wait=False,cancel_futures=True)
+
+
 class OversizeIndex:
     """Lazy lazy loader for one historical oversize index (host+snapshot).
 
     The pointer and manifest are loaded on first use and re-validated every
     refresh; chunk data is never held across calls.
     """
-    def __init__(self,store,host,snapshot):
+    def __init__(self,store,host,snapshot,gram_spec=None):
         self.store=store;self.host=_ident(host,'host')
         self.snapshot=_ident(snapshot,'snapshot')
         self.manifest=None;self.by_path=None
+        self.gram_spec=gram_spec;self.gram_filters={};self.ahead=None
         self.lock=threading.RLock()
     @property
     def pointer_key(self):return oversize_pointer_key(self.host,self.snapshot)
@@ -270,9 +327,15 @@ class OversizeIndex:
             if record['path'] in by_path:
                 raise ValueError('Duplicate oversize record for one path')
             by_path[record['path']]=record
+        filters=get_gram_filters(self.store,self.gram_spec,filter_scope(self.host,self.snapshot),
+                                 pointer['sha256'],sorted({r['body_sha256'] for r in records}))
         with self.lock:
-            self.manifest=m;self.by_path=by_path
+            self.manifest=m;self.by_path=by_path;self.gram_filters=filters
         return m
+    def may_contain(self,record,wanted):
+        """False only when the filter proves that the body lacks the text."""
+        bits=self.gram_filters.get(record['body_sha256'])
+        return bits is None or grams.may_contain(bits,wanted)
     def _validate_record(self,record):
         if not isinstance(record,dict):raise ValueError('Invalid oversize record')
         path=_validate_path(record.get('path'))
@@ -429,27 +492,19 @@ class OversizeIndex:
                 'chunks':[{'start_line':start_line,'end_line':start_line,
                            'lines':[]}],
                 'snapshot_at':self.manifest.get('generated_at')}
-    def _load_chunk(self,chunk):
-        """Fetch, verify and decode one chunk; integrity failures are loud."""
-        packed=self.store.get(chunk['key'],chunk['packed_bytes']+1)
-        if len(packed)!=chunk['packed_bytes'] or \
-                digest(packed)!=chunk['packed_sha256']:
-            raise RuntimeError('Historical oversize chunk integrity failure')
-        decoder=zlib.decompressobj()
-        raw=decoder.decompress(packed,chunk['raw_bytes']+1)
-        if (not decoder.eof or len(raw)!=chunk['raw_bytes'] or
-                decoder.unused_data or digest(raw)!=chunk['sha256']):
-            raise RuntimeError('Historical oversize chunk integrity failure')
-        try:payload=raw.decode('utf-8')
-        except UnicodeDecodeError:
-            raise RuntimeError('Historical oversize chunk integrity failure')
-        return payload
+    def _load_chunk(self,chunk):return load_chunk(self.store,chunk)
     def _verified_chunks(self,record,deadline):
         """Yield verified chunk texts in order under one shared deadline."""
         for chunk in record['chunks']:
             if time.monotonic()>=deadline:
                 raise TimeoutError('Historical oversize scan deadline')
-            yield self._load_chunk(chunk)
+            yield self._load_chunk(chunk) if self.ahead is None else self.ahead.take(chunk,deadline)
+    @contextlib.contextmanager
+    def reading_ahead(self,records):
+        """Scans inside, in this order of records, get their chunks fetched ahead."""
+        self.ahead=ChunksAhead(self._load_chunk,(c for r in records for c in r['chunks']))
+        try:yield
+        finally:self.ahead.close();self.ahead=None
     def scan_lines(self,record,deadline):
         """Stream (line_number,text) for one oversize body. Line semantics
         match the shard reader exactly, including a '\r\n' terminator that

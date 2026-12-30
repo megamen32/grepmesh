@@ -43,7 +43,7 @@ backup.write_bytes(current);backup.chmod(0o600)
 source.chmod(0o600);os.replace(source,target)
 try:
  subprocess.run(['systemctl','--user','restart',service],check=True,timeout=90)
- deadline=time.monotonic()+180
+ deadline=time.monotonic()+1200
  while True:
   try:
    with socket.create_connection(('127.0.0.1',19461),timeout=2):pass
@@ -60,7 +60,7 @@ print('reader activated '+fingerprint)
 '''
         command = shlex.join(['python3', '-', temporary, target, policy['reader_service']])
         subprocess.run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8',
-                        remote, command], input=script.encode(), check=True, timeout=300)
+                        remote, command], input=script.encode(), check=True, timeout=1500)
 
 
 def main():

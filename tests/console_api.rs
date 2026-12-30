@@ -24,12 +24,14 @@ impl Drop for ConsoleHarness {
     }
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+fn console_ports() -> (u16, u16) {
+    // Keep both reservations alive so the kernel cannot reuse the first port.
+    let remote = TcpListener::bind("127.0.0.1:0").unwrap();
+    let local = TcpListener::bind("127.0.0.1:0").unwrap();
+    (
+        remote.local_addr().unwrap().port(),
+        local.local_addr().unwrap().port(),
+    )
 }
 
 async fn wait_until_ready(client: &Client, base: &str) {
@@ -107,8 +109,8 @@ async fn search_event_stream_returns_all_matches_without_pages() {
 
 async fn start_console_with_sso(root: &Path, require_sso: bool) -> ConsoleHarness {
     let temp = tempfile::tempdir().unwrap();
-    let remote_port = free_port();
-    let local_port = free_port();
+    let (remote_port, local_port) = console_ports();
+    assert_ne!(remote_port, local_port);
     let remote_base = format!("http://127.0.0.1:{remote_port}");
     let local_base = format!("http://127.0.0.1:{local_port}");
     let config: AppConfig = serde_json::from_value(json!({
@@ -244,7 +246,10 @@ async fn local_console_ui_and_catalog_have_a_browser_safe_success_shape() {
         assert!(ui.contains(&format!("data-sort=\"{column}\"")));
     }
     assert!(ui.contains("<script src=\"/ui/markdown-it.js?v=15.0.3\" defer></script>"));
-    assert!(ui.contains("<script src=\"/ui/console.js?v=file-editor-20261021c\" defer></script>"));
+    assert!(ui.contains("<script src=\"/ui/sources.js?v=sources-20261225\" defer></script>"));
+    assert!(ui.contains("<script src=\"/ui/console.js?v=sources-20261225\" defer></script>"));
+    assert!(ui.contains("id=\"sources-section\""));
+    assert!(ui.contains("id=\"source-results\""));
     assert!(!ui.contains("Directory browsing is not available yet."));
     assert!(ui.contains("id=\"host-failures\""));
 
@@ -266,6 +271,27 @@ async fn local_console_ui_and_catalog_have_a_browser_safe_success_shape() {
     assert!(script.contains("streamSearch"));
     assert!(script.contains("/api/host-status"));
     assert!(script.contains("/api/telemetry"));
+    assert!(script.contains("/api/federated/search"));
+    assert!(script.contains("GrepMeshSources"));
+    let sources_script = client
+        .get(format!(
+            "{}/ui/sources.js?v=sources-20261225",
+            harness.local_base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sources_script.status(), StatusCode::OK);
+    assert!(sources_script
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/javascript")));
+    assert!(sources_script
+        .text()
+        .await
+        .unwrap()
+        .contains("globalThis.GrepMeshSources"));
     let markdown = client
         .get(format!("{}/ui/markdown-it.js?v=15.0.3", harness.local_base))
         .send()
@@ -295,6 +321,17 @@ async fn local_console_ui_and_catalog_have_a_browser_safe_success_shape() {
             && host.get("bearer").is_none()
             && host.get("url").is_none()
     }));
+
+    let sources = client
+        .get(format!("{}/api/sources", harness.local_base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sources.status(), StatusCode::OK);
+    assert_browser_json(&sources);
+    let sources: Value = sources.json().await.unwrap();
+    assert!(sources["sources"].is_array());
+    assert!(sources["capabilities"].is_object());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -331,10 +368,11 @@ async fn base_url_opens_webui_and_settings_are_linked_and_persisted() {
         .unwrap();
     assert_eq!(settings["stt"]["enabled"], false);
     assert_eq!(settings["stt"]["backend"], "auto");
+    assert_eq!(settings["compute"]["max_payload_bytes"], 33554432);
 
     let saved: Value = client
         .post(format!("{}/api/settings", harness.local_base))
-        .json(&json!({"stt": {
+        .json(&json!({"compute": {"max_payload_bytes": 12345}, "ocr": {"max_response_bytes": 6789}, "stt": {
             "enabled": true,
             "backend": "auto",
             "model": "auto",
@@ -349,6 +387,16 @@ async fn base_url_opens_webui_and_settings_are_linked_and_persisted() {
         .unwrap();
     assert_eq!(saved["ok"], true);
     assert_eq!(saved["restart_required"], true);
+    let readback: Value = client
+        .get(format!("{}/api/settings", harness.local_base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(readback["compute"]["max_payload_bytes"], 12345);
+    assert_eq!(readback["ocr"]["max_response_bytes"], 6789);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

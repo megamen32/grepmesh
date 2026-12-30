@@ -8,6 +8,7 @@ use crate::{
     backend::MatchLine,
     backup_catalog::{read_fixture_availability, BackupCatalogConfig},
     config::{AppConfig, RedactionConfig},
+    console_stream::{next_stream_auth, StreamAuth},
     jobs::SearchJobs,
     mcp::{
         ListDirectoryArgs, ListLocationsArgs, MeshService, ReadTextArgs, SearchArgs, StatusArgs,
@@ -169,6 +170,7 @@ pub(crate) fn router(
         .route("/ui/console.css", get(stylesheet))
         .route("/ui/console.js", get(script))
         .route("/ui/markdown-it.js", get(markdown_script))
+        .route("/ui/sources.js", get(sources_script))
         .route("/ui/settings", get(settings_page))
         .route("/ui/settings.js", get(settings_script))
         .route("/api/settings", get(settings).post(save_settings))
@@ -181,6 +183,8 @@ pub(crate) fn router(
         .route("/api/search/status", post(search_status))
         .route("/api/search/events", post(search_events))
         .route("/api/preview", post(preview))
+        .route("/api/sources", get(federated_sources))
+        .route("/api/federated/search", post(federated_search))
         .route("/api/backup/availability", get(backup_availability))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -282,6 +286,7 @@ async fn settings(State(state): State<ConsoleState>) -> Response {
         "index_path": config.index_path,
         "stt": config.stt,
         "ocr": config.ocr,
+        "compute": {"max_payload_bytes": config.compute.max_payload_bytes},
         "redaction": config.redaction,
         "config_path": config.config_path,
         "restart_required_for_changes": false
@@ -295,6 +300,9 @@ async fn save_settings(State(state): State<ConsoleState>, Json(request): Json<Va
         Err(_) => return bad_request("settings lock is unavailable"),
     };
     let mut next = current;
+    let restart_required = request.get("stt").is_some()
+        || request.get("ocr").is_some()
+        || request.pointer("/compute/max_payload_bytes").is_some();
     if let Some(value) = request.get("stt") {
         next.stt = match serde_json::from_value(value.clone()) {
             Ok(stt) => stt,
@@ -307,13 +315,21 @@ async fn save_settings(State(state): State<ConsoleState>, Json(request): Json<Va
             Err(error) => return bad_request(format!("invalid OCR settings: {error}")),
         };
     }
+    if let Some(value) = request.pointer("/compute/max_payload_bytes") {
+        next.compute.max_payload_bytes = match serde_json::from_value(value.clone()) {
+            Ok(limit) => limit,
+            Err(error) => {
+                return bad_request(format!("invalid compute.max_payload_bytes: {error}"))
+            }
+        };
+    }
     if let Some(value) = request.get("redaction") {
-        next.redaction = match serde_json::from_value(value.clone()) {
+        next.redaction = match next.redaction.updated(value) {
             Ok(redaction) => redaction,
             Err(error) => return bad_request(format!("invalid redaction settings: {error}")),
         };
     }
-    let compiled = match crate::redact::compile_policy(&next.redaction) {
+    let compiled = match crate::redact::load_policy(&next.redaction) {
         Ok(policy) => policy,
         Err(error) => return bad_request(format!("invalid extra_patterns regex: {error}")),
     };
@@ -337,7 +353,7 @@ async fn save_settings(State(state): State<ConsoleState>, Json(request): Json<Va
         "ok": true,
         "persisted": persist_error.is_none(),
         "warning": persist_error.map(|error| format!("applied at runtime only; save to {} failed: {error}", path.display())),
-        "restart_required": false,
+        "restart_required": restart_required,
         "index_pass_required": true,
         "config_path": path
     }))
@@ -357,18 +373,23 @@ fn persist_config(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
-async fn redaction_test(Json(request): Json<Value>) -> Response {
+async fn redaction_test(State(state): State<ConsoleState>, Json(request): Json<Value>) -> Response {
     let Some(text) = request.get("text").and_then(Value::as_str) else {
         return bad_request("text is required");
     };
     let Some(policy_value) = request.get("policy") else {
         return bad_request("policy is required");
     };
-    let policy: RedactionConfig = match serde_json::from_value(policy_value.clone()) {
+    // The form lacks some fields; the test must show what saving it would do.
+    let current = match state.config.lock() {
+        Ok(config) => config.redaction.clone(),
+        Err(_) => return bad_request("settings lock is unavailable"),
+    };
+    let policy: RedactionConfig = match current.updated(policy_value) {
         Ok(policy) => policy,
         Err(error) => return bad_request(format!("invalid redaction settings: {error}")),
     };
-    let compiled = match crate::redact::compile_policy(&policy) {
+    let compiled = match crate::redact::load_policy(&policy) {
         Ok(policy) => policy,
         Err(error) => return bad_request(format!("invalid extra_patterns regex: {error}")),
     };
@@ -391,6 +412,13 @@ async fn script() -> impl IntoResponse {
     (
         [("content-type", "application/javascript; charset=utf-8")],
         include_str!("../web/console.js"),
+    )
+}
+
+async fn sources_script() -> impl IntoResponse {
+    (
+        [("content-type", "application/javascript; charset=utf-8")],
+        include_str!("../web/sources.js"),
     )
 }
 
@@ -569,6 +597,39 @@ async fn search(State(state): State<ConsoleState>, Json(mut request): Json<Value
     }
 }
 
+async fn federated_sources(State(state): State<ConsoleState>) -> Json<Value> {
+    Json(crate::federation::list(&state.service))
+}
+
+async fn federated_search(
+    State(state): State<ConsoleState>,
+    Json(mut request): Json<Value>,
+) -> Response {
+    if let Err(error) = reject_browser_metadata(&request) {
+        return error;
+    }
+    let reveal = match take_reveal(&mut request) {
+        Ok(reveal) => reveal,
+        Err(error) => return bad_request(error),
+    };
+    match crate::federation::call(&state.service, request).await {
+        Ok(data) => Json(redact_console_data(&state, data, reveal)).into_response(),
+        Err(error) => bad_request(error.to_string()),
+    }
+}
+
+/// Removes the browser-only `reveal` flag so federation arguments stay strict.
+fn take_reveal(request: &mut Value) -> Result<bool, &'static str> {
+    match request
+        .as_object_mut()
+        .and_then(|object| object.remove("reveal"))
+    {
+        None => Ok(false),
+        Some(Value::Bool(reveal)) => Ok(reveal),
+        Some(_) => Err("reveal must be a boolean"),
+    }
+}
+
 async fn host_status(State(state): State<ConsoleState>) -> Response {
     match state
         .service
@@ -653,23 +714,47 @@ async fn search_events(
             if done {
                 return None;
             }
-            let mut authorized = true;
+            // A briefly unreachable login verifier holds the stream instead of
+            // failing the search; nothing is sent until the login is valid.
+            let mut verdict = StreamAuth::Release;
+            let mut unavailable = 0;
             if !first {
                 loop {
                     tokio::select! {
-                                            changed = receiver.changed() => {
-                                                if changed.is_err() { return None; }
-                                                break;
-                                            }
-                                            _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                    if let Some(login)=&state.owner_login { if login.verify(&cookie).await.is_err(){authorized=false;break;} }
-                                            }
-                                        }
+                        changed = receiver.changed() => {
+                            if changed.is_err() { return None; }
+                            break;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                            if let Some(login) = &state.owner_login {
+                                verdict = next_stream_auth(login.verify(&cookie).await, unavailable);
+                                match verdict {
+                                    StreamAuth::Revoke => break,
+                                    StreamAuth::Hold(count) => unavailable = count,
+                                    StreamAuth::Release => unavailable = 0,
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if let Some(login) = &state.owner_login {
-                authorized = authorized && login.verify(&cookie).await.is_ok();
+                while verdict != StreamAuth::Revoke {
+                    verdict = next_stream_auth(login.verify(&cookie).await, unavailable);
+                    match verdict {
+                        StreamAuth::Hold(count) => {
+                            unavailable = count;
+                            tracing::warn!(
+                                count,
+                                "browser login verifier unavailable; holding results"
+                            );
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                        _ => break,
+                    }
+                }
             }
+            let authorized = verdict == StreamAuth::Release;
             let mut data = if authorized {
                 match state.jobs.snapshot(&job_id) {
                     Ok(value) => value,
@@ -952,7 +1037,10 @@ fn issue_entry_preview_handles_in_map(
                 line.line_number,
             )
         });
-        let mut match_truncated = match_lines.len() > MAX_PREVIEW_LINES;
+        let mut match_truncated = match_lines.len() > MAX_PREVIEW_LINES
+            || match_lines
+                .iter()
+                .any(|line| crate::long_lines::was_cut(&line.text));
         match_lines.truncate(MAX_PREVIEW_LINES);
         let mut remaining_bytes = MAX_PREVIEW_BYTES;
         let mut bounded_lines = Vec::with_capacity(match_lines.len());
@@ -1112,6 +1200,35 @@ fn bad_request(message: impl Into<String>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn take_reveal_removes_the_flag_and_rejects_non_booleans() {
+        let cases = [
+            (json!({"query": "q"}), Ok(false), json!({"query": "q"})),
+            (
+                json!({"query": "q", "reveal": true}),
+                Ok(true),
+                json!({"query": "q"}),
+            ),
+            (
+                json!({"query": "q", "reveal": false}),
+                Ok(false),
+                json!({"query": "q"}),
+            ),
+            (
+                json!({"query": "q", "reveal": "yes"}),
+                Err("reveal must be a boolean"),
+                json!({"query": "q"}),
+            ),
+        ];
+        for (input, expected, remaining) in cases {
+            let mut request = input;
+            assert_eq!(take_reveal(&mut request), expected);
+            if expected.is_ok() {
+                assert_eq!(request, remaining);
+            }
+        }
+    }
 
     #[test]
     fn browser_rejects_client_supplied_filesystem_acl() {

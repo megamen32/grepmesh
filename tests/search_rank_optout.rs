@@ -233,8 +233,17 @@ async fn search_ranks_by_default_and_has_no_ranked_alias() {
     .unwrap();
     assert_eq!(denied_data["partial"], true);
     assert!(denied_data["results"].as_array().unwrap().is_empty());
-    assert!(denied_data["host_status"]
-        .to_string()
-        .contains("verified GPTAdmin filesystem ACL"));
+    assert!(
+        denied_data["host_status"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|status| {
+                status["host_id"] == "ranked-remote-fixture"
+                    && status["ok"] == false
+                    && status["error"] == "remote search requires GrepMesh permission"
+            }),
+        "{denied_data}"
+    );
     server.abort();
 }

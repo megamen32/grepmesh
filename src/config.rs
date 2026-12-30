@@ -57,6 +57,10 @@ pub fn default_exclude_globs_for(index_secret_files: bool) -> Vec<String> {
 
 fn base_exclude_globs() -> Vec<String> {
     [
+        "**/containerd/**",
+        "**/herder-artifacts/**",
+        "**/overlay2/**",
+        "**/avd-download/**",
         "**/captcha_dataset/**",
         "**/captcha-dataset/**",
         "**/captcha_samples/**",
@@ -190,9 +194,21 @@ pub struct LimitsConfig {
     /// Maximum time for the background live ripgrep lane.
     #[serde(default = "default_search_live_lane_timeout_ms")]
     pub search_live_lane_timeout_ms: u64,
+    /// Stop one live scan after this much raw ripgrep output (0: no bound). Not the size of the
+    /// answer: that is paged.
+    #[serde(default = "default_search_live_output_bytes")]
+    pub search_live_output_bytes: usize,
+    /// Threads of one live scan (0: ripgrep chooses). A large home on a fast disk needs more than
+    /// the default, which spares slow disks and small machines.
+    #[serde(default = "default_search_live_threads")]
+    pub search_live_threads: usize,
     /// Additional exclusions for live ripgrep only; the index remains searchable.
     #[serde(default)]
     pub search_live_exclude_globs: Vec<String>,
+    /// Socket of the root service that finds a typed value in files this user cannot read
+    /// (see `grepmesh-mcp --places`). Without it such files stay unsearched.
+    #[serde(default)]
+    pub search_places_socket: Option<PathBuf>,
     /// Skip nested live scan roots when an ancestor covers the same filesystem.
     #[serde(default)]
     pub search_live_deduplicate_roots: bool,
@@ -213,6 +229,10 @@ pub struct LimitsConfig {
     /// the foreground wait budget; it is not the synchronous fan-out timeout.
     #[serde(default = "default_search_job_timeout_ms")]
     pub search_job_timeout_ms: u64,
+    /// After the first host finishes, hosts still running get this long before
+    /// the job reports them partial. Late hits are still appended. 0 disables.
+    #[serde(default = "default_search_straggler_grace_ms")]
+    pub search_straggler_grace_ms: u64,
     #[serde(default = "default_search_job_ttl_ms")]
     pub search_job_ttl_ms: u64,
     #[serde(default = "default_search_job_max_bytes")]
@@ -293,6 +313,17 @@ impl Default for IndexActivityConfig {
     }
 }
 
+/// A caller may ask for this many results; `max_results` is what it gets without asking.
+const MOST_RESULTS: usize = crate::secret_search::EVERY_PLACE;
+
+impl LimitsConfig {
+    pub(crate) fn result_limit(&self, asked: Option<usize>) -> usize {
+        asked.map_or(self.max_results, |asked| {
+            asked.min(self.max_results.max(MOST_RESULTS))
+        })
+    }
+}
+
 fn default_max_results() -> usize {
     64
 }
@@ -309,10 +340,18 @@ fn default_search_budget_ms() -> u64 {
     1_500
 }
 fn default_search_index_lane_timeout_ms() -> u64 {
-    30_000
+    // Long searches run as MCP tasks, so a lane is bounded by the job deadline,
+    // not by a synchronous-call budget.
+    10 * 60 * 1_000
+}
+fn default_search_live_threads() -> usize {
+    2
+}
+fn default_search_live_output_bytes() -> usize {
+    64 * 1024 * 1024
 }
 fn default_search_live_lane_timeout_ms() -> u64 {
-    60_000
+    10 * 60 * 1_000
 }
 fn default_overall_timeout_ms() -> u64 {
     5_000
@@ -322,6 +361,9 @@ fn default_cloud_timeout_ms() -> u64 {
 }
 fn default_max_file_bytes() -> u64 {
     16 * 1024 * 1024
+}
+fn default_search_straggler_grace_ms() -> u64 {
+    20_000
 }
 fn default_search_job_timeout_ms() -> u64 {
     10 * 60 * 1_000
@@ -356,13 +398,17 @@ impl Default for LimitsConfig {
             search_budget_ms: default_search_budget_ms(),
             search_index_lane_timeout_ms: default_search_index_lane_timeout_ms(),
             search_live_lane_timeout_ms: default_search_live_lane_timeout_ms(),
+            search_live_output_bytes: default_search_live_output_bytes(),
+            search_live_threads: default_search_live_threads(),
             search_live_exclude_globs: Vec::new(),
+            search_places_socket: None,
             search_live_deduplicate_roots: false,
             hot_index_path: None,
             hot_index_roots: Vec::new(),
             cloud_timeout_ms: default_cloud_timeout_ms(),
             max_file_bytes: default_max_file_bytes(),
             search_job_timeout_ms: default_search_job_timeout_ms(),
+            search_straggler_grace_ms: default_search_straggler_grace_ms(),
             search_job_ttl_ms: default_search_job_ttl_ms(),
             search_job_max_bytes: default_search_job_max_bytes(),
             search_job_store_max_bytes: default_search_job_store_max_bytes(),
@@ -450,6 +496,10 @@ pub struct OcrConfig {
     pub max_pdf_pages: usize,
     #[serde(default = "default_ocr_max_image_bytes")]
     pub max_image_bytes: u64,
+    #[serde(default = "default_ocr_max_input_bytes")]
+    pub max_input_bytes: u64,
+    #[serde(default = "default_ocr_max_response_bytes")]
+    pub max_response_bytes: u64,
 }
 
 impl Default for OcrConfig {
@@ -475,6 +525,8 @@ impl Default for OcrConfig {
             pdf_dpi: default_ocr_pdf_dpi(),
             max_pdf_pages: default_ocr_max_pdf_pages(),
             max_image_bytes: default_ocr_max_image_bytes(),
+            max_input_bytes: default_ocr_max_input_bytes(),
+            max_response_bytes: default_ocr_max_response_bytes(),
         }
     }
 }
@@ -539,6 +591,12 @@ fn default_ocr_max_pdf_pages() -> usize {
 }
 fn default_ocr_max_image_bytes() -> u64 {
     256 * 1024 * 1024
+}
+fn default_ocr_max_input_bytes() -> u64 {
+    32 * 1024 * 1024
+}
+fn default_ocr_max_response_bytes() -> u64 {
+    64 * 1024 * 1024
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -731,6 +789,12 @@ pub struct AppConfig {
     pub limits: LimitsConfig,
     #[serde(default)]
     pub exclude_globs: Vec<String>,
+    /// Folder sizes for the `disk_usage` tool. Off while `roots` is empty.
+    #[serde(default)]
+    pub disk_usage: crate::disk_usage::DiskUsageConfig,
+    /// Text search inside the files of cloud disks. Off while `disks` is empty.
+    #[serde(default)]
+    pub cloud_contents: crate::cloud_contents::CloudContentsConfig,
     #[serde(default)]
     pub topology_cache_path: Option<PathBuf>,
     /// Optional local operational-state parent. Does not add search/read roots.
@@ -880,6 +944,20 @@ pub struct RedactionConfig {
     pub extra_patterns: Vec<String>,
     #[serde(default)]
     pub index_secret_files: bool,
+    /// Fingerprints of known secrets (no values): results show a secret's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_secrets_file: Option<PathBuf>,
+}
+
+impl RedactionConfig {
+    /// Apply a settings form: a field the form does not have keeps its value.
+    pub(crate) fn updated(&self, form: &serde_json::Value) -> serde_json::Result<Self> {
+        let mut merged = serde_json::to_value(self)?;
+        if let (Some(merged), Some(form)) = (merged.as_object_mut(), form.as_object()) {
+            merged.extend(form.clone());
+        }
+        serde_json::from_value(merged)
+    }
 }
 
 impl AppConfig {
@@ -969,6 +1047,29 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::{default_exclude_globs, default_exclude_globs_for, AppConfig};
+
+    #[test]
+    fn a_caller_may_ask_for_more_results_than_the_default() {
+        let limits = super::LimitsConfig::default();
+        let given = [None, Some(5), Some(400), Some(5000)].map(|asked| limits.result_limit(asked));
+        assert_eq!(given, [limits.max_results, 5, 400, 1000]);
+    }
+
+    #[test]
+    fn a_settings_form_keeps_fields_it_does_not_have() {
+        let current = super::RedactionConfig {
+            known_secrets_file: Some("/var/lib/known.json".into()),
+            index_secret_files: true,
+            ..Default::default()
+        };
+        let saved = current
+            .updated(&serde_json::json!({"mcp": "off", "index_secret_files": false}))
+            .unwrap();
+        assert_eq!(saved.known_secrets_file, current.known_secrets_file);
+        assert_eq!(saved.mcp, super::McpRedactionMode::Off);
+        assert!(!saved.index_secret_files);
+        assert!(current.updated(&serde_json::json!({"mcp": "?"})).is_err());
+    }
 
     #[test]
     fn index_secret_files_omits_only_the_builtin_secret_globs() {
@@ -1169,6 +1270,8 @@ mod secret_exclude_tests {
         let set = builder.build().unwrap();
         for path in [
             ".claude/.credentials.json",
+            "home/worktrees/project/task/.env",
+            "project/.worktrees/task/target/debug/app",
             "etc/grepmesh-mcp/peer.env",
             "project/.env",
             "project/.env.local",
@@ -1180,6 +1283,8 @@ mod secret_exclude_tests {
         }
         for path in [
             "src/auth.rs",
+            "home/worktrees/project/task/src/lib.rs",
+            "project/.worktrees/task/src/main.rs",
             "docs/oauth.md",
             "project/env.rs",
             "README.md",

@@ -1,4 +1,7 @@
 use crate::config::SttConfig;
+#[cfg(unix)]
+use crate::media_limits::LimitExceeded;
+use crate::media_limits::Limits;
 use anyhow::{anyhow, Context, Result};
 #[cfg(feature = "local-stt")]
 use bzip2::read::BzDecoder;
@@ -21,14 +24,21 @@ const MEDIA_EXTENSIONS: &[&str] = &[
 
 pub struct SttEngine {
     config: SttConfig,
+    limits: Limits,
     #[cfg(feature = "local-stt")]
     recognizer: Mutex<Option<OfflineRecognizer>>,
 }
 
 impl SttEngine {
     pub fn new(config: SttConfig) -> Option<Self> {
+        let limits = Limits::new(&Default::default(), &Default::default(), &config);
+        Self::with_limits(config, limits)
+    }
+
+    pub(crate) fn with_limits(config: SttConfig, limits: Limits) -> Option<Self> {
         config.enabled.then_some(Self {
             config,
+            limits,
             #[cfg(feature = "local-stt")]
             recognizer: Mutex::new(None),
         })
@@ -42,10 +52,80 @@ impl SttEngine {
     }
 
     pub fn max_media_bytes(&self) -> u64 {
-        self.config.max_media_bytes
+        self.limits.media.bytes
     }
 
     pub fn transcribe(&self, path: &Path) -> Result<String> {
+        #[cfg(unix)]
+        {
+            let socket = std::env::var_os("GREPMESH_MESH_CORE_SOCKET");
+            return self.transcribe_planned(
+                path,
+                socket.as_deref().map(Path::new),
+                crate::mesh_stt_task::TIMEOUT,
+            );
+        }
+        #[cfg(not(unix))]
+        self.transcribe_existing(path)
+    }
+
+    #[cfg(unix)]
+    fn transcribe_planned(
+        &self,
+        path: &Path,
+        socket: Option<&Path>,
+        timeout: std::time::Duration,
+    ) -> Result<String> {
+        use crate::mesh_stt_task::{self, SttStep};
+
+        for step in mesh_stt_task::plan(socket) {
+            match step {
+                SttStep::MeshTask(socket) => match self.transcribe_mesh(socket, path, timeout) {
+                    Ok(text) => return Ok(text),
+                    Err(error) if error.is::<LimitExceeded>() => {
+                        tracing::warn!(%error, "mesh STT task skipped; using existing backend");
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "mesh STT task failed; using existing backend")
+                    }
+                },
+                SttStep::ExistingBackend => return self.transcribe_existing(path),
+            }
+        }
+        unreachable!("STT plan always ends with the existing backend")
+    }
+
+    #[cfg(unix)]
+    fn transcribe_mesh(
+        &self,
+        socket: &Path,
+        path: &Path,
+        timeout: std::time::Duration,
+    ) -> Result<String> {
+        if Self::is_video(path) && !Self::video_has_audio(path)? {
+            return Ok(String::new());
+        }
+        let audio = self.prepare_remote_media(path)?;
+        let filename = match audio {
+            Some(_) => "rec.mp3",
+            None => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("rec.wav"),
+        };
+        crate::mesh_stt_task::transcribe(
+            socket,
+            audio.as_deref().unwrap_or(path),
+            filename,
+            self.limits,
+            timeout,
+        )
+    }
+
+    fn transcribe_existing(&self, path: &Path) -> Result<String> {
+        if self.limits.media.bytes != 0 {
+            self.limits.media.check(path.metadata()?.len())?;
+        }
         if self.config.backend == "remote" {
             return self.transcribe_remote(path);
         }
@@ -140,19 +220,17 @@ impl SttEngine {
         if !Self::is_video(path) {
             return Ok(None);
         }
-        if path.metadata()?.len() > self.config.max_media_bytes {
-            return Err(anyhow!(
-                "video exceeds STT max_media_bytes: {}",
-                path.display()
-            ));
+        let limit = self.limits.media;
+        if limit.bytes != 0 {
+            limit.check(path.metadata()?.len())?;
         }
-        // Keep compressed mono audio within the remote upload budget. Reaching
-        // the limit is an error, never a successful truncated transcript.
-        self.prepare_audio(
-            path,
-            Some(self.config.max_media_bytes.min(24 * 1024 * 1024)),
-            true,
-        )
+        self.prepare_audio(path, (limit.bytes != 0).then_some(limit.bytes), true)
+            .with_context(|| {
+                format!(
+                    "prepare audio with {} limit ({} bytes)",
+                    limit.key, limit.bytes
+                )
+            })
     }
 
     fn transcribe_remote(&self, path: &Path) -> Result<String> {
@@ -196,8 +274,8 @@ impl SttEngine {
             .send()
             .context("remote STT request")?;
         let status = response.status();
-        let value: serde_json::Value = response
-            .json()
+        let body = self.limits.response.read(response)?;
+        let value: serde_json::Value = serde_json::from_slice(&body)
             .with_context(|| format!("decode remote STT response ({status})"))?;
         if !status.is_success() {
             return Err(anyhow!("remote STT returned {status}: {value}"));
@@ -401,6 +479,149 @@ fn format_timestamp(seconds: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn mesh_stt_completed_error_hang_and_missing_socket() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use std::{
+            io::{BufRead, BufReader, Read, Write},
+            net::TcpListener,
+            os::unix::net::UnixListener,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        // Drain the request before replying so the client sees a normal HTTP close.
+        fn read_request(stream: &mut impl Read, route: &str) -> Vec<u8> {
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with(route), "{line}");
+            let mut length = 0;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            let mut request = vec![0; length];
+            reader.read_exact(&mut request).unwrap();
+            request
+        }
+
+        fn reply(stream: &mut impl Write, body: &str) {
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rec.wav");
+        std::fs::write(&path, b"wav fixture").unwrap();
+        let remote = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_key_env = "GREPMESH_TEST_MESH_STT_FALLBACK_KEY";
+        std::env::set_var(api_key_env, "fixture");
+        let engine = SttEngine::new(SttConfig {
+            enabled: true,
+            backend: "remote".into(),
+            remote_base_url: Some(format!("http://{}", remote.local_addr().unwrap())),
+            api_key_env: api_key_env.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let fallback = thread::spawn(move || {
+            for _ in 0..6 {
+                let (mut stream, _) = remote.accept().unwrap();
+                read_request(&mut stream, "POST /v1/audio/transcriptions ");
+                reply(&mut stream, r#"{"text":"existing backend"}"#);
+            }
+        });
+
+        let result = STANDARD.encode(br#"{"text":"mesh transcript","segments":[]}"#);
+        let completed = format!(r#"{{"status":"completed","result_base64":"{result}"}}"#);
+        for (index, (response, expected)) in [
+            (Some(completed.as_str()), "mesh transcript"),
+            (
+                Some(r#"{"status":"error"}"#),
+                "# Transcript\n\nexisting backend\n",
+            ),
+            (
+                Some(r#"{"status":"unknown"}"#),
+                "# Transcript\n\nexisting backend\n",
+            ),
+            (None, "# Transcript\n\nexisting backend\n"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let socket = dir.path().join(format!("{index}.sock"));
+            let listener = UnixListener::bind(&socket).unwrap();
+            let response = response.map(str::to_owned);
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request = read_request(&mut stream, "POST /v1/task/run ");
+                let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+                assert_eq!(request["task"]["class"], "stt:whisper-1");
+                if let Some(body) = response {
+                    reply(&mut stream, &body);
+                } else {
+                    thread::sleep(Duration::from_secs(2));
+                }
+            });
+            let started = Instant::now();
+            let text = engine
+                .transcribe_planned(&path, Some(&socket), Duration::from_millis(100))
+                .unwrap();
+            assert_eq!(text, expected);
+            assert!(started.elapsed() < Duration::from_secs(2));
+            if index != 3 {
+                server.join().unwrap();
+            }
+        }
+        let expected = "# Transcript\n\nexisting backend\n";
+        assert_eq!(
+            engine
+                .transcribe_planned(&path, None, Duration::ZERO)
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            engine
+                .transcribe_planned(
+                    &path,
+                    Some(&dir.path().join("missing.sock")),
+                    Duration::ZERO
+                )
+                .unwrap(),
+            expected
+        );
+        let tiny_mesh = crate::config::OcrConfig {
+            max_input_bytes: 1,
+            ..Default::default()
+        };
+        let limits = Limits::new(&tiny_mesh, &Default::default(), &engine.config);
+        let limited = SttEngine::with_limits(engine.config.clone(), limits).unwrap();
+        let over_limit = limited
+            .transcribe_mesh(&dir.path().join("unused.sock"), &path, Duration::ZERO)
+            .unwrap_err();
+        assert_eq!(
+            over_limit.to_string(),
+            "ocr.max_input_bytes byte limit exceeded (74 bytes > 1 bytes)"
+        );
+        assert_eq!(
+            limited
+                .transcribe_planned(&path, Some(&dir.path().join("unused.sock")), Duration::ZERO)
+                .unwrap(),
+            expected
+        );
+        fallback.join().unwrap();
+        std::env::remove_var(api_key_env);
+    }
 
     #[test]
     fn remote_video_is_compact_audio_and_temp_is_removed_without_changing_source() {

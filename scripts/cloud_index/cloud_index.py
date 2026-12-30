@@ -4,11 +4,15 @@ No source SQLite is required. Scope snapshots replace atomically and retain roll
 The native fleet database is NEVER deleted or modified by this module.
 """
 from __future__ import annotations
-import argparse, base64, collections, contextlib, fnmatch, gzip, hashlib, hmac, io, json
+import argparse, base64, collections, itertools, contextlib, fnmatch, gzip, hashlib, hmac, io, json
 import os, pathlib, re, shlex, shutil, sqlite3, subprocess, sys, threading, time, zlib
-from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote
+
+import gram_filter
+import shard_scan
+from shards_ahead import FETCHES, SHARDS_AHEAD, needs_download, prefetched_shards
+from shared_bodies import json_bytes, record_paths, snapshot_time
 
 P = pathlib.Path
 DEFAULT_ROOT = P('/run/user') / str(os.getuid()) / 'grepmesh-cloud-index'
@@ -19,6 +23,8 @@ HOST = os.environ.get('GREPMESH_CLOUD_HOST_ID', 'server-44-cloud-text')
 INDEX_LAYOUT = 'fts5-trigram-detail-none-v2'
 MIB = 1024 * 1024
 MAX_DOCUMENT = MIB
+MAX_RESULTS = 1000  # the most places GrepMesh lets a caller ask for
+MAX_HITS_BYTES = 3 * MIB  # GrepMesh refuses an answer over 4 MiB as a whole
 MAX_RAW_SHARD = 64 * MIB
 MAX_MANIFEST = 16 * MIB
 BLOOM_BYTES = 16384
@@ -29,10 +35,6 @@ SECRET_NAMES = {'auth.json','credentials.json','client_secrets.json','id_rsa','i
 
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def json_bytes(obj) -> bytes:
-    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(',',':')).encode('utf-8')
 
 
 def ensure_tmpfs(root: P):
@@ -64,7 +66,18 @@ class CloudStore:
         # rclone's optional scratch/cache are also explicitly in RAM on the gateway.
         if not SOURCE_MACHINE:raise ValueError('Set GREPMESH_CLOUD_GATEWAY to an authorized existing SSH/rclone gateway')
         tmp=os.environ.get('GREPMESH_CLOUD_GATEWAY_TMP', '/run/user/1000/grepmesh-cloud-gateway')
-        cmd='umask 077; mkdir -p '+shlex.quote(tmp)+'; export TMPDIR='+shlex.quote(tmp)+'; export GOMAXPROCS=2; exec '+shlex.join([RCLONE]+args+['--cache-dir',tmp])
+        return self.shell(tmp,'exec '+shlex.join([RCLONE]+args+['--cache-dir',tmp]))
+    def fetch_command(self,source,limit):
+        # "rclone cat" lists the object's whole folder (28 s in a big archive);
+        # "copyto" opens the object itself (1 s) and verifies its hash.
+        # --max-transfer stops a huge response, head bounds what reaches RAM.
+        tmp=os.environ.get('GREPMESH_CLOUD_GATEWAY_TMP', '/run/user/1000/grepmesh-cloud-gateway')
+        copy=shlex.join(['timeout','80',RCLONE,'copyto',source])
+        opts=shlex.join(['--max-transfer',str(limit+MIB)+'B','--cutoff-mode','hard','--cache-dir',tmp])
+        return self.shell(tmp,'d=$(mktemp -d '+shlex.quote(tmp+'/get.XXXXXXXX')+') || exit 1; trap \'rm -rf "$d"\' EXIT; '
+                          +copy+' "$d/o" '+opts+' && head -c '+str(limit+1)+' "$d/o"')
+    def shell(self,tmp,script):
+        cmd='umask 077; mkdir -p '+shlex.quote(tmp)+'; export TMPDIR='+shlex.quote(tmp)+'; export GOMAXPROCS=2; '+script
         if SOURCE_MACHINE == 'local':
             # On the rclone owner host, avoid an SSH round trip to itself.
             # Reuse that user's existing rclone authentication and tmpfs only.
@@ -73,8 +86,10 @@ class CloudStore:
         return ['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=8','-o','ServerAliveInterval=15',SOURCE_MACHINE,cmd]
     def get(self,key,limit=MAX_RAW_SHARD):
         key=valid_key(key)
-        # --head bounds even a corrupted/hostile object response before it reaches RAM.
-        r=subprocess.run(self.command(['cat',self.prefix+'/'+key,'--head',str(limit+1)]),stdin=subprocess.DEVNULL,capture_output=True,timeout=90)
+        # Yandex Disk refuses single requests under load; one repeat usually passes.
+        for _ in range(2):
+            r=subprocess.run(self.fetch_command(self.prefix+'/'+key,limit),stdin=subprocess.DEVNULL,capture_output=True,timeout=90)
+            if not r.returncode:break
         if r.returncode:raise RuntimeError('Cloud read failed: '+key)
         if len(r.stdout)>limit:raise ValueError('Cloud object exceeds declared bound')
         self.gets+=1;self.bytes_in+=len(r.stdout);return r.stdout
@@ -162,6 +177,29 @@ def sre_literal_required(pattern):
         pass  # accumulated contiguous prefix stays; later elements break it
     literal = ''.join(chr(c) for c in chars[:64])
     return literal if len(literal) >= 2 else None
+
+
+def hits_budget(tool):
+    """`find_paths` sends every path a second time, in `paths`."""
+    return MAX_HITS_BYTES//2 if tool=='find_paths' else MAX_HITS_BYTES
+
+
+def fit_answer(hits,budget):
+    """Hits that fit `budget` bytes of JSON, and whether some were left out.
+
+    Many places matter more than long lines, so lines are cut to an even share first.
+    """
+    # The answer travels as JSON inside a JSON string, so quotes and backslashes count twice.
+    size=lambda hit:len(json_bytes(json.dumps(hit,ensure_ascii=False)))+2
+    if sum(map(size,hits))<=budget:return hits,False
+    share=max(200,budget//len(hits)//8)  # one character is up to 6 bytes of JSON
+    kept=[];used=0
+    for hit in hits:
+        short={**hit,'text':hit['text'][:share]}
+        used+=size(short)
+        if used>budget:return kept,True
+        kept.append(short)
+    return kept,False
 
 
 def compile_bounded_regex(pattern):
@@ -371,24 +409,30 @@ def scan_git(root: P, host: str, output):
 
 
 class Publisher:
-    def __init__(self,store,root,shard_text_bytes=8*MIB, max_shard_documents=512):
+    def __init__(self,store,root,shard_text_bytes=8*MIB, max_shard_documents=512, gram_filter=False):
         if type(max_shard_documents) is not int or not 1 <= max_shard_documents <= 8192:
             raise ValueError('Invalid shard document limit')
         self.store=store;self.root=P(root);self.target=max(64*1024,min(shard_text_bytes,16*MIB))
         self.max_shard_documents=max_shard_documents
+        # Filters of the scope being published, and where the finished object is.
+        self.gram_filters={} if gram_filter else None;self.gram_spec=None
     def shard(self,docs):
         scratch=self.root/('build-'+os.urandom(8).hex()+'.sqlite')
         c=sqlite3.connect(scratch)
         try:
-            c.executescript("PRAGMA journal_mode=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-4096; CREATE TABLE bodies(sha TEXT PRIMARY KEY,compressed BLOB NOT NULL); CREATE TABLE docs(id INTEGER PRIMARY KEY,path TEXT UNIQUE NOT NULL,size INTEGER,mtime_ns INTEGER,sha TEXT NOT NULL); CREATE VIRTUAL TABLE terms USING fts5(path,body,content='',tokenize='trigram',detail=none,columnsize=0);")
-            expanding=False
-            for i,d in enumerate(docs,1):
+            c.executescript("PRAGMA journal_mode=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-4096; CREATE TABLE bodies(sha TEXT PRIMARY KEY,compressed BLOB NOT NULL); CREATE TABLE docs(id INTEGER PRIMARY KEY,path TEXT UNIQUE NOT NULL,size INTEGER,mtime_ns INTEGER,sha TEXT NOT NULL,first INTEGER NOT NULL); CREATE INDEX copies ON docs(first); CREATE VIRTUAL TABLE terms USING fts5(path,body,content='',tokenize='trigram',detail=none,columnsize=0);")
+            expanding=False;documents=0;texts=[]
+            for d in docs:
                 raw=d['body'].encode();sha=digest(raw)
                 if sha!=d['sha256']:raise ValueError('Input document digest mismatch')
                 c.execute('INSERT OR IGNORE INTO bodies VALUES(?,?)',(sha,zlib.compress(raw,3)))
-                c.execute('INSERT INTO docs VALUES(?,?,?,?,?)',(i,d['path'],d['size'],d['mtime_ns'],sha))
-                c.execute('INSERT INTO terms(rowid,path,body) VALUES(?,?,?)',(i,d['path'],d['body']))
-                expanding|=(d['body'].casefold()!=d['body'].lower() or d['path'].casefold()!=d['path'].lower())
+                # One index row per text: its number is the docs.id of the first path.
+                places=record_paths(d);first=documents+1;documents+=len(places)
+                c.executemany('INSERT INTO docs VALUES(?,?,?,?,?,?)',
+                              ((i,path,size,mtime,sha,first) for i,(path,size,mtime) in enumerate(places,first)))
+                names='\n'.join(path for path,_,_ in places);texts.append(d['body']+'\n'+names)
+                c.execute('INSERT INTO terms(rowid,path,body) VALUES(?,?,?)',(first,names,d['body']))
+                expanding|=(d['body'].casefold()!=d['body'].lower() or names.casefold()!=names.lower())
             c.commit();c.execute("INSERT INTO terms(terms) VALUES('optimize')");c.commit()
             if c.execute('PRAGMA quick_check').fetchone()[0]!='ok':raise RuntimeError('Shard integrity failed')
             c.close()
@@ -399,7 +443,9 @@ class Publisher:
             raw=scratch.read_bytes();sha=digest(raw);packed=gzip.compress(raw,compresslevel=3,mtime=0)
             key='objects/'+sha+'.sqlite.gz'
             self.store.put(key,packed)
-            return [{'key':key,'sha256':sha,'packed_sha256':digest(packed),'raw_bytes':len(raw),'packed_bytes':len(packed),'documents':len(docs),'bloom':bloom_for([d['body']+'\n'+d['path'] for d in docs]),'expanding_casefold':expanding}]
+            if self.gram_filters is not None:
+                self.gram_filters[sha]=gram_filter.build(['\n'.join(texts)])
+            return [{'key':key,'sha256':sha,'packed_sha256':digest(packed),'raw_bytes':len(raw),'packed_bytes':len(packed),'documents':documents,'bloom':bloom_for(texts),'expanding_casefold':expanding}]
         finally:
             with contextlib.suppress(Exception):c.close()
             scratch.unlink(missing_ok=True)
@@ -442,13 +488,15 @@ class Publisher:
             d=json.loads(line)
             if d.get('kind')=='end':end=d;break
             if d.get('kind')!='document':raise ValueError('Malformed input')
-            p=P(d['path'])
-            if not p.is_absolute() or '..' in p.parts or not p.is_relative_to(source):raise ValueError('Document outside admitted source')
-            if d['path'] in seen:raise ValueError('Duplicate path in source stream')
             if len(d['body'].encode())>MAX_DOCUMENT:raise ValueError('Oversized document')
             if digest(d['body'].encode())!=d['sha256']:raise ValueError('Input digest mismatch')
-            seen.add(d['path']);h.update(json_bytes([d['path'],d['sha256']]));paths.append((d['path'],d['size'],d['mtime_ns'],d['sha256']))
-            docs.append(d);size+=len(d['body'].encode());count+=1
+            for path,length,mtime in record_paths(d):
+                p=P(path)
+                if not p.is_absolute() or '..' in p.parts or not p.is_relative_to(source):raise ValueError('Document outside admitted source')
+                if path in seen:raise ValueError('Duplicate path in source stream')
+                seen.add(path);h.update(json_bytes([path,d['sha256']]));paths.append((path,length,mtime,d['sha256']));count+=1
+                size+=len(path)
+            docs.append(d);size+=len(d['body'].encode())
             if size>=self.target or len(docs)>=self.max_shard_documents:
                 parts.extend(self.shard(docs));docs=[];size=0
                 if len(parts)>500:raise ValueError('Scope needs further partitioning; manifest not published')
@@ -457,61 +505,46 @@ class Publisher:
         if any(line.strip() for line in it):raise ValueError('Unexpected records after source footer')
         if docs:parts.extend(self.shard(docs))
         path_descriptor=self.path_index(paths)
-        manifest={'path_index':path_descriptor,'index_layout':INDEX_LAYOUT,'format':1,'scope':scope,'source_host':head['source_host'],'source_root':str(source),'policy':head['policy'],'skipped':end['skipped'],'documents':count,'logical_sha256':h.hexdigest(),'parts':parts,'generated_at':time.time(),'complete_for_policy':True,'storage':'cloud immutable shards / bounded RAM cache','build_seconds':round(time.monotonic()-started,3)}
+        manifest={'path_index':path_descriptor,'index_layout':INDEX_LAYOUT,'format':1,'scope':scope,'source_host':head['source_host'],'source_root':str(source),'policy':head['policy'],'skipped':end['skipped'],'documents':count,'logical_sha256':h.hexdigest(),'parts':parts,'generated_at':snapshot_time(head,time.time()),'complete_for_policy':True,'storage':'cloud immutable shards / bounded RAM cache','build_seconds':round(time.monotonic()-started,3)}
         blob=json_bytes(manifest)
         if len(blob)>MAX_MANIFEST:raise ValueError('Manifest too large')
         key='manifests/'+scope+'/'+digest(blob)+'.json';self.store.put(key,blob)
         # Publish the pointer last. Complete old generations remain valid for rollback.
         pointer={'manifest':key,'sha256':digest(blob),'documents':count,'source_host':head['source_host'],'source_root':str(source)}
         self.store.put('scopes/'+scope+'/latest.json',json_bytes(pointer))
+        if self.gram_filters is not None:
+            self.gram_spec=put_gram_filters(self.store,scope,pointer['sha256'],
+                                            [p['sha256'] for p in parts],self.gram_filters)
+            self.gram_filters={}
         return manifest
 
 
-def prefetched_shards(store, parts, cached, started, deadline_seconds, workers=6):
-    """Fetch a bounded lookahead of cloud blobs concurrently, preserving order.
+def put_gram_filters(store,scope,manifest_sha,shards,filters):
+    """Store one scope's shard filters; returns the reference for the reader config."""
+    parts=[];start=0
+    for count in gram_filter.groups([len(filters[x]) for x in shards]):
+        group=shards[start:start+count];start+=count
+        packed=gram_filter.pack(scope,manifest_sha,group,[filters[x] for x in group])
+        if len(packed)>gram_filter.MAX_PACKED:raise ValueError('Gram filter object too large')
+        spec={'key':gram_filter.object_key(scope,digest(packed)),'sha256':digest(packed)}
+        store.put(spec['key'],packed)
+        parts.append({**spec,'filters':count})
+    return spec if len(parts)==1 else {'parts':parts}
 
-    Only compressed bytes are fetched by workers. A single owning query thread
-    verifies checksums, opens SQLite and mutates its bounded tmpfs LRU cache.
-    This never admits a partially downloaded shard as a search result.
-    """
-    if not parts:
-        return
-    queue = collections.deque()
-    remaining = iter(parts)
-    pool = ThreadPoolExecutor(max_workers=min(workers, len(parts)),
-                              thread_name_prefix='grepmesh-cloud-get')
-    def submit_one():
+
+def get_gram_filters(store,spec,scope,manifest_sha,shards):
+    """{shard: filter}; a part that cannot be used is left out with a message."""
+    if spec is None or not shards:return {}
+    found={};start=0
+    for part in spec.get('parts') or [{**spec,'filters':len(shards)}]:
+        group=shards[start:start+part['filters']];start+=part['filters']
         try:
-            part = next(remaining)
-        except StopIteration:
-            return
-        if part['sha256'] in cached:
-            queue.append((part, None))
-        else:
-            future = pool.submit(store.get, part['key'], part['packed_bytes'])
-            queue.append((part, future))
-    try:
-        for _ in range(min(workers, len(parts))):
-            submit_one()
-        while queue:
-            part, future = queue.popleft()
-            if time.monotonic()-started < deadline_seconds:
-                submit_one()
-            if future is None:
-                yield part, None
-                continue
-            budget = deadline_seconds - (time.monotonic()-started)
-            if budget <= 0:
-                yield part, TimeoutError('cloud shard deadline')
-                continue
-            try:
-                payload = future.result(timeout=budget)
-            except Exception as error:
-                payload = error
-            yield part, payload
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
-
+            packed=store.get(valid_key(part['key']),gram_filter.MAX_PACKED)
+            if digest(packed)!=part['sha256']:raise ValueError('Gram filter checksum mismatch')
+            found.update(gram_filter.unpack(packed,scope,manifest_sha,group))
+        except Exception as error:
+            print(scope+': gram filter not used: '+type(error).__name__+': '+str(error)[:160],file=sys.stderr,flush=True)
+    return found
 
 
 def sql_path_rows(connection, table, pattern, roots, authorized_roots, path_globs, deadline, limit):
@@ -560,12 +593,76 @@ def sql_path_rows(connection, table, pattern, roots, authorized_roots, path_glob
                               ' WHERE '+' AND '.join(clauses)+' LIMIT ?',params)
 
 
+class SharedShardCache:
+    """One aggregate tmpfs shard LRU across multiple independently admitted scopes.
+
+    Every participating Reader uses this one RLock for cache access and any
+    eviction. No change to the original standalone Reader cache path.
+    The cache includes decoded SQLite shard files, not the transient compressed
+    request bodies; those remain subject to caller memory/cgroup bounds.
+    """
+    def __init__(self,limit,fetches=FETCHES):
+        if not isinstance(limit,int) or limit < 64*MIB:
+            raise ValueError('Shared cache requires at least 64 MiB')
+        self.limit=limit
+        self.lock=threading.RLock()
+        # Shared across all Reader queries, including old timed-out workers.
+        # The rclone subprocess can outlive the query deadline (up to 90s).
+        self.fetch_slots=threading.BoundedSemaphore(fetches)
+        self.entries=collections.OrderedDict()
+        self.used=0
+
+    def touch(self,reader,ident):
+        key=(reader.scope,ident)
+        if key not in self.entries:
+            raise RuntimeError('Shared shard cache record missing')
+        self.entries.move_to_end(key)
+
+    def admit(self,size):
+        if size>self.limit:raise ValueError('Shard exceeds shared RAM cache limit')
+        while self.used+size>self.limit and self.entries:
+            (scope,ident),(reader,path,length)=self.entries.popitem(last=False)
+            known=reader.cache.pop(ident,None)
+            if known!=path:
+                raise RuntimeError('Shared cache accounting mismatch')
+            reader.used-=length
+            self.used-=length
+            path.unlink(missing_ok=True)
+        if self.used+size>self.limit:
+            raise RuntimeError('Cannot admit shard inside shared RAM cache limit')
+
+    def commit(self,reader,ident,path,size):
+        key=(reader.scope,ident)
+        if key in self.entries or self.used+size>self.limit:
+            raise RuntimeError('Shared RAM cache commit would exceed limit')
+        self.entries[key]=(reader,path,size)
+        self.used+=size
+
+    def forget(self,reader):
+        for key,(owner,_,length) in list(self.entries.items()):
+            if owner is reader:
+                del self.entries[key]
+                self.used-=length
+
+
+def part_at(parts,number):
+    """Part that holds the document with this 1-based number in publish order."""
+    for part in parts:
+        if number<=part['documents']:return part
+        number-=part['documents']
+    return None
+
+
 class Reader:
-    def __init__(self,store,root,scope,cache_bytes=512*MIB,allowed_host=None,allowed_root=None,quadgram_overlay=None):
+    def __init__(self,store,root,scope,cache_bytes=512*MIB,allowed_host=None,allowed_root=None,quadgram_overlay=None,shared_cache=None,gram_spec=None,scans=None):
         self.store=store;self.root=P(root);self.scope=safe_scope(scope);self.limit=cache_bytes
         self.allowed_host=allowed_host;self.allowed_root=allowed_root;self.manifest=None
+        self.shared_cache=shared_cache
+        self.scans=scans or shard_scan.Here()
+        self.cache=collections.OrderedDict();self.used=0
+        self.lock=shared_cache.lock if shared_cache is not None else threading.RLock()
         self.quadgram_overlay=quadgram_overlay;self.quadgram_filters={}
-        self.cache=collections.OrderedDict();self.used=0;self.lock=threading.RLock()
+        self.gram_spec=gram_spec;self.gram_filters={}
         self.directory=self.root/('cache-'+scope);self.directory.mkdir(mode=0o700,parents=True,exist_ok=True)
         # Reuse immutable RAM shards only after checking their content identity.
         # Restarting a reader must not discard a previously downloaded archive.
@@ -577,6 +674,9 @@ class Reader:
             with old.open('rb') as source:
                 for block in iter(lambda:source.read(MIB),b''):h.update(block)
             if h.hexdigest()==old.stem:
+                if shared_cache is not None:
+                    shared_cache.admit(size)
+                    shared_cache.commit(self,old.stem,old,size)
                 self.cache[old.stem]=old;self.used+=size
     def refresh(self):
         pointer=json.loads(self.store.get('scopes/'+self.scope+'/latest.json',65536))
@@ -618,18 +718,42 @@ class Reader:
                 if len(bits)!=QUADGRAM_BLOOM_BYTES:raise ValueError('Invalid quadgram filter length')
                 if part['sha256'] in filters:raise ValueError('Duplicate quadgram shard')
                 filters[part['sha256']]=bits
+        self.gram_filters=self.load_gram_filters(m,pointer['sha256'])
         self.quadgram_filters=filters;self.manifest=m;return m
+    def load_gram_filters(self,m,manifest_sha):
+        """Filters only save downloads, so a bad one means a slower full search."""
+        return get_gram_filters(self.store,self.gram_spec,self.scope,manifest_sha,[p['sha256'] for p in m['parts']])
     def clear(self):
         with self.lock:
+            if self.shared_cache is not None:self.shared_cache.forget(self)
             for path in self.cache.values():path.unlink(missing_ok=True)
             self.cache.clear();self.used=0
     def load(self,part,packed=None):
+        with self.lock:
+            return self._load_locked(part,packed)
+    def with_shard(self,part,packed,fetch,use):
+        """use(path of the shard) under the lock, which keeps the shard in the cache.
+
+        Another section may evict a cached shard until the lock is ours, so the
+        cache is checked under it and a missing shard is downloaded without it.
+        """
+        if packed is None:
+            with self.lock:
+                if not needs_download(part,self.cache):return use(self.load(part))
+            packed=fetch(part)
+        with self.lock:return use(self.load(part,packed=packed))
+    def _load_locked(self,part,packed):
         ident=part['sha256']
         if ident in self.cache:
-            path=self.cache.pop(ident);self.cache[ident]=path;return path
+            path=self.cache.pop(ident);self.cache[ident]=path
+            if self.shared_cache is not None:self.shared_cache.touch(self,ident)
+            return path
         if part['raw_bytes']>self.limit:raise ValueError('Shard exceeds RAM cache admission limit')
-        while self.used+part['raw_bytes']>self.limit and self.cache:
-            _,old=self.cache.popitem(last=False);self.used-=old.stat().st_size;old.unlink()
+        if self.shared_cache is not None:
+            self.shared_cache.admit(part['raw_bytes'])
+        else:
+            while self.used+part['raw_bytes']>self.limit and self.cache:
+                _,old=self.cache.popitem(last=False);self.used-=old.stat().st_size;old.unlink()
         if packed is None:packed=self.store.get(part['key'],part['packed_bytes'])
         if len(packed)!=part['packed_bytes'] or digest(packed)!=part['packed_sha256']:raise ValueError('Cloud shard checksum mismatch')
         path=self.directory/(ident+'.sqlite');temp=path.with_suffix('.partial');h=hashlib.sha256();n=0
@@ -642,8 +766,23 @@ class Reader:
                     if n>part['raw_bytes']:raise ValueError('Decompressed shard exceeds bound')
                     h.update(b);dst.write(b)
             if n!=part['raw_bytes'] or h.hexdigest()!=ident:raise ValueError('Shard raw checksum mismatch')
-            os.replace(temp,path);self.cache[ident]=path;self.used+=n;return path
+            os.replace(temp,path)
+            self.cache[ident]=path;self.used+=n
+            if self.shared_cache is not None:
+                self.shared_cache.commit(self,ident,path,n)
+            return path
         finally:temp.unlink(missing_ok=True)
+    def shard_of(self,path):
+        """The one shard holding this path, None if absent.
+
+        publish() writes the path index and the shards in the same order, so
+        the row number of a path selects its shard by document counts.
+        """
+        index=self.load(self.manifest['path_index'])
+        c=sqlite3.connect('file:'+quote(str(index))+'?mode=ro&immutable=1',uri=True)
+        try:row=c.execute('SELECT rowid FROM paths WHERE path=?',(path,)).fetchone()
+        finally:c.close()
+        return None if row is None else part_at(self.manifest['parts'],row[0])
     def read_text(self,path,start_line=1,end_line=None,authorized_roots=None,deadline_seconds=25,source_host=None):
         """Read immutable cloud body for an exact historical path, without host filesystem IO.
 
@@ -683,8 +822,17 @@ class Reader:
             candidates=[part for part in m['parts'] if might_match(part['bloom'],path)
                         and (part['sha256'] not in self.quadgram_filters
                              or quadgram_might_match(self.quadgram_filters[part['sha256']],path))]
-            for part,downloaded in prefetched_shards(
-                    self.store,candidates,self.cache,started,deadline_seconds,workers=2):
+            batches=[candidates]
+            if m.get('path_index'):
+                try:exact=self.shard_of(path)
+                except Exception:pass  # fall back to the slower scan below
+                else:
+                    if exact is None:raise FileNotFoundError('Historical path is not in this scope')
+                    batches=[[exact],[part for part in candidates if part is not exact]]
+            # Lazy: later batches download only if the exact shard lacks the path.
+            for part,downloaded in itertools.chain.from_iterable(
+                    prefetched_shards(self.store,batch,self.cache,started,deadline_seconds,workers=2)
+                    for batch in batches):
                 if time.monotonic()-started>=deadline_seconds:
                     raise TimeoutError('Historical cloud read deadline')
                 if isinstance(downloaded,Exception):
@@ -722,26 +870,35 @@ class Reader:
                 finally:c.close()
         raise FileNotFoundError('Historical path is not in the searchable cloud snapshot')
 
+    def candidates(self,m,literal,glob):
+        """Shards that may hold this literal text, in archive order."""
+        wanted=gram_filter.query_bits(literal);folded=literal.casefold()
+        return [part for part in m['parts'] if glob or (
+            might_match(part['bloom'],folded) and
+            (part['sha256'] not in self.quadgram_filters or
+             quadgram_might_match(self.quadgram_filters[part['sha256']],literal)) and
+            (part['sha256'] not in self.gram_filters or
+             gram_filter.may_contain(self.gram_filters[part['sha256']],wanted)))]
     def query(self,query,limit=20,glob=False,case_sensitive=False,roots=None,path_globs=None,deadline_seconds=25,authorized_roots=None,regex=False):
         if not query or len(query)>2048:raise ValueError('Query must be 1..2048 characters')
-        limit=max(1,min(limit,200));hits=[];incomplete=[];started=time.monotonic();reads0=self.store.gets
-        hard=None
+        limit=max(1,min(limit,MAX_RESULTS));hits=[];incomplete=[];started=time.monotonic();reads0=self.store.gets
         if regex:
-            compiled=compile_bounded_regex(query)
-            if compiled is None:raise ValueError('Invalid regular expression: not an empty result')
-            std_compiled,hard=compiled
+            if compile_bounded_regex(query) is None:raise ValueError('Invalid regular expression: not an empty result')
             # Sound routing/prefilter: a body without the required literal cannot match.
             gram_source=sre_literal_required(query) or ''
         else:
-            std_compiled=None;gram_source='' if glob else query
-        with self.lock:
-            if not self.manifest:self.refresh()
-            m=self.manifest
-            if roots and not any(r in ['local',self.scope,m['source_root']] for r in roots):
-                permitted=[str(P(r)) for r in roots if P(r).is_absolute() and P(r).is_relative_to(m['source_root'])]
-                if not permitted:raise ValueError('No authorized root in this corpus')
-            else:permitted=[m['source_root']]
-            if glob and m.get('path_index'):
+            gram_source='' if glob else query
+        if not self.manifest:
+            with self.lock:
+                if not self.manifest:self.refresh()
+        m=self.manifest
+        if roots and not any(r in ['local',self.scope,m['source_root']] for r in roots):
+            permitted=[str(P(r)) for r in roots if P(r).is_absolute() and P(r).is_relative_to(m['source_root'])]
+            if not permitted:raise ValueError('No authorized root in this corpus')
+        else:permitted=[m['source_root']]
+        if glob and m.get('path_index'):
+            # A search by name reads the path index alone, without the shards.
+            with self.lock:
                 try:
                     path=self.load(m['path_index'])
                     c=sqlite3.connect('file:'+quote(str(path))+'?mode=ro&immutable=1',uri=True)
@@ -767,71 +924,54 @@ class Reader:
                     'cloud_fetches':self.store.gets-reads0,
                     'elapsed_ms':round((time.monotonic()-started)*1000,2),
                     'complete_for_policy':m['complete_for_policy']}
-            candidates=[part for part in m['parts'] if glob or (
-                might_match(part['bloom'],gram_source.casefold()) and
-                (part['sha256'] not in self.quadgram_filters or
-                 quadgram_might_match(self.quadgram_filters[part['sha256']],gram_source)))]
-            prefetched=prefetched_shards(self.store,candidates,self.cache,started,deadline_seconds)
-            for part,downloaded in prefetched:
+        candidates=self.candidates(m,gram_source,glob)
+        ask=shard_scan.Ask(query,gram_source,glob,case_sensitive,regex,permitted,authorized_roots,path_globs,
+                           started+deadline_seconds,limit,m['source_host'],m['generated_at'])
+        searched=0;pending=collections.deque()
+        def start(part,packed):
+            return self.with_shard(part,packed,ahead.fetch,lambda path:
+                self.scans.submit(shard_scan.scan_shard,str(path),ask,bool(part.get('expanding_casefold'))))
+        def finish():
+            nonlocal searched
+            part,result=pending.popleft()
+            try:
+                try:found,problem=result()
+                except FileNotFoundError:
+                    found,problem=self.with_shard(part,None,ahead.fetch,lambda path:
+                        shard_scan.scan_shard(str(path),ask,bool(part.get('expanding_casefold'))))
+                hits.extend(found[:limit+1-len(hits)])
+                if problem:incomplete.append(problem)
+                else:searched+=1
+            except Exception as e:incomplete.append(type(e).__name__+': '+str(e)[:180])
+        # Sections share one lock: download before it, or they download one after another.
+        with contextlib.closing(prefetched_shards(self.store,candidates,self.cache,started,deadline_seconds,
+                workers=SHARDS_AHEAD if self.shared_cache else 6,
+                limiter=self.shared_cache.fetch_slots if self.shared_cache else None)) as ahead:
+            for part,downloaded in ahead:
                 if time.monotonic()-started>deadline_seconds:incomplete.append('query deadline reached; remaining shards not searched');break
                 try:
                     if isinstance(downloaded,Exception):raise downloaded
-                    path=self.load(part,packed=downloaded)
-                    c=sqlite3.connect('file:'+quote(str(path))+'?mode=ro&immutable=1',uri=True)
-                    c.row_factory=sqlite3.Row;c.execute('PRAGMA cache_size=-2048');c.execute('PRAGMA temp_store=MEMORY')
-                    c.set_progress_handler(lambda: time.monotonic()-started>deadline_seconds,1000)
-                    try:
-                        gram_query=fts_gram_query(gram_source)
-                        if glob:
-                            rows=sql_path_rows(c,'docs',query,permitted,authorized_roots,path_globs,started+deadline_seconds,limit+1-len(hits))
-                        elif (gram_query and not part.get('expanding_casefold')
-                            and gram_source.casefold()==gram_source.lower()):
-                            sql='SELECT d.* FROM terms t JOIN docs d ON d.id=t.rowid WHERE terms MATCH ?'
-                            rows=c.execute(sql,(gram_query,))
-                        else:rows=c.execute('SELECT * FROM docs')
-                        for r in rows:
-                            if time.monotonic()-started>deadline_seconds:raise TimeoutError('query deadline')
-                            if not any(r['path']==v or r['path'].startswith(v.rstrip('/')+'/') for v in permitted):continue
-                            if authorized_roots is not None and not any(r['path']==v or r['path'].startswith(v.rstrip('/')+'/') for v in authorized_roots):continue
-                            if path_globs and not any(fnmatch.fnmatchcase(r['path'],g) for g in path_globs):continue
-                            if glob:
-                                pattern=query.casefold()
-                                if not (fnmatch.fnmatchcase(r['path'].casefold(),pattern) or fnmatch.fnmatchcase(P(r['path']).name.casefold(),pattern)):continue
-                                hits.append({'host_id':HOST,'source_host':m['source_host'],
-                                    'path':r['path'],'line_number':0,'column':0,'context':[],'text':'',
-                                    'size':r['size'],'modified_ms':r['mtime_ns']//1000000,
-                                    'created_ms':None,'body_sha256':r['sha'],'snapshot_at':m['generated_at']})
-                            else:
-                                blob=c.execute('SELECT compressed FROM bodies WHERE sha=?',(r['sha'],)).fetchone()[0]
-                                dec=zlib.decompressobj();raw=dec.decompress(blob,MAX_DOCUMENT+1)
-                                if not dec.eof or len(raw)>MAX_DOCUMENT or digest(raw)!=r['sha']:raise ValueError('Document checksum mismatch')
-                                body=raw.decode('utf-8');line=0;column=0;text=''
-                                if regex:
-                                    found=regex_match_positions(std_compiled,hard,body,time.monotonic()+deadline_seconds)
-                                    if found is None:
-                                        remaining_path=started+deadline_seconds-time.monotonic()
-                                        path_match=(hard.search(r['path'],timeout=remaining_path) if hard is not None and remaining_path>0
-                                                    else std_compiled.search(r['path']) if remaining_path>0 else None)
-                                        if path_match is None:continue
-                                        line,column,text=0,0,'[path match] '+r['path']
-                                    else:
-                                        line,column,text=found
-                                else:
-                                    needle=query if case_sensitive else query.casefold()
-                                    lines=body.splitlines();matched=None
-                                    for number,value in enumerate(lines,1):
-                                        if needle in (value if case_sensitive else value.casefold()):matched=(number,value);break
-                                    if matched:line,column,text=matched[0],0,matched[1]
-                                    elif needle in (r['path'] if case_sensitive else r['path'].casefold()):line,text=0,'[path match] '+r['path']
-                                    elif needle in (body if case_sensitive else body.casefold()):line,text=1,body[:1000]
-                                    else:continue
-                                hits.append({'host_id':HOST,'source_host':m['source_host'],'path':r['path'],'line_number':line,'column':column,'context':[],'text':text[:3000],'size':r['size'],'modified_ms':r['mtime_ns']//1000000,'created_ms':None,'body_sha256':r['sha'],'snapshot_at':m['generated_at']})
-                            if len(hits)>=limit+1:break
-                    finally:c.close()
+                    pending.append((part,start(part,downloaded)))
                 except Exception as e:incomplete.append(type(e).__name__+': '+str(e)[:180])
+                if len(pending)>=self.scans.ahead:finish()
                 if len(hits)>limit:break
-            prefetched.close()
-        return {'results':hits[:limit],'partial':bool(incomplete),'truncated':len(hits)>limit,'warnings':incomplete,'content_indexed':True,'scope':self.scope,'source_documents':m['documents'],'cache_bytes':self.used,'cache_limit_bytes':self.limit,'cloud_fetches':self.store.gets-reads0,'elapsed_ms':round((time.monotonic()-started)*1000,2),'complete_for_policy':m['complete_for_policy']}
+        while pending and len(hits)<=limit:finish()
+        return {'shards_total':len(candidates),'shards_missed':len(candidates)-searched if incomplete else 0,'results':hits[:limit],'partial':bool(incomplete),'truncated':len(hits)>limit,'warnings':incomplete,'content_indexed':True,'scope':self.scope,'source_documents':m['documents'],'cache_bytes':self.used,'cache_limit_bytes':self.limit,'cloud_fetches':self.store.gets-reads0,'elapsed_ms':round((time.monotonic()-started)*1000,2),'complete_for_policy':m['complete_for_policy']}
+
+
+def incomplete_note(missed,total,unopened):
+    """First warning of an unfinished search: how much was left out."""
+    left=[]
+    if missed:left.append(f'не просмотрено частей архива: {missed} из {total}')
+    if unopened:left.append(f'не открыто разделов архива: {unopened}')
+    return 'Поиск неполный: '+', '.join(left) if left else None
+
+
+def short_error(warnings,keep=3):
+    """One readable line instead of hundreds of repeated shard errors."""
+    unique=list(dict.fromkeys(warnings))
+    rest=len(unique)-keep
+    return '; '.join(unique[:keep])+(f'; и ещё {rest}' if rest>0 else '') or None
 
 
 def envelope(args,partial=False,error=None):
@@ -1005,7 +1145,8 @@ def serve(reader,port):
                         path_only=name=='find_paths' or (name in ('search','search_text') and query.startswith('path:') and args.get('mode')!='regex')
                         if name!='find_paths' and path_only:query=query[5:]
                         out=reader.query(query,int(args.get('limit',args.get('max_matches',20))),glob=path_only,case_sensitive=args.get('mode')=='literal',roots=args.get('roots'),path_globs=args.get('path_globs'),authorized_roots=allowed,regex=args.get('mode')=='regex')
-                        env=envelope(args,out['partial'],'; '.join(out['warnings']) if out['warnings'] else None);env['truncated']=out['truncated'];out.update(env)
+                        out['results'],cut=fit_answer(out['results'],hits_budget(name));out['truncated']=out['truncated'] or cut
+                        env=envelope(args,out['partial'],short_error(out['warnings']));env['truncated']=out['truncated'];out.update(env)
                         if name=='find_paths':out['paths']=[{'host':HOST,'path':r['path'],'kind':'file'} for r in out['results']]
                     else:raise ValueError('Unsupported tool')
                     result={'content':[{'type':'text','text':json.dumps(out,ensure_ascii=False)}],'isError':False}

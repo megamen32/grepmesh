@@ -1,5 +1,6 @@
 use crate::{
     config::OcrConfig,
+    media_limits::{ByteLimit, LimitExceeded, Limits},
     topology::{PeerConfig, Topology},
     topology_cache::{CacheFreshness, TopologySnapshot},
 };
@@ -11,14 +12,11 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::Read,
     path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const MIN_FREE_GPU_BYTES: u64 = 5 * 1024 * 1024 * 1024 / 2;
 const STATUS_TTL: Duration = Duration::from_secs(10);
 pub(crate) const FAILED_PEER_COOLDOWN: Duration = Duration::from_secs(60);
@@ -202,6 +200,7 @@ impl ComputeStatus {
 /// avoid duplicate assignment; each remote worker also admits one native job.
 pub struct ComputeClient {
     config: OcrConfig,
+    limits: Limits,
     claimed: Arc<Mutex<BTreeSet<String>>>,
     agent: ureq::Agent,
     statuses: BTreeMap<String, (Instant, Vec<ComputeStatus>)>,
@@ -210,15 +209,18 @@ pub struct ComputeClient {
 
 impl ComputeClient {
     pub fn new(config: OcrConfig) -> Self {
-        Self::with_shared_workers(config, Arc::new(Mutex::new(BTreeSet::new())))
+        let limits = Limits::new(&config, &Default::default(), &Default::default());
+        Self::with_shared_workers(config, limits, Arc::new(Mutex::new(BTreeSet::new())))
     }
 
     pub(crate) fn with_shared_workers(
         config: OcrConfig,
+        limits: Limits,
         claimed: Arc<Mutex<BTreeSet<String>>>,
     ) -> Self {
         Self {
             config,
+            limits,
             claimed,
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(2))
@@ -330,15 +332,12 @@ impl ComputeClient {
             return Err(anyhow!("mesh OCR deferred: no available OCR worker"));
         }
         // GPU admission is known before opening potentially large inputs.
-        let ceiling = mesh_input_limit(self.config.max_image_bytes);
-        let mut bytes = Vec::new();
-        File::open(path)
-            .context("open mesh OCR input")?
-            .take(ceiling + 1)
-            .read_to_end(&mut bytes)
-            .context("read mesh OCR input")?;
-        if bytes.is_empty() || bytes.len() as u64 > ceiling {
-            return Err(anyhow!("mesh OCR input is empty or exceeds its byte limit"));
+        let ceiling = self.limits.ocr_input(self.config.max_image_bytes);
+        let input = File::open(path).context("open mesh OCR input")?;
+        ceiling.check(input.metadata()?.len())?;
+        let bytes = ceiling.read(input)?;
+        if bytes.is_empty() {
+            return Err(anyhow!("mesh OCR input is empty"));
         }
         let descriptor = task_descriptor(&bytes, input_type);
         let task_class = descriptor.task_class();
@@ -371,6 +370,7 @@ impl ComputeClient {
         let arguments = json!({"content_base64": STANDARD.encode(bytes), "input_type": input_type});
         let mut candidates = candidates;
         let mut failed_nodes = Vec::new();
+        let mut size_error = None;
         while !candidates.is_empty() {
             if Instant::now() >= deadline {
                 break;
@@ -439,6 +439,12 @@ impl ComputeClient {
                     self.statuses.remove(&peer_key(&peer));
                     return Err(anyhow!(OcrRecognitionFailure { attempts: 1 }));
                 }
+                Err(error) if error.is::<LimitExceeded>() => {
+                    tracing::warn!(worker_host = %peer.host_id, %error, "mesh OCR size limit rejected attempt");
+                    size_error = Some(error);
+                    failed_nodes.push(peer.host_id.clone());
+                    continue;
+                }
                 Err(error) => {
                     tracing::warn!(worker_host = %peer.host_id, input = %path.display(), error = %error, "mesh OCR attempt deferred");
                     self.mark_failed(&peer);
@@ -455,18 +461,16 @@ impl ComputeClient {
                 continue;
             }
             if let Some(text) = result.get("text").and_then(Value::as_str) {
-                if text.len() <= 4 * 1024 * 1024 {
-                    tracing::info!(worker_host = %peer.host_id, input = %path.display(), backend = %status.backend, elapsed_ms = started.elapsed().as_millis() as u64, "mesh OCR completed");
-                    self.statuses.remove(&peer_key(&peer));
-                    return Ok(text.to_owned());
-                }
+                tracing::info!(worker_host = %peer.host_id, input = %path.display(), backend = %status.backend, elapsed_ms = started.elapsed().as_millis() as u64, "mesh OCR completed");
+                self.statuses.remove(&peer_key(&peer));
+                return Ok(text.to_owned());
             }
             self.mark_failed(&peer);
             failed_nodes.push(peer.host_id.clone());
         }
-        Err(anyhow!(
-            "mesh OCR deferred: no available OCR worker completed extraction"
-        ))
+        Err(size_error.unwrap_or_else(|| {
+            anyhow!("mesh OCR deferred: no available OCR worker completed extraction")
+        }))
     }
 
     fn placement_choice(
@@ -611,15 +615,7 @@ impl ComputeClient {
                 ureq::Error::Status(status, _) => anyhow!("mesh OCR HTTP status {}", status),
                 _ => anyhow!("mesh OCR transport failed"),
             })?;
-            let mut bytes = Vec::new();
-            response
-                .into_reader()
-                .take(MAX_RESPONSE_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| anyhow!("read OCR response failed"))?;
-            if bytes.len() as u64 > MAX_RESPONSE_BYTES {
-                return Err(anyhow!("OCR response exceeds limit"));
-            }
+            let bytes = self.limits.response.read(response.into_reader())?;
             let body: Value =
                 serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid OCR response"))?;
             unwrap_result(body)
@@ -643,6 +639,19 @@ fn unwrap_result(body: Value) -> Result<Value> {
     }
     if body.pointer("/error/code").and_then(Value::as_i64) == Some(-32042) {
         return Err(anyhow!(InvalidOcrInput));
+    }
+    if body.pointer("/error/code").and_then(Value::as_i64) == Some(-32044) {
+        let data = &body["error"]["data"];
+        let key = match data["key"].as_str() {
+            Some("compute.max_payload_bytes") => Some("compute.max_payload_bytes"),
+            Some("ocr.max_response_bytes") => Some("ocr.max_response_bytes"),
+            _ => None,
+        };
+        if let (Some(key), Some(limit), Some(actual)) =
+            (key, data["limit"].as_u64(), data["actual"].as_u64())
+        {
+            ByteLimit::new(key, limit).check(actual)?;
+        }
     }
     if body.get("error").is_some() {
         if matches!(
@@ -733,13 +742,6 @@ pub(crate) fn merge_compute_peers(
     topology.peers
 }
 
-pub(crate) fn mesh_input_limit(configured: u64) -> u64 {
-    if configured == 0 {
-        MAX_INPUT_BYTES
-    } else {
-        configured.min(MAX_INPUT_BYTES)
-    }
-}
 fn ocr_attempt_deadline(_input_type: &str, _now: Instant, deadline: Instant) -> Instant {
     // Images can also complete after 45 seconds. Keep the configured whole-job
     // budget so native results and completed failure receipts remain observable.
@@ -1087,12 +1089,6 @@ mod tests {
                 .routable_url,
             "http://127.0.0.1:9419/mcp"
         );
-    }
-    #[test]
-    fn mesh_payload_limit_caps_unlimited_and_large_configurations() {
-        assert_eq!(mesh_input_limit(0), MAX_INPUT_BYTES);
-        assert_eq!(mesh_input_limit(256 * 1024 * 1024), MAX_INPUT_BYTES);
-        assert_eq!(mesh_input_limit(1024), 1024);
     }
     #[test]
     fn unavailable_workers_do_not_open_the_input() {

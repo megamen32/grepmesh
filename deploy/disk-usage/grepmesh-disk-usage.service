@@ -1,0 +1,25 @@
+[Unit]
+Description=Measure folder sizes for the GrepMesh disk_usage tool
+
+[Service]
+Type=oneshot
+# Same user and config as grepmesh-mcp.service. The capability lets it read folder
+# sizes everywhere without running as root.
+User=roomhacker
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/grepmesh-mcp
+# git checks merges in a throwaway object folder; /tmp is read-only and must stay visible.
+Environment=TMPDIR=/var/lib/grepmesh-mcp
+ExecStart=/usr/local/bin/grepmesh-mcp --config /etc/grepmesh-mcp/native.json --disk-usage-scan
+Nice=19
+IOSchedulingClass=idle
+IOWeight=20
+CPUQuota=100%
+MemoryHigh=2G
+MemoryMax=3G
+MemorySwapMax=1G
+TasksMax=64
+TimeoutStartSec=8h

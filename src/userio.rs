@@ -105,7 +105,23 @@ pub fn spawn_poller(config: UserioConfig) {
             "userio cache adapter enabled"
         );
         loop {
-            match sync_once(&config, &mut downloader) {
+            // sync_once reads SQLite and the cache synchronously; on a runtime
+            // worker it starves the HTTP server (/health) when workers are few.
+            let pass_config = config.clone();
+            let (outcome, returned) = match tokio::task::spawn_blocking(move || {
+                let outcome = sync_once(&pass_config, &mut downloader);
+                (outcome, downloader)
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                Err(error) => {
+                    tracing::warn!(error = %error, "userio cache sync task failed");
+                    return;
+                }
+            };
+            downloader = returned;
+            match outcome {
                 Ok(report) if !report.is_empty() => tracing::info!(
                     conversations = report.conversations,
                     written = report.written,
@@ -622,7 +638,7 @@ fn query_messages(
         format!("{user_clause}{source_clause}")
     };
     let sql = format!(
-        "SELECT conversation_id, source, message_id, sender, body, received_at FROM messages{where_clause} ORDER BY received_at"
+        "SELECT conversation_id, source, message_id, sender, body, received_at FROM messages{where_clause}"
     );
     let mut params = Vec::new();
     bind_filter(&mut params, &user_values);
@@ -642,8 +658,13 @@ fn query_messages(
             })
         })
         .map_err(|error| format!("query messages: {error}"))?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("read messages: {error}"))
+    let mut messages = rows
+        .collect::<Result<Vec<MessageRow>, _>>()
+        .map_err(|error| format!("read messages: {error}"))?;
+    // Every row is in memory already. ORDER BY would make SQLite sort whole
+    // bodies through a temporary file on each poll.
+    messages.sort_by(|a, b| a.received_at.total_cmp(&b.received_at));
+    Ok(messages)
 }
 
 fn query_attachments(
@@ -1174,6 +1195,106 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poller_never_blocks_a_runtime_worker() {
+        let temp = tempfile::tempdir().unwrap();
+        // Opening a FIFO for reading blocks until a writer appears: a
+        // deterministic stand-in for a slow SQLite read on a busy disk.
+        let fifo = temp.path().join("userio.sqlite");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let config: UserioConfig = serde_json::from_value(json!({
+            "enabled": true,
+            "sqlite_path": fifo,
+            "cache_dir": temp.path().join("cache"),
+            "poll_interval_ms": 1000,
+        }))
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        runtime.spawn(async move { spawn_poller(config) });
+        std::thread::sleep(Duration::from_millis(300));
+        runtime.spawn(async move {
+            let _ = sender.send(());
+        });
+        let served = receiver.recv_timeout(Duration::from_secs(3));
+        // Release the blocked open so the runtime can shut down.
+        let _writer = std::fs::OpenOptions::new().write(true).open(&fifo);
+        runtime.shutdown_background();
+        assert!(served.is_ok(), "the poller must leave runtime workers free");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bytes_written_by_this_thread() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/io")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("wchar: "))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    // The poller runs every minute. Sorting whole message bodies in SQL spills
+    // to a temporary file: hundreds of megabytes a minute on a real mailbox.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unchanged_mailbox_is_polled_without_writing_to_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("userio.sqlite3");
+        let mut connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE conversations(user_id TEXT, id TEXT, source TEXT, sender TEXT, account_ref TEXT, updated_at REAL);
+                 CREATE TABLE messages(user_id TEXT, conversation_id TEXT, source TEXT, message_id TEXT, sender TEXT, body TEXT, received_at REAL);
+                 CREATE TABLE message_attachments(user_id TEXT, source TEXT, message_id TEXT, idx INTEGER, kind TEXT, content_type TEXT, filename TEXT, size INTEGER, src TEXT, transcript TEXT);
+                 CREATE TABLE contact_names(user_id TEXT, source TEXT, sender TEXT, name TEXT);
+                 INSERT INTO conversations VALUES('owner','conv','telegram','peer','',2000.0);",
+            )
+            .unwrap();
+        let transaction = connection.transaction().unwrap();
+        // Newest first, so the order of the cache file has to come from sorting.
+        for number in (0..2_000u32).rev() {
+            transaction
+                .execute(
+                    "INSERT INTO messages VALUES('owner','conv','telegram',?1,'peer',?2,?3)",
+                    rusqlite::params![
+                        format!("m{number}"),
+                        format!("marker-{number:04} {}", "x".repeat(8_000)),
+                        f64::from(number)
+                    ],
+                )
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        drop(connection);
+        let config: UserioConfig = serde_json::from_value(json!({
+            "enabled": true,
+            "sqlite_path": database,
+            "cache_dir": temp.path().join("cache"),
+        }))
+        .unwrap();
+        let mut downloader = Downloader::from_config(&config);
+        sync_once(&config, &mut downloader).unwrap();
+        let before = bytes_written_by_this_thread();
+        sync_once(&config, &mut downloader).unwrap();
+        let written = bytes_written_by_this_thread() - before;
+        assert!(written < 1_000_000, "bytes written: {written}");
+
+        let main = conversation_cache_path(&temp.path().join("cache"), "telegram", "conv");
+        let text = std::fs::read_to_string(main).unwrap();
+        let older = text.find("marker-1998").unwrap();
+        let newer = text.find("marker-1999").unwrap();
+        assert!(older < newer, "messages must stay in time order");
+    }
 
     #[test]
     fn sanitizes_path_components() {

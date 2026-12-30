@@ -30,8 +30,12 @@ def save(path, value):
     sync_dir(path.parent)
 
 
+class OutboxFull(RuntimeError):
+    """The packet does not fit; nothing pending was discarded."""
+
+
 class Outbox:
-    def __init__(self, root, host, max_bytes=8 * 1024**3):
+    def __init__(self, root, host, max_bytes=24 * 1024**3):
         self.root = Path(root) / safe_scope(host)
         self.host, self.max_bytes = host, max_bytes
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -83,7 +87,7 @@ class Outbox:
                 size = source.stat().st_size
                 total += size
                 if total > self.max_bytes or shutil.disk_usage(self.root).free < size + 1024**3:
-                    raise RuntimeError('Outbox capacity reached; no pending data discarded')
+                    raise OutboxFull('Outbox capacity reached; no pending data discarded')
                 target = payload / key
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with source.open('rb') as inp, target.open('xb') as out:

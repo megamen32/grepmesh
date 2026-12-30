@@ -60,7 +60,7 @@ async fn search_modes_and_globs_preserve_match_metadata() {
         .await
         .unwrap();
     assert_eq!(regex.len(), 1);
-    assert_eq!(regex[0].column, 1);
+    assert_eq!(regex[0].column, 8);
 }
 
 #[tokio::test]
@@ -302,6 +302,17 @@ fn full_rebuild_is_deferred_when_the_resource_guard_blocks_it() {
     let db = root.path().join("grepmesh-index.sqlite");
     let document = root.path().join("guarded.txt");
     fs::write(&document, "RESOURCE_GUARD_TOKEN\n").unwrap();
+    // The guard defers background reconciliation of an existing index.
+    let existing = root.path().join("existing.txt");
+    fs::write(&existing, "existingneedle").unwrap();
+    let store = PersistentIndex::open(db.clone()).unwrap();
+    store.replace_document(&existing, "existingneedle").unwrap();
+    // Avoid the independent quiet period for a missing activity journal.
+    fs::write(
+        db.with_extension("activity-guard.json"),
+        r#"{"version":1,"captured_at_ms":0,"buckets":{},"isolated_roots":[]}"#,
+    )
+    .unwrap();
 
     let backend = LocalBackend::from_config(
         "A",
@@ -317,11 +328,12 @@ fn full_rebuild_is_deferred_when_the_resource_guard_blocks_it() {
     );
     wait_until_ready(&backend);
 
-    assert!(PersistentIndex::open(db)
-        .unwrap()
-        .candidates("RESOURCE_GUARD_TOKEN")
-        .unwrap()
-        .is_empty());
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    while backend.index.status().last_error.is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(store.candidates("existingneedle").unwrap(), vec![existing]);
+    assert!(store.candidates("RESOURCE_GUARD_TOKEN").unwrap().is_empty());
     assert!(backend
         .index
         .status()
@@ -386,7 +398,7 @@ fn hot_directories_keep_full_text_and_report_activity() {
         index_activity: IndexActivityConfig {
             hot_event_threshold: 1,
             hot_changed_bytes_threshold: u64::MAX,
-            hot_debounce_ms: 60_000,
+            hot_debounce_ms: 3_000,
             ..Default::default()
         },
         ..Default::default()
@@ -418,7 +430,7 @@ fn hot_directories_keep_full_text_and_report_activity() {
         .expect("hot directory telemetry");
     assert!(activity.hot);
     assert!(!activity.metadata_only);
-    assert_eq!(activity.debounce_ms, 60_000);
+    assert_eq!(activity.debounce_ms, 3_000);
     assert!(activity.events >= 1);
     assert!(activity.changed_bytes >= fs::metadata(&document).unwrap().len());
     // The full-text candidate lands with the event reconcile, which can lag
@@ -452,7 +464,20 @@ fn hot_directories_keep_full_text_and_report_activity() {
         "A much larger second hot update that must be debounced\n",
     )
     .unwrap();
-    std::thread::sleep(Duration::from_secs(3));
+    let store = PersistentIndex::open(db.clone()).unwrap();
+    assert_eq!(
+        store.candidates("HOT_CONTENT_MUST_NOT_BE_INDEXED").unwrap(),
+        vec![document.clone()]
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while store.candidates("debounced").unwrap().is_empty() && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        store.candidates("debounced").unwrap(),
+        vec![document.clone()]
+    );
     let cached_size_after: i64 = Connection::open(root.path().join("grepmesh-index.sqlite"))
         .unwrap()
         .query_row(
@@ -572,7 +597,7 @@ async fn rg_byte_bound_is_reported_as_truncated() {
     fs::write(root.path().join("many-matches.txt"), content).unwrap();
 
     let limits = LimitsConfig {
-        max_response_bytes: 64,
+        search_live_output_bytes: 64,
         ..Default::default()
     };
     let backend = LocalBackend::new("A", root.path(), limits);
@@ -637,4 +662,36 @@ fn wait_until_persistent_missing(db: &std::path::Path, query: &str) {
         std::thread::sleep(Duration::from_millis(50));
     }
     panic!("persistent index did not remove {query}");
+}
+
+#[tokio::test]
+async fn a_project_is_found_by_its_name_behind_thousands_of_other_files() {
+    let root = tempfile::tempdir().unwrap();
+    for folder in 0..60 {
+        let folder = root
+            .path()
+            .join(format!("a-{folder:02}/some-rather-long-folder-name"));
+        fs::create_dir_all(&folder).unwrap();
+        for file in 0..60 {
+            fs::write(folder.join(format!("unrelated-file-number-{file}.txt")), "").unwrap();
+        }
+    }
+    let project = root.path().join("projects/exmanager");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(project.join("src/main.rs"), "").unwrap();
+    let backend = LocalBackend::new("A", root.path(), LimitsConfig::default());
+    let outcome = backend
+        .find_paths_bounded("*exmanager*", 64, vec![])
+        .await
+        .unwrap();
+    assert!(!outcome.truncated && !outcome.partial);
+    let found: Vec<_> = outcome.hits.iter().map(|hit| hit.path.clone()).collect();
+    assert_eq!(
+        found,
+        [
+            format!("{}/", project.display()),
+            format!("{}/", project.join("src").display()),
+            project.join("src/main.rs").display().to_string(),
+        ]
+    );
 }

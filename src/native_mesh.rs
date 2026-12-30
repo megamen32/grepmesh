@@ -1,4 +1,6 @@
 //! meshd supplies authenticated machine IDs. Only GrepMesh grants file access.
+#[cfg(unix)]
+use crate::mesh_routes::{greeting, next_routes, with_routes, Routes};
 use crate::{jobs::SearchJobs, mcp::MeshService};
 use anyhow::{ensure, Result};
 use serde_json::{json, Value};
@@ -38,7 +40,7 @@ pub(crate) async fn attach(_: &mut MeshService, _: SearchJobs) -> Result<()> {
 
 #[cfg(unix)]
 pub(crate) async fn attach(service: &mut MeshService, jobs: SearchJobs) -> Result<()> {
-    use crate::topology::{PeerConfig, Topology};
+    use crate::topology::Topology;
     use std::{
         collections::BTreeMap, env, os::unix::fs::MetadataExt, path::PathBuf, sync::Arc,
         time::Duration,
@@ -126,52 +128,50 @@ pub(crate) async fn attach(service: &mut MeshService, jobs: SearchJobs) -> Resul
     });
     service.mesh = Some(mesh.clone());
     tokio::spawn(async move {
+        let mut routes = Routes::default();
         loop {
-            let result: Result<Value, reqwest::Error> = async {
-                mesh.client
-                    .get("http://localhost/v1/peers")
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await
-            }
-            .await;
-            if let Ok(data) = result {
-                let mut peers = pinned.clone();
-                for id in data["peers"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    let Some(name) = grants.get(id) else { continue };
-                    if name == &host
-                        || !mesh
-                            .send(id, json!({"name":"hello"}))
-                            .await
-                            .is_ok_and(|v| v["host"] == *name)
-                    {
-                        continue;
-                    }
-                    let url = format!("meshd://{id}");
-                    peers.retain(|p| p.host_id != *name);
-                    peers.push(PeerConfig {
-                        host_id: name.clone(),
-                        local_url: url.clone(),
-                        routable_url: url,
-                        gptadmin_proxy_url: None,
-                        gptadmin_relay_url: None,
-                    });
-                }
+            if let Ok(next) = greet_all(&mesh, &host, &grants, &routes).await {
+                routes = next;
                 if let Ok(mut current) = topology.write() {
-                    *current = Topology::new(host.clone(), peers);
+                    *current = Topology::new(host.clone(), with_routes(&pinned, &routes, &grants));
                 }
             }
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
     });
     Ok(())
+}
+
+/// Greet every granted machine that meshd lists, and say which routes to use now.
+#[cfg(unix)]
+async fn greet_all(
+    mesh: &Mesh,
+    host: &str,
+    grants: &std::collections::BTreeMap<String, String>,
+    routes: &Routes,
+) -> Result<Routes> {
+    let listed: Value = mesh
+        .client
+        .get("http://localhost/v1/peers")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let mut greetings = Vec::new();
+    for id in listed["peers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let Some(name) = grants.get(id).filter(|name| *name != host) else {
+            continue;
+        };
+        let answer = mesh.send(id, json!({"name":"hello"})).await;
+        greetings.push((id.to_owned(), greeting(answer.ok().as_ref(), name)));
+    }
+    Ok(next_routes(routes, greetings))
 }
 
 #[cfg(unix)]
@@ -189,5 +189,311 @@ async fn dispatch(
         "search_text" | "search_status" | "read_text" | "list_locations" | "list_directory"
         | "find_paths" => crate::server::call_tool(local, jobs, body.clone()).await,
         _ => anyhow::bail!("not a peer read operation"),
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod tests {
+    use super::*;
+    use crate::{
+        backend::LocalBackend,
+        topology::{PeerConfig, Topology},
+    };
+    use std::{
+        collections::BTreeMap,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+        sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+            Arc,
+        },
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{UnixListener, UnixStream},
+        sync::Mutex,
+    };
+
+    /// `attach` reads the process environment, so the scenarios set it in turn.
+    static ENVIRONMENT: Mutex<()> = Mutex::const_new(());
+
+    const BAD_GATEWAY: &[u8] =
+        b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+    /// What meshd does with a question about a search.
+    pub(crate) enum Fault {
+        None,
+        BadGateway,
+        /// The other machine gets the question, its answer is lost.
+        LostAnswer,
+        Silence,
+    }
+
+    /// The fault for a question: its number (0 starts the search), and whether an
+    /// earlier answer already brought places.
+    pub(crate) type Faults = fn(usize, bool) -> Fault;
+
+    #[derive(Default)]
+    struct Seen {
+        questions: AtomicUsize,
+        places: AtomicBool,
+    }
+
+    /// The part of meshd that carries a request to the other machine's GrepMesh.
+    async fn carry(
+        mut caller: UnixStream,
+        target: PathBuf,
+        faults: Faults,
+        seen_before: Arc<Seen>,
+    ) {
+        let (mut seen, mut chunk) = (Vec::new(), [0u8; 8192]);
+        // The body is one JSON object, so it is whole as soon as it parses.
+        let mut request: Value = loop {
+            let read = caller.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "request cut short");
+            seen.extend_from_slice(&chunk[..read]);
+            let text = String::from_utf8_lossy(&seen);
+            if let Some((_, body)) = text.split_once("\r\n\r\n") {
+                if let Ok(body) = serde_json::from_str(body) {
+                    break body;
+                }
+            }
+        };
+        let mut lost = false;
+        if request["body"]["name"] != "hello" {
+            let question = seen_before.questions.fetch_add(1, Relaxed);
+            match faults(question, seen_before.places.load(Relaxed)) {
+                Fault::None => {}
+                Fault::BadGateway => {
+                    caller.write_all(BAD_GATEWAY).await.unwrap();
+                    return;
+                }
+                Fault::LostAnswer => lost = true,
+                Fault::Silence => return std::future::pending().await,
+            }
+        }
+        request["peer"] = json!("id-a");
+        let mut peer = UnixStream::connect(target).await.unwrap();
+        peer.write_all(request.to_string().as_bytes())
+            .await
+            .unwrap();
+        peer.shutdown().await.unwrap();
+        let mut answer = Vec::new();
+        peer.read_to_end(&mut answer).await.unwrap();
+        if String::from_utf8_lossy(&answer).contains(".txt") {
+            seen_before.places.store(true, Relaxed);
+        }
+        if lost {
+            caller.write_all(BAD_GATEWAY).await.unwrap();
+            return;
+        }
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            answer.len()
+        );
+        caller.write_all(head.as_bytes()).await.unwrap();
+        caller.write_all(&answer).await.unwrap();
+    }
+
+    /// A meshd that lists machine B and answers its greetings from the script.
+    async fn greetings_of_b(answers: &'static [&'static [u8]]) -> (tempfile::TempDir, Mesh) {
+        let wire = tempfile::tempdir().unwrap();
+        let socket = wire.path().join("meshd.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let mut answers = answers.iter();
+            while let Ok((mut caller, _)) = listener.accept().await {
+                let mut chunk = [0u8; 8192];
+                let read = caller.read(&mut chunk).await.unwrap();
+                let answer = match chunk[..read].starts_with(b"GET /v1/peers") {
+                    true => ok(r#"{"peers":["id-b"]}"#),
+                    false => answers.next().unwrap().to_vec(),
+                };
+                caller.write_all(&answer).await.unwrap();
+            }
+        });
+        let client = reqwest::Client::builder()
+            .unix_socket(socket)
+            .no_proxy()
+            .build()
+            .unwrap();
+        (wire, Mesh { client })
+    }
+
+    fn ok(body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    #[tokio::test]
+    async fn one_missed_greeting_does_not_send_the_next_search_to_another_address() {
+        const HELLO: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 12\r\nconnection: close\r\n\r\n{\"host\":\"B\"}";
+        let (_wire, mesh) = greetings_of_b(&[HELLO, BAD_GATEWAY]).await;
+        let grants = BTreeMap::from([("id-b".to_owned(), "B".to_owned())]);
+        let plain = |url: &str| PeerConfig {
+            host_id: "B".into(),
+            local_url: url.into(),
+            routable_url: url.into(),
+            gptadmin_proxy_url: None,
+            gptadmin_relay_url: None,
+        };
+        let mut routes = Routes::default();
+        for _ in 0..2 {
+            routes = greet_all(&mesh, "A", &grants, &routes).await.unwrap();
+            let peers = with_routes(&[plain("http://b.invalid/mcp")], &routes, &grants);
+            let urls: Vec<_> = peers.iter().map(|p| p.local_url.as_str()).collect();
+            assert_eq!(urls, ["meshd://id-b"]);
+        }
+    }
+
+    fn service(host: &str, root: &Path, peers: Vec<PeerConfig>) -> MeshService {
+        let local = LocalBackend::new(host, root, Default::default());
+        MeshService::new(local, Topology::new(host, peers))
+    }
+
+    fn question() -> Value {
+        json!({"query":"cedar_needle","hosts":["B"],"mode":"literal","limit":1000})
+    }
+
+    /// Search machine B from machine A for a word that 60 files of B hold.
+    async fn search_over_mesh(faults: Faults) -> Value {
+        search_and_count_jobs(faults).await.0
+    }
+
+    /// The same, with the number of searches that ran on B.
+    async fn search_and_count_jobs(faults: Faults) -> (Value, usize) {
+        let (_files, a, jobs_of_b) = machine_a(faults).await;
+        let jobs = SearchJobs::default();
+        let job = jobs
+            .start(a, serde_json::from_value(question()).unwrap())
+            .unwrap();
+        for _ in 0..200 {
+            if !jobs.is_running(&job) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        (jobs.snapshot(&job).unwrap(), jobs_of_b.count())
+    }
+
+    /// Machine A with its mesh to machine B, and the folders both stand on.
+    pub(crate) async fn machine_a(
+        faults: Faults,
+    ) -> ([tempfile::TempDir; 3], MeshService, SearchJobs) {
+        let (files_a, files_b, wire) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        for number in 0..60 {
+            let long = "x".repeat(3_000);
+            let text = format!("{long}\n{long} cedar_needle\n{long}\n");
+            std::fs::write(files_b.path().join(format!("{number}.txt")), text).unwrap();
+        }
+        std::fs::set_permissions(wire.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let meshd = wire.path().join("meshd.sock");
+        let target = wire.path().join("grepmesh.sock");
+        let listener = UnixListener::bind(&meshd).unwrap();
+        let seen = Arc::new(Seen::default());
+        tokio::spawn(async move {
+            while let Ok((caller, _)) = listener.accept().await {
+                tokio::spawn(carry(caller, target.clone(), faults, seen.clone()));
+            }
+        });
+
+        let environment = ENVIRONMENT.lock().await;
+        std::env::set_var("GREPMESH_MESHD_SOCKET", &meshd);
+        std::env::set_var("GREPMESH_TRUSTED_READERS", r#"{"id-a":"A"}"#);
+        let mut b = service("B", files_b.path(), vec![]);
+        let jobs_of_b = SearchJobs::default();
+        attach(&mut b, jobs_of_b.clone()).await.unwrap();
+        drop(environment);
+
+        let url = "meshd://id-b".to_owned();
+        let mut a = service(
+            "A",
+            files_a.path(),
+            vec![PeerConfig {
+                host_id: "B".into(),
+                local_url: url.clone(),
+                routable_url: url,
+                gptadmin_proxy_url: None,
+                gptadmin_relay_url: None,
+            }],
+        );
+        a.native_full_access = true;
+        a.mesh = b.mesh.clone();
+        ([files_a, files_b, wire], a, jobs_of_b)
+    }
+
+    fn assert_whole(data: &Value) {
+        let found = data["results"].as_array().unwrap().len();
+        assert_eq!(found, 60, "{}", data["host_status"]);
+        assert_eq!(data["state"], "complete", "{}", data["host_status"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_of_long_lines_from_another_machine_arrives_whole() {
+        assert_whole(&search_over_mesh(|_, _| Fault::None).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_broken_answer_between_pages_does_not_end_the_search() {
+        assert_whole(
+            &search_over_mesh(|question, _| match question {
+                1 => Fault::BadGateway,
+                _ => Fault::None,
+            })
+            .await,
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_machine_that_stops_answering_is_named_as_partial() {
+        let data = search_over_mesh(|question, _| match question {
+            0 => Fault::None,
+            _ => Fault::BadGateway,
+        })
+        .await;
+        let status = &data["host_status"][0];
+        assert_eq!(status["host_id"], "B");
+        assert_eq!(status["state"], "partial", "{status}");
+        assert!(status["error"].as_str().unwrap().contains("polling failed"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn places_that_arrived_stay_when_the_machine_falls_silent() {
+        let (_files, a, _) = machine_a(|_, places| match places {
+            true => Fault::Silence,
+            false => Fault::None,
+        })
+        .await;
+        let found = a
+            .call_search(serde_json::from_value(question()).unwrap())
+            .await
+            .unwrap();
+        let places = found.data["results"].as_array().unwrap().len();
+        assert!(places > 0, "{:?}", found.host_status);
+        assert!(found.partial);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_first_answer_neither_loses_the_machine_nor_doubles_its_work() {
+        let first_undelivered: Faults = |question, _| match question {
+            0 => Fault::BadGateway,
+            _ => Fault::None,
+        };
+        let first_answer_lost: Faults = |question, _| match question {
+            0 => Fault::LostAnswer,
+            _ => Fault::None,
+        };
+        for faults in [first_undelivered, first_answer_lost] {
+            let (data, searches) = search_and_count_jobs(faults).await;
+            assert_whole(&data);
+            assert_eq!(searches, 1);
+        }
     }
 }

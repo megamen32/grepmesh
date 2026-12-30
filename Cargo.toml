@@ -1,6 +1,6 @@
 [package]
 name = "grepmesh"
-version = "0.2.23"
+version = "0.2.37"
 edition = "2021"
 
 [[bin]]
@@ -21,6 +21,7 @@ axum = "0.7"
 clap = { version = "4", features = ["derive"] }
 globset = "0.4"
 regex = "1"
+regex-syntax = "0.8"
 notify = "6"
 futures = "0.3"
 getrandom = "0.4"
@@ -41,6 +42,7 @@ sha2 = "0.10.9"
 hmac = "0.12"
 tar = "0.4"
 tempfile = "3"
+zstd = "0.13"
 oar-ocr = { version = "0.9.1", features = ["auto-download"], optional = true }
 image = { version = "0.25.10", optional = true }
 png = { version = "0.18.1", optional = true }

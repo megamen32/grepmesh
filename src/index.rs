@@ -1,3 +1,7 @@
+use crate::body_refs::{
+    can_reuse_stored_body, next_representative, plan_body_release, plan_body_write, BodyAction,
+    BodyRef, BodyRelease,
+};
 use crate::{
     backend::IndexState,
     config::{IndexActivityConfig, OcrConfig, SttConfig},
@@ -12,6 +16,8 @@ use notify::{
 };
 use rusqlite::{ffi, params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
@@ -26,8 +32,142 @@ type IndexMap = BTreeMap<String, BTreeSet<PathBuf>>;
 type DirectoryScan = (usize, IndexMap, Vec<IndexedDocument>, Vec<PathBuf>);
 const MAX_PENDING_OCR: usize = 65_536;
 const MAX_WATCH_RECOVERY_UNITS: usize = 65_536;
+const CACHE_BACKFILL_ROWS: usize = 2_000;
 const SQLITE_WRITE_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_millis(250), Duration::from_secs(1)];
+
+/// Content identity of an indexed body. Equal bodies get equal digests whatever
+/// their paths are, so a later body-deduplication step can group on it.
+pub(crate) fn body_content_hash(body: &str) -> String {
+    format!("{:x}", Sha256::digest(body.as_bytes()))
+}
+
+/// Digest recorded in the cache for one indexed file, together with the file
+/// fingerprint (size and mtime) it was recorded under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachedDigest {
+    pub size: u64,
+    pub mtime_ns: String,
+    pub sha256: String,
+}
+
+/// Where a duplicate scan gets a file's digest from.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DigestSource {
+    Index(String),
+    Disk,
+}
+
+/// Pure decision: a cached digest replaces hashing the file only while the
+/// file still has the size and mtime the digest was recorded under.
+pub(crate) fn digest_source(
+    cached: Option<&CachedDigest>,
+    size: u64,
+    mtime_ns: u128,
+) -> DigestSource {
+    match cached {
+        Some(digest) if digest.size == size && digest.mtime_ns == mtime_ns.to_string() => {
+            DigestSource::Index(digest.sha256.clone())
+        }
+        _ => DigestSource::Disk,
+    }
+}
+
+/// Pure decision: the cache table predates the content_hash column.
+fn content_hash_column_missing(columns: &[String]) -> bool {
+    !columns.iter().any(|column| column == "content_hash")
+}
+
+/// Adds the nullable content_hash column to an existing cache table. Rows
+/// that predate it stay NULL until their document is indexed again.
+fn ensure_content_hash_column(connection: &Connection) -> Result<(), String> {
+    let columns = table_columns(connection, "grepmesh_extraction_cache")?;
+    if !content_hash_column_missing(&columns) {
+        return Ok(());
+    }
+    if let Err(error) = connection
+        .execute_batch("ALTER TABLE grepmesh_extraction_cache ADD COLUMN content_hash TEXT")
+    {
+        // Another connection may have added the column between the check and
+        // the ALTER; that outcome is success, anything else is not.
+        let after = table_columns(connection, "grepmesh_extraction_cache")?;
+        if content_hash_column_missing(&after) {
+            return Err(error.to_string());
+        }
+    }
+    Ok(())
+}
+
+fn table_columns(connection: &Connection, table: &str) -> Result<Vec<String>, String> {
+    let mut statement = connection
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|error| error.to_string())?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    Ok(columns)
+}
+
+#[cfg(target_os = "linux")]
+fn written_bytes() -> Option<u64> {
+    fs::read_to_string("/proc/thread-self/io")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("write_bytes: ")?.parse().ok())
+}
+
+#[cfg(target_os = "macos")]
+fn written_bytes() -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::uninit();
+    // SAFETY: the buffer matches RUSAGE_INFO_V2; only read it on success.
+    unsafe {
+        (libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            info.as_mut_ptr().cast(),
+        ) == 0)
+            .then(|| info.assume_init().ri_diskio_byteswritten)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn written_bytes() -> Option<u64> {
+    None
+}
+
+// Leave time for intake after expensive merges without starving maintenance.
+fn merge_delay(elapsed: Duration) -> Duration {
+    elapsed
+        .saturating_mul(4)
+        .clamp(Duration::from_millis(100), Duration::from_secs(5))
+}
+
+fn write_delay(before: u64, after: u64, elapsed: Duration) -> Duration {
+    // One microsecond per byte = 1 MB/s, amortized after each commit.
+    Duration::from_micros(after.saturating_sub(before)).saturating_sub(elapsed)
+}
+
+fn rebuild_delay(previous: (u64, Instant), bytes: u64, now: Instant) -> ((u64, Instant), Duration) {
+    let delay = write_delay(previous.0, bytes, now.saturating_duration_since(previous.1));
+    ((bytes, now + delay), delay)
+}
+
+fn paced_write<T>(write: impl FnOnce() -> T) -> T {
+    let before = written_bytes();
+    let started = Instant::now();
+    let result = write();
+    if let (Some(before), Some(after)) = (before, written_bytes()) {
+        let delay = write_delay(before, after, started.elapsed());
+        if !delay.is_zero() {
+            thread::sleep(delay);
+        }
+    }
+    result
+}
+
+static WRITE_RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn retry_sqlite_write<T, F>(mut operation: F) -> Result<T, String>
 where
@@ -42,15 +182,81 @@ where
         match operation() {
             Ok(value) => return Ok(value),
             Err(error)
-                if error.contains("database is locked")
+                if (error.contains("database is locked")
+                    || error.contains("database table is locked")
+                    || error.contains("database is busy"))
                     && attempt < SQLITE_WRITE_RETRY_DELAYS.len() =>
             {
+                WRITE_RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 thread::sleep(delay);
             }
             Err(error) => return Err(error),
         }
     }
     unreachable!("SQLite write retry sequence always returns")
+}
+
+fn watch_with_capacity_retry(
+    path: &Path,
+    mut watch: impl FnMut(&Path) -> notify::Result<()>,
+    mut exhausted: impl FnMut(),
+) -> notify::Result<()> {
+    match watch(path) {
+        Err(error) if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) => {
+            exhausted();
+            watch(path)
+        }
+        result => result,
+    }
+}
+
+fn restore_watch(
+    start: &Path,
+    root: &Path,
+    excludes: &GlobSet,
+    watch: &mut impl FnMut(&Path) -> notify::Result<()>,
+) -> bool {
+    watch(start).is_ok()
+        && register_watch_subtree(start, root, excludes, &mut |path| {
+            if path == start {
+                Ok(())
+            } else {
+                watch(path)
+            }
+        })
+        .is_empty()
+}
+
+fn retry_watch_page(
+    missing: &mut VecDeque<(PathBuf, bool)>,
+    limit: usize,
+    mut resolved: impl FnMut(&Path, bool) -> bool,
+) -> usize {
+    let before = missing.len();
+    for _ in 0..limit.min(before) {
+        let (path, recursive) = missing.pop_front().unwrap();
+        if !resolved(&path, recursive) {
+            missing.push_back((path, recursive));
+        }
+    }
+    before - missing.len()
+}
+
+fn register_root_backend(
+    root: &Path,
+    excludes: &GlobSet,
+    native_recursive: bool,
+    mut watch: impl FnMut(&Path, RecursiveMode) -> notify::Result<()>,
+) -> Vec<(PathBuf, notify::Error)> {
+    // notify 6 restarts FSEvents and clones every subscription on each watch().
+    if native_recursive && !excluded(root, root, excludes) {
+        if watch(root, RecursiveMode::Recursive).is_ok() {
+            return Vec::new();
+        }
+    }
+    register_watch_root(root, excludes, &mut |path| {
+        watch(path, RecursiveMode::NonRecursive)
+    })
 }
 
 fn register_watch_root(
@@ -75,6 +281,16 @@ fn register_watch_subtree(
     excludes: &GlobSet,
     watch: &mut impl FnMut(&Path) -> notify::Result<()>,
 ) -> Vec<(PathBuf, notify::Error)> {
+    register_watch_pages(start, root, excludes, watch, MAX_WATCH_RECOVERY_UNITS)
+}
+
+fn register_watch_pages(
+    start: &Path,
+    root: &Path,
+    excludes: &GlobSet,
+    watch: &mut impl FnMut(&Path) -> notify::Result<()>,
+    page_size: usize,
+) -> Vec<(PathBuf, notify::Error)> {
     let mut failures = Vec::new();
     let mut remaining = VecDeque::from([start.to_path_buf()]);
     let root_device = fs::symlink_metadata(root)
@@ -82,8 +298,14 @@ fn register_watch_subtree(
         .and_then(|meta| device_id(&meta));
     let mut attempted = 0;
     while let Some(unit) = remaining.pop_front() {
-        let Ok(meta) = fs::symlink_metadata(&unit) else {
-            continue;
+        let meta = match fs::symlink_metadata(&unit) {
+            Ok(meta) => meta,
+            Err(error) => {
+                if unit == root || error.kind() != ErrorKind::NotFound {
+                    failures.push((unit, notify::Error::io(error)));
+                }
+                continue;
+            }
         };
         if !meta.is_dir()
             || meta.file_type().is_symlink()
@@ -92,14 +314,11 @@ fn register_watch_subtree(
         {
             continue;
         }
-        attempted += 1;
-        if attempted > MAX_WATCH_RECOVERY_UNITS {
-            failures.push((
-                unit.clone(),
-                notify::Error::generic("bounded watch recovery exhausted").add_path(unit),
-            ));
-            break;
+        if attempted == page_size {
+            thread::yield_now();
+            attempted = 0;
         }
+        attempted += 1;
         if let Err(error) = watch(&unit) {
             if watch_path_not_found(&error) {
                 // The directory may disappear after metadata inspection and
@@ -110,42 +329,92 @@ fn register_watch_subtree(
             // Register individual directories on the same watcher: recursive
             // notify6 traversal cannot apply our excludes and can exhaust the
             // user's watches inside node_modules or build output.
-            let exhausted = matches!(error.kind, notify::ErrorKind::MaxFilesWatch);
             failures.push((unit.clone(), error));
-            if exhausted {
-                break;
-            }
         }
-        if let Ok(children) = fs::read_dir(&unit) {
-            remaining.extend(children.filter_map(|entry| {
-                let entry = entry.ok()?;
-                entry.file_type().ok()?.is_dir().then(|| entry.path())
-            }));
+        match fs::read_dir(&unit) {
+            Ok(children) => remaining.extend(children.filter_map(|entry| {
+                match entry.and_then(|e| Ok((e.file_type()?, e.path()))) {
+                    Ok((kind, path)) => kind.is_dir().then_some(path),
+                    Err(error) => {
+                        if error.kind() != ErrorKind::NotFound {
+                            failures.push((unit.clone(), notify::Error::io(error)));
+                        }
+                        None
+                    }
+                }
+            })),
+            Err(error) if unit == root || error.kind() != ErrorKind::NotFound => {
+                failures.push((unit, notify::Error::io(error)))
+            }
+            Err(_) => (),
         }
     }
     failures
 }
 
-#[derive(Default)]
+mod event_queue;
+mod ranked_plan;
+pub(crate) mod recent;
+mod rename;
+mod scan_journal;
+
+#[derive(Default, Debug, Clone)]
 struct PendingIndexEvent {
+    source: Option<PathBuf>,
     count: u64,
     new_subtree: bool,
+    renamed: bool,
 }
 
-fn rebuild_wait_ms(now: u64, last: Option<u64>, interval: u64, hot_until: u64) -> u64 {
-    let remaining = last
-        .map(|last| {
-            last.saturating_add(interval)
-                .max(hot_until)
-                .saturating_sub(now)
-        })
-        .unwrap_or(0);
-    // An expired deadline was already attempted or deferred. Retry on the
-    // normal maintenance tick; a filesystem event can wake us earlier.
-    match remaining {
-        1..=30_000 => remaining,
-        _ => 30_000,
+type HotBatches = BTreeMap<PathBuf, (Instant, BTreeSet<PathBuf>)>;
+struct EventSchedule<'a> {
+    batches: &'a mut HotBatches,
+    started: Instant,
+    immediate: &'a BTreeSet<PathBuf>,
+    jobs: &'a BTreeMap<PathBuf, event_queue::Job>,
+}
+
+fn next_hot_deadline(batches: &HotBatches) -> Option<Instant> {
+    batches.values().map(|(deadline, _)| *deadline).min()
+}
+
+fn schedule_paths(
+    mut batches: HotBatches,
+    changes: impl IntoIterator<Item = (PathBuf, PathBuf, u64)>,
+    started: Instant,
+    now: Instant,
+) -> (HotBatches, BTreeSet<PathBuf>) {
+    let mut ready = BTreeSet::new();
+    for (path, bucket, delay_ms) in changes {
+        if delay_ms > 2_000 {
+            // A later edit must not push out the first edit's deadline.
+            let deadline = started
+                .checked_add(Duration::from_millis(delay_ms))
+                .unwrap_or(now);
+            batches
+                .entry(bucket)
+                .or_insert_with(|| (deadline, BTreeSet::new()))
+                .1
+                .insert(path);
+        } else {
+            if let Some((_, queued)) = batches.get_mut(&bucket) {
+                queued.remove(&path);
+            }
+            ready.insert(path);
+        }
     }
+    batches.retain(|_, (deadline, queued)| {
+        if *deadline <= now {
+            ready.append(queued);
+        }
+        !queued.is_empty()
+    });
+    (batches, ready)
+}
+
+fn needs_subtree_scan(target: bool, is_dir: Option<bool>) -> bool {
+    // A racing or inaccessible target still needs a durable recovery request.
+    target && is_dir != Some(false)
 }
 
 fn new_subtree_event(kind: EventKind) -> bool {
@@ -160,6 +429,7 @@ fn new_subtree_event(kind: EventKind) -> bool {
 
 #[derive(Clone, Debug)]
 struct IndexedDocument {
+    stamp: Option<String>,
     path: PathBuf,
     body: String,
     size: u64,
@@ -178,6 +448,259 @@ pub struct IndexTextHit {
 pub struct IndexedSearch {
     pub hits: Vec<IndexTextHit>,
     pub truncated: bool,
+    /// Why the index was not read to the end.
+    pub problem: Option<String>,
+}
+
+/// The largest indexed text one search reads.
+const BODY_BUDGET: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
+
+/// Shared bodies: one FTS row per content hash, referenced by path through
+/// grepmesh_path_bodies. Legacy rows (grepmesh_document_rows) stay as they are.
+fn path_body_hash(connection: &Connection, path: &str) -> Result<Option<String>, String> {
+    connection
+        .query_row(
+            "SELECT content_hash FROM grepmesh_path_bodies WHERE path=?1",
+            params![path],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+}
+
+fn body_ref_row(connection: &Connection, hash: &str) -> Result<Option<BodyRef>, String> {
+    connection
+        .query_row(
+            "SELECT fts_rowid, refs FROM grepmesh_body_refs WHERE content_hash=?1",
+            params![hash],
+            |row| {
+                Ok(BodyRef {
+                    fts_rowid: row.get(0)?,
+                    refs: row.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+}
+
+fn fts_row_holds(connection: &Connection, rowid: i64, body: &str) -> Result<bool, String> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM grepmesh_documents WHERE rowid=?1 AND body=?2)",
+            params![rowid, body],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())
+}
+
+fn fts_path_of(connection: &Connection, rowid: i64) -> Result<Option<String>, String> {
+    connection
+        .query_row(
+            "SELECT path FROM grepmesh_documents WHERE rowid=?1",
+            params![rowid],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+}
+
+fn first_path_for_hash(connection: &Connection, hash: &str) -> Result<Option<String>, String> {
+    connection
+        .query_row(
+            "SELECT path FROM grepmesh_path_bodies WHERE content_hash=?1 ORDER BY path LIMIT 1",
+            params![hash],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())
+}
+
+/// The shared body row exists and its FTS row still holds exactly \`body\`.
+fn shared_body_intact(connection: &Connection, hash: &str, body: &str) -> Result<bool, String> {
+    match body_ref_row(connection, hash)? {
+        Some(known) => fts_row_holds(connection, known.fts_rowid, body),
+        None => Ok(false),
+    }
+}
+
+/// The shared body row exists and its FTS row is still present, whatever its text.
+fn shared_body_present(connection: &Connection, hash: &str) -> Result<bool, String> {
+    match body_ref_row(connection, hash)? {
+        Some(known) => connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM grepmesh_documents WHERE rowid=?1)",
+                params![known.fts_rowid],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string()),
+        None => Ok(false),
+    }
+}
+
+/// Attaches this path to the shared body for \`body\`, inserting the body once.
+/// Returns false when the stored reference is stale; the caller then writes
+/// the legacy way (a duplicate is preferable to a lost body).
+fn write_shared_body(connection: &Connection, path: &str, body: &str) -> Result<bool, String> {
+    let hash = body_content_hash(body);
+    let existing = body_ref_row(connection, &hash)?;
+    if let Some(known) = existing {
+        if !fts_row_holds(connection, known.fts_rowid, body)? {
+            return Ok(false);
+        }
+    }
+    match plan_body_write(existing, None, &hash).action {
+        BodyAction::InsertBody => {
+            connection
+                .execute(
+                    "INSERT INTO grepmesh_documents(path, body) VALUES (?1, ?2)",
+                    params![path, body],
+                )
+                .map_err(|error| error.to_string())?;
+            let fts_rowid = connection.last_insert_rowid();
+            connection
+                .execute(
+                    "INSERT INTO grepmesh_body_refs(content_hash, fts_rowid, refs) VALUES (?1, ?2, 1)",
+                    params![hash, fts_rowid],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        BodyAction::ReuseBody { .. } => {
+            connection
+                .execute(
+                    "UPDATE grepmesh_body_refs SET refs=refs+1 WHERE content_hash=?1",
+                    params![hash],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        BodyAction::Keep => return Ok(false),
+    }
+    connection
+        .execute(
+            "INSERT INTO grepmesh_path_bodies(path, content_hash) VALUES (?1, ?2) \
+             ON CONFLICT(path) DO UPDATE SET content_hash=excluded.content_hash",
+            params![path, hash],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+/// Drops this path's reference to its shared body. The body goes with its last
+/// reference; otherwise a remaining path takes over the body's search path.
+/// Drops this path's claim on a shared body; true when it had one. Such a path
+/// has no FTS row of its own, so callers have nothing more to look for.
+fn release_shared_path(connection: &Connection, path: &str) -> Result<bool, String> {
+    let Some(hash) = path_body_hash(connection, path)? else {
+        return Ok(false);
+    };
+    connection
+        .execute(
+            "DELETE FROM grepmesh_path_bodies WHERE path=?1",
+            params![path],
+        )
+        .map_err(|error| error.to_string())?;
+    connection
+        .execute(
+            "UPDATE grepmesh_body_refs SET refs=refs-1 WHERE content_hash=?1",
+            params![hash],
+        )
+        .map_err(|error| error.to_string())?;
+    let Some(body) = body_ref_row(connection, &hash)? else {
+        return Ok(true);
+    };
+    match plan_body_release(body.refs) {
+        BodyRelease::DeleteBody => {
+            connection
+                .execute(
+                    "DELETE FROM grepmesh_documents WHERE rowid=?1",
+                    params![body.fts_rowid],
+                )
+                .map_err(|error| error.to_string())?;
+            connection
+                .execute(
+                    "DELETE FROM grepmesh_body_refs WHERE content_hash=?1",
+                    params![hash],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        BodyRelease::Keep => {
+            if let Some(current) = fts_path_of(connection, body.fts_rowid)? {
+                let remaining = first_path_for_hash(connection, &hash)?;
+                if let Some(next) = next_representative(&current, path, remaining.as_deref()) {
+                    connection
+                        .execute(
+                            "UPDATE grepmesh_documents SET path=?1 WHERE rowid=?2",
+                            params![next, body.fts_rowid],
+                        )
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn upsert_shared_fingerprint(
+    connection: &Connection,
+    path: &str,
+    size: u64,
+    mtime_ns: impl std::fmt::Display,
+    content_hash: &str,
+) -> Result<(), String> {
+    connection
+        .execute(
+            "INSERT INTO grepmesh_extraction_cache(path,size,mtime_ns,body,content_hash) VALUES (?1,?2,?3,'',?4) \
+             ON CONFLICT(path) DO UPDATE SET size=excluded.size,mtime_ns=excluded.mtime_ns,body='',content_hash=excluded.content_hash",
+            params![path, size as i64, mtime_ns.to_string(), content_hash],
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+fn clear_ocr_state(
+    connection: &Connection,
+    path: &str,
+    size: u64,
+    mtime_ns: impl std::fmt::Display,
+) -> Result<(), String> {
+    let mtime = mtime_ns.to_string();
+    connection
+        .execute(
+            "DELETE FROM grepmesh_pending_ocr WHERE path=?1",
+            params![path],
+        )
+        .map_err(|error| error.to_string())?;
+    connection
+        .execute(
+            "DELETE FROM grepmesh_ocr_attempts WHERE path=?1 AND size=?2 AND mtime_ns=?3",
+            params![path, size as i64, mtime],
+        )
+        .map_err(|error| error.to_string())?;
+    connection
+        .execute(
+            "DELETE FROM grepmesh_ocr_empty_results WHERE path=?1 AND size=?2 AND mtime_ns=?3",
+            params![path, size as i64, mtime],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Pure decision for the v4 trigger upgrade. A database that already ran the v3
+/// upgrade has a reconciled row map; v4 must not rebuild it, or every legacy
+/// index is rewritten on open.
+fn trigger_upgrade_reconciles_rows(v3_upgraded: bool) -> bool {
+    !v3_upgraded
+}
+
+fn mark_document_rows_ready(connection: &Connection) -> Result<(), String> {
+    connection
+        .execute(
+            "INSERT INTO grepmesh_metadata(key, value) VALUES ('document_rows_v1', '1') \
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value IS NOT excluded.value",
+            [],
+        )
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 fn indexed_root_has_documents(connection: &Connection, root: &Path) -> Result<bool, String> {
@@ -187,7 +710,7 @@ fn indexed_root_has_documents(connection: &Connection, root: &Path) -> Result<bo
     let prefix = format!("{stem}{separator}");
     let upper = format!("{stem}{}", char::from_u32(separator as u32 + 1).unwrap());
     connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM grepmesh_document_rows WHERE path=?1 OR (path>=?2 AND path<?3))",
+        "SELECT EXISTS(SELECT 1 FROM grepmesh_document_paths WHERE path=?1 OR (path>=?2 AND path<?3))",
         params![root_text.as_ref(), prefix, upper],
         |row| row.get(0),
     ).map_err(|error| error.to_string())
@@ -198,6 +721,8 @@ struct RebuildState<'a> {
     candidates: &'a Arc<RwLock<BTreeMap<String, BTreeSet<PathBuf>>>>,
     ready_roots: &'a Arc<RwLock<BTreeSet<PathBuf>>>,
     persistent: Option<&'a PersistentIndex>,
+    /// Rows already serve search, so the pass only checks and never rebuilds.
+    serving_existing: bool,
 }
 
 struct ScanContext<'a> {
@@ -227,9 +752,42 @@ fn device_id(_: &fs::Metadata) -> Option<u64> {
 
 #[derive(Clone, Debug)]
 pub struct PersistentIndex {
+    readers: Arc<Mutex<Vec<Connection>>>,
+    recent: Arc<Mutex<VecDeque<PathBuf>>>,
+    writer: Arc<Mutex<()>>,
     path: PathBuf,
     schema_initialized: Arc<Mutex<bool>>,
     source_policy: Option<Arc<SourcePolicy>>,
+}
+
+struct ReadSnapshot<'a> {
+    started: Instant,
+    pool: &'a Mutex<Vec<Connection>>,
+    connection: Option<Connection>,
+}
+
+impl std::ops::Deref for ReadSnapshot<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.connection.as_ref().unwrap()
+    }
+}
+
+impl Drop for ReadSnapshot<'_> {
+    fn drop(&mut self) {
+        let c = self.connection.take().unwrap();
+        if self.started.elapsed() >= Duration::from_secs(5) {
+            tracing::warn!(elapsed_ms=self.started.elapsed().as_millis() as u64,thread=?thread::current().id(),"long SQLite read snapshot released");
+        }
+        c.progress_handler(0, None::<fn() -> bool>);
+        if c.execute_batch("ROLLBACK").is_ok() {
+            if let Ok(mut idle) = self.pool.lock() {
+                if idle.len() < 4 {
+                    idle.push(c);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -323,6 +881,12 @@ pub struct CacheBodyCompactionBatch {
 }
 
 impl PersistentIndex {
+    fn write_lease(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        self.writer
+            .lock()
+            .map_err(|_| "index writer lock poisoned".into())
+    }
+
     fn enable_persistent_wal(connection: &Connection) -> Result<(), String> {
         let mut enabled = 1i32;
         // SAFETY: the connection owns a live sqlite3 handle for this call;
@@ -362,6 +926,106 @@ impl PersistentIndex {
         Ok(store)
     }
 
+    fn schedule_fts_merges(c: &Connection) -> rusqlite::Result<()> {
+        c.execute(
+            "INSERT INTO grepmesh_documents(grepmesh_documents,rank)
+                   SELECT 'automerge',0 WHERE NOT EXISTS
+                   (SELECT 1 FROM grepmesh_documents_config WHERE k='automerge' AND v=0)",
+            [],
+        )?;
+        // Leave headroom for bursts between bounded merges, retaining a finite safety limit.
+        c.execute(
+            "INSERT INTO grepmesh_documents(grepmesh_documents,rank)
+             SELECT 'crisismerge',64 WHERE NOT EXISTS
+             (SELECT 1 FROM grepmesh_documents_config WHERE k='crisismerge' AND v=64)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    fn merge_step(c: &Connection) -> rusqlite::Result<bool> {
+        let before = c.total_changes();
+        c.execute(
+            "INSERT INTO grepmesh_documents(grepmesh_documents,rank) VALUES('merge',8)",
+            [],
+        )?;
+        Ok(c.total_changes() - before > 1)
+    }
+
+    fn checkpoint(c: &Connection, bytes: u64, threshold: u64) -> rusqlite::Result<(i64, i64)> {
+        let (log, done): (i64, i64) = c.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+            Ok((row.get(1)?, row.get(2)?))
+        })?;
+        if bytes >= threshold && log >= 0 && log == done {
+            // Dedicated maintenance handle: never wait for a reader or another writer.
+            c.busy_timeout(Duration::ZERO)?;
+            let result = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i64>(0)
+            });
+            c.busy_timeout(Duration::from_secs(10))?;
+            result?;
+        }
+        Ok((log, done))
+    }
+
+    fn start_fts_maintenance(&self, c: Connection) {
+        let writer = Arc::downgrade(&self.writer);
+        let path = self.path.clone();
+        thread::spawn(move || {
+            let mut delay = Duration::from_secs(1);
+            let mut checkpoint = Instant::now();
+            loop {
+                thread::sleep(delay);
+                // PASSIVE can sync the database while intake appends to the WAL.
+                if checkpoint.elapsed() >= Duration::from_secs(5) {
+                    if writer.strong_count() == 0 {
+                        break;
+                    }
+                    let mut wal = path.as_os_str().to_owned();
+                    wal.push("-wal");
+                    let bytes = fs::metadata(wal).map_or(0, |m| m.len());
+                    match Self::checkpoint(&c, bytes, 512_000_000) {
+                        Ok((log, done)) if log - done >= 16384 => {
+                            tracing::warn!(
+                                log,
+                                done,
+                                bytes,
+                                "WAL checkpoint lag; check active readers"
+                            );
+                            if bytes >= 512_000_000 {
+                                delay = Duration::from_secs(5);
+                                continue;
+                            }
+                        }
+                        Err(error) => tracing::warn!(%error, "passive WAL checkpoint failed"),
+                        _ => {}
+                    }
+                    checkpoint = Instant::now();
+                }
+                let Some(writer) = writer.upgrade() else {
+                    break;
+                };
+                if crate::rebuild_guard::disk_block(&path).is_some() {
+                    delay = Duration::from_secs(5);
+                    continue;
+                }
+                // A busy event stream can otherwise skip every maintenance turn.
+                let Ok(_lease) = writer.lock() else {
+                    break;
+                };
+                let started = Instant::now();
+                delay = match Self::merge_step(&c) {
+                    Ok(true) => merge_delay(started.elapsed()),
+                    Ok(false) => Duration::from_secs(1),
+                    Err(error) => {
+                        tracing::warn!(%error, "incremental FTS merge failed");
+                        Duration::from_secs(5)
+                    }
+                };
+            }
+        });
+    }
+
     fn open_for_service(path: PathBuf) -> Result<(Self, Connection), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
@@ -369,6 +1033,9 @@ impl PersistentIndex {
         let store = Self {
             path,
             schema_initialized: Arc::new(Mutex::new(false)),
+            readers: Arc::default(),
+            recent: Arc::default(),
+            writer: Arc::default(),
             source_policy: None,
         };
         // Keep one idle handle (no transaction) so SQLite doesn't rebuild
@@ -388,6 +1055,9 @@ impl PersistentIndex {
         let store = Self {
             path,
             schema_initialized: Arc::new(Mutex::new(false)),
+            readers: Arc::default(),
+            recent: Arc::default(),
+            writer: Arc::default(),
             source_policy: None,
         };
         // Maintenance must coexist with the live index writer. The normal
@@ -415,7 +1085,7 @@ impl PersistentIndex {
         }
         let trigger_ready: Option<String> = connection
             .query_row(
-                "SELECT value FROM grepmesh_metadata WHERE key='cache_update_trigger_v3'",
+                "SELECT value FROM grepmesh_metadata WHERE key='cache_update_trigger_v4'",
                 [],
                 |row| row.get(0),
             )
@@ -450,7 +1120,9 @@ impl PersistentIndex {
                 .map_err(|error| error.to_string())?;
             connection
                 .execute_batch(
-                    "CREATE TABLE IF NOT EXISTS grepmesh_pending_ocr (path TEXT PRIMARY KEY);\
+                    "CREATE TABLE IF NOT EXISTS grepmesh_file_versions(path TEXT PRIMARY KEY,stamp TEXT NOT NULL);\
+                     CREATE TRIGGER IF NOT EXISTS grepmesh_version_delete AFTER DELETE ON grepmesh_extraction_cache BEGIN DELETE FROM grepmesh_file_versions WHERE path=OLD.path; END;\
+                     CREATE TABLE IF NOT EXISTS grepmesh_pending_ocr (path TEXT PRIMARY KEY);\
                  CREATE TABLE IF NOT EXISTS grepmesh_ocr_holds (path TEXT PRIMARY KEY, task_id TEXT NOT NULL);\
                  CREATE TABLE IF NOT EXISTS grepmesh_ocr_results (path TEXT PRIMARY KEY, task_id TEXT NOT NULL, body TEXT NOT NULL);\
                  CREATE TRIGGER IF NOT EXISTS grepmesh_release_ocr_result AFTER DELETE ON grepmesh_pending_ocr BEGIN \
@@ -469,6 +1141,19 @@ impl PersistentIndex {
                    path TEXT PRIMARY KEY,\
                    fts_rowid INTEGER NOT NULL UNIQUE\
                  );\
+                 CREATE TABLE IF NOT EXISTS grepmesh_body_refs (\
+                   content_hash TEXT PRIMARY KEY,\
+                   fts_rowid INTEGER NOT NULL,\
+                   refs INTEGER NOT NULL\
+                 );\
+                 CREATE TABLE IF NOT EXISTS grepmesh_path_bodies (\
+                   path TEXT PRIMARY KEY,\
+                   content_hash TEXT NOT NULL\
+                 );\
+                 CREATE INDEX IF NOT EXISTS grepmesh_path_bodies_content_hash \
+                 ON grepmesh_path_bodies(content_hash);\
+                 CREATE INDEX IF NOT EXISTS grepmesh_body_refs_fts_rowid ON grepmesh_body_refs(fts_rowid);\
+                 CREATE VIEW IF NOT EXISTS grepmesh_document_paths AS SELECT path, fts_rowid FROM grepmesh_document_rows UNION ALL SELECT pb.path, br.fts_rowid FROM grepmesh_path_bodies AS pb JOIN grepmesh_body_refs AS br ON br.content_hash=pb.content_hash;\
                  CREATE TRIGGER IF NOT EXISTS grepmesh_cache_rows_after_insert \
                  AFTER INSERT ON grepmesh_extraction_cache BEGIN \
                    DELETE FROM grepmesh_document_rows WHERE path=NEW.path; \
@@ -486,10 +1171,26 @@ impl PersistentIndex {
                  END;",
                 )
                 .map_err(|error| error.to_string())?;
+            ensure_content_hash_column(&connection)?;
             *schema_initialized = true;
         }
-        Self::enable_persistent_wal(&connection)?;
+        Self::configure_writer_wal(&connection)?;
         Ok(connection)
+    }
+
+    fn configure_writer_wal(connection: &Connection) -> Result<(), String> {
+        Self::enable_persistent_wal(connection)?;
+        // SQLite applies this per connection when it can safely recycle the WAL.
+        // Keep a finite fallback for standalone writers and stalled maintenance.
+        let page_size: u64 = connection
+            .pragma_query_value(None, "page_size", |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        connection
+            .execute_batch(&format!(
+                "PRAGMA journal_size_limit=67108864; PRAGMA wal_autocheckpoint={};",
+                512_000_000 / page_size
+            ))
+            .map_err(|error| error.to_string())
     }
 
     fn compaction_connection(&self) -> Result<Connection, String> {
@@ -497,7 +1198,7 @@ impl PersistentIndex {
         connection
             .busy_timeout(Duration::from_secs(10))
             .map_err(|error| error.to_string())?;
-        Self::enable_persistent_wal(&connection)?;
+        Self::configure_writer_wal(&connection)?;
         Ok(connection)
     }
 
@@ -505,7 +1206,7 @@ impl PersistentIndex {
         let mut connection = self.connection()?;
         let migrated: Option<String> = connection
             .query_row(
-                "SELECT value FROM grepmesh_metadata WHERE key='cache_update_trigger_v3'",
+                "SELECT value FROM grepmesh_metadata WHERE key='cache_update_trigger_v4'",
                 [],
                 |row| row.get(0),
             )
@@ -514,6 +1215,13 @@ impl PersistentIndex {
         if migrated.as_deref() == Some("1") {
             return Ok(());
         }
+        let v3_upgraded: bool = connection
+            .query_row(
+                "SELECT count(*)=1 FROM grepmesh_metadata WHERE key='cache_update_trigger_v3' AND value='1'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
@@ -526,7 +1234,8 @@ impl PersistentIndex {
                    SELECT 1 FROM grepmesh_document_rows AS mapped \
                    WHERE mapped.path=OLD.path AND NOT EXISTS (\
                      SELECT 1 FROM grepmesh_documents \
-                     WHERE rowid=mapped.fts_rowid AND path=NEW.path)) BEGIN \
+                     WHERE rowid=mapped.fts_rowid AND path=NEW.path)) \
+                   OR EXISTS (SELECT 1 FROM grepmesh_path_bodies AS pb WHERE pb.path=OLD.path AND NOT EXISTS (SELECT 1 FROM grepmesh_body_refs AS br JOIN grepmesh_documents AS d ON d.rowid=br.fts_rowid WHERE br.content_hash=pb.content_hash)) BEGIN \
                    DELETE FROM grepmesh_document_rows \
                    WHERE path=OLD.path OR path=NEW.path; \
                    DELETE FROM grepmesh_metadata WHERE key='document_rows_v1'; \
@@ -535,19 +1244,22 @@ impl PersistentIndex {
             .map_err(|error| error.to_string())?;
         transaction
             .execute(
-                "INSERT INTO grepmesh_metadata(key,value) VALUES('cache_update_trigger_v3','1') \
+                "INSERT INTO grepmesh_metadata(key,value) VALUES('cache_update_trigger_v4','1') \
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 [],
             )
             .map_err(|error| error.to_string())?;
-        // The v2 trigger may already have left stale mappings behind. Reuse
-        // startup reconciliation once when upgrading, before compaction or writes.
-        transaction
-            .execute(
-                "DELETE FROM grepmesh_metadata WHERE key='document_rows_v1'",
-                [],
-            )
-            .map_err(|error| error.to_string())?;
+        // Databases that never ran the v3 upgrade may hold stale mappings from
+        // the v2 trigger: reconcile them once. Databases already past v3 keep
+        // their row map, so this upgrade does not rewrite a large legacy index.
+        if trigger_upgrade_reconciles_rows(v3_upgraded) {
+            transaction
+                .execute(
+                    "DELETE FROM grepmesh_metadata WHERE key='document_rows_v1'",
+                    [],
+                )
+                .map_err(|error| error.to_string())?;
+        }
         transaction.commit().map_err(|error| error.to_string())
     }
 
@@ -559,6 +1271,7 @@ impl PersistentIndex {
         batch_rows: usize,
     ) -> Result<CacheBodyCompactionBatch, String> {
         let batch_rows = batch_rows.clamp(1, 256) as i64;
+        let _writer = self.write_lease()?;
         let mut connection = self.compaction_connection()?;
         let transaction = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -591,7 +1304,7 @@ impl PersistentIndex {
                 .prepare(
                     "SELECT cache.path,length(CAST(cache.body AS BLOB)) \
                      FROM grepmesh_extraction_cache AS cache \
-                     JOIN grepmesh_document_rows AS rows ON rows.path=cache.path \
+                     JOIN grepmesh_document_paths AS rows ON rows.path=cache.path \
                      WHERE cache.path>?1 AND cache.body<>'' \
                      ORDER BY cache.path LIMIT ?2",
                 )
@@ -626,7 +1339,7 @@ impl PersistentIndex {
                 .query_row(
                     "SELECT cache.body,documents.body \
                      FROM grepmesh_extraction_cache AS cache \
-                     JOIN grepmesh_document_rows AS rows ON rows.path=cache.path \
+                     JOIN grepmesh_document_paths AS rows ON rows.path=cache.path \
                      JOIN grepmesh_documents AS documents ON documents.rowid=rows.fts_rowid \
                      WHERE cache.path=?1",
                     params![path],
@@ -672,11 +1385,31 @@ impl PersistentIndex {
     }
 
     fn document_count(&self) -> Result<usize, String> {
+        #[cfg(test)]
+        let _gate = DOCUMENT_COUNT_GATE
+            .read()
+            .map_err(|error| error.to_string())?;
         self.connection()?
-            .query_row("SELECT count(*) FROM grepmesh_document_rows", [], |row| {
+            .query_row("SELECT (SELECT count(*) FROM grepmesh_document_rows) + (SELECT count(*) FROM grepmesh_path_bodies)", [], |row| {
                 row.get(0)
             })
             .map_err(|error| error.to_string())
+    }
+
+    fn request_watch_recovery(&self) -> Result<(), String> {
+        let _writer = self.write_lease()?;
+        event_queue::request_recovery(&self.connection()?).map_err(|e| e.to_string())
+    }
+
+    fn watch_recovery(&self) -> Result<Option<i64>, String> {
+        self.connection()?
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM grepmesh_metadata WHERE key='watch_recovery'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())
     }
 
     fn last_full_rebuild_ms(&self) -> Result<Option<u64>, String> {
@@ -696,10 +1429,17 @@ impl PersistentIndex {
     }
 
     fn mark_full_rebuild_ms(&self, now_ms: u64) -> Result<(), String> {
+        let _writer = self.write_lease()?;
         let mut connection = self.connection()?;
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
+        if transaction
+            .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='grepmesh_scan')",[],|r|r.get::<_,bool>(0))
+            .map_err(|e| e.to_string())?
+        {
+            scan_journal::finish_cycle(&transaction).map_err(|e| e.to_string())?;
+        }
         transaction
             .execute(
                 "INSERT INTO grepmesh_metadata(key, value) VALUES ('last_full_rebuild_ms', ?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -741,6 +1481,7 @@ impl PersistentIndex {
         task: &str,
         body: &str,
     ) -> anyhow::Result<()> {
+        let _writer = self.write_lease().map_err(anyhow::Error::msg)?;
         let changed = self.connection().map_err(anyhow::Error::msg)?.execute(
             "INSERT OR REPLACE INTO grepmesh_ocr_results(path,task_id,body) SELECT path,task_id,?3 FROM grepmesh_ocr_holds WHERE path=?1 AND task_id=?2",
             rusqlite::params![path.to_string_lossy(),task,body],
@@ -751,19 +1492,22 @@ impl PersistentIndex {
 
     #[cfg(unix)]
     pub(crate) fn claim_mesh_ocr(&self, path: &Path, task: &str) -> anyhow::Result<()> {
-        // Commit before sending: even an abrupt process exit must not replay this input.
+        let _writer = self.write_lease().map_err(anyhow::Error::msg)?;
+        // The retry lease serializes dispatch. Resume unfinished claims, never replay a saved reply.
         let changed = self.connection().map_err(anyhow::Error::msg)?.execute(
             "INSERT INTO grepmesh_ocr_holds(path,task_id) VALUES (?1,?2)
              ON CONFLICT(path) DO UPDATE SET task_id=excluded.task_id
-             WHERE task_id<>excluded.task_id",
+             WHERE task_id<>excluded.task_id OR NOT EXISTS (
+                 SELECT 1 FROM grepmesh_ocr_results WHERE path=?1 AND task_id=?2)",
             rusqlite::params![path.to_string_lossy(), task],
         )?;
-        anyhow::ensure!(changed == 1, "mesh-core OCR outcome unknown; input held");
+        anyhow::ensure!(changed == 1, "mesh-core OCR reply already saved");
         Ok(())
     }
 
     #[cfg(unix)]
     pub(crate) fn release_mesh_ocr(&self, path: &Path, task: &str) -> anyhow::Result<()> {
+        let _writer = self.write_lease().map_err(anyhow::Error::msg)?;
         self.connection().map_err(anyhow::Error::msg)?.execute(
             "DELETE FROM grepmesh_ocr_holds WHERE path=?1 AND task_id=?2",
             rusqlite::params![path.to_string_lossy(), task],
@@ -794,6 +1538,7 @@ impl PersistentIndex {
     }
 
     pub(crate) fn defer_ocr(&self, path: &Path) -> Result<(), String> {
+        let _writer = self.write_lease()?;
         let mut connection = self.connection()?;
         let transaction = connection
             .transaction()
@@ -830,6 +1575,7 @@ impl PersistentIndex {
     }
 
     pub(crate) fn ack_pending_ocr(&self, path: &Path) -> Result<(), String> {
+        let _writer = self.write_lease()?;
         self.connection()?
             .execute(
                 "DELETE FROM grepmesh_pending_ocr WHERE path=?1",
@@ -840,6 +1586,7 @@ impl PersistentIndex {
     }
 
     pub(crate) fn set_ocr_overflow(&self, overflow: bool) -> Result<(), String> {
+        let _writer = self.write_lease()?;
         let connection = self.connection()?;
         if overflow {
             connection.execute_batch("BEGIN; INSERT INTO grepmesh_metadata(key,value) VALUES ('pending_ocr_overflow','1'), ('ocr_recovery_full_scan_required','1') ON CONFLICT(key) DO UPDATE SET value='1'; COMMIT;")
@@ -877,6 +1624,7 @@ impl PersistentIndex {
         mtime_ns: u128,
         attempts: usize,
     ) -> Result<usize, String> {
+        let _writer = self.write_lease()?;
         let mut connection = self.connection()?;
         let transaction = connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -906,18 +1654,33 @@ impl PersistentIndex {
         Ok(failures)
     }
 
+    fn remember_commit(&self, path: &Path) {
+        if let Ok(mut recent) = self.recent.lock() {
+            recent.retain(|p| p != path);
+            recent.push_front(path.to_owned());
+            recent.truncate(16);
+        }
+    }
+
     fn replace_indexed_document(&self, document: &IndexedDocument) -> Result<(), String> {
-        retry_sqlite_write(|| self.replace_indexed_document_with_mode(document, false))
+        retry_sqlite_write(|| self.replace_indexed_document_with_mode(document, false))?;
+        self.remember_commit(&document.path);
+        Ok(())
     }
 
     fn replace_indexed_document_with_connection(
         &self,
         connection: &mut Connection,
         document: &IndexedDocument,
+        version: Option<i64>,
     ) -> Result<(), String> {
         retry_sqlite_write(|| {
-            self.replace_indexed_document_with_mode_on(connection, document, false)
-        })
+            paced_write(|| {
+                self.replace_indexed_document_with_mode_on(connection, document, false, version)
+            })
+        })?;
+        self.remember_commit(&document.path);
+        Ok(())
     }
 
     fn replace_metadata_only_document_with_connection(
@@ -926,7 +1689,9 @@ impl PersistentIndex {
         document: &IndexedDocument,
     ) -> Result<(), String> {
         retry_sqlite_write(|| {
-            self.replace_indexed_document_with_mode_on(connection, document, true)
+            paced_write(|| {
+                self.replace_indexed_document_with_mode_on(connection, document, true, None)
+            })
         })
     }
 
@@ -942,6 +1707,7 @@ impl PersistentIndex {
             document,
             root,
             metadata_only,
+            None,
         )
     }
 
@@ -951,13 +1717,21 @@ impl PersistentIndex {
         document: &IndexedDocument,
         root: &Path,
         metadata_only: Option<&GlobSet>,
+        version: Option<i64>,
     ) -> Result<bool, String> {
         let metadata_only =
             metadata_only.is_some_and(|matcher| excluded(&document.path, root, matcher));
         if metadata_only {
             self.replace_metadata_only_document_with_connection(connection, document)?;
         } else {
-            self.replace_indexed_document_with_connection(connection, document)?;
+            let current = fs::symlink_metadata(&document.path).map_err(|e| e.to_string())?;
+            if !current.is_file()
+                || current.len() != document.size
+                || metadata_mtime_ns(&current) != document.mtime_ns
+            {
+                return Err("file changed during extraction".into());
+            }
+            self.replace_indexed_document_with_connection(connection, document, version)?;
         }
         Ok(metadata_only)
     }
@@ -972,6 +1746,7 @@ impl PersistentIndex {
             &mut connection,
             document,
             preserve_existing_body,
+            None,
         )
     }
 
@@ -980,14 +1755,33 @@ impl PersistentIndex {
         connection: &mut Connection,
         document: &IndexedDocument,
         preserve_existing_body: bool,
+        version: Option<i64>,
     ) -> Result<(), String> {
         if !self.source_allows_file(&document.path) {
             return Err("source-only manifest denies document ingestion".into());
         }
+        if let Some(reason) = crate::rebuild_guard::disk_block(&self.path) {
+            return Err(reason);
+        }
+        let _writer = self.write_lease()?;
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
         let path = document.path.display().to_string();
+        let commit = |tx: rusqlite::Transaction<'_>| -> Result<(), String> {
+            if let Some(stamp) = &document.stamp {
+                let current = fs::symlink_metadata(&document.path).map_err(|e| e.to_string())?;
+                if !current.is_file() || scan_journal::fingerprint(&current) != *stamp {
+                    return Err("file changed during extraction".into());
+                }
+                scan_journal::remember(&tx, &document.path, stamp).map_err(|e| e.to_string())?;
+                if let Some(version) = version {
+                    event_queue::finish(&tx, &document.path, version, true, 0)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            tx.commit().map_err(|e| e.to_string())
+        };
         // FTS5 cannot index an UNINDEXED path column. Looking up a path there
         // scans the complete content table and turns a rebuild into O(files^2).
         // Keep the FTS rowid in an ordinary keyed table and validate exactly
@@ -1019,6 +1813,29 @@ impl PersistentIndex {
                 .map_err(|error| error.to_string())?,
             None => false,
         };
+        if let Some(hash) = path_body_hash(&transaction, &path)? {
+            let intact = shared_body_intact(&transaction, &hash, &document.body)?;
+            let present = shared_body_present(&transaction, &hash)?;
+            let same_body = can_reuse_stored_body(
+                Some(hash.as_str()),
+                &body_content_hash(&document.body),
+                intact,
+            );
+            if same_body || (preserve_existing_body && present) {
+                upsert_shared_fingerprint(
+                    &transaction,
+                    &path,
+                    document.size,
+                    document.mtime_ns,
+                    &hash,
+                )?;
+                if !preserve_existing_body {
+                    clear_ocr_state(&transaction, &path, document.size, document.mtime_ns)?;
+                }
+                mark_document_rows_ready(&transaction)?;
+                return commit(transaction);
+            }
+        }
         if preserve_existing_body {
             if let Some(rowid) = fts_rowid {
                 let fts_exists = transaction
@@ -1040,8 +1857,7 @@ impl PersistentIndex {
                             params![path, document.size as i64, document.mtime_ns.to_string()],
                         )
                         .map_err(|error| error.to_string())?;
-                    transaction.commit().map_err(|error| error.to_string())?;
-                    return Ok(());
+                    return commit(transaction);
                 }
             }
         }
@@ -1059,8 +1875,20 @@ impl PersistentIndex {
                     params![path, document.size as i64, document.mtime_ns.to_string()],
                 )
                 .map_err(|error| error.to_string())?;
-            if acknowledged != 0 || cleared != 0 || empty_cleared != 0 {
-                transaction.commit().map_err(|error| error.to_string())?;
+            // Backfill the digest of a row that predates the content_hash column.
+            let digest_backfilled = transaction
+                .execute(
+                    "UPDATE grepmesh_extraction_cache SET content_hash=?2 WHERE path=?1 AND content_hash IS NULL",
+                    params![path, body_content_hash(&document.body)],
+                )
+                .map_err(|error| error.to_string())?;
+            if document.stamp.is_some()
+                || acknowledged != 0
+                || cleared != 0
+                || empty_cleared != 0
+                || digest_backfilled != 0
+            {
+                return commit(transaction);
             }
             return Ok(());
         }
@@ -1072,8 +1900,13 @@ impl PersistentIndex {
             transaction
                 .execute(
                     "UPDATE grepmesh_extraction_cache \
-                     SET size=?2, mtime_ns=?3, body='' WHERE path=?1",
-                    params![path, document.size as i64, document.mtime_ns.to_string()],
+                     SET size=?2, mtime_ns=?3, body='', content_hash=?4 WHERE path=?1",
+                    params![
+                        path,
+                        document.size as i64,
+                        document.mtime_ns.to_string(),
+                        body_content_hash(&document.body)
+                    ],
                 )
                 .map_err(|error| error.to_string())?;
             transaction
@@ -1094,9 +1927,9 @@ impl PersistentIndex {
                     params![path, document.size as i64, document.mtime_ns.to_string()],
                 )
                 .map_err(|error| error.to_string())?;
-            transaction.commit().map_err(|error| error.to_string())?;
-            return Ok(());
+            return commit(transaction);
         }
+        let was_shared = release_shared_path(&transaction, &path)?;
         if let Some(rowid) = fts_rowid {
             transaction
                 .execute(
@@ -1104,16 +1937,28 @@ impl PersistentIndex {
                     params![rowid],
                 )
                 .map_err(|error| error.to_string())?;
-        } else if cache_exists {
+        } else if cache_exists && !was_shared {
             // A cache row without the row map is an interrupted migration or
             // external corruption. Pay for one legacy scan to repair it; the
             // normal new-document path never scans FTS by path.
             transaction
                 .execute(
-                    "DELETE FROM grepmesh_documents WHERE path=?1",
+                    "DELETE FROM grepmesh_documents WHERE path=?1 AND rowid NOT IN (SELECT fts_rowid FROM grepmesh_body_refs)",
                     params![path],
                 )
                 .map_err(|error| error.to_string())?;
+        }
+        if write_shared_body(&transaction, &path, &document.body)? {
+            upsert_shared_fingerprint(
+                &transaction,
+                &path,
+                document.size,
+                document.mtime_ns,
+                &body_content_hash(&document.body),
+            )?;
+            clear_ocr_state(&transaction, &path, document.size, document.mtime_ns)?;
+            mark_document_rows_ready(&transaction)?;
+            return commit(transaction);
         }
         transaction
             .execute(
@@ -1124,8 +1969,8 @@ impl PersistentIndex {
         let fts_rowid = transaction.last_insert_rowid();
         transaction
             .execute(
-                "INSERT INTO grepmesh_extraction_cache(path, size, mtime_ns, body) VALUES (?1, ?2, ?3, '')                  ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime_ns=excluded.mtime_ns, body=excluded.body",
-                params![path, document.size as i64, document.mtime_ns.to_string()],
+                "INSERT INTO grepmesh_extraction_cache(path, size, mtime_ns, body, content_hash) VALUES (?1, ?2, ?3, '', ?4)                  ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime_ns=excluded.mtime_ns, body=excluded.body, content_hash=excluded.content_hash",
+                params![path, document.size as i64, document.mtime_ns.to_string(), body_content_hash(&document.body)],
             )
             .map_err(|error| error.to_string())?;
         transaction
@@ -1135,13 +1980,7 @@ impl PersistentIndex {
                 params![path, fts_rowid],
             )
             .map_err(|error| error.to_string())?;
-        transaction
-            .execute(
-                "INSERT INTO grepmesh_metadata(key, value) VALUES ('document_rows_v1', '1') \
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                [],
-            )
-            .map_err(|error| error.to_string())?;
+        mark_document_rows_ready(&transaction)?;
         transaction
             .execute(
                 "DELETE FROM grepmesh_pending_ocr WHERE path=?1",
@@ -1160,13 +1999,13 @@ impl PersistentIndex {
                 params![path, document.size as i64, document.mtime_ns.to_string()],
             )
             .map_err(|error| error.to_string())?;
-        transaction.commit().map_err(|error| error.to_string())?;
-        Ok(())
+        commit(transaction)
     }
 
     pub fn replace_document(&self, path: &Path, body: &str) -> Result<(), String> {
         let metadata = fs::metadata(path).ok();
         let document = IndexedDocument {
+            stamp: None,
             path: path.to_path_buf(),
             body: body.to_string(),
             size: metadata.as_ref().map(|m| m.len()).unwrap_or(0),
@@ -1192,12 +2031,34 @@ impl PersistentIndex {
         size: u64,
         mtime_ns: u128,
     ) -> Result<Option<String>, String> {
+        let prior: Option<String> = connection
+            .query_row(
+                "SELECT stamp FROM grepmesh_file_versions WHERE path=?1",
+                [path.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some(prior) = prior {
+            let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+            if prior != scan_journal::fingerprint(&meta) {
+                return Ok(None);
+            }
+        }
         let mut statement = connection
             .prepare(
-                "SELECT CASE WHEN cache.body='' THEN documents.body ELSE cache.body END \
+                // Point lookups only. LEFT JOIN on the grepmesh_document_paths
+                // view makes SQLite copy every indexed path into a temp file
+                // and index it, once per file checked.
+                "SELECT CASE WHEN cache.body<>'' THEN cache.body ELSE ( \
+                          SELECT documents.body FROM grepmesh_documents AS documents \
+                          WHERE documents.rowid=COALESCE( \
+                              (SELECT fts_rowid FROM grepmesh_document_rows WHERE path=cache.path), \
+                              (SELECT br.fts_rowid FROM grepmesh_path_bodies AS pb \
+                               JOIN grepmesh_body_refs AS br ON br.content_hash=pb.content_hash \
+                               WHERE pb.path=cache.path)) \
+                      ) END \
                       FROM grepmesh_extraction_cache AS cache \
-                      LEFT JOIN grepmesh_document_rows AS rows ON rows.path=cache.path \
-                      LEFT JOIN grepmesh_documents AS documents ON documents.rowid=rows.fts_rowid \
                       WHERE cache.path=?1 AND cache.size=?2 AND cache.mtime_ns=?3",
             )
             .map_err(|error| error.to_string())?;
@@ -1216,9 +2077,45 @@ impl PersistentIndex {
         }
     }
 
-    fn prune_except(&self, seen: &BTreeSet<PathBuf>) -> Result<(), String> {
+    fn prune_pages(&self, excluded: impl Fn(&Path) -> bool) -> Result<(), String> {
+        let mut c = self.connection()?;
+        let skipped = scan_journal::skipped(&c).map_err(|e| e.to_string())?;
+        let mut cursor = String::new();
+        loop {
+            let page = {
+                let mut stmt=c.prepare_cached("SELECT path FROM grepmesh_document_rows WHERE path>?1 UNION SELECT path FROM grepmesh_path_bodies WHERE path>?1 ORDER BY path LIMIT 128").map_err(|e|e.to_string())?;
+                let rows = stmt
+                    .query_map([&cursor], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(|e| e.to_string())?
+            };
+            let Some(last) = page.last() else {
+                return Ok(());
+            };
+            cursor.clone_from(last);
+            for path in page.iter().map(Path::new) {
+                // A skipped mount may reappear empty before cleanup.
+                if !skipped.is_empty() && path.ancestors().any(|parent| skipped.contains(parent)) {
+                    continue;
+                }
+                if row_is_removable(row_evidence(path), excluded(path)) {
+                    self.remove_document_with_connection(&mut c, path)?;
+                }
+            }
+            thread::yield_now();
+        }
+    }
+
+    /// Delete every row outside `seen` whose loss the filesystem confirms,
+    /// or which `is_excluded` no longer admits.
+    fn prune_unseen(
+        &self,
+        seen: &BTreeSet<PathBuf>,
+        is_excluded: impl Fn(&Path) -> bool,
+    ) -> Result<(), String> {
         let mut connection = self.connection()?;
-        let rows = {
+        let (legacy, shared) = {
             let mut statement = connection
                 .prepare("SELECT path, fts_rowid FROM grepmesh_document_rows")
                 .map_err(|error| error.to_string())?;
@@ -1230,12 +2127,22 @@ impl PersistentIndex {
                     ))
                 })
                 .map_err(|error| error.to_string())?;
-            rows.filter_map(Result::ok).collect::<Vec<_>>()
+            let legacy = rows.filter_map(Result::ok).collect::<Vec<_>>();
+            let mut statement = connection
+                .prepare("SELECT path FROM grepmesh_path_bodies")
+                .map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map([], |row| Ok(PathBuf::from(row.get::<_, String>(0)?)))
+                .map_err(|error| error.to_string())?;
+            (legacy, rows.filter_map(Result::ok).collect::<Vec<_>>())
         };
+        let _writer = self.write_lease()?;
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
-        for (path, rowid) in rows.into_iter().filter(|(path, _)| !seen.contains(path)) {
+        for (path, rowid) in legacy.into_iter().filter(|(path, _)| {
+            !seen.contains(path) && row_is_removable(row_evidence(path), is_excluded(path))
+        }) {
             let path = path.display().to_string();
             transaction
                 .execute(
@@ -1256,6 +2163,18 @@ impl PersistentIndex {
                 )
                 .map_err(|error| error.to_string())?;
         }
+        for path in shared.into_iter().filter(|path| {
+            !seen.contains(path) && row_is_removable(row_evidence(path), is_excluded(path))
+        }) {
+            let path = path.display().to_string();
+            release_shared_path(&transaction, &path)?;
+            transaction
+                .execute(
+                    "DELETE FROM grepmesh_extraction_cache WHERE path=?1",
+                    params![path],
+                )
+                .map_err(|error| error.to_string())?;
+        }
         transaction
             .execute(
                 "INSERT INTO grepmesh_metadata(key, value) VALUES ('document_rows_v1', '1') \
@@ -1263,8 +2182,11 @@ impl PersistentIndex {
                 [],
             )
             .map_err(|error| error.to_string())?;
-        transaction.commit().map_err(|error| error.to_string())?;
-        Ok(())
+        transaction.commit().map_err(|error| error.to_string())
+    }
+
+    fn prune_except(&self, seen: &BTreeSet<PathBuf>) -> Result<(), String> {
+        self.prune_unseen(seen, |_| true)
     }
 
     fn remove_document(&self, path: &Path) -> Result<(), String> {
@@ -1276,7 +2198,7 @@ impl PersistentIndex {
         connection: &mut Connection,
         path: &Path,
     ) -> Result<(), String> {
-        self.remove_document_with_empty_on(connection, path, None)
+        paced_write(|| self.remove_document_with_empty_on(connection, path, None))
     }
 
     fn remove_document_with_empty(
@@ -1294,10 +2216,12 @@ impl PersistentIndex {
         path: &Path,
         empty: Option<(u64, u128)>,
     ) -> Result<(), String> {
+        let _writer = self.write_lease()?;
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
         let path = path.display().to_string();
+        let was_shared = release_shared_path(&transaction, &path)?;
         let rowid = transaction
             .query_row(
                 "SELECT fts_rowid FROM grepmesh_document_rows WHERE path=?1",
@@ -1320,10 +2244,10 @@ impl PersistentIndex {
                     params![rowid],
                 )
                 .map_err(|error| error.to_string())?;
-        } else if cache_exists {
+        } else if cache_exists && !was_shared {
             transaction
                 .execute(
-                    "DELETE FROM grepmesh_documents WHERE path=?1",
+                    "DELETE FROM grepmesh_documents WHERE path=?1 AND rowid NOT IN (SELECT fts_rowid FROM grepmesh_body_refs)",
                     params![path],
                 )
                 .map_err(|error| error.to_string())?;
@@ -1340,13 +2264,7 @@ impl PersistentIndex {
                 params![path],
             )
             .map_err(|error| error.to_string())?;
-        transaction
-            .execute(
-                "INSERT INTO grepmesh_metadata(key, value) VALUES ('document_rows_v1', '1') \
-                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                [],
-            )
-            .map_err(|error| error.to_string())?;
+        mark_document_rows_ready(&transaction)?;
         transaction
             .execute(
                 "DELETE FROM grepmesh_pending_ocr WHERE path=?1",
@@ -1381,19 +2299,25 @@ impl PersistentIndex {
             .transaction()
             .map_err(|error| error.to_string())?;
         transaction
+            .execute("DELETE FROM grepmesh_body_refs WHERE fts_rowid NOT IN (SELECT rowid FROM grepmesh_documents)", [])
+            .map_err(|error| error.to_string())?;
+        transaction
+            .execute("DELETE FROM grepmesh_path_bodies WHERE content_hash NOT IN (SELECT content_hash FROM grepmesh_body_refs)", [])
+            .map_err(|error| error.to_string())?;
+        transaction
             .execute("DELETE FROM grepmesh_document_rows", [])
             .map_err(|error| error.to_string())?;
         transaction
             .execute(
                 "INSERT INTO grepmesh_document_rows(path, fts_rowid) \
-                 SELECT path, max(rowid) FROM grepmesh_documents GROUP BY path",
+                 SELECT path, max(rowid) FROM grepmesh_documents WHERE rowid NOT IN (SELECT fts_rowid FROM grepmesh_body_refs) AND path NOT IN (SELECT path FROM grepmesh_path_bodies) GROUP BY path",
                 [],
             )
             .map_err(|error| error.to_string())?;
         transaction
             .execute(
                 "DELETE FROM grepmesh_documents \
-                 WHERE rowid NOT IN (SELECT fts_rowid FROM grepmesh_document_rows)",
+                 WHERE rowid NOT IN (SELECT fts_rowid FROM grepmesh_document_rows) AND rowid NOT IN (SELECT fts_rowid FROM grepmesh_body_refs)",
                 [],
             )
             .map_err(|error| error.to_string())?;
@@ -1420,7 +2344,7 @@ impl PersistentIndex {
             let mut statement = connection
                 .prepare(
                     "SELECT rows.path, rows.fts_rowid \
-                     FROM grepmesh_document_rows AS rows \
+                     FROM grepmesh_document_paths AS rows \
                      LEFT JOIN grepmesh_extraction_cache AS cache ON cache.path=rows.path \
                      WHERE cache.path IS NULL",
                 )
@@ -1432,50 +2356,100 @@ impl PersistentIndex {
                 .map_err(|error| error.to_string())?;
             rows.filter_map(Result::ok).collect::<Vec<_>>()
         };
-        let transaction = connection
-            .transaction()
-            .map_err(|error| error.to_string())?;
-        for (path, rowid) in missing {
-            let metadata = match fs::metadata(&path) {
-                Ok(metadata) if metadata.is_file() => metadata,
-                _ => continue,
-            };
-            transaction.execute(
-                "INSERT OR IGNORE INTO grepmesh_extraction_cache(path, size, mtime_ns, body) VALUES (?1, ?2, ?3, '')",
-                params![path, metadata.len() as i64, metadata_mtime_ns(&metadata).to_string()],
-            ).map_err(|error| error.to_string())?;
-            transaction
-                .execute(
-                    "INSERT INTO grepmesh_document_rows(path, fts_rowid) VALUES (?1, ?2) \
-                     ON CONFLICT(path) DO UPDATE SET fts_rowid=excluded.fts_rowid",
-                    params![path, rowid],
-                )
+        // Short transactions yield the single writer to live indexing.
+        for chunk in missing.chunks(CACHE_BACKFILL_ROWS) {
+            let _writer = self.write_lease()?;
+            let transaction = connection
+                .transaction()
                 .map_err(|error| error.to_string())?;
+            for (path, rowid) in chunk {
+                let metadata = match fs::metadata(path) {
+                    Ok(metadata) if metadata.is_file() => metadata,
+                    _ => continue,
+                };
+                transaction.execute(
+                    "INSERT OR IGNORE INTO grepmesh_extraction_cache(path, size, mtime_ns, body) VALUES (?1, ?2, ?3, '')",
+                    params![path, metadata.len() as i64, metadata_mtime_ns(&metadata).to_string()],
+                ).map_err(|error| error.to_string())?;
+                transaction
+                    .execute(
+                        "INSERT INTO grepmesh_document_rows(path, fts_rowid) SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM grepmesh_path_bodies WHERE path=?1) \
+                         ON CONFLICT(path) DO UPDATE SET fts_rowid=excluded.fts_rowid",
+                        params![path, rowid],
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+            paced_write(|| {
+                let result = transaction.commit();
+                drop(_writer);
+                result
+            })
+            .map_err(|error| error.to_string())?;
         }
-        transaction
+        let _writer = self.write_lease()?;
+        connection
             .execute(
                 "INSERT INTO grepmesh_metadata(key, value) VALUES ('document_rows_v1', '1') \
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 [],
             )
             .map_err(|error| error.to_string())?;
-        transaction.commit().map_err(|error| error.to_string())?;
         Ok(())
     }
 
     pub fn clear(&self) -> Result<(), String> {
         let connection = self.connection()?;
         connection
-            .execute_batch("DELETE FROM grepmesh_documents; DELETE FROM grepmesh_extraction_cache; DELETE FROM grepmesh_document_rows; DELETE FROM grepmesh_metadata;")
+            .execute_batch("DELETE FROM grepmesh_documents; DELETE FROM grepmesh_extraction_cache; DELETE FROM grepmesh_document_rows; DELETE FROM grepmesh_path_bodies; DELETE FROM grepmesh_body_refs; DELETE FROM grepmesh_metadata;")
             .map_err(|error| error.to_string())?;
         Ok(())
+    }
+
+    pub(crate) fn cached_digests(
+        &self,
+        paths: &[PathBuf],
+    ) -> Result<BTreeMap<PathBuf, CachedDigest>, String> {
+        let connection = self.connection()?;
+        let mut statement = connection
+            .prepare(
+                "SELECT size, mtime_ns, content_hash FROM grepmesh_extraction_cache \
+                 WHERE path=?1 AND content_hash IS NOT NULL",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut digests = BTreeMap::new();
+        for path in paths {
+            let digest = statement
+                .query_row(params![path.display().to_string()], |row| {
+                    Ok(CachedDigest {
+                        size: row.get::<_, i64>(0)? as u64,
+                        mtime_ns: row.get(1)?,
+                        sha256: row.get(2)?,
+                    })
+                })
+                .optional()
+                .map_err(|error| error.to_string())?;
+            if let Some(digest) = digest {
+                digests.insert(path.clone(), digest);
+            }
+        }
+        Ok(digests)
     }
 
     pub fn candidates(&self, query: &str) -> Result<Vec<PathBuf>, String> {
         let connection = self.read_connection(Instant::now() + Duration::from_secs(2))?;
         let fts_query = fts_literal_query(query);
+        // One MATCH scan: the body row's own path, plus every path that shares it.
         let mut statement = connection
-            .prepare("SELECT path FROM grepmesh_documents WHERE body MATCH ?1")
+            .prepare(
+                "WITH matched(rowid, path) AS MATERIALIZED ( \
+                     SELECT rowid, path FROM grepmesh_documents WHERE body MATCH ?1 \
+                 ) \
+                 SELECT path FROM matched \
+                 UNION \
+                 SELECT pb.path FROM matched \
+                 JOIN grepmesh_path_bodies AS owner ON owner.path=matched.path \
+                 JOIN grepmesh_path_bodies AS pb ON pb.content_hash=owner.content_hash",
+            )
             .map_err(|error| error.to_string())?;
         let rows = statement
             .query_map(params![fts_query], |row| row.get::<_, String>(0))
@@ -1484,16 +2458,20 @@ impl PersistentIndex {
             .collect()
     }
 
-    fn read_connection(&self, deadline: Instant) -> Result<Connection, String> {
+    fn read_connection(&self, deadline: Instant) -> Result<ReadSnapshot<'_>, String> {
         if Instant::now() >= deadline {
             return Err("indexed search deadline".into());
         }
         // No schema/PRAGMA writes on an interactive read. Each worker owns its connection.
-        let connection = Connection::open_with_flags(
-            &self.path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|e| e.to_string())?;
+        let idle = self.readers.lock().ok().and_then(|mut pool| pool.pop());
+        let connection = match idle {
+            Some(c) => c,
+            None => Connection::open_with_flags(
+                &self.path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| e.to_string())?,
+        };
         connection
             .busy_timeout(deadline.saturating_duration_since(Instant::now()))
             .map_err(|e| e.to_string())?;
@@ -1502,7 +2480,11 @@ impl PersistentIndex {
         connection
             .execute_batch("BEGIN DEFERRED;")
             .map_err(|e| e.to_string())?;
-        Ok(connection)
+        Ok(ReadSnapshot {
+            started: Instant::now(),
+            pool: &self.readers,
+            connection: Some(connection),
+        })
     }
 
     #[cfg(test)]
@@ -1520,6 +2502,7 @@ impl PersistentIndex {
             query,
             root,
             &[],
+            None,
             deadline,
             allow,
             visit,
@@ -1532,6 +2515,7 @@ impl PersistentIndex {
         query: &str,
         root: &Path,
         path_globs: &[String],
+        preference: Option<&Preference>,
         deadline: Instant,
         mut allow: impl FnMut(&Path) -> bool,
         mut visit: impl FnMut(PathBuf, String) -> bool,
@@ -1550,11 +2534,10 @@ impl PersistentIndex {
                 .replace('_', r"\_")
         );
         let mut seen = BTreeSet::new();
-        let mut body_bytes = 0usize;
-        const BODY_BUDGET: usize = 64 * 1024 * 1024;
+        let mut too_large = false;
         // Paths/row IDs first; never materialize global document bodies or rank-sort them.
         let names = exact_glob_basenames(path_globs);
-        let queries: Vec<(&str, String)> = if let Some(names) = names {
+        let mut queries: Vec<(&str, String)> = if let Some(names) = names {
             // A known filename must not first traverse global FTS postings.
             // This is only a conservative prefilter; allow() still applies
             // complete glob/root/exclusion semantics before loading a body.
@@ -1562,9 +2545,9 @@ impl PersistentIndex {
                 .into_iter()
                 .map(|name| {
                     (
-                        "SELECT fts_rowid,path FROM grepmesh_document_rows \
+                        "SELECT fts_rowid,path FROM grepmesh_document_paths \
                  WHERE path>=?3 AND path<?4 AND substr(path,-length(?1))=?1 \
-                 UNION ALL SELECT fts_rowid,path FROM grepmesh_document_rows \
+                 UNION ALL SELECT fts_rowid,path FROM grepmesh_document_paths \
                  WHERE path=?2 AND substr(path,-length(?1))=?1",
                         format!("{separator}{name}"),
                     )
@@ -1574,23 +2557,87 @@ impl PersistentIndex {
             vec![
                 (
                     "SELECT d.fts_rowid,d.path FROM grepmesh_documents f \
-             JOIN grepmesh_document_rows d ON d.fts_rowid=f.rowid \
+             JOIN grepmesh_document_paths d ON d.fts_rowid=f.rowid \
              WHERE f.body MATCH ?1 AND (d.path=?2 OR (d.path>=?3 AND d.path<?4))",
                     fts_query,
                 ),
                 (
-                    "SELECT fts_rowid,path FROM grepmesh_document_rows \
+                    "SELECT fts_rowid,path FROM grepmesh_document_paths \
               WHERE path>=?3 AND path<?4 AND path LIKE ?1 ESCAPE '\\' \
-              UNION ALL SELECT fts_rowid,path FROM grepmesh_document_rows \
+              UNION ALL SELECT fts_rowid,path FROM grepmesh_document_paths \
               WHERE path=?2 AND path LIKE ?1 ESCAPE '\\'",
                     pattern,
                 ),
             ]
         };
+        let normal_queries = queries.len();
+        // Check a bounded set of freshly committed paths before cold FTS postings.
+        // Only paths are cached; content and access checks use the same read snapshot.
+        if path_globs.is_empty() {
+            let recent = self
+                .recent
+                .lock()
+                .map(|paths| paths.clone())
+                .unwrap_or_default();
+            for path in recent.iter().rev().filter(|p| p.starts_with(root)) {
+                if let Some(name) = path.to_str() {
+                    queries.insert(0,("SELECT fts_rowid,path FROM grepmesh_document_paths WHERE path=?1 AND (path=?2 OR (path>=?3 AND path<?4))",name.to_owned()));
+                }
+            }
+        }
         let mut body = connection.prepare(
             "SELECT body FROM grepmesh_documents WHERE rowid=?1 AND length(CAST(body AS BLOB))<=?2")
             .map_err(|e| e.to_string())?;
-        for (sql, term) in queries {
+        let recent_count = queries.len() - normal_queries;
+        // Reads one file and shows it; false ends the search.
+        let mut read = |id: i64, path: PathBuf, turn: Turn| -> Result<bool, String> {
+            if !path.starts_with(root)
+                || !self.source_allows_file(&path)
+                || !allow(&path)
+                || seen.contains(&id)
+            {
+                return Ok(true);
+            }
+            if seen.len() >= 20_000 {
+                return Err("indexed search candidate budget".into());
+            }
+            let largest = if turn == Turn::Recent {
+                65536
+            } else {
+                BODY_BUDGET
+            };
+            let text: Option<String> = body
+                .query_row(params![id, largest as i64], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            // Taken without asking for the text: what lacks it must not hide a copy of itself.
+            let has_it = match turn {
+                Turn::Usual => true,
+                Turn::Recent => text.as_ref().is_some_and(|s| s.contains(query)),
+                Turn::Preferred => {
+                    text.as_ref().is_some_and(|s| s.contains(query))
+                        || path.to_string_lossy().contains(query)
+                }
+            };
+            if !has_it {
+                return Ok(true);
+            }
+            seen.insert(id);
+            let Some(text) = text else {
+                too_large = true;
+                return Ok(true);
+            };
+            Ok(visit(path, text))
+        };
+        let project = preference.and_then(|preference| preference.project.as_deref());
+        for folder in preference.map_or(&[][..], |preference| &preference.folders) {
+            for (id, path) in preferred_files(connection, folder, project)? {
+                if !read(id, path, Turn::Preferred)? {
+                    return Ok(false);
+                }
+            }
+        }
+        for (position, (sql, term)) in queries.into_iter().enumerate() {
             let mut statement = connection.prepare(sql).map_err(|e| e.to_string())?;
             let mut rows = statement
                 .query(params![term, root_text, prefix, upper])
@@ -1601,40 +2648,179 @@ impl PersistentIndex {
                 }
                 let id: i64 = row.get(0).map_err(|e| e.to_string())?;
                 let path = PathBuf::from(row.get::<_, String>(1).map_err(|e| e.to_string())?);
-                if !path.starts_with(root)
-                    || !self.source_allows_file(&path)
-                    || !allow(&path)
-                    || !seen.insert(id)
-                {
-                    continue;
-                }
-                if seen.len() > 20_000 {
-                    return Err("indexed search candidate budget".into());
-                }
-                let remaining = BODY_BUDGET.saturating_sub(body_bytes);
-                let text: Option<String> = body
-                    .query_row(params![id, remaining as i64], |r| r.get(0))
-                    .optional()
-                    .map_err(|e| e.to_string())?;
-                let text = text.ok_or_else(|| "indexed search body budget".to_string())?;
-                body_bytes += text.len();
-                if !visit(path, text) {
+                let turn = if position < recent_count {
+                    Turn::Recent
+                } else {
+                    Turn::Usual
+                };
+                if !read(id, path, turn)? {
                     return Ok(false);
                 }
             }
+        }
+        if too_large {
+            return Err("indexed search body budget".into());
         }
         Ok(true)
     }
 }
 
+/// Why an index search reads a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// Written a moment ago.
+    Recent,
+    /// In a folder that the query names.
+    Preferred,
+    /// The index says that it matches.
+    Usual,
+}
+
+/// The first `most` lines of a file with the needle, or its path when only that has it, and
+/// whether the time ran out before the end.
+fn lines_with(
+    needle: &str,
+    case_sensitive: bool,
+    path: &Path,
+    body: &str,
+    context_lines: usize,
+    most: usize,
+    expired: impl Fn() -> bool,
+) -> (Vec<IndexTextHit>, bool) {
+    let has_needle = |text: &str| {
+        if case_sensitive {
+            text.contains(needle)
+        } else {
+            text.to_lowercase().contains(needle)
+        }
+    };
+    let lines: Vec<&str> = body.lines().collect();
+    let mut found = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if found.len() >= most {
+            return (found, false);
+        }
+        if expired() {
+            return (found, true);
+        }
+        if has_needle(line) {
+            let start = index.saturating_sub(context_lines);
+            let end = (index + context_lines + 1).min(lines.len());
+            found.push(IndexTextHit {
+                path: path.to_path_buf(),
+                line_number: index + 1,
+                text: (*line).to_string(),
+                context: (start..end)
+                    .map(|i| (i + 1, lines[i].to_string()))
+                    .collect(),
+            });
+        }
+    }
+    let path_text = path.to_string_lossy();
+    if found.is_empty() && most > 0 && has_needle(&path_text) {
+        found.push(IndexTextHit {
+            path: path.to_path_buf(),
+            line_number: 0,
+            text: path_text.to_string(),
+            context: Vec::new(),
+        });
+    }
+    (found, false)
+}
+
+/// What a search without an exact order shows first.
+pub(crate) struct Preference {
+    /// The project named by the query, in small letters.
+    pub project: Option<String>,
+    /// Folders with that name.
+    pub folders: Vec<PathBuf>,
+}
+
+/// How many documents one ranked search reads. Tests need not write thousands of files.
+const RANKED_DOCUMENTS: usize = if cfg!(test) { 256 } else { 4096 };
+
+const FILES_LOOKED_AT: usize = 2_000;
+/// Of one named folder only its best files go first; the others have their usual turn.
+const FILES_OF_ONE_FOLDER: usize = 12;
+
+/// The best files of one folder: documents and code before the rest, the highest level first.
+fn preferred_files(
+    connection: &Connection,
+    folder: &Path,
+    project: Option<&str>,
+) -> Result<Vec<(i64, PathBuf)>, String> {
+    let separator = std::path::MAIN_SEPARATOR;
+    let stem = folder.to_string_lossy();
+    let stem = stem.trim_end_matches(separator);
+    let upper = format!("{stem}{}", char::from_u32(separator as u32 + 1).unwrap());
+    let mut statement = connection
+        .prepare(
+            "SELECT fts_rowid,path FROM grepmesh_document_paths WHERE path>=?1 AND path<?2 LIMIT ?3",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows = statement
+        .query(params![
+            format!("{stem}{separator}"),
+            upper,
+            FILES_LOOKED_AT as i64
+        ])
+        .map_err(|e| e.to_string())?;
+    let mut files = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let id: i64 = row.get(0).map_err(|e| e.to_string())?;
+        let path = PathBuf::from(row.get::<_, String>(1).map_err(|e| e.to_string())?);
+        let text = path.to_string_lossy();
+        // Inside the project its folder's name says nothing about a file.
+        let place = (
+            crate::standing::standing(&text, project),
+            crate::standing::standing(&text, None),
+            text.matches(separator).count(),
+        );
+        if place.0 != crate::standing::Standing::Service {
+            files.push((place, id, path));
+        }
+    }
+    files.sort();
+    files.truncate(FILES_OF_ONE_FOLDER);
+    Ok(files.into_iter().map(|(_, id, path)| (id, path)).collect())
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MaintenanceStatus {
+    pub scan_generation: Option<u64>,
+    pub scan_progress: u64,
+    pub last_full_rebuild_ms: Option<u64>,
+    pub ocr_failed: Option<u64>,
+    pub watch_coverage: Option<String>,
+    pub inaccessible_paths: usize,
+    #[serde(skip)]
+    scan_gaps: usize,
+    pub sqlite_write_retries: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct IndexSnapshot {
+    pub maintenance: MaintenanceStatus,
     pub current_path: Option<String>,
     pub state: IndexState,
     pub generation: u64,
     pub indexed_files: usize,
     pub last_error: Option<String>,
     pub directory_activity: Vec<IndexDirectoryActivity>,
+    /// Rows of this index answer search now, whatever background work runs.
+    pub search_ready: bool,
+    /// A background walk over the roots is in progress; search stays served.
+    pub reconciling: bool,
+    /// Inputs waiting in the durable OCR queue. Never part of readiness.
+    pub pending_ocr: usize,
+    /// Last successful event queue sample from the periodic metrics worker.
+    pub pending_events: usize,
+    pub oldest_pending_event_ms: Option<u64>,
+    pub recovery_required: bool,
+    pub db_bytes: Option<u64>,
+    pub wal_bytes: Option<u64>,
+    pub free_disk_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1884,11 +3070,19 @@ fn save_activity_guard(
     Ok(())
 }
 
-fn activity_has_hot_bucket(
+/// How long the hottest activity bucket still shields its root from a walk.
+fn activity_quiet_delay(
     activity: &BTreeMap<PathBuf, DirectoryActivityState>,
     now_ms: u64,
-) -> bool {
-    activity.values().any(|stats| now_ms < stats.hot_until_ms)
+) -> Duration {
+    activity
+        .values()
+        .filter(|stats| now_ms < stats.hot_until_ms)
+        .map(|stats| stats.hot_until_ms.saturating_sub(now_ms))
+        .max()
+        .map(Duration::from_millis)
+        .unwrap_or_default()
+        .min(RECONCILE_TICK)
 }
 
 impl Default for IndexSnapshot {
@@ -1900,6 +3094,16 @@ impl Default for IndexSnapshot {
             last_error: None,
             current_path: None,
             directory_activity: Vec::new(),
+            search_ready: false,
+            reconciling: false,
+            pending_ocr: 0,
+            pending_events: 0,
+            maintenance: Default::default(),
+            oldest_pending_event_ms: None,
+            recovery_required: false,
+            db_bytes: None,
+            wal_bytes: None,
+            free_disk_bytes: None,
         }
     }
 }
@@ -1931,6 +3135,14 @@ impl IndexManager {
             .insert(root.to_path_buf());
         index.persistent = Some(persistent);
         index
+    }
+
+    /// Digests recorded for these paths. Empty when the index is off or unreadable.
+    pub(crate) fn cached_digests(&self, paths: &[PathBuf]) -> BTreeMap<PathBuf, CachedDigest> {
+        self.persistent
+            .as_ref()
+            .and_then(|persistent| persistent.cached_digests(paths).ok())
+            .unwrap_or_default()
     }
 
     pub fn disabled() -> Self {
@@ -2071,22 +3283,46 @@ impl IndexManager {
             }
         }
         let persistent_state = persistent.clone();
-        let stt = SttEngine::new(stt_config);
-        let ocr = OcrEngine::new(ocr_config).map(Arc::new);
+        let limits =
+            crate::media_limits::Limits::new(&ocr_config, &Default::default(), &stt_config);
+        let walk_stt = SttEngine::with_limits(stt_config.clone(), limits);
+        let stt = SttEngine::with_limits(stt_config, limits);
+        let ocr = OcrEngine::with_limits(ocr_config, limits).map(Arc::new);
         let pending_store_error = match (ocr.as_ref(), persistent.as_ref()) {
             (Some(ocr), Some(index)) => ocr.attach_pending_store(index.clone()).err(),
             (Some(ocr), None) if ocr.is_mesh() => Some("durable OCR queue is unavailable".into()),
             _ => None,
         };
-        let thread_pending_store_error = pending_store_error.clone();
         let manager_ocr = ocr.clone();
+        // Rows that already exist are the service. Readiness never waits for a
+        // walk, a cache repair or the OCR queue; only a new database builds.
+        let configured_roots = ordered_roots(&roots).into_iter().collect::<BTreeSet<_>>();
+        let indexed_at_start = persistent_state.as_ref().and_then(|index| {
+            configured_roots
+                .iter()
+                .any(|root| {
+                    index
+                        .connection()
+                        .and_then(|connection| indexed_root_has_documents(&connection, root))
+                        .unwrap_or(false)
+                })
+                .then_some(())
+        });
+        // Counting rows is a full scan: on a cold 70 GB index it takes many
+        // minutes, so readiness is published first and the count follows.
+        if indexed_at_start.is_some() {
+            serve_existing_roots(&ready_root_state, &state, &configured_roots, || None);
+        }
         thread::spawn(move || {
-            let _wal = wal;
-            // Existing FTS rows are searchable while the worker repairs the extraction cache.
-            if let Some(index) = &persistent_state {
-                if let Err(error) = index.backfill_cache_from_fts() {
-                    tracing::warn!(error = %error, "backfill index extraction cache failed");
+            if let (Some(index), Some(c)) = (&persistent_state, wal) {
+                // A default FTS flush can merge hundreds of pages while intake waits.
+                let configured = index.write_lease().and_then(|_lease| {
+                    PersistentIndex::schedule_fts_merges(&c).map_err(|e| e.to_string())
+                });
+                if let Err(error) = configured {
+                    tracing::warn!(%error, "could not switch FTS to incremental maintenance");
                 }
+                index.start_fts_maintenance(c);
             }
             let index_storage_path = persistent_state.as_ref().map(|index| index.path.clone());
             let mut directory_activity = persistent_state
@@ -2117,6 +3353,11 @@ impl IndexManager {
             let pending_event_paths =
                 Arc::new(Mutex::new(BTreeMap::<PathBuf, PendingIndexEvent>::new()));
             let watcher_pending_paths = Arc::clone(&pending_event_paths);
+            let queue = Arc::new(Mutex::new(None));
+            let intake_index = persistent_state.clone();
+            let intake = intake_index
+                .clone()
+                .map(|index| event_queue::intake(index, queue.clone(), events.clone()));
             let watched_index_storage_path = index_storage_path.clone();
             let watch_roots = ordered_roots(&roots);
             let watch_excludes = compile_excludes(&excludes).unwrap_or_default();
@@ -2126,11 +3367,26 @@ impl IndexManager {
                 .as_ref()
                 .and_then(|index| index.source_policy.clone());
             let (watch_events, watch_rx) = mpsc::sync_channel(MAX_WATCH_RECOVERY_UNITS);
+            let watch_state = Arc::clone(&state);
+            let recovery_index = persistent_state.clone();
             thread::spawn(move || {
+                let gap = || {
+                    if let Ok(mut snapshot) = watch_state.write() {
+                        snapshot.maintenance.watch_coverage = Some("partial".into());
+                        snapshot.maintenance.inaccessible_paths += 1;
+                    }
+                };
                 let mut watcher: RecommendedWatcher = match notify::recommended_watcher(
                     move |event: notify::Result<notify::Event>| {
+                        if event.as_ref().map_or(true, |event| event.need_rescan()) {
+                            if let Some(tx) = &intake {
+                                tx.recover();
+                            }
+                        }
                         if let Ok(event) = event {
                             let new_subtree = new_subtree_event(event.kind);
+                            let renamed =
+                                matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)));
                             let rename_target = matches!(
                                 event.kind,
                                 EventKind::Modify(ModifyKind::Name(RenameMode::Both))
@@ -2152,26 +3408,68 @@ impl IndexManager {
                                         .max_by_key(|root| root.components().count())
                                         .is_some_and(|root| {
                                             !excluded(path, root, &callback_excludes)
+                                                && (!cfg!(target_os = "macos")
+                                                    || !path
+                                                        .ancestors()
+                                                        .skip(1)
+                                                        .take_while(|p| p.starts_with(root))
+                                                        .any(|p| {
+                                                            excluded(p, root, &callback_excludes)
+                                                        }))
                                         })
                                 })
                                 .collect::<Vec<_>>();
-                            if !paths.is_empty() {
-                                if let Ok(mut pending) = watcher_pending_paths.lock() {
-                                    for path in paths {
-                                        let is_target = rename_target
-                                            .as_ref()
-                                            .is_none_or(|target| target == &path);
-                                        if new_subtree && is_target && path.is_dir() {
-                                            if let Err(error) = watch_events.try_send(path.clone())
-                                            {
-                                                tracing::error!(path = %path.display(), error = %error, "queue new GrepMesh watch failed");
-                                            }
+                            let paired = (rename_target.is_some() && paths.len() == 2)
+                                .then(|| paths[0].clone());
+                            for path in paths {
+                                let is_target =
+                                    rename_target.as_ref().is_none_or(|target| target == &path);
+                                let target = new_subtree && is_target;
+                                let is_dir = target
+                                    .then(|| path.metadata().ok().map(|m| m.is_dir()))
+                                    .flatten();
+                                let subtree = needs_subtree_scan(target, is_dir)
+                                    || matches!(
+                                        event.kind,
+                                        EventKind::Remove(notify::event::RemoveKind::Folder)
+                                    )
+                                    || (!is_target
+                                        && paired.as_ref() == Some(&path)
+                                        && rename_target.as_ref().is_some_and(|p| p.is_dir()));
+                                if is_dir == Some(true) {
+                                    if let Err(error) = watch_events.try_send(path.clone()) {
+                                        if let Some(tx) = &intake {
+                                            tx.recover();
                                         }
-                                        let event = pending.entry(path).or_default();
-                                        event.count = event.count.saturating_add(1);
-                                        event.new_subtree |= new_subtree && is_target;
+                                        tracing::error!(path = %path.display(), error = %error, "queue new GrepMesh watch failed");
                                     }
                                 }
+                                let source = if is_target { paired.clone() } else { None };
+                                if let Some(tx) = &intake {
+                                    if tx
+                                        .send_from((path.clone(), subtree, renamed), source.clone())
+                                        .is_ok()
+                                    {
+                                        continue;
+                                    }
+                                }
+                                let mut pending = watcher_pending_paths
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if intake.is_some()
+                                    && pending.len() >= 4096
+                                    && !pending.contains_key(&path)
+                                {
+                                    // send_from has already signalled durable recovery for the overflow.
+                                    continue;
+                                }
+                                let event = pending.entry(path).or_default();
+                                if source.is_some() {
+                                    event.source = source;
+                                }
+                                event.count = event.count.saturating_add(1);
+                                event.new_subtree |= subtree;
+                                event.renamed |= renamed;
                                 let _ = events.try_send(());
                             }
                         }
@@ -2180,17 +3478,123 @@ impl IndexManager {
                     Ok(watcher) => watcher,
                     Err(error) => {
                         tracing::error!(error = %error, "create GrepMesh watcher failed");
+                        gap();
+                        if let Some(index) = &recovery_index {
+                            let _ = index.request_watch_recovery();
+                        }
                         return;
                     }
                 };
+                let mut missing = VecDeque::new();
+                let mut register = |path: &Path, mode| {
+                    watch_with_capacity_retry(path, |p| watcher.watch(p, mode), || {}).or_else(
+                        |e| {
+                            if matches!(e.kind, notify::ErrorKind::MaxFilesWatch) {
+                                missing
+                                    .push_back((path.to_owned(), mode == RecursiveMode::Recursive));
+                                gap();
+                                Ok(())
+                            } else {
+                                Err(e)
+                            }
+                        },
+                    )
+                };
+                let mut recursive_roots = BTreeSet::new();
                 for root in &watch_roots {
-                    for (path, error) in register_watch_root(root, &watch_excludes, &mut |path| {
-                        watcher.watch(path, RecursiveMode::NonRecursive)
-                    }) {
+                    for (path, error) in register_root_backend(
+                        root,
+                        &watch_excludes,
+                        cfg!(target_os = "macos"),
+                        |path, mode| {
+                            register(path, mode)?;
+                            if mode == RecursiveMode::Recursive {
+                                recursive_roots.insert(root.clone());
+                            }
+                            Ok(())
+                        },
+                    ) {
                         tracing::error!(root = %root.display(), path = %path.display(), error = ?error, "watch GrepMesh root failed");
+                        gap();
                     }
                 }
-                while let Ok(path) = watch_rx.recv() {
+                let incomplete = watch_state
+                    .write()
+                    .map(|mut snapshot| {
+                        snapshot
+                            .maintenance
+                            .watch_coverage
+                            .get_or_insert_with(|| "complete".into());
+                        snapshot.maintenance.inaccessible_paths > 0
+                    })
+                    .unwrap_or(true);
+                if incomplete {
+                    if let Some(index) = &recovery_index {
+                        let _ = index.request_watch_recovery();
+                    }
+                }
+                let mut delay = Duration::from_secs(1);
+                let mut next_retry = Instant::now();
+                loop {
+                    if !missing.is_empty() && Instant::now() >= next_retry {
+                        let restored = retry_watch_page(&mut missing, 128, |path, recursive| {
+                            let mode = if recursive {
+                                RecursiveMode::Recursive
+                            } else {
+                                RecursiveMode::NonRecursive
+                            };
+                            match fs::symlink_metadata(path) {
+                                Ok(m) if m.is_dir() && !recursive => watch_roots
+                                    .iter()
+                                    .filter(|root| path.starts_with(root))
+                                    .max_by_key(|root| root.components().count())
+                                    .is_some_and(|root| {
+                                        restore_watch(path, root, &watch_excludes, &mut |p| {
+                                            watcher.watch(p, mode)
+                                        })
+                                    }),
+                                Ok(m) if m.is_dir() => watcher.watch(path, mode).is_ok(),
+                                Err(e) => e.kind() == ErrorKind::NotFound,
+                                _ => true,
+                            }
+                        });
+                        if restored > 0 {
+                            if let Some(index) = &recovery_index {
+                                if let Err(error) =
+                                    retry_sqlite_write(|| index.request_watch_recovery())
+                                {
+                                    tracing::error!(%error, "watch recovery request failed");
+                                }
+                            }
+                            if let Ok(mut state) = watch_state.write() {
+                                state.maintenance.inaccessible_paths = state
+                                    .maintenance
+                                    .inaccessible_paths
+                                    .saturating_sub(restored);
+                                if state.maintenance.inaccessible_paths == 0 {
+                                    state.maintenance.watch_coverage = Some("complete".into());
+                                }
+                            }
+                            delay = Duration::from_millis(100);
+                        }
+                        next_retry = Instant::now() + delay;
+                        delay = (delay * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
+                    }
+                    let path = if missing.is_empty() {
+                        let Ok(path) = watch_rx.recv() else { break };
+                        path
+                    } else {
+                        match watch_rx
+                            .recv_timeout(next_retry.saturating_duration_since(Instant::now()))
+                        {
+                            Ok(path) => path,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        }
+                    };
+                    if recursive_roots.iter().any(|root| path.starts_with(root)) {
+                        continue;
+                    }
                     if let Some(root) = watch_roots
                         .iter()
                         .filter(|root| path.starts_with(root))
@@ -2198,170 +3602,299 @@ impl IndexManager {
                     {
                         for (path, error) in
                             register_watch_subtree(&path, root, &watch_excludes, &mut |path| {
-                                watcher.watch(path, RecursiveMode::NonRecursive)
+                                match watcher.watch(path, RecursiveMode::NonRecursive) {
+                                    Err(error)
+                                        if matches!(
+                                            error.kind,
+                                            notify::ErrorKind::MaxFilesWatch
+                                        ) =>
+                                    {
+                                        missing.push_back((path.to_owned(), false));
+                                        gap();
+                                        if missing.len() == 1 {
+                                            if let Some(index) = &recovery_index {
+                                                let _ = index.request_watch_recovery();
+                                            }
+                                        }
+                                        Ok(())
+                                    }
+                                    result => result,
+                                }
                             })
                         {
                             tracing::error!(root = %root.display(), path = %path.display(), error = ?error, "watch new GrepMesh subtree failed");
+                            gap();
+                            if let Some(index) = &recovery_index {
+                                let _ = index.request_watch_recovery();
+                            }
                         }
                     }
                 }
             });
-            let configured_roots = ordered_roots(&roots).into_iter().collect::<BTreeSet<_>>();
-            let mut last_full_rebuild_ms = persistent_state
-                .as_ref()
-                .and_then(|index| index.last_full_rebuild_ms().ok().flatten());
-            let rebuild_due = |last: Option<u64>| {
-                let now = unix_time_ms();
-                let recovery_required = ocr.as_ref().is_none_or(|ocr| ocr.deferred_count() == 0)
-                    && persistent_state.as_ref().is_some_and(|index| {
-                        index.ocr_recovery_full_scan_required().unwrap_or(false)
-                    });
-                recovery_required
-                    || last.is_none_or(|last| {
-                        now < last || now.saturating_sub(last) >= full_rebuild_min_interval_ms
-                    })
-            };
-            let run_rebuild = |last: &mut Option<u64>, generation: &mut u64| {
-                let succeeded = rebuild_index(
-                    &roots,
-                    &excludes,
-                    max_file_bytes,
-                    stt.as_ref(),
-                    ocr.as_deref(),
-                    &activity_config,
-                    RebuildState {
-                        snapshot: &state,
-                        candidates: &candidate_state,
-                        ready_roots: &ready_root_state,
-                        persistent: persistent_state.as_ref(),
-                    },
-                    generation,
-                );
-                if succeeded
-                    && thread_pending_store_error.is_none()
-                    && ocr.as_ref().is_none_or(|ocr| ocr.deferred_count() == 0)
-                {
-                    let completed_ms = unix_time_ms();
-                    if let Some(index) = persistent_state.as_ref() {
-                        if let Err(error) = index.mark_full_rebuild_ms(completed_ms) {
-                            if let Ok(mut current) = state.write() {
-                                current.state = IndexState::Degraded;
-                                current.last_error =
-                                    Some(format!("persist full reconciliation marker: {error}"));
+            // Count outside the event thread; reconciliation repairs missing fingerprints.
+            if indexed_at_start.is_some() {
+                let state = Arc::clone(&state);
+                let index = persistent_state.clone();
+                thread::spawn(move || publish_indexed_files(&state, index.as_ref()));
+            }
+            // OCR owns its queue and its threads; it never holds up reconciliation.
+            if let (Some(ocr), Some(index)) = (ocr.clone(), persistent_state.clone()) {
+                let (roots, excludes, activity_config) =
+                    (roots.clone(), excludes.clone(), activity_config.clone());
+                thread::spawn(move || {
+                    let (wake, ready) = mpsc::sync_channel(1);
+                    ocr.register_retry_worker(wake.clone());
+                    let mut running = BTreeMap::<PathBuf, thread::JoinHandle<()>>::new();
+                    loop {
+                        let finished: Vec<_> = running
+                            .iter()
+                            .filter(|(_, task)| task.is_finished())
+                            .map(|(path, _)| path.clone())
+                            .collect();
+                        for path in finished {
+                            if running.remove(&path).expect("running task").join().is_err() {
+                                tracing::warn!(input = %path.display(), "OCR retry panicked; durable input remains pending");
                             }
-                            return false;
+                        }
+                        if let (Some(ocr), Some(index)) = (Some(&ocr), Some(&index)) {
+                            let metadata_matcher =
+                                compile_excludes(&activity_config.metadata_only_globs).ok();
+                            let ignored_matcher = compile_excludes(&excludes).ok();
+                            let configured = ordered_roots(&roots);
+                            let cleanup = ocr.metadata_retry_paths(64, |path| {
+                                !running.contains_key(path)
+                                    && configured
+                                        .iter()
+                                        .filter(|root| path.starts_with(root))
+                                        .max_by_key(|root| root.components().count())
+                                        .is_some_and(|root| {
+                                            ignored_matcher.as_ref().is_some_and(|matcher| {
+                                                excluded(path, root, matcher)
+                                            }) || metadata_matcher.as_ref().is_some_and(|matcher| {
+                                                excluded(path, root, matcher)
+                                            })
+                                        })
+                            });
+                            for path in cleanup {
+                                retry_ocr_path(
+                                    &path,
+                                    &roots,
+                                    &excludes,
+                                    &activity_config,
+                                    max_file_bytes,
+                                    None,
+                                    ocr,
+                                    index,
+                                );
+                            }
+                            let active = running.keys().cloned().collect();
+                            let retry = ocr.take_retry_paths_excluding(
+                                crate::compute_client::MAX_PARALLEL_OCR
+                                    .saturating_sub(running.len()),
+                                &active,
+                            );
+                            for path in retry {
+                                let Some(path_lease) = Arc::clone(&ocr).claim_retry(&path) else {
+                                    continue;
+                                };
+                                let (
+                                    job_roots,
+                                    job_excludes,
+                                    job_activity,
+                                    job_ocr,
+                                    job_index,
+                                    job_path,
+                                ) = (
+                                    roots.clone(),
+                                    excludes.clone(),
+                                    activity_config.clone(),
+                                    Arc::clone(ocr),
+                                    index.clone(),
+                                    path.clone(),
+                                );
+                                match thread::Builder::new()
+                                    .name("grepmesh-ocr-retry".into())
+                                    .spawn(move || {
+                                        let _path_lease = path_lease;
+                                        retry_ocr_path(
+                                            &job_path,
+                                            &job_roots,
+                                            &job_excludes,
+                                            &job_activity,
+                                            max_file_bytes,
+                                            None,
+                                            &job_ocr,
+                                            &job_index,
+                                        );
+                                    }) {
+                                    Ok(task) => {
+                                        running.insert(path, task);
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(error = %error, "OCR retry thread unavailable; input retained")
+                                    }
+                                }
+                            }
+                            ocr.clear_overflow_if_drained();
+                        }
+                        let delay = ocr.retry_poll_interval().max(Duration::from_secs(1));
+                        if delay > Duration::from_secs(1) {
+                            let _ = ready.recv_timeout(delay);
+                        } else {
+                            thread::sleep(delay);
                         }
                     }
-                    *last = Some(completed_ms);
-                }
-                succeeded
-            };
-            let mut generation = 0;
-            let rebuild_requested = (ocr.as_ref().is_none_or(|ocr| ocr.deferred_count() == 0)
-                && rebuild_due(last_full_rebuild_ms))
-                || persistent_state.is_none();
-            let guard_hot = activity_has_hot_bucket(&directory_activity, unix_time_ms());
-            let resource_guard_reason = persistent_state
-                .as_ref()
-                .and_then(|index| block_reason_for_path(&index.path, rebuild_guard));
-            if rebuild_requested
-                && (guard_hot || resource_guard_reason.is_some())
-                && persistent_state.is_some()
-            {
-                // An upgrade/restart with an existing database but no prior
-                // activity snapshot bootstraps a conservative cooldown. Keep
-                // serving the durable index and defer the full walk until the
-                // guard expires; a restart must not erase a hot-root shield.
-                if let Ok(mut ready) = ready_root_state.write() {
-                    *ready = configured_roots;
-                }
-                if let Ok(mut current) = state.write() {
-                    current.state = IndexState::Ready;
-                    if let Some(reason) = resource_guard_reason.clone() {
-                        current.last_error = Some(reason);
-                    }
-                    current.indexed_files = persistent_state
-                        .as_ref()
-                        .and_then(|index| index.document_count().ok())
-                        .unwrap_or(0);
-                }
-            } else if rebuild_requested {
-                run_rebuild(&mut last_full_rebuild_ms, &mut generation);
-            } else {
-                if let Ok(mut ready) = ready_root_state.write() {
-                    *ready = configured_roots;
-                }
-                if let Ok(mut current) = state.write() {
-                    current.state = IndexState::Ready;
-                    current.indexed_files = persistent_state
-                        .as_ref()
-                        .and_then(|index| index.document_count().ok())
-                        .unwrap_or(0);
-                }
+                });
             }
-            let mut pending = ocr.as_ref().is_some_and(|ocr| ocr.deferred_count() > 0)
-                || (rebuild_requested && (guard_hot || resource_guard_reason.is_some()));
-            let mut running = BTreeMap::<PathBuf, thread::JoinHandle<()>>::new();
+            // Reconciliation checks the roots slowly on its own worker and never
+            // withdraws readiness while it runs.
+            if let Some(index) = persistent_state.clone() {
+                let metrics = Arc::downgrade(&state);
+                let db = index.path.clone();
+                thread::spawn(move || {
+                    while let Some(snapshot) = metrics.upgrade() {
+                        let metrics_db = Connection::open_with_flags(
+                            &db,
+                            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                        )
+                        .ok();
+                        let gaps = metrics_db.as_ref().and_then(|c| {
+                            c.query_row("SELECT count(*) FROM grepmesh_scan_skipped", [], |r| {
+                                r.get::<_, usize>(0)
+                            })
+                            .ok()
+                        });
+                        // Exact event backlog counts belong to this periodic worker,
+                        // not the hot path that drains 16 jobs per page.
+                        let backlog = metrics_db
+                            .as_ref()
+                            .and_then(|c| event_queue::backlog(c).ok());
+                        let failed = metrics_db.and_then(|c| {
+                            c.query_row(
+                                "SELECT count(*) FROM grepmesh_ocr_attempts WHERE failures >= 4",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .ok()
+                        });
+                        if let Ok(mut current) = snapshot.write() {
+                            current.maintenance.ocr_failed = failed;
+                            event_queue::publish_backlog(&mut current, backlog);
+                            if let Some(n) = gaps {
+                                current.maintenance.scan_gaps = n;
+                            }
+                        }
+                        drop(snapshot);
+                        thread::sleep(Duration::from_secs(60));
+                    }
+                });
+                let job = ReconcileJob {
+                    roots: roots.clone(),
+                    excludes: excludes.clone(),
+                    activity_config: activity_config.clone(),
+                    max_file_bytes,
+                    rebuild_interval_ms: full_rebuild_min_interval_ms,
+                    rebuild_guard,
+                    initial_delay: indexed_at_start
+                        .map(|_| activity_quiet_delay(&directory_activity, unix_time_ms()))
+                        .unwrap_or_default(),
+                    serving_existing: indexed_at_start.is_some(),
+                };
+                let (state, candidates, ready_roots) = (
+                    Arc::clone(&state),
+                    Arc::clone(&candidate_state),
+                    Arc::clone(&ready_root_state),
+                );
+                let ocr = ocr.clone();
+                thread::spawn(move || {
+                    reconcile_loop(
+                        job,
+                        index,
+                        walk_stt.as_ref(),
+                        ocr.as_deref(),
+                        &state,
+                        &candidates,
+                        &ready_roots,
+                    );
+                });
+            }
+            let mut pending = persistent_state.is_none();
+            let mut draining = false;
+            let mut sweep_cursor = 0;
+            let mut cursors = DirectoryCursors::new();
+            let mut hot_batches = HotBatches::new();
+            let mut generation = 0;
             loop {
-                let finished: Vec<_> = running
-                    .iter()
-                    .filter(|(_, task)| task.is_finished())
-                    .map(|(path, _)| path.clone())
-                    .collect();
-                for path in finished {
-                    if running.remove(&path).expect("running task").join().is_err() {
-                        tracing::warn!(input = %path.display(), "OCR retry panicked; durable input remains pending");
+                // Without a durable index the in-memory candidates are the index.
+                if pending && persistent_state.is_none() {
+                    pending = !rebuild_index(
+                        &roots,
+                        &excludes,
+                        max_file_bytes,
+                        stt.as_ref(),
+                        ocr.as_deref(),
+                        &activity_config,
+                        RebuildState {
+                            snapshot: &state,
+                            candidates: &candidate_state,
+                            ready_roots: &ready_root_state,
+                            persistent: None,
+                            serving_existing: false,
+                        },
+                        None,
+                        &mut generation,
+                    );
+                }
+                let hot_deadline = next_hot_deadline(&hot_batches);
+                // A full durable page already waited for debounce. Drain the next page now.
+                let continuing = std::mem::take(&mut draining);
+                let wake = if continuing {
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                } else if persistent_state.is_some() {
+                    rx.recv_timeout(Duration::from_secs(2))
+                } else if let Some(deadline) = hot_deadline {
+                    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                } else if pending {
+                    rx.recv_timeout(Duration::from_secs(30))
+                } else {
+                    rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                };
+                if matches!(wake, Err(mpsc::RecvTimeoutError::Disconnected)) {
+                    if let Some(deadline) = hot_deadline {
+                        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                    } else if persistent_state.is_some() {
+                        break;
+                    } else {
+                        pending = true;
+                        thread::sleep(Duration::from_secs(30));
                     }
                 }
-                let activity_delay_until = directory_activity
-                    .values()
-                    .map(|stats| stats.hot_until_ms)
-                    .max()
-                    .unwrap_or(0);
-                let remaining = if !running.is_empty() {
-                    Duration::from_secs(1)
-                } else if ocr.as_ref().is_some_and(|ocr| ocr.deferred_count() > 0) {
-                    // An overdue full pass is intentionally blocked while GPU
-                    // work is deferred. Never turn its expired deadline into
-                    // recv_timeout(0) and spin throughout the GPU outage.
-                    ocr.as_ref()
-                        .map(|ocr| ocr.retry_poll_interval())
-                        .unwrap_or(Duration::from_secs(30))
-                        .max(Duration::from_secs(1))
-                } else if pending {
-                    Duration::from_millis(rebuild_wait_ms(
-                        unix_time_ms(),
-                        last_full_rebuild_ms,
-                        full_rebuild_min_interval_ms,
-                        activity_delay_until,
-                    ))
-                } else {
-                    Duration::from_secs(30)
-                };
-                let wake = rx.recv_timeout(remaining);
-                if matches!(wake, Err(mpsc::RecvTimeoutError::Disconnected)) {
-                    // A failed watcher must not turn maintenance into a tight loop.
-                    thread::sleep(remaining);
-                }
-                if wake.is_ok() {
-                    // Filesystems commonly emit a burst of events for one
-                    // logical update. Wait for a quiet interval before the
-                    // expensive reconciliation and never advertise Building
-                    // until a rebuild actually starts.
-                    let debounce_deadline = Instant::now() + Duration::from_secs(2);
-                    while let Some(remaining) =
-                        debounce_deadline.checked_duration_since(Instant::now())
-                    {
-                        match rx.recv_timeout(remaining) {
-                            Ok(()) => continue,
-                            Err(_) => break,
+                if wake.is_ok() || hot_deadline.is_some() || persistent_state.is_some() {
+                    let batch_start = Instant::now();
+                    let normal = batch_start + Duration::from_secs(2);
+                    let debounce_deadline = hot_deadline.map_or(normal, |due| due.min(normal));
+                    if wake.is_ok() {
+                        while let Some(remaining) =
+                            debounce_deadline.checked_duration_since(Instant::now())
+                        {
+                            match rx.recv_timeout(remaining) {
+                                Ok(()) => continue,
+                                Err(_) => break,
+                            }
                         }
                     }
                     let event_batch = pending_event_paths
                         .lock()
-                        .map(|mut pending| std::mem::take(&mut *pending))
+                        .map(|mut pending| {
+                            if persistent_state.is_none() {
+                                return std::mem::take(&mut *pending);
+                            }
+                            let page = (0..256).map_while(|_| pending.pop_first()).collect();
+                            draining |= !pending.is_empty();
+                            page
+                        })
                         .unwrap_or_default();
-                    let event_batch = event_batch
+                    let mut event_batch = event_batch
                         .into_iter()
                         .filter(|(path, _)| {
                             !index_storage_path
@@ -2369,13 +3902,87 @@ impl IndexManager {
                                 .is_some_and(|index_path| is_index_storage_path(path, index_path))
                         })
                         .collect::<BTreeMap<_, _>>();
-                    if event_batch.is_empty() {
+                    let mut jobs = BTreeMap::new();
+                    let mut sweep = BTreeMap::new();
+                    if let Some(index) = persistent_state.as_ref() {
+                        let staged = {
+                            let now = unix_time_ms();
+                            event_queue::stage(index, &queue, &mut event_batch, now).and_then(|c| {
+                                let cutoff = if continuing {
+                                    now.saturating_sub(2_000)
+                                } else {
+                                    now
+                                };
+                                let page = event_queue::read_drain_page(
+                                    &c,
+                                    cutoff,
+                                    activity_config.hot_debounce_ms,
+                                    continuing,
+                                    sweep_cursor,
+                                )
+                                .map_err(|e| e.to_string())?;
+                                sweep = page.sweep;
+                                sweep_cursor = page.next_sweep_cursor;
+                                Ok(page.candidates)
+                            })
+                        };
+                        match staged {
+                            Ok(batch) => {
+                                // Probe candidate paths only after releasing the queue lock.
+                                jobs = event_queue::select_page(batch);
+                                if jobs.values().any(|j| j.event.renamed) {
+                                    if let Err(error) = rename::apply(
+                                        index,
+                                        &mut jobs,
+                                        &roots,
+                                        &excludes,
+                                        &activity_config,
+                                    ) {
+                                        tracing::warn!(%error,"rename transaction failed; retaining events");
+                                        continue;
+                                    }
+                                }
+                                event_batch = jobs
+                                    .iter()
+                                    .map(|(p, j)| (p.clone(), j.event.clone()))
+                                    .collect();
+                            }
+                            Err(error) => {
+                                tracing::error!(%error,"durable event queue unavailable");
+                                if let Ok(mut pending) = pending_event_paths.lock() {
+                                    for (path, event) in event_batch {
+                                        let e = pending.entry(path).or_default();
+                                        if e.source.is_none() {
+                                            e.source = event.source;
+                                        }
+                                        e.count = e.count.saturating_add(event.count);
+                                        e.renamed |= event.renamed;
+                                        e.new_subtree |= event.new_subtree;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    if event_batch.is_empty() && hot_batches.is_empty() {
                         continue;
                     }
-                    let new_subtrees = event_batch
+                    let new_subtrees = jobs
                         .iter()
-                        .filter(|(_, event)| event.new_subtree)
-                        .map(|(path, _)| path.clone())
+                        .filter(|(path, job)| job.event.new_subtree && path.is_dir())
+                        .map(|(path, job)| (path.clone(), job.version))
+                        .collect::<BTreeMap<_, _>>();
+                    let now_ms = unix_time_ms();
+                    let immediate = event_batch
+                        .iter()
+                        .filter(|(path, e)| {
+                            e.renamed
+                                || jobs.get(*path).is_some_and(|job| {
+                                    job.created.saturating_add(activity_config.hot_debounce_ms)
+                                        <= now_ms
+                                })
+                        })
+                        .map(|(p, _)| p.clone())
                         .collect::<BTreeSet<_>>();
                     let event_counts = event_batch
                         .into_iter()
@@ -2384,7 +3991,7 @@ impl IndexManager {
                     let changed_paths = event_counts.keys().cloned().collect::<BTreeSet<_>>();
                     if let Some(index) = persistent_state.as_ref() {
                         let guard_path = index.activity_guard_path();
-                        reconcile_event_paths(
+                        let completed = reconcile_event_paths(
                             &changed_paths,
                             &event_counts,
                             &roots,
@@ -2397,113 +4004,78 @@ impl IndexManager {
                             ocr.as_deref(),
                             index,
                             Some(&guard_path),
+                            Some(EventSchedule {
+                                batches: &mut hot_batches,
+                                started: batch_start,
+                                immediate: &immediate,
+                                jobs: &jobs,
+                            }),
                         );
-                        reconcile_new_subtrees(
+                        let expanded = reconcile_new_subtrees(
                             &new_subtrees,
                             &roots,
                             &excludes,
                             &activity_config,
-                            &directory_activity,
-                            max_file_bytes,
-                            stt.as_ref(),
-                            ocr.as_deref(),
                             index,
+                            &mut cursors,
                         );
-                    }
-                    pending = true;
-                }
-                // Keep up to three independent queue jobs live; workers admit one
-                // request each using their fresh measured CPU/RAM/GPU capacity.
-                if let (Some(ocr), Some(index)) = (ocr.as_ref(), persistent_state.as_ref()) {
-                    let metadata_matcher =
-                        compile_excludes(&activity_config.metadata_only_globs).ok();
-                    let ignored_matcher = compile_excludes(&excludes).ok();
-                    let configured = ordered_roots(&roots);
-                    let cleanup = ocr.metadata_retry_paths(64, |path| {
-                        !running.contains_key(path)
-                            && configured
-                                .iter()
-                                .filter(|root| path.starts_with(root))
-                                .max_by_key(|root| root.components().count())
-                                .is_some_and(|root| {
-                                    ignored_matcher
-                                        .as_ref()
-                                        .is_some_and(|matcher| excluded(path, root, matcher))
-                                        || metadata_matcher
-                                            .as_ref()
-                                            .is_some_and(|matcher| excluded(path, root, matcher))
+                        // Only the durable queue may release a delayed version for extraction.
+                        let delayed = std::mem::take(&mut hot_batches)
+                            .into_values()
+                            .flat_map(|(_, paths)| paths)
+                            .collect::<BTreeSet<_>>();
+                        let full_page = event_queue::has_backlog(&jobs);
+                        let outcomes = jobs
+                            .into_iter()
+                            .map(|(path, job)| {
+                                use event_queue::Outcome;
+                                if !new_subtrees.contains_key(&path) {
+                                    cursors.remove(&job.version);
+                                }
+                                let outcome = if cursors.contains_key(&job.version) {
+                                    Outcome::Deferred(job.created)
+                                } else if expanded.contains(&path)
+                                    || (!new_subtrees.contains_key(&path)
+                                        && (completed.contains(&path)
+                                            || (!job.event.new_subtree && path.is_dir())))
+                                {
+                                    Outcome::Done
+                                } else if delayed.contains(&path) {
+                                    Outcome::Deferred(
+                                        job.created.saturating_add(activity_config.hot_debounce_ms),
+                                    )
+                                } else {
+                                    Outcome::Retry
+                                };
+                                (path, job.version, outcome)
+                            })
+                            .collect::<Vec<_>>();
+                        let missing = if sweep.is_empty() {
+                            Vec::new()
+                        } else {
+                            let aliases = roots
+                                .values()
+                                .flatten()
+                                .filter_map(|root| {
+                                    fs::canonicalize(root).ok().filter(|p| p != root)
                                 })
-                    });
-                    for path in cleanup {
-                        retry_ocr_path(
-                            &path,
-                            &roots,
-                            &excludes,
-                            &activity_config,
-                            max_file_bytes,
-                            None,
-                            ocr,
-                            index,
-                        );
-                        pending = true;
-                    }
-                    let active = running.keys().cloned().collect();
-                    let retry = ocr.take_retry_paths_excluding(
-                        crate::compute_client::MAX_PARALLEL_OCR.saturating_sub(running.len()),
-                        &active,
-                    );
-                    for path in retry {
-                        let Some(path_lease) = ocr.claim_retry(&path) else {
-                            continue;
+                                .collect::<Vec<_>>();
+                            event_queue::missing_versions(sweep, &aliases)
                         };
-                        let (job_roots, job_excludes, job_activity, job_ocr, job_index, job_path) = (
-                            roots.clone(),
-                            excludes.clone(),
-                            activity_config.clone(),
-                            Arc::clone(ocr),
-                            index.clone(),
-                            path.clone(),
-                        );
-                        match thread::Builder::new()
-                            .name("grepmesh-ocr-retry".into())
-                            .spawn(move || {
-                                let _path_lease = path_lease;
-                                retry_ocr_path(
-                                    &job_path,
-                                    &job_roots,
-                                    &job_excludes,
-                                    &job_activity,
-                                    max_file_bytes,
-                                    None,
-                                    &job_ocr,
-                                    &job_index,
-                                );
-                            }) {
-                            Ok(task) => {
-                                running.insert(path, task);
-                                pending = true;
-                            }
-                            Err(error) => {
-                                tracing::warn!(error = %error, "OCR retry thread unavailable; input retained")
-                            }
+                        if let Err(error) = event_queue::complete(
+                            index,
+                            &queue,
+                            &outcomes,
+                            &missing,
+                            unix_time_ms(),
+                        ) {
+                            tracing::error!(%error,"event queue completion failed");
+                        } else {
+                            draining |=
+                                full_page || new_subtrees.values().any(|v| cursors.contains_key(v));
                         }
                     }
-                    if ocr.clear_overflow_if_drained() {
-                        pending = true;
-                    }
-                }
-                let resource_guard_reason = persistent_state
-                    .as_ref()
-                    .and_then(|index| block_reason_for_path(&index.path, rebuild_guard));
-                if pending
-                    && running.is_empty()
-                    && ocr.as_ref().is_none_or(|ocr| ocr.deferred_count() == 0)
-                    && (persistent_state.is_none()
-                        || (rebuild_due(last_full_rebuild_ms)
-                            && unix_time_ms() >= activity_delay_until
-                            && resource_guard_reason.is_none()))
-                {
-                    pending = !run_rebuild(&mut last_full_rebuild_ms, &mut generation);
+                    pending = persistent_state.is_none();
                 }
             }
         });
@@ -2536,18 +4108,22 @@ impl IndexManager {
                 state: IndexState::Degraded,
                 ..Default::default()
             });
+        if let Some(index) = self.persistent.as_ref() {
+            let mut wal = index.path.as_os_str().to_owned();
+            wal.push("-wal");
+            snapshot.db_bytes = fs::metadata(&index.path).ok().map(|m| m.len());
+            snapshot.wal_bytes = fs::metadata(wal).ok().map(|m| m.len());
+            snapshot.free_disk_bytes = crate::rebuild_guard::free_bytes(&index.path);
+        }
         if snapshot.state != IndexState::Building {
             snapshot.current_path = None;
         }
-        let deferred = self.ocr.as_ref().map_or(0, |ocr| ocr.deferred_count());
-        if deferred > 0 && snapshot.state != IndexState::Building {
-            snapshot.state = IndexState::Degraded;
-            let pending = format!("{deferred} OCR inputs await an available OCR worker");
-            snapshot.last_error = Some(match snapshot.last_error {
-                Some(error) => format!("{error}; {pending}"),
-                None => pending,
-            });
-        }
+        snapshot.maintenance.sqlite_write_retries =
+            WRITE_RETRIES.load(std::sync::atomic::Ordering::Relaxed);
+        snapshot.maintenance.inaccessible_paths += snapshot.maintenance.scan_gaps;
+        snapshot.pending_ocr = self.ocr.as_ref().map_or(0, |ocr| ocr.queued_count());
+        snapshot.search_ready = self.persistent.is_some()
+            && self.ready_roots.read().is_ok_and(|ready| !ready.is_empty());
         if let Some(error) = &self.pending_store_error {
             snapshot.state = IndexState::Degraded;
             let pending = format!("attach durable OCR queue: {error}");
@@ -2597,14 +4173,17 @@ impl IndexManager {
 
     /// Ranked retrieval is deliberately separate from the literal reader.
     /// Only authorized paths reach `visit`; bodies never determine admission.
+    /// `visit` says whether the document answers the query; with `limit` of
+    /// them the weaker documents are left out.
     pub(crate) fn visit_ranked_documents(
         &self,
         terms: &[String],
         roots: &[PathBuf],
         path_globs: &[String],
         exclude_globs: &[String],
+        limit: usize,
         deadline: Instant,
-        mut visit: impl FnMut(PathBuf, String),
+        mut visit: impl FnMut(PathBuf, String) -> bool,
     ) -> Result<Option<bool>, String> {
         let Some(store) = self.persistent.as_ref() else {
             return Ok(None);
@@ -2640,49 +4219,32 @@ impl IndexManager {
             .collect();
         let includes = compile_excludes(&positive).map_err(|e| e.to_string())?;
         let rejects = compile_excludes(&negative).map_err(|e| e.to_string())?;
-        let query = terms
-            .iter()
-            .map(|term| fts_literal_query(term))
-            .collect::<Vec<_>>()
-            .join(" OR ");
         let mut seen = BTreeSet::new();
         let mut bytes = 0usize;
         let mut complete = true;
         let mut body = connection.prepare("SELECT body FROM grepmesh_documents WHERE rowid=?1 AND length(CAST(body AS BLOB))<=?2").map_err(|e| e.to_string())?;
+        let words = ranked_plan::words(terms);
+        let mut scopes = Vec::new();
         for root in roots {
-            if !indexed_root_has_documents(&connection, root)? {
-                continue;
+            if indexed_root_has_documents(&connection, root)? {
+                let scope = ranked_plan::Scope::new(&root.to_string_lossy());
+                let named = ranked_plan::named_files(&connection, &words, &scope, &positive)?;
+                scopes.push((root, scope, named));
             }
-            let stem = root.to_string_lossy();
-            let separator = std::path::MAIN_SEPARATOR;
-            let prefix = format!("{}{separator}", stem.trim_end_matches(separator));
-            let upper = format!(
-                "{}{}",
-                stem.trim_end_matches(separator),
-                char::from_u32(separator as u32 + 1).unwrap()
-            );
-            let path_clauses = terms
-                .iter()
-                .enumerate()
-                .map(|(i, _)| format!("lower(path) LIKE ?{} ESCAPE '\\'", i + 5))
-                .collect::<Vec<_>>()
-                .join(" OR ");
-            let sql = format!("SELECT d.fts_rowid,d.path FROM grepmesh_documents f JOIN grepmesh_document_rows d ON d.fts_rowid=f.rowid WHERE f.body MATCH ?1 AND (d.path=?2 OR (d.path>=?3 AND d.path<?4)) UNION SELECT fts_rowid,path FROM grepmesh_document_rows WHERE (path=?2 OR (path>=?3 AND path<?4)) AND ({path_clauses}) ORDER BY 2");
-            let mut arguments: Vec<rusqlite::types::Value> = vec![
-                query.clone().into(),
-                stem.to_string().into(),
-                prefix.into(),
-                upper.into(),
-            ];
-            arguments.extend(terms.iter().map(|term| {
-                format!(
-                    "%{}%",
-                    term.replace('\\', "\\\\")
-                        .replace('%', "\\%")
-                        .replace('_', "\\_")
-                )
-                .into()
-            }));
+        }
+        let mut found = 0usize;
+        let questions = ranked_plan::ROUNDS
+            .iter()
+            .flat_map(|round| scopes.iter().map(move |scope| (*round, scope)));
+        for (round, (root, scope, named)) in questions {
+            let (sql, arguments) = match named {
+                Some(named) if round == ranked_plan::Round::AllWords => named.clone(),
+                Some(_) => continue,
+                None if round.is_needed(words.len(), found, limit) => {
+                    ranked_plan::question(round, &words, scope)
+                }
+                None => continue,
+            };
             let mut statement = connection.prepare(&sql).map_err(|e| e.to_string())?;
             let mut rows = statement
                 .query(rusqlite::params_from_iter(arguments))
@@ -2713,7 +4275,7 @@ impl IndexManager {
                     complete = false;
                     continue;
                 }
-                if seen.len() > 4096 || bytes >= 16 * 1024 * 1024 {
+                if seen.len() > RANKED_DOCUMENTS || bytes >= 16 * 1024 * 1024 {
                     return Ok(Some(false));
                 }
                 let remaining = (16 * 1024 * 1024 - bytes).min(1024 * 1024);
@@ -2722,10 +4284,12 @@ impl IndexManager {
                     .optional()
                     .map_err(|e| e.to_string())?;
                 let Some(text) = text else {
-                    return Ok(Some(false));
+                    // One large document says nothing about those after it.
+                    complete = false;
+                    continue;
                 };
                 bytes += text.len();
-                visit(path, text);
+                found += usize::from(visit(path, text));
             }
         }
         Ok(Some(complete))
@@ -2767,6 +4331,33 @@ impl IndexManager {
         exclude_globs: &[String],
         deadline: Instant,
     ) -> Result<Option<IndexedSearch>, String> {
+        self.search_text_hits_preferring(
+            None,
+            query,
+            root,
+            limit,
+            context_lines,
+            case_sensitive,
+            path_globs,
+            exclude_globs,
+            deadline,
+        )
+    }
+
+    /// With a preference the files it names come first and what programs write last.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn search_text_hits_preferring(
+        &self,
+        preference: Option<&Preference>,
+        query: &str,
+        root: &Path,
+        limit: usize,
+        context_lines: usize,
+        case_sensitive: bool,
+        path_globs: &[String],
+        exclude_globs: &[String],
+        deadline: Instant,
+    ) -> Result<Option<IndexedSearch>, String> {
         if query.as_bytes().len() < 3 || limit == 0 {
             return Ok(None);
         }
@@ -2796,6 +4387,7 @@ impl IndexManager {
             return Ok(Some(IndexedSearch {
                 hits: Vec::new(),
                 truncated: false,
+                problem: None,
             }));
         }
         let excludes = compile_excludes(exclude_globs).map_err(|e| e.to_string())?;
@@ -2815,13 +4407,38 @@ impl IndexManager {
         } else {
             query.to_lowercase()
         };
+        let started = Instant::now();
+        let project = preference.and_then(|preference| preference.project.as_deref());
+        let is_service = |path: &Path| {
+            preference.is_some()
+                && crate::standing::standing(&path.to_string_lossy(), project)
+                    == crate::standing::Standing::Service
+        };
+        // What programs write for themselves fills an answer only after a while: until then
+        // the reading goes on for something better.
+        let filled = Arc::new(AtomicBool::new(false));
+        if preference.is_some() {
+            let filled = filled.clone();
+            connection.progress_handler(
+                256,
+                Some(move || {
+                    let now = Instant::now();
+                    now >= deadline
+                        || filled.load(Ordering::Relaxed)
+                            && crate::standing::is_patience_over(now - started)
+                }),
+            );
+        }
         let mut hits = Vec::new();
+        let mut service = Vec::new();
+        let service_full = std::cell::Cell::new(false);
         let mut parse_deadline = false;
-        let exhausted = persistent.visit_matching_documents_with_paths(
+        let visited = persistent.visit_matching_documents_with_paths(
             &connection,
             query,
             root,
             &positive,
+            preference,
             deadline,
             |path| {
                 if !path.starts_with(root) || excluded(path, root, &excludes) {
@@ -2829,66 +4446,50 @@ impl IndexManager {
                 }
                 let relative = path.strip_prefix(root).unwrap_or(path);
                 let matches = |set: &GlobSet| set.is_match(path) || set.is_match(relative);
-                (positive.is_empty() || matches(&includes)) && !matches(&rejects)
+                (positive.is_empty() || matches(&includes))
+                    && !matches(&rejects)
+                    && !(service_full.get() && is_service(path))
             },
             |path, body| {
-                let mut content_match = false;
-                let lines: Vec<&str> = body.lines().collect();
-                for (index, line) in lines.iter().enumerate() {
-                    if Instant::now() >= deadline {
-                        parse_deadline = true;
-                        return false;
-                    }
-                    let haystack = if case_sensitive {
-                        (*line).to_string()
-                    } else {
-                        line.to_lowercase()
-                    };
-                    if !haystack.contains(&needle) {
-                        continue;
-                    }
-                    content_match = true;
-                    let start = index.saturating_sub(context_lines);
-                    let end = (index + context_lines + 1).min(lines.len());
-                    hits.push(IndexTextHit {
-                        path: path.clone(),
-                        line_number: index + 1,
-                        text: (*line).to_string(),
-                        context: (start..end)
-                            .map(|i| (i + 1, lines[i].to_string()))
-                            .collect(),
-                    });
-                    if hits.len() >= limit {
-                        return false;
-                    }
-                }
-                let path_text = path.to_string_lossy();
-                let path_haystack = if case_sensitive {
-                    path_text.to_string()
+                let list = if is_service(&path) {
+                    &mut service
                 } else {
-                    path_text.to_lowercase()
+                    &mut hits
                 };
-                if !content_match && path_haystack.contains(&needle) {
-                    hits.push(IndexTextHit {
-                        path: path.clone(),
-                        line_number: 0,
-                        text: path_text.to_string(),
-                        context: Vec::new(),
-                    });
-                    if hits.len() >= limit {
-                        return false;
-                    }
-                }
-                true
+                let room = limit - list.len();
+                let expired = || Instant::now() >= deadline;
+                let (found, late) = lines_with(
+                    &needle,
+                    case_sensitive,
+                    &path,
+                    &body,
+                    context_lines,
+                    room,
+                    expired,
+                );
+                list.extend(found);
+                parse_deadline = late;
+                service_full.set(service.len() >= limit);
+                filled.store(hits.len() + service.len() >= limit, Ordering::Relaxed);
+                !parse_deadline && hits.len() < limit
             },
-        )?;
-        if parse_deadline {
-            return Err("indexed search deadline".into());
+        );
+        let visited = match visited {
+            _ if parse_deadline => Err("indexed search deadline".to_owned()),
+            Err(_) if filled.load(Ordering::Relaxed) && Instant::now() < deadline => Ok(false),
+            visited => visited,
+        };
+        let cut = hits.len() + service.len() > limit || service_full.get();
+        hits.extend(service);
+        hits.truncate(limit);
+        match visited {
+            Err(problem) if hits.is_empty() => Err(problem),
+            visited => Ok(Some(IndexedSearch {
+                hits,
+                truncated: cut || visited == Ok(false),
+                problem: visited.err(),
+            })),
         }
-        Ok(Some(IndexedSearch {
-            hits,
-            truncated: !exhausted,
-        }))
     }
 
     pub fn candidate_paths(&self, query: &str, root: &Path) -> Option<Vec<PathBuf>> {
@@ -2931,7 +4532,25 @@ impl IndexManager {
     }
 }
 
+fn storage_candidate(path: &Path, index: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let Some(base) = index.file_name() else {
+        return true;
+    };
+    let bytes = name.as_encoded_bytes();
+    bytes.starts_with(b".grepmesh-activity-guard-")
+        || Some(name) == index.with_extension("activity-guard.json").file_name()
+        || bytes
+            .strip_prefix(base.as_encoded_bytes())
+            .is_some_and(|tail| matches!(tail, b"" | b"-wal" | b"-shm" | b"-journal"))
+}
+
 fn is_index_storage_path(path: &Path, index_path: &Path) -> bool {
+    if !storage_candidate(path, index_path) {
+        return false;
+    }
     let normalize = |candidate: &Path| {
         fs::canonicalize(candidate).unwrap_or_else(|_| {
             candidate
@@ -2961,123 +4580,120 @@ fn is_index_storage_path(path: &Path, index_path: &Path) -> bool {
         })
 }
 
-/// Create/rename-target events can precede recursive watch attachment. Walk
-/// only those new subtrees on the existing index worker to recover child events
-/// missed in that interval; ordinary directory metadata never reaches here.
+// Only the cursor is volatile. Until EOF, the parent stays durable and restart replays names.
+type DirectoryCursors = BTreeMap<i64, fs::ReadDir>;
+
+fn expand_directory(
+    raw: &Path,
+    roots: &[(PathBuf, PathBuf)],
+    matcher: &GlobSet,
+    persistent: &PersistentIndex,
+    c: &mut Connection,
+    cursor: Option<fs::ReadDir>,
+) -> Result<Option<fs::ReadDir>, String> {
+    let Some((root, canonical)) = roots
+        .iter()
+        .filter(|(_, base)| raw.starts_with(base))
+        .max_by_key(|(_, base)| base.components().count())
+    else {
+        return Ok(None);
+    };
+    let dir = root.join(raw.strip_prefix(canonical).map_err(|e| e.to_string())?);
+    if !persistent.source_allows_unit(&dir) || excluded(&dir, root, matcher) {
+        return Ok(None);
+    }
+    let meta = fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
+    if !meta.is_dir()
+        || device_id(&meta) != device_id(&fs::symlink_metadata(root).map_err(|e| e.to_string())?)
+    {
+        return Ok(None);
+    }
+    let mut entries = match cursor {
+        Some(entries) => entries,
+        None => fs::read_dir(&dir).map_err(|e| e.to_string())?,
+    };
+    let start = Instant::now();
+    let mut children = Vec::new();
+    let mut eof = false;
+    for _ in 0..128 {
+        let Some(entry) = entries.next() else {
+            eof = true;
+            break;
+        };
+        let entry = entry.map_err(|e| e.to_string())?;
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if (kind.is_dir() || kind.is_file())
+            && persistent.source_allows_unit(&entry.path())
+            && !excluded(&entry.path(), root, matcher)
+        {
+            children.push((raw.join(entry.file_name()), kind.is_dir()));
+        }
+        if start.elapsed() >= Duration::from_millis(100) {
+            break;
+        }
+    }
+    if !children.is_empty() {
+        if let Some(reason) = crate::rebuild_guard::disk_block(&persistent.path) {
+            return Err(reason);
+        }
+        let _lease = persistent.write_lease()?;
+        event_queue::recover_children(c, &children, unix_time_ms()).map_err(|e| e.to_string())?;
+    }
+    Ok((!eof).then_some(entries))
+}
+
 fn reconcile_new_subtrees(
-    paths: &BTreeSet<PathBuf>,
+    paths: &BTreeMap<PathBuf, i64>,
     roots: &BTreeMap<String, Vec<PathBuf>>,
     excludes: &[String],
     activity_config: &IndexActivityConfig,
-    activity: &BTreeMap<PathBuf, DirectoryActivityState>,
-    max_file_bytes: u64,
-    stt: Option<&SttEngine>,
-    ocr: Option<&OcrEngine>,
     persistent: &PersistentIndex,
-) {
-    let combined_excludes = excludes
+    cursors: &mut DirectoryCursors,
+) -> BTreeSet<PathBuf> {
+    let mut done = BTreeSet::new();
+    if paths.is_empty() {
+        return done;
+    }
+    let combined = excludes
         .iter()
         .chain(&activity_config.exclude_globs)
         .cloned()
         .collect::<Vec<_>>();
-    let Ok(matcher) = compile_excludes(&combined_excludes) else {
-        return;
+    let Ok(matcher) = compile_excludes(&combined) else {
+        return done;
     };
-    let configured_roots = ordered_roots(roots)
+    let configured = ordered_roots(roots)
         .into_iter()
         .map(|root| {
             let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
             (root, canonical)
         })
         .collect::<Vec<_>>();
-    let activity_bucket_roots = activity_config
-        .activity_bucket_roots
-        .iter()
-        .map(|root| fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
-        .collect::<Vec<_>>();
-    let mut batch_connection = match persistent.connection() {
-        Ok(connection) => connection,
-        Err(error) => {
-            tracing::warn!(error = %error, "new subtree index connection failed");
-            return;
-        }
+    let Ok(mut c) = persistent.connection() else {
+        return done;
     };
-    for raw_path in paths {
-        if raw_path
-            .ancestors()
-            .skip(1)
-            .any(|parent| paths.contains(parent))
-        {
-            continue;
-        }
-        let Some((root, canonical_root)) = configured_roots
-            .iter()
-            .filter(|(_, canonical)| raw_path.starts_with(canonical))
-            .max_by_key(|(_, canonical)| canonical.components().count())
-        else {
-            continue;
-        };
-        let path = raw_path
-            .strip_prefix(canonical_root)
-            .map(|relative| root.join(relative))
-            .unwrap_or_else(|_| raw_path.clone());
-        if !path.is_dir() || excluded(&path, root, &matcher) {
-            continue;
-        }
-        let bucket = activity_bucket(&path, root, &activity_bucket_roots);
-        let mut metadata_globs = activity_config.metadata_only_globs.clone();
-        if activity_bucket_is_hot(activity, &bucket, unix_time_ms(), &activity_bucket_roots) {
-            metadata_globs.push("**".into());
-        }
-        let metadata_only = compile_excludes(&metadata_globs).ok();
-        // Reuse the full walk's serial directory-unit traversal. Commit each
-        // file immediately rather than buffering all subtree document bodies.
-        let mut units = VecDeque::from([path]);
-        while let Some(unit) = units.pop_front() {
-            match scan_directory_unit(
-                &unit,
-                root,
-                &matcher,
-                max_file_bytes,
-                false,
-                stt,
-                ocr,
-                Some(persistent),
-                metadata_only.as_ref(),
-                false,
-                Some(&batch_connection),
-            ) {
-                Ok((_, _, documents, children)) => {
-                    units.extend(children);
-                    for document in documents {
-                        match persistent.replace_scanned_document_with_connection(
-                            &mut batch_connection,
-                            &document,
-                            root,
-                            metadata_only.as_ref(),
-                        ) {
-                            Ok(metadata_only) => {
-                                if !metadata_only {
-                                    if let Some(ocr) = ocr {
-                                        ocr.forget_deferred(&document.path);
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                if let Some(ocr) = ocr {
-                                    let _ = ocr.defer_path(&document.path);
-                                }
-                                tracing::warn!(path = %document.path.display(), error = %error, "new subtree index update failed");
-                            }
-                        }
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(path = %unit.display(), error = %error, "new subtree index update failed")
-                }
+    for (path, version) in paths {
+        match expand_directory(
+            path,
+            &configured,
+            &matcher,
+            persistent,
+            &mut c,
+            cursors.remove(version),
+        ) {
+            Ok(None) => {
+                done.insert(path.clone());
             }
+            Ok(Some(entries)) => {
+                if cursors.len() >= 64 {
+                    cursors.pop_first();
+                }
+                cursors.insert(*version, entries);
+            }
+            Err(error) => tracing::warn!(%error,"new subtree enqueue failed"),
         }
     }
+    done
 }
 
 fn reconcile_event_paths(
@@ -3093,12 +4709,23 @@ fn reconcile_event_paths(
     ocr: Option<&OcrEngine>,
     persistent: &PersistentIndex,
     activity_guard_path: Option<&Path>,
-) {
+    scheduling: Option<EventSchedule<'_>>,
+) -> BTreeSet<PathBuf> {
+    let mut completed = BTreeSet::new();
+    // New directories are scanned by reconcile_new_subtrees. Missing paths
+    // must still reach deletion handling, including rename sources.
+    if scheduling
+        .as_ref()
+        .is_none_or(|schedule| schedule.batches.is_empty())
+        && paths.iter().all(|path| path.is_dir())
+    {
+        return completed;
+    }
     let matcher = match compile_excludes(excludes) {
         Ok(matcher) => matcher,
         Err(error) => {
             tracing::warn!(error = %error, "incremental index update skipped");
-            return;
+            return completed;
         }
     };
     let activity_excludes = compile_excludes(&activity_config.exclude_globs).ok();
@@ -3117,6 +4744,7 @@ fn reconcile_event_paths(
         .collect::<Vec<_>>();
     // Count and classify the whole batch before doing any extraction. Status
     // remains current even if one document converter is slow.
+    let mut buckets = BTreeMap::new();
     for raw_path in paths {
         let occurrences = event_counts.get(raw_path).copied().unwrap_or(1);
         let Some((root, canonical_root)) = configured_roots
@@ -3134,6 +4762,7 @@ fn reconcile_event_paths(
             continue;
         }
         let bucket = activity_bucket(&path, root, &activity_bucket_roots);
+        buckets.insert(raw_path, bucket.clone());
         let now = unix_time_ms();
         let changed_bytes = fs::metadata(&path)
             .map(|metadata| metadata.len())
@@ -3169,23 +4798,54 @@ fn reconcile_event_paths(
             2_000
         };
     }
-    let activity_snapshot = directory_activity_snapshot(activity);
-    if let Ok(mut current) = snapshot.write() {
-        current.directory_activity = activity_snapshot.clone();
+    let activity_changed = !buckets.is_empty();
+    let jobs = scheduling.as_ref().map(|schedule| schedule.jobs);
+    let ready = if let Some(EventSchedule {
+        batches,
+        started,
+        immediate: renamed,
+        ..
+    }) = scheduling
+    {
+        let changes = buckets.into_iter().map(|(path, bucket)| {
+            let delay = if renamed.contains(path) || !path.is_file() {
+                0
+            } else {
+                activity[&bucket].debounce_ms
+            };
+            (path.clone(), bucket, delay)
+        });
+        let (next, ready) =
+            schedule_paths(std::mem::take(batches), changes, started, Instant::now());
+        *batches = next;
+        ready
+    } else {
+        paths.clone()
+    };
+    if activity_changed {
+        let activity_snapshot = directory_activity_snapshot(activity);
+        if let Ok(mut current) = snapshot.write() {
+            current.directory_activity = activity_snapshot;
+        }
     }
-    if let Some(path) = activity_guard_path {
-        if let Err(error) = save_activity_guard(
-            path,
-            activity,
-            activity_config.window_ms,
-            &activity_config.activity_bucket_roots,
-        ) {
+    if let Some(path) = activity_guard_path.filter(|_| activity_changed || !ready.is_empty()) {
+        if let Err(error) = paced_write(|| {
+            save_activity_guard(
+                path,
+                activity,
+                activity_config.window_ms,
+                &activity_config.activity_bucket_roots,
+            )
+        }) {
             tracing::error!(error = %error, "persist index activity guard; deferring extraction for this event batch");
             if let Ok(mut current) = snapshot.write() {
                 current.last_error = Some(format!("persist index activity guard: {error}"));
             }
-            return;
+            return completed;
         }
+    }
+    if ready.is_empty() {
+        return completed;
     }
     let mut batch_connection = match persistent.connection() {
         Ok(connection) => connection,
@@ -3194,10 +4854,14 @@ fn reconcile_event_paths(
             if let Ok(mut current) = snapshot.write() {
                 current.last_error = Some(format!("incremental index connection: {error}"));
             }
-            return;
+            return completed;
         }
     };
-    for path in paths {
+    // Keep cold deletion lookups behind searchable files in the same bounded page.
+    let mut ordered = ready.iter().collect::<Vec<_>>();
+    ordered.sort_by_cached_key(|path| !path.is_file());
+    for path in ordered {
+        let key = path.clone();
         let Some((root, canonical_root)) = configured_roots
             .iter()
             .filter(|(_, canonical)| path.starts_with(canonical))
@@ -3211,7 +4875,12 @@ fn reconcile_event_paths(
             .unwrap_or_else(|_| path.clone());
         let path = logical_path.as_path();
         if !persistent.source_allows_file(path) {
-            let _ = persistent.remove_document_with_connection(&mut batch_connection, path);
+            if persistent
+                .remove_document_with_connection(&mut batch_connection, path)
+                .is_ok()
+            {
+                completed.insert(key);
+            }
             if let Some(ocr) = ocr {
                 ocr.forget_deferred(path);
             }
@@ -3243,21 +4912,67 @@ fn reconcile_event_paths(
             2_000
         };
         if is_activity_excluded {
-            let _ = persistent.remove_document_with_connection(&mut batch_connection, path);
+            if persistent
+                .remove_document_with_connection(&mut batch_connection, path)
+                .is_ok()
+            {
+                completed.insert(key);
+            }
             continue;
         }
         if excluded(path, root, &matcher) {
+            completed.insert(key);
             continue;
         }
         if !path.is_file() {
-            if !path.exists() {
-                let _ = persistent.remove_document_with_connection(&mut batch_connection, path);
+            if row_evidence(path) == RowEvidence::Missing {
+                if jobs
+                    .and_then(|j| j.get(&key))
+                    .is_some_and(|j| j.event.new_subtree)
+                    && !matches!(
+                        rename::retire_page(persistent, &mut batch_connection, path),
+                        Ok(true)
+                    )
+                {
+                    continue;
+                }
+                if persistent
+                    .remove_document_with_connection(&mut batch_connection, path)
+                    .is_ok()
+                {
+                    completed.insert(key);
+                }
+            } else if path == key.as_path()
+                && jobs.and_then(|jobs| jobs.get(&key)).is_some_and(|job| {
+                    !job.event.renamed
+                        // Scan evidence is keyed by root. Do not infer absence
+                        // for a subtree intersecting another configured root.
+                        && (!job.event.new_subtree
+                            || configured_roots.iter().all(|(other, canonical)| {
+                                other == root
+                                    || !(key.starts_with(canonical) || canonical.starts_with(&key))
+                            }))
+                        && matches!(
+                            event_queue::retire_unindexed_missing_ancestor(
+                                persistent,
+                                &mut batch_connection,
+                                root,
+                                path,
+                                job.version,
+                                job.event.new_subtree,
+                            ),
+                            Ok(true)
+                        )
+                })
+            {
+                completed.insert(key);
             }
             continue;
         }
         if is_metadata_only {
             if let Ok(metadata) = fs::metadata(path) {
                 let document = IndexedDocument {
+                    stamp: None,
                     path: path.to_path_buf(),
                     body: format!(
                         "{}\npath: {}\nsize: {}\nmodified_ns: {}",
@@ -3271,12 +4986,29 @@ fn reconcile_event_paths(
                     size: metadata.len(),
                     mtime_ns: metadata_mtime_ns(&metadata),
                 };
-                let _ = persistent.replace_metadata_only_document_with_connection(
-                    &mut batch_connection,
-                    &document,
-                );
+                if persistent
+                    .replace_metadata_only_document_with_connection(
+                        &mut batch_connection,
+                        &document,
+                    )
+                    .is_ok()
+                {
+                    completed.insert(key);
+                }
                 stats.last_indexed_ms = now;
             }
+            continue;
+        }
+        let Ok(before) = fs::symlink_metadata(path) else {
+            continue;
+        };
+        if !before.is_file()
+            || !fs::symlink_metadata(root).is_ok_and(|m| device_id(&m) == device_id(&before))
+        {
+            continue;
+        }
+        if scan_journal::unchanged(&batch_connection, path, &before).unwrap_or(false) {
+            completed.insert(key);
             continue;
         }
         match scan_directory_unit(
@@ -3293,40 +5025,53 @@ fn reconcile_event_paths(
             Some(&batch_connection),
         ) {
             Ok((_, _, documents, _)) if documents.is_empty() => {
-                if !ocr.is_some_and(|engine| engine.is_deferred(path)) {
-                    let _ = persistent.remove_document_with_connection(&mut batch_connection, path);
+                if ocr.is_some_and(|engine| engine.is_deferred(path))
+                    || (fs::symlink_metadata(path).is_ok_and(|m| {
+                        scan_journal::fingerprint(&m) == scan_journal::fingerprint(&before)
+                    }) && persistent
+                        .remove_document_with_connection(&mut batch_connection, path)
+                        .is_ok())
+                {
+                    completed.insert(key);
                 }
             }
             Ok((_, _, documents, _)) => {
+                // Multi-document and subtree events still need the whole page to succeed.
+                let version = jobs
+                    .and_then(|jobs| jobs.get(&key))
+                    .filter(|job| documents.len() == 1 && !job.event.new_subtree)
+                    .map(|job| job.version);
+                let mut success = true;
                 for document in documents {
                     match persistent.replace_scanned_document_with_connection(
                         &mut batch_connection,
                         &document,
                         root,
                         metadata_only.as_ref(),
+                        version,
                     ) {
-                        Ok(metadata_only) => {
-                            if !metadata_only {
-                                if let Some(ocr) = ocr {
-                                    ocr.forget_deferred(&document.path);
-                                }
+                        Ok(_) => {
+                            if let Some(ocr) = ocr {
+                                ocr.forget_deferred(&document.path);
                             }
                         }
                         Err(error) => {
-                            if let Some(ocr) = ocr {
-                                let _ = ocr.defer_path(&document.path);
-                            }
+                            success = false;
                             tracing::warn!(path = %path.display(), error = %error, "incremental index update failed");
                         }
                     }
                 }
-                stats.last_indexed_ms = now;
+                if success {
+                    completed.insert(key);
+                    stats.last_indexed_ms = now;
+                }
             }
             Err(error) => {
                 tracing::warn!(path = %path.display(), error = %error, "incremental index update failed");
             }
         }
     }
+    completed
 }
 
 fn activity_bucket(path: &Path, root: &Path, isolated_roots: &[PathBuf]) -> PathBuf {
@@ -3455,11 +5200,9 @@ fn retry_ocr_path(
                     continue;
                 }
                 match persistent.replace_scanned_document(&document, root, metadata_only.as_ref()) {
-                    Ok(metadata_only) => {
-                        if !metadata_only {
-                            ocr.forget_deferred(&document.path);
-                            tracing::info!(input = %document.path.display(), "mesh OCR index committed");
-                        }
+                    Ok(_) => {
+                        ocr.forget_deferred(&document.path);
+                        tracing::info!(input = %document.path.display(), "mesh OCR index committed");
                     }
                     Err(error) => {
                         let _ = ocr.defer_path(&document.path);
@@ -3491,6 +5234,222 @@ fn directory_activity_snapshot(
         .collect()
 }
 
+const RECONCILE_TICK: Duration = Duration::from_secs(30);
+
+fn set_reconciling(snapshot: &Arc<RwLock<IndexSnapshot>>, reconciling: bool) {
+    if let Ok(mut current) = snapshot.write() {
+        current.reconciling = reconciling;
+    }
+}
+
+#[derive(Clone)]
+struct ReconcileJob {
+    roots: BTreeMap<String, Vec<PathBuf>>,
+    excludes: Vec<String>,
+    activity_config: IndexActivityConfig,
+    max_file_bytes: u64,
+    rebuild_interval_ms: u64,
+    rebuild_guard: RebuildGuardConfig,
+    initial_delay: Duration,
+    serving_existing: bool,
+}
+
+/// A pass is due when the previous one is older than one interval, or when a
+/// lost-event latch asks for a recovery pass. OCR never holds it back.
+fn reconcile_due(
+    last: Option<u64>,
+    recovery_required: bool,
+    now_ms: u64,
+    interval_ms: u64,
+) -> bool {
+    recovery_required
+        || last.is_none_or(|last| now_ms < last || now_ms.saturating_sub(last) >= interval_ms)
+}
+
+/// Files per second that spread one pass over the whole interval.
+/// `None` means no pacing (first build, or nothing indexed yet).
+fn reconcile_pace(indexed_files: Option<usize>, interval_ms: u64) -> Option<f64> {
+    let files = indexed_files.filter(|files| *files > 0)? as f64;
+    // A small root must not sleep for days between two offline changes.
+    (interval_ms > 0).then(|| (files * 1000.0 / interval_ms as f64).max(1.0))
+}
+
+/// Sleep that keeps a pass on its pace after `scanned` files took `elapsed`.
+fn reconcile_delay(scanned: u64, elapsed: Duration, pace: Option<f64>) -> Duration {
+    let Some(pace) = pace else {
+        return Duration::ZERO;
+    };
+    let budget = Duration::from_secs_f64(scanned as f64 / pace);
+    budget.saturating_sub(elapsed)
+}
+
+/// What the filesystem says about a row the pass did not see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowEvidence {
+    Present,
+    Missing,
+    NotRegular,
+    Unreadable,
+}
+
+/// Only proven loss removes an unseen row. An unvisited, detached or
+/// unreadable location keeps its rows until a pass confirms them.
+fn row_is_removable(evidence: RowEvidence, excluded: bool) -> bool {
+    excluded || matches!(evidence, RowEvidence::Missing | RowEvidence::NotRegular)
+}
+
+fn row_evidence(path: &Path) -> RowEvidence {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            RowEvidence::Present
+        }
+        Ok(_) => RowEvidence::NotRegular,
+        Err(error)
+            if error.kind() == ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir) =>
+        {
+            RowEvidence::Missing
+        }
+        Err(_) => RowEvidence::Unreadable,
+    }
+}
+
+/// Test hook: a held write guard makes every row count wait, like a cold disk.
+#[cfg(test)]
+static DOCUMENT_COUNT_GATE: RwLock<()> = RwLock::new(());
+
+/// Record the number of indexed files once a (possibly slow) count finishes.
+fn publish_indexed_files(state: &Arc<RwLock<IndexSnapshot>>, index: Option<&PersistentIndex>) {
+    if let Some(count) = index.and_then(|index| index.document_count().ok()) {
+        if let Ok(mut current) = state.write() {
+            current.indexed_files = count;
+        }
+    }
+}
+
+/// Advertise existing rows as the serving index.
+fn serve_existing_roots(
+    ready_roots: &Arc<RwLock<BTreeSet<PathBuf>>>,
+    state: &Arc<RwLock<IndexSnapshot>>,
+    configured: &BTreeSet<PathBuf>,
+    indexed_files: impl FnOnce() -> Option<usize>,
+) {
+    if let Ok(mut ready) = ready_roots.write() {
+        *ready = configured.clone();
+    }
+    let count = indexed_files();
+    if let Ok(mut current) = state.write() {
+        current.state = IndexState::Ready;
+        current.search_ready = true;
+        if let Some(count) = count {
+            current.indexed_files = count;
+        }
+    }
+}
+
+/// Background worker: one paced pass per interval, resumed after a restart
+/// from the durable completion marker. It never changes search readiness.
+fn reconcile_loop(
+    job: ReconcileJob,
+    index: PersistentIndex,
+    stt: Option<&SttEngine>,
+    ocr: Option<&OcrEngine>,
+    state: &Arc<RwLock<IndexSnapshot>>,
+    candidates: &Arc<RwLock<BTreeMap<String, BTreeSet<PathBuf>>>>,
+    ready_roots: &Arc<RwLock<BTreeSet<PathBuf>>>,
+) {
+    let mut last = index.last_full_rebuild_ms().ok().flatten();
+    // inotify has no history. Finish any interrupted generation before revisiting
+    // directories that were already checked when the previous process stopped.
+    let mut restart_gap = job.serving_existing.then(unix_time_ms);
+    let mut cycle_start = last.and_then(|_| {
+        index
+            .connection()
+            .ok()
+            .and_then(|c| scan_journal::cycle_start(&c).ok().flatten())
+    });
+    if let Ok(mut snapshot) = state.write() {
+        snapshot.maintenance.last_full_rebuild_ms = last;
+    }
+    let configured = ordered_roots(&job.roots)
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    thread::sleep(job.initial_delay);
+    loop {
+        let watch_recovery = index.watch_recovery();
+        let recovery_required = restart_gap.is_some()
+            || !matches!(watch_recovery, Ok(None))
+            || index.ocr_recovery_full_scan_required().unwrap_or(false);
+        if let Ok(mut current) = state.write() {
+            current.recovery_required = recovery_required;
+        }
+        if !reconcile_due(
+            cycle_start,
+            recovery_required,
+            unix_time_ms(),
+            job.rebuild_interval_ms,
+        ) {
+            if last.is_some() {
+                serve_existing_roots(ready_roots, state, &configured, || None);
+            }
+            thread::sleep(RECONCILE_TICK);
+            continue;
+        }
+        // The first build of an empty database is not background load.
+        let guarded = job.serving_existing || last.is_some();
+        if let Some(reason) = guarded
+            .then(|| block_reason_for_path(&index.path, job.rebuild_guard))
+            .flatten()
+        {
+            if let Ok(mut current) = state.write() {
+                current.last_error = Some(reason);
+            }
+            thread::sleep(RECONCILE_TICK);
+            continue;
+        }
+        let serving_existing = job.serving_existing || last.is_some();
+        let interval_ms = serving_existing.then_some(job.rebuild_interval_ms);
+        let mut generation = 0;
+        let succeeded = rebuild_index(
+            &job.roots,
+            &job.excludes,
+            job.max_file_bytes,
+            stt,
+            ocr,
+            &job.activity_config,
+            RebuildState {
+                snapshot: state,
+                candidates,
+                ready_roots,
+                persistent: Some(&index),
+                serving_existing,
+            },
+            interval_ms,
+            &mut generation,
+        );
+        if succeeded {
+            let completed_ms = unix_time_ms();
+            if let Err(error) = index.mark_full_rebuild_ms(completed_ms) {
+                if let Ok(mut current) = state.write() {
+                    current.state = IndexState::Degraded;
+                    current.last_error =
+                        Some(format!("persist full reconciliation marker: {error}"));
+                }
+                return;
+            }
+            last = Some(completed_ms);
+            restart_gap = restart_gap.filter(|started| generation < *started);
+            cycle_start = serving_existing.then_some(generation);
+            if let Ok(mut snapshot) = state.write() {
+                snapshot.maintenance.last_full_rebuild_ms = last;
+            }
+        }
+        thread::sleep(RECONCILE_TICK);
+    }
+}
+
+/// One pass over every root. True only when each accessible directory was
+/// checked. With `serving_existing` the pass reports itself as a background
+/// reconciliation and leaves readiness untouched whatever the outcome.
 fn rebuild_index(
     roots: &BTreeMap<String, Vec<PathBuf>>,
     excludes: &[String],
@@ -3499,6 +5458,38 @@ fn rebuild_index(
     ocr: Option<&OcrEngine>,
     activity_config: &IndexActivityConfig,
     rebuild: RebuildState<'_>,
+    interval_ms: Option<u64>,
+    generation: &mut u64,
+) -> bool {
+    let started = Instant::now();
+    let succeeded = rebuild_pass(
+        roots,
+        excludes,
+        max_file_bytes,
+        stt,
+        ocr,
+        activity_config,
+        &rebuild,
+        interval_ms,
+        started,
+        generation,
+    );
+    if rebuild.serving_existing {
+        set_reconciling(rebuild.snapshot, false);
+    }
+    succeeded
+}
+
+fn rebuild_pass(
+    roots: &BTreeMap<String, Vec<PathBuf>>,
+    excludes: &[String],
+    max_file_bytes: u64,
+    stt: Option<&SttEngine>,
+    ocr: Option<&OcrEngine>,
+    activity_config: &IndexActivityConfig,
+    rebuild: &RebuildState<'_>,
+    interval_ms: Option<u64>,
+    started: Instant,
     generation: &mut u64,
 ) -> bool {
     let matcher = match compile_excludes(excludes) {
@@ -3515,48 +5506,241 @@ fn rebuild_index(
     let metadata_only = compile_excludes(&activity_config.metadata_only_globs).ok();
     let mut count = 0;
     let mut seen_paths = BTreeSet::new();
-    if let Ok(mut current) = rebuild.snapshot.write() {
-        current.state = IndexState::Building;
-        current.indexed_files = 0;
-        current.last_error = None;
+    // Keep WAL open across documents instead of checkpointing on each last close.
+    let mut writer = match rebuild
+        .persistent
+        .map(PersistentIndex::connection)
+        .transpose()
+    {
+        Ok(connection) => connection,
+        Err(error) => {
+            if let Ok(mut current) = rebuild.snapshot.write() {
+                current.state = IndexState::Degraded;
+                current.last_error = Some(error);
+            }
+            return false;
+        }
+    };
+    let mut budget = written_bytes().map(|bytes| (bytes, Instant::now()));
+    if rebuild.serving_existing {
+        set_reconciling(rebuild.snapshot, true);
+        if let Ok(mut current) = rebuild.snapshot.write() {
+            current.last_error = None;
+        }
+    } else {
+        if let Ok(mut current) = rebuild.snapshot.write() {
+            current.state = IndexState::Building;
+            current.search_ready = false;
+            current.indexed_files = 0;
+            current.last_error = None;
+        }
+        if let Ok(mut map) = rebuild.candidates.write() {
+            map.clear();
+        }
+        if let Ok(mut ready) = rebuild.ready_roots.write() {
+            ready.clear();
+        }
     }
-    if let Ok(mut map) = rebuild.candidates.write() {
-        map.clear();
-    }
-    if let Ok(mut ready) = rebuild.ready_roots.write() {
-        ready.clear();
+    let journal = rebuild.persistent.filter(|_| rebuild.serving_existing);
+    let fail = |error: String| {
+        if let Ok(mut current) = rebuild.snapshot.write() {
+            current.state = IndexState::Degraded;
+            current.last_error = Some(error);
+        }
+        false
+    };
+    if let (Some(index), Some(c)) = (journal, writer.as_mut()) {
+        let scope = format!(
+            "{roots:?}:{excludes:?}:{max_file_bytes}:{:?}",
+            activity_config.metadata_only_globs
+        );
+        match index.write_lease().and_then(|_lease| {
+            scan_journal::begin(c, &scope, unix_time_ms()).map_err(|e| e.to_string())
+        }) {
+            Ok(id) => {
+                *generation = id;
+                let checked = c
+                    .query_row("SELECT checked FROM grepmesh_scan WHERE id=1", [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap_or_default();
+                if let Ok(mut snapshot) = rebuild.snapshot.write() {
+                    snapshot.maintenance.scan_generation = Some(id);
+                    snapshot.maintenance.scan_progress = checked;
+                }
+            }
+            Err(e) => return fail(e),
+        }
     }
     for root in ordered_roots(roots) {
-        let mut units: VecDeque<_> = match root_units(&root) {
-            Ok(units) => units.into(),
-            Err(error) => {
-                if let Ok(mut current) = rebuild.snapshot.write() {
-                    current.state = IndexState::Degraded;
-                    current.last_error = Some(error);
-                    current.generation = generation.saturating_add(1);
+        let mut units: VecDeque<_> = if let (Some(index), Some(c)) = (journal, writer.as_mut()) {
+            let mounted = match fs::symlink_metadata(&root) {
+                Ok(m) => index.write_lease().and_then(|_lease| {
+                    scan_journal::same_mount(c, &root, device_id(&m)).map_err(|e| e.to_string())
+                }),
+                Err(_) => Ok(false),
+            };
+            match mounted {
+                Err(e) => return fail(e),
+                Ok(false) => {
+                    if let Err(e) =
+                        scan_journal::skip(index, c, &root, &root, "root missing or device changed")
+                    {
+                        return fail(e);
+                    }
+                    continue;
                 }
-                return false;
+                Ok(true) => (),
+            }
+            match scan_journal::seeded(c, &root) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if let Err(e) = index.write_lease().and_then(|_lease| {
+                        scan_journal::seed(c, &root, std::slice::from_ref(&root))
+                            .map_err(|e| e.to_string())
+                    }) {
+                        return fail(e);
+                    }
+                }
+                Err(e) => return fail(e.to_string()),
+            }
+            VecDeque::new()
+        } else {
+            match root_units(&root) {
+                Ok(units) => units.into(),
+                Err(error) => {
+                    if let Ok(mut current) = rebuild.snapshot.write() {
+                        current.state = IndexState::Degraded;
+                        current.last_error = Some(error);
+                        current.generation = generation.saturating_add(1);
+                    }
+                    return false;
+                }
             }
         };
-        while let Some(unit) = units.pop_front() {
+        let mut completed = Vec::new();
+        let mut last_commit = Instant::now();
+        let mut cursor = None;
+        loop {
+            if units.is_empty() && journal.is_some() {
+                match scan_journal::next(writer.as_ref().unwrap(), &root) {
+                    Ok(batch) => units.extend(batch),
+                    Err(e) => return fail(e.to_string()),
+                }
+            }
+            let Some(unit) = units.pop_front() else { break };
+            if let Some(reason) =
+                journal.and_then(|index| crate::rebuild_guard::disk_block(&index.path))
+            {
+                return fail(reason);
+            }
             if let Ok(mut current) = rebuild.snapshot.write() {
                 current.current_path = Some(unit.display().to_string());
             }
-            let result = scan_directory_unit(
-                &unit,
-                &root,
-                &matcher,
-                max_file_bytes,
-                rebuild.persistent.is_none(),
-                stt,
-                ocr,
-                rebuild.persistent,
-                metadata_only.as_ref(),
-                false,
-                None,
-            );
+            let metadata = if let Some(index) = journal {
+                match fs::symlink_metadata(&unit) {
+                    Ok(m) => Some(m),
+                    Err(e) => {
+                        if let Err(error) = scan_journal::skip(
+                            index,
+                            writer.as_ref().unwrap(),
+                            &root,
+                            &unit,
+                            &e.to_string(),
+                        ) {
+                            return fail(error);
+                        }
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if metadata.as_ref().is_none_or(|m| !m.is_dir()) {
+                cursor = None;
+            }
+            let directory = journal.filter(|index| {
+                metadata.as_ref().is_some_and(|m| m.is_dir())
+                    && index.source_allows_unit(&unit)
+                    && !excluded(&unit, &root, &matcher)
+            });
+            let before = metadata.as_ref().filter(|m| m.is_file());
+            let skip = before.is_some_and(|meta| {
+                !excluded(&unit, &root, &matcher)
+                    && !metadata_only
+                        .as_ref()
+                        .is_some_and(|m| excluded(&unit, &root, m))
+                    && scan_journal::unchanged(writer.as_ref().unwrap(), &unit, meta)
+                        .unwrap_or(false)
+            });
+            let result = if journal.is_some() && metadata.is_none() {
+                Ok((0, BTreeMap::new(), Vec::new(), Vec::new()))
+            } else if let Some(index) = directory {
+                let root_meta = match fs::symlink_metadata(&root) {
+                    Ok(m) => m,
+                    Err(e) => return fail(e.to_string()),
+                };
+                if metadata
+                    .as_ref()
+                    .is_some_and(|m| device_id(m) == device_id(&root_meta))
+                {
+                    match scan_journal::directory_step(
+                        index,
+                        writer.as_mut().unwrap(),
+                        &root,
+                        &unit,
+                        &mut cursor,
+                    ) {
+                        Err(e) => return fail(e),
+                        Ok(false) => {
+                            units.push_front(unit);
+                            thread::yield_now();
+                            continue;
+                        }
+                        Ok(true) => (),
+                    }
+                } else {
+                    cursor = None;
+                    if let Err(e) = scan_journal::skip(
+                        index,
+                        writer.as_ref().unwrap(),
+                        &root,
+                        &unit,
+                        "different device",
+                    ) {
+                        return fail(e);
+                    }
+                }
+                Ok((0, BTreeMap::new(), Vec::new(), Vec::new()))
+            } else if skip {
+                Ok((1, BTreeMap::new(), Vec::new(), Vec::new()))
+            } else {
+                scan_directory_unit(
+                    &unit,
+                    &root,
+                    &matcher,
+                    max_file_bytes,
+                    rebuild.persistent.is_none(),
+                    stt,
+                    ocr,
+                    rebuild.persistent,
+                    metadata_only.as_ref(),
+                    false,
+                    writer.as_ref(),
+                )
+            };
             let (unit_count, next, documents, children) = match result {
                 Ok(result) => result,
+                Err(error) if error.starts_with("file read: ") => {
+                    if let (Some(index), Some(c)) = (journal, writer.as_ref()) {
+                        if let Err(e) = scan_journal::skip(index, c, &root, &unit, &error) {
+                            return fail(e);
+                        }
+                    } else {
+                        tracing::warn!(%error, "skipping unreadable file during initial scan");
+                    }
+                    (0, BTreeMap::new(), Vec::new(), Vec::new())
+                }
                 Err(error) => {
                     if let Ok(mut current) = rebuild.snapshot.write() {
                         current.state = IndexState::Degraded;
@@ -3573,25 +5757,36 @@ fn rebuild_index(
                     }
                 }
             }
-            if let Some(persistent) = rebuild.persistent {
+            if let (Some(persistent), Some(connection)) = (rebuild.persistent, writer.as_mut()) {
                 for document in documents {
-                    seen_paths.insert(document.path.clone());
-                    match persistent.replace_scanned_document(
-                        &document,
-                        &root,
-                        metadata_only.as_ref(),
-                    ) {
-                        Ok(metadata_only) => {
-                            if !metadata_only {
-                                if let Some(ocr) = ocr {
-                                    ocr.forget_deferred(&document.path);
-                                }
+                    let stamp = before.map(scan_journal::fingerprint);
+                    if let Some(version) = stamp.as_ref() {
+                        if fs::symlink_metadata(&document.path)
+                            .map(|m| scan_journal::fingerprint(&m))
+                            .ok()
+                            .as_ref()
+                            != Some(version)
+                        {
+                            return fail("file changed during reconciliation".into());
+                        }
+                    }
+                    if journal.is_none() {
+                        seen_paths.insert(document.path.clone());
+                    }
+                    let preserve = metadata_only
+                        .as_ref()
+                        .is_some_and(|m| excluded(&document.path, &root, m));
+                    match retry_sqlite_write(|| {
+                        persistent.replace_indexed_document_with_mode_on(
+                            connection, &document, preserve, None,
+                        )
+                    }) {
+                        Ok(_) => {
+                            if let Some(ocr) = ocr {
+                                ocr.forget_deferred(&document.path);
                             }
                         }
                         Err(error) => {
-                            if let Some(ocr) = ocr {
-                                let _ = ocr.defer_path(&document.path);
-                            }
                             if let Ok(mut current) = rebuild.snapshot.write() {
                                 current.state = IndexState::Degraded;
                                 current.last_error =
@@ -3601,22 +5796,84 @@ fn rebuild_index(
                             return false;
                         }
                     }
+                    // macOS also reports writes between commits, after the syscall returns.
+                    if let (Some(previous), Some(bytes)) = (budget, written_bytes()) {
+                        let (next, delay) = rebuild_delay(previous, bytes, Instant::now());
+                        budget = Some(next);
+                        if !delay.is_zero() {
+                            thread::sleep(delay);
+                        }
+                    }
                 }
             }
-            units.extend(children);
+            let mut committed = 0;
+            if let (Some(index), Some(c)) = (journal, writer.as_mut()) {
+                completed.push(unit);
+                // Uncommitted names stay queued for replay; never hold a lease while scanning.
+                if units.is_empty()
+                    || !children.is_empty()
+                    || completed.len() >= 32
+                    || last_commit.elapsed() >= Duration::from_secs(2)
+                {
+                    committed = match index.write_lease().and_then(|_lease| {
+                        scan_journal::finish_page(c, &root, &completed, &children, unix_time_ms())
+                            .map_err(|e| e.to_string())
+                    }) {
+                        Ok(n) => n,
+                        Err(e) => return fail(e),
+                    };
+                    completed.clear();
+                    crate::rebuild_guard::yield_scan();
+                    last_commit = Instant::now();
+                }
+            } else {
+                units.extend(children);
+            }
             count += unit_count;
-            *generation += 1;
-            if let Ok(mut current) = rebuild.snapshot.write() {
-                current.indexed_files = count;
+            if journal.is_none() {
+                *generation += 1;
+            }
+            if rebuild.serving_existing {
+                set_reconciling(rebuild.snapshot, true);
+            }
+            let indexed_files = rebuild.snapshot.write().ok().map(|mut current| {
+                if journal.is_none() {
+                    current.indexed_files = count;
+                } else {
+                    current.maintenance.scan_progress += committed;
+                }
                 current.generation = *generation;
+                current.indexed_files
+            });
+            // Start slowly while the single asynchronous count is still reading cold pages.
+            let pace = interval_ms
+                .and_then(|ms| reconcile_pace(Some(indexed_files.unwrap_or(1).max(1)), ms));
+            let delay = reconcile_delay(count as u64, started.elapsed(), pace);
+            if !delay.is_zero() {
+                thread::sleep(delay);
             }
         }
-        if let Ok(mut ready) = rebuild.ready_roots.write() {
-            ready.insert(root);
+        if !rebuild.serving_existing {
+            if let Ok(mut ready) = rebuild.ready_roots.write() {
+                ready.insert(root);
+            }
         }
     }
     if let Some(persistent) = rebuild.persistent {
-        if let Err(error) = persistent.prune_except(&seen_paths) {
+        let ordered = ordered_roots(roots);
+        let excluded_path = |path: &Path| {
+            ordered
+                .iter()
+                .filter(|root| path.starts_with(root))
+                .max_by_key(|root| root.components().count())
+                .is_some_and(|root| excluded(path, root, &matcher))
+        };
+        let result = if journal.is_some() {
+            persistent.prune_pages(excluded_path)
+        } else {
+            persistent.prune_unseen(&seen_paths, excluded_path)
+        };
+        if let Err(error) = result {
             if let Ok(mut current) = rebuild.snapshot.write() {
                 current.state = IndexState::Degraded;
                 current.last_error = Some(error);
@@ -3625,11 +5882,23 @@ fn rebuild_index(
             return false;
         }
     }
-    if let Ok(mut current) = rebuild.snapshot.write() {
-        current.state = IndexState::Ready;
-        current.last_error = None;
+    if !rebuild.serving_existing {
+        serve_existing_roots(
+            rebuild.ready_roots,
+            rebuild.snapshot,
+            &configured_roots(rebuild.ready_roots),
+            || None,
+        );
+        if let Ok(mut current) = rebuild.snapshot.write() {
+            current.last_error = None;
+        }
     }
     true
+}
+
+/// Roots a finished first build hands over to search.
+fn configured_roots(ready: &Arc<RwLock<BTreeSet<PathBuf>>>) -> BTreeSet<PathBuf> {
+    ready.read().map(|roots| roots.clone()).unwrap_or_default()
 }
 
 fn unix_time_ms() -> u64 {
@@ -3820,6 +6089,25 @@ fn complete_empty_ocr(
     Ok(0)
 }
 
+/// What a scan does with a file whose OCR input is already durably deferred.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeferredInputAction {
+    /// The OCR worker owns the input; the scan leaves it alone.
+    LeaveToWorker,
+    /// The recognition budget is exhausted; complete the input as empty.
+    CompleteExhausted,
+    /// Commit a metadata document; the caller acknowledges the deferral after commit.
+    MetadataDocument,
+}
+
+fn deferred_input_action(metadata_only: bool, budget_exhausted: bool) -> DeferredInputAction {
+    match (metadata_only, budget_exhausted) {
+        (true, _) => DeferredInputAction::MetadataDocument,
+        (false, true) => DeferredInputAction::CompleteExhausted,
+        (false, false) => DeferredInputAction::LeaveToWorker,
+    }
+}
+
 fn walk(
     path: &PathBuf,
     context: &ScanContext<'_>,
@@ -3859,13 +6147,33 @@ fn walk(
         }
         let size = metadata.len();
         let mtime_ns = metadata_mtime_ns(&metadata);
-        if context
+        let metadata_only_match = context
             .metadata_only
-            .is_some_and(|matcher| excluded(path, context.root, matcher))
+            .is_some_and(|matcher| excluded(path, context.root, matcher));
+        if let Some(ocr) = context
+            .ocr
+            .filter(|ocr| context.persistent.is_some() && ocr.is_deferred(path))
         {
+            // A durably queued OCR input is owned by the OCR worker, except when
+            // the scan itself completes it: a metadata-only commit or an exhausted
+            // recognition budget.
+            let exhausted = ocr
+                .skip_recognition_for_version(path, size, mtime_ns)
+                .map_err(|error| error.to_string())?;
+            match deferred_input_action(metadata_only_match, exhausted) {
+                DeferredInputAction::LeaveToWorker if !context.dispatch_mesh => return Ok(0),
+                DeferredInputAction::LeaveToWorker => {}
+                DeferredInputAction::CompleteExhausted => {
+                    return complete_empty_ocr(path, context, ocr, Some(&metadata))
+                }
+                DeferredInputAction::MetadataDocument => {}
+            }
+        }
+        if metadata_only_match {
             // Scanning is not a durable ACK. The caller commits the metadata
             // document/FTS/cache and only then removes the deferred entry.
             documents.push(IndexedDocument {
+                stamp: None,
                 path: path.clone(),
                 body: format!(
                     "{}\npath: {}\nsize: {}\nmodified_ns: {}",
@@ -3898,6 +6206,7 @@ fn walk(
                     }
                 }
                 documents.push(IndexedDocument {
+                    stamp: Some(scan_journal::fingerprint(&metadata)),
                     path: path.clone(),
                     body,
                     size,
@@ -3907,9 +6216,6 @@ fn walk(
             }
         }
         let text = if let Some(stt) = context.stt.filter(|stt| stt.is_media(path)) {
-            if stt.max_media_bytes() != 0 && metadata.len() > stt.max_media_bytes() {
-                return Ok(0);
-            }
             match stt.transcribe(path) {
                 Ok(text) if !text.trim().is_empty() => text,
                 Ok(_) => return Ok(0),
@@ -3929,6 +6235,7 @@ fn walk(
                 return complete_empty_ocr(path, context, ocr, Some(&metadata));
             }
             if ocr.max_image_bytes() != 0 && metadata.len() > ocr.max_image_bytes() {
+                tracing::warn!(path = %path.display(), bytes = metadata.len(), limit = ocr.max_image_bytes(), "ocr.max_image_bytes byte limit exceeded");
                 ocr.forget_deferred(path);
                 return Ok(0);
             }
@@ -3958,13 +6265,17 @@ fn walk(
                 .map(OcrEngine::max_image_bytes)
                 .unwrap_or(context.max_file_bytes);
             if read_limit != 0 && metadata.len() > read_limit {
-                if let Some(ocr) = context.ocr {
+                if let Some(ocr) = pdf_ocr {
+                    tracing::warn!(path = %path.display(), bytes = metadata.len(), limit = read_limit, "ocr.max_image_bytes byte limit exceeded");
                     ocr.forget_deferred(path);
                 }
                 return Ok(0);
             }
             let bytes = match fs::read(path) {
                 Ok(bytes) => bytes,
+                Err(error) if context.persistent.is_some() => {
+                    return Err(format!("file read: {}: {error}", path.display()))
+                }
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -4016,6 +6327,7 @@ fn walk(
             }
         }
         documents.push(IndexedDocument {
+            stamp: Some(scan_journal::fingerprint(&metadata)),
             path: path.clone(),
             body: text,
             size,
@@ -4146,17 +6458,353 @@ fn excluded(path: &Path, root: &Path, excludes: &GlobSet) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn rebuild_wait_respects_future_deadlines_and_backs_off_when_due() {
-        for (last, hot, expected) in [
-            (None, 0, 30_000),
-            (Some(1), 0, 30_000),
-            (Some(50), 0, 30_000),
-            (Some(51), 0, 1),
-            (Some(1), 150, 50),
-            (Some(50), 50_000, 30_000),
-            (Some(u64::MAX), 0, 30_000),
+    fn ordinary_watch_paths_need_no_storage_normalization() {
+        let index = Path::new("/storage/index.db");
+        assert!(!storage_candidate(Path::new("/docs/note.txt"), index));
+        for name in [
+            "index.db",
+            "index.db-wal",
+            "index.db-shm",
+            "index.db-journal",
+            "index.activity-guard.json",
+            ".grepmesh-activity-guard-X",
         ] {
-            assert_eq!(super::rebuild_wait_ms(100, last, 50, hot), expected);
+            assert!(storage_candidate(Path::new(name), index));
+        }
+    }
+    #[test]
+    fn restored_watch_covers_gap_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let child = root.join("gap/child");
+        fs::create_dir_all(&child).unwrap();
+        let mut watched = Vec::new();
+        assert!(restore_watch(root, root, &Default::default(), &mut |p| {
+            watched.push(p.to_owned());
+            Ok(())
+        }));
+        assert!(watched.contains(&child));
+    }
+
+    #[test]
+    fn watch_retry_page_rotates_persistent_gaps() {
+        let mut missing = VecDeque::from([
+            (PathBuf::from("busy"), false),
+            (PathBuf::from("ready"), false),
+        ]);
+        let mut tried = Vec::new();
+        for _ in 0..2 {
+            retry_watch_page(&mut missing, 1, |p, _| {
+                tried.push(p.to_owned());
+                p.ends_with("ready")
+            });
+        }
+        assert_eq!(tried, [PathBuf::from("busy"), PathBuf::from("ready")]);
+        assert_eq!(missing.len(), 1);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_replacement_preserves_stored_text() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let index = PersistentIndex::open(root.join("index.sqlite")).unwrap();
+        let path = root.join("note.txt");
+        fs::write(&path, "old_token").unwrap();
+        index.replace_document(&path, "old_token").unwrap();
+        fs::write(&path, "unreadable replacement").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&path).is_ok() {
+            return;
+        }
+        let done = reconcile_event_paths(
+            &BTreeSet::from([path.clone()]),
+            &BTreeMap::new(),
+            &BTreeMap::from([("docs".into(), vec![root])]),
+            &[],
+            &Default::default(),
+            &mut BTreeMap::new(),
+            &Arc::new(RwLock::new(IndexSnapshot::default())),
+            1 << 20,
+            None,
+            None,
+            &index,
+            None,
+            None,
+        );
+        assert_eq!(index.candidates("old_token").unwrap(), vec![path]);
+        assert!(done.is_empty());
+    }
+    #[test]
+    fn exhausted_watch_cannot_starve_other_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["a", "b"] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        let mut paths = BTreeSet::new();
+        let failures = register_watch_root(root, &GlobSet::default(), &mut |p| {
+            paths.insert(p.to_owned());
+            if p.ends_with("a") || paths.len() == 2 {
+                Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(paths.len(), 3);
+        assert!(!failures.is_empty());
+    }
+
+    #[test]
+    fn long_reader_releases_wal_after_snapshot_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (index, c) = PersistentIndex::open_for_service(dir.path().join("wal.db")).unwrap();
+        c.execute_batch("CREATE TABLE pressure(x); INSERT INTO pressure VALUES(1)")
+            .unwrap();
+        let reader = index
+            .read_connection(Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        let count = || {
+            reader
+                .query_row("SELECT count(*) FROM pressure", [], |r| {
+                    r.get::<_, usize>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count(), 1);
+        c.execute_batch("INSERT INTO pressure VALUES(2)").unwrap();
+        let wal = dir.path().join("wal.db-wal");
+        let checkpoint =
+            || PersistentIndex::checkpoint(&c, wal.metadata().unwrap().len(), 1).unwrap();
+        checkpoint();
+        assert_eq!(count(), 1);
+        assert!(wal.metadata().unwrap().len() > 0);
+        drop(reader);
+        checkpoint();
+        assert_eq!(wal.metadata().unwrap().len(), 0);
+    }
+    // Fast integration (<2s, max 20s): a skipped directory is not evidence of deletion.
+    #[test]
+    fn skipped_directory_preserves_index_until_next_successful_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let index = PersistentIndex::open(root.join("index.sqlite")).unwrap();
+        let mut c = index.connection().unwrap();
+        let offline = root.join("mount");
+        let document = offline.join("note.txt");
+        fs::create_dir(&offline).unwrap();
+        fs::write(&document, "offline_token").unwrap();
+        index.replace_document(&document, "offline_token").unwrap();
+        fs::remove_file(&document).unwrap();
+        fs::remove_dir(&offline).unwrap();
+        scan_journal::begin(&mut c, "scope", 1).unwrap();
+        scan_journal::enqueue_directory(&index, &mut c, root, &offline).unwrap();
+        drop(c);
+        let mut c = index.connection().unwrap();
+        assert_eq!(scan_journal::begin(&mut c, "scope", 2).unwrap(), 1);
+        // An empty mount point reappearing alone cannot confirm a deletion.
+        fs::create_dir(&offline).unwrap();
+        index.prune_pages(|_| false).unwrap();
+        assert_eq!(index.candidates("offline_token").unwrap(), vec![document]);
+        scan_journal::finish_cycle(&c).unwrap();
+        scan_journal::begin(&mut c, "scope", 2).unwrap();
+        scan_journal::enqueue_directory(&index, &mut c, root, &offline).unwrap();
+        index.prune_pages(|_| false).unwrap();
+        assert!(index.candidates("offline_token").unwrap().is_empty());
+    }
+    // Fast integration (<2s, max 20s): resuming an old pass cannot clear a later overflow.
+    #[test]
+    fn resumed_scan_only_clears_overflow_seen_at_generation_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("resume.db");
+        let index = PersistentIndex::open(db.clone()).unwrap();
+        let mut c = index.connection().unwrap();
+        assert_eq!(scan_journal::begin(&mut c, "docs", 1).unwrap(), 1);
+        index.request_watch_recovery().unwrap();
+        drop(c);
+        drop(index);
+        let index = PersistentIndex::open(db).unwrap();
+        let mut c = index.connection().unwrap();
+        let pending = index.watch_recovery().unwrap();
+        assert_eq!(scan_journal::begin(&mut c, "docs", 2).unwrap(), 1);
+        index.mark_full_rebuild_ms(3).unwrap();
+        assert!(pending.is_some());
+        assert_eq!(index.watch_recovery().unwrap(), pending);
+        assert_eq!(scan_journal::begin(&mut c, "docs", 4).unwrap(), 4);
+        index.mark_full_rebuild_ms(5).unwrap();
+        assert_eq!(index.watch_recovery().unwrap(), None);
+    }
+    // Fast integration (<2s, max 20s): a wide directory yields before the next page.
+    #[test]
+    fn wide_directory_yields_and_replays_committed_names() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let dir = root.join("wide");
+        fs::create_dir(&dir).unwrap();
+        for i in 0..257 {
+            fs::write(dir.join(format!("{i}.txt")), "body").unwrap();
+        }
+        let index = PersistentIndex::open(root.join("index.sqlite")).unwrap();
+        let c = index.connection().unwrap();
+        event_queue::init(&c).unwrap();
+        let paths = BTreeMap::from([(dir.clone(), 1)]);
+        let roots = BTreeMap::from([("home".into(), vec![root])]);
+        let count = || event_queue::backlog(&c).unwrap().0;
+        let step = |cursors: &mut DirectoryCursors| {
+            reconcile_new_subtrees(&paths, &roots, &[], &Default::default(), &index, cursors)
+        };
+        assert!(step(&mut DirectoryCursors::new()).is_empty());
+        assert!((1..=128).contains(&count()));
+        let mut cursors = DirectoryCursors::new();
+        for _ in 0..258 {
+            if step(&mut cursors).contains(&dir) {
+                break;
+            }
+        }
+        assert!(cursors.is_empty());
+        assert_eq!(count(), 257);
+    }
+    // Fast unit (<1s, max 5s): slow FTS writes must leave a turn for intake.
+    #[test]
+    fn slow_merge_yields_writer_time_without_stopping_maintenance() {
+        let ms = Duration::from_millis;
+        assert_eq!(merge_delay(ms(2)), ms(100));
+        assert_eq!(merge_delay(ms(800)), ms(3200));
+        assert_eq!(merge_delay(ms(8000)), ms(5000));
+    }
+    #[test]
+    fn ready_document_commits_before_cold_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let removed = root.join("a.txt");
+        let present = root.join("z.txt");
+        let index = PersistentIndex::open(root.join("index.sqlite")).unwrap();
+        fs::write(&removed, "old").unwrap();
+        index.replace_document(&removed, "old").unwrap();
+        fs::remove_file(&removed).unwrap();
+        fs::write(&present, "first").unwrap();
+        let ready = BTreeSet::from([removed.clone(), present.clone()]);
+        let mut c = index.connection().unwrap();
+        event_queue::init(&c).unwrap();
+        event_queue::enqueue(
+            &mut c,
+            &BTreeMap::from([(present.clone(), PendingIndexEvent::default())]),
+            1,
+        )
+        .unwrap();
+        let jobs = event_queue::select_page(event_queue::candidates(&c, 2, 0).unwrap());
+        c.execute_batch("CREATE TABLE changes(seq INTEGER PRIMARY KEY, path TEXT);
+            CREATE TRIGGER record_ack AFTER DELETE ON grepmesh_events BEGIN INSERT INTO changes(path) VALUES('ack'); END;
+            CREATE TRIGGER record_delete AFTER DELETE ON grepmesh_extraction_cache BEGIN INSERT INTO changes(path) VALUES(old.path); END;
+            CREATE TRIGGER record_write AFTER INSERT ON grepmesh_extraction_cache BEGIN INSERT INTO changes(path) VALUES(new.path); END;").unwrap();
+        let done = reconcile_event_paths(
+            &ready,
+            &BTreeMap::new(),
+            &BTreeMap::from([("docs".into(), vec![root])]),
+            &[],
+            &Default::default(),
+            &mut BTreeMap::new(),
+            &Arc::new(RwLock::new(IndexSnapshot::default())),
+            1 << 20,
+            None,
+            None,
+            &index,
+            None,
+            Some(EventSchedule {
+                batches: &mut HotBatches::new(),
+                started: Instant::now(),
+                immediate: &ready,
+                jobs: &jobs,
+            }),
+        );
+        assert_eq!(done, ready);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            c.query_row(
+                "SELECT path FROM changes ORDER BY seq LIMIT 1 OFFSET 1",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "ack"
+        );
+        let first: String = c
+            .query_row("SELECT path FROM changes ORDER BY seq LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(PathBuf::from(first), present);
+    }
+    #[test]
+    fn exhausted_watch_retries_same_directory_and_keeps_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["a", "b"] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        let mut attempts = Vec::new();
+        let mut pauses = 0;
+        let failures = register_watch_pages(
+            root,
+            root,
+            &compile_excludes(&[]).unwrap(),
+            &mut |path| {
+                watch_with_capacity_retry(
+                    path,
+                    |path| {
+                        attempts.push(path.to_owned());
+                        if attempts.len() == 2 {
+                            Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    || pauses += 1,
+                )
+            },
+            2,
+        );
+        assert!(failures.is_empty());
+        assert_eq!(attempts.len(), 4);
+        assert_eq!(attempts[1], attempts[2]);
+        assert_ne!(attempts[2], attempts[3]);
+        assert_eq!(pauses, 1);
+    }
+    #[test]
+    fn watch_pages_keep_pending_siblings_after_yield() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for name in ["a/child", "b/child", "c/child"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        let mut seen = BTreeSet::new();
+        let errors = register_watch_pages(
+            root,
+            root,
+            &compile_excludes(&[]).unwrap(),
+            &mut |path| {
+                assert!(seen.insert(path.to_owned()));
+                Ok(())
+            },
+            2,
+        );
+        assert_eq!(seen.len(), 7);
+        assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn missing_watch_root_is_a_coverage_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("unavailable");
+        let gaps = super::register_watch_root(&missing, &Default::default(), &mut |_| Ok(()));
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].0, missing);
+    }
+    fn wait_for(mut ready: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -4185,6 +6833,155 @@ mod tests {
     }
 
     #[test]
+    fn journal_cleanup_preserves_existing_and_drops_missing_across_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("cleanup.sqlite")).unwrap();
+        let file = dir.path().join("keep.txt");
+        fs::write(&file, "surviving_text").unwrap();
+        index.replace_document(&file, "surviving_text").unwrap();
+        let mut c = index.connection().unwrap();
+        scan_journal::begin(&mut c, "scope", 1).unwrap();
+        let tx = c.transaction().unwrap();
+        for i in 0..130 {
+            let path = dir.path().join(format!("removed{i}"));
+            let path = path.to_str().unwrap();
+            tx.execute(
+                "INSERT INTO grepmesh_documents(path,body) VALUES(?1,'gone_token')",
+                [path],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO grepmesh_document_rows(path,fts_rowid) VALUES(?1,?2)",
+                params![path, tx.last_insert_rowid()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        index.prune_pages(|_| false).unwrap();
+        assert_eq!(index.candidates("surviving_text").unwrap(), vec![file]);
+        assert!(index.candidates("gone_token").unwrap().is_empty());
+    }
+
+    #[test]
+    fn overflow_during_reconciliation_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("overflow.db");
+        let index = PersistentIndex::open(db.clone()).unwrap();
+        index.request_watch_recovery().unwrap();
+        let first = index.watch_recovery().unwrap();
+        assert!(first.is_some());
+        scan_journal::begin(&mut index.connection().unwrap(), "docs", 1).unwrap();
+        index.request_watch_recovery().unwrap();
+        index.mark_full_rebuild_ms(2).unwrap();
+        drop(index);
+        let index = PersistentIndex::open(db).unwrap();
+        let second = index.watch_recovery().unwrap();
+        assert!(second.is_some());
+        assert_ne!(first, second);
+        scan_journal::begin(&mut index.connection().unwrap(), "docs", 3).unwrap();
+        index.mark_full_rebuild_ms(4).unwrap();
+        assert_eq!(index.watch_recovery().unwrap(), None);
+    }
+
+    #[test]
+    fn cloned_index_shares_writer_without_blocking_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("writer.db")).unwrap();
+        let other = index.clone();
+        let lease = index.writer.lock().unwrap();
+        assert!(other.writer.try_lock().is_err());
+        let reader = other
+            .read_connection(Instant::now() + Duration::from_secs(3))
+            .unwrap();
+        assert!(reader.is_readonly(rusqlite::DatabaseName::Main).unwrap());
+        drop(lease);
+        assert!(other.writer.try_lock().is_ok());
+    }
+
+    #[test]
+    fn service_moves_fts_merges_out_of_document_commits() {
+        let temp = tempfile::tempdir().unwrap();
+        let (index, c) =
+            PersistentIndex::open_for_service(temp.path().join("index.sqlite")).unwrap();
+        PersistentIndex::schedule_fts_merges(&c).unwrap();
+        // Cross the default FTS5 crisis threshold before maintenance gets a turn.
+        for i in 0..32 {
+            c.execute(
+                "INSERT INTO grepmesh_documents(path,body) VALUES(?1,'searchablemarker')",
+                [i],
+            )
+            .unwrap();
+        }
+        let segments = || {
+            c.query_row(
+                "SELECT count(DISTINCT segid) FROM grepmesh_documents_idx",
+                [],
+                |r| r.get::<_, usize>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            c.query_row(
+                "SELECT coalesce((SELECT v FROM grepmesh_documents_config WHERE k='automerge'),4)",
+                [],
+                |r| r.get::<_, usize>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(segments(), 32);
+        assert!(PersistentIndex::merge_step(&c).unwrap());
+        assert!(segments() < 32);
+        assert_eq!(c.query_row("SELECT count(*) FROM grepmesh_documents WHERE grepmesh_documents MATCH 'searchablemarker'", [], |r|r.get::<_,usize>(0)).unwrap(),32);
+        drop(index);
+    }
+
+    #[test]
+    fn normal_commits_leave_checkpoint_work_for_maintenance() {
+        let temp = tempfile::tempdir().unwrap();
+        let (store, maintenance) =
+            PersistentIndex::open_for_service(temp.path().join("index.sqlite")).unwrap();
+        let c = store.connection().unwrap();
+        maintenance
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        c.execute_batch("CREATE TABLE burst(body); INSERT INTO burst VALUES(zeroblob(5242880));")
+            .unwrap();
+        let wal = temp.path().join("index.sqlite-wal");
+        let before = std::fs::metadata(&wal).unwrap().len();
+        c.execute_batch("INSERT INTO burst VALUES(zeroblob(4096));")
+            .unwrap();
+        assert!(
+            std::fs::metadata(wal).unwrap().len() > before,
+            "foreground commit already checkpointed the burst"
+        );
+        let (log, done): (i64, i64) = maintenance
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok((r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert!(log > 1000 && done == log);
+    }
+
+    #[test]
+    fn reopened_writer_limits_retained_wal_after_checkpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = super::PersistentIndex::open(temp.path().join("index.sqlite")).unwrap();
+        let connection = store.connection().unwrap();
+        let limit: i64 = connection
+            .query_row("PRAGMA journal_size_limit", [], |row| row.get(0))
+            .unwrap();
+        assert!((0..1_000_000_000).contains(&limit));
+        let pages: u64 = connection
+            .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+            .unwrap();
+        let size: u64 = connection
+            .query_row("PRAGMA page_size", [], |r| r.get(0))
+            .unwrap();
+        assert!((500_000_000..=512_000_000).contains(&(pages * size)));
+    }
+
+    #[test]
     fn index_writer_connections_wait_for_transient_sqlite_locks() {
         let temp = tempfile::tempdir().unwrap();
         let store = super::PersistentIndex::open(temp.path().join("index.sqlite")).unwrap();
@@ -4196,6 +6993,44 @@ mod tests {
     }
 
     #[test]
+    fn event_rejects_document_changed_after_extraction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("changing.txt");
+        fs::write(&path, "obsolete_token").unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let document = IndexedDocument {
+            stamp: Some(scan_journal::fingerprint(&metadata)),
+            path: path.clone(),
+            body: "obsolete_token".into(),
+            size: metadata.len(),
+            mtime_ns: metadata_mtime_ns(&metadata),
+        };
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        fs::write(&path, "newer_longer_content").unwrap();
+        assert!(index
+            .replace_scanned_document(&document, dir.path(), None)
+            .is_err());
+        assert!(index.candidates("obsolete_token").unwrap().is_empty());
+    }
+
+    #[test]
+    fn removing_an_unindexed_temporary_file_does_not_rewrite_metadata() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let mut c = index.connection().unwrap();
+        let path = dir.path().join("gone.tmp");
+        index
+            .remove_document_with_connection(&mut c, &path)
+            .unwrap();
+        let before = c.total_changes();
+        index
+            .remove_document_with_connection(&mut c, &path)
+            .unwrap();
+        assert_eq!(before, c.total_changes());
+    }
+
+    #[test]
     fn event_batch_connection_serves_cache_write_and_remove() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
@@ -4204,6 +7039,7 @@ mod tests {
         fs::write(&path, "EVENT_BATCH_CONNECTION_TOKEN").unwrap();
         let metadata = fs::metadata(&path).unwrap();
         let document = IndexedDocument {
+            stamp: Some(scan_journal::fingerprint(&metadata)),
             path: path.clone(),
             body: "EVENT_BATCH_CONNECTION_TOKEN".into(),
             size: metadata.len(),
@@ -4212,8 +7048,18 @@ mod tests {
         let store = PersistentIndex::open(temp.path().join("index.sqlite")).unwrap();
         let mut connection = store.connection().unwrap();
         assert!(!store
-            .replace_scanned_document_with_connection(&mut connection, &document, &root, None,)
+            .replace_scanned_document_with_connection(&mut connection, &document, &root, None, None)
             .unwrap());
+        assert!(scan_journal::unchanged(&connection, &path, &metadata).unwrap());
+        let stale = IndexedDocument {
+            stamp: Some("previous identity".into()),
+            body: "staleidentitytoken".into(),
+            ..document.clone()
+        };
+        assert!(store
+            .replace_scanned_document_with_connection(&mut connection, &stale, &root, None, None)
+            .is_err());
+        assert!(store.candidates("staleidentitytoken").unwrap().is_empty());
         assert_eq!(
             store
                 .cached_body_with_connection(&connection, &path, document.size, document.mtime_ns,)
@@ -4392,6 +7238,7 @@ mod tests {
             None,
             &index,
             None,
+            None,
         );
         assert_eq!(index.document_count().unwrap(), 1);
         // A refreshed manifest revokes old persisted rows before they can be
@@ -4491,6 +7338,20 @@ mod tests {
             60_000,
             MAX_ACTIVITY_ROOT_STAT_ENTRIES
         ));
+    }
+
+    #[test]
+    fn one_hot_directory_cannot_suspend_all_roots_for_hours() {
+        use super::*;
+        let activity = BTreeMap::from([(
+            PathBuf::from("busy"),
+            DirectoryActivityState {
+                hot_until_ms: 21_600_000,
+                ..Default::default()
+            },
+        )]);
+        assert!(activity_quiet_delay(&activity, 0) <= RECONCILE_TICK);
+        assert_eq!(activity_quiet_delay(&activity, 21_600_000), Duration::ZERO);
     }
 
     #[test]
@@ -4632,6 +7493,7 @@ mod tests {
                 None,
                 &index,
                 None,
+                None,
             );
         };
 
@@ -4760,6 +7622,7 @@ mod tests {
         assert_eq!(store.record_ocr_failures(&path, 14, 101, 1).unwrap(), 1);
         store
             .replace_indexed_document(&IndexedDocument {
+                stamp: None,
                 path: path.clone(),
                 size: 14,
                 mtime_ns: 101,
@@ -4826,6 +7689,19 @@ mod tests {
         .unwrap();
         assert!(documents.is_empty());
         assert_eq!(store.load_pending_ocr().unwrap().0, vec![path]);
+    }
+
+    #[test]
+    fn deferred_input_action_table() {
+        use super::*;
+        for (metadata_only, exhausted, expected) in [
+            (false, false, DeferredInputAction::LeaveToWorker),
+            (false, true, DeferredInputAction::CompleteExhausted),
+            (true, false, DeferredInputAction::MetadataDocument),
+            (true, true, DeferredInputAction::MetadataDocument),
+        ] {
+            assert_eq!(deferred_input_action(metadata_only, exhausted), expected);
+        }
     }
 
     #[test]
@@ -5119,6 +7995,9 @@ mod tests {
         manager.persistent = Some(super::PersistentIndex {
             path,
             schema_initialized: Arc::new(Mutex::new(false)),
+            readers: Arc::default(),
+            recent: Arc::default(),
+            writer: Arc::default(),
             source_policy: None,
         });
         assert_eq!(manager.database_bytes(), Some(21));
@@ -5129,6 +8008,14 @@ mod tests {
     }
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn rename_only_schedules_subtree_for_directory_or_unknown_target() {
+        assert!(!needs_subtree_scan(true, Some(false)));
+        assert!(needs_subtree_scan(true, Some(true)));
+        assert!(needs_subtree_scan(true, None));
+        assert!(!needs_subtree_scan(false, None));
+    }
 
     #[test]
     fn created_subtree_recovers_nested_files_but_directory_metadata_does_not_rescan() {
@@ -5150,16 +8037,58 @@ mod tests {
         assert!(new_subtree_event(EventKind::Modify(ModifyKind::Name(
             RenameMode::To
         ))));
-        reconcile_new_subtrees(
-            &BTreeSet::from([new_directory.clone()]),
+        let mut c = index.connection().unwrap();
+        event_queue::init(&c).unwrap();
+        let expand = |dir: PathBuf| {
+            reconcile_new_subtrees(
+                &BTreeMap::from([(dir.clone(), 1)]),
+                &roots,
+                &[],
+                &activity_config,
+                &index,
+                &mut DirectoryCursors::new(),
+            )
+            .contains(&dir)
+        };
+        assert!(expand(new_directory.clone()));
+        assert!(index
+            .candidates("CREATED_SUBTREE_TOKEN")
+            .unwrap()
+            .is_empty());
+        let queued =
+            || event_queue::select_page(event_queue::candidates(&c, u64::MAX >> 1, 0).unwrap());
+        let child = nested.canonicalize().unwrap();
+        assert!(queued()[&child].event.new_subtree);
+        assert!(expand(child));
+        let key = file.canonicalize().unwrap();
+        assert!(!queued()[&key].event.new_subtree);
+        let batch = BTreeMap::from([(key.clone(), PendingIndexEvent::default())]);
+        event_queue::enqueue(&mut c, &batch, 1).unwrap();
+        let version = || {
+            c.query_row(
+                "SELECT version,priority FROM grepmesh_events WHERE path=?1",
+                [key.to_str().unwrap()],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+        };
+        let latest = version();
+        assert!(expand(nested.canonicalize().unwrap()));
+        assert_eq!(version(), latest);
+        reconcile_event_paths(
+            &BTreeSet::from([key]),
+            &BTreeMap::new(),
             &roots,
             &[],
             &activity_config,
-            &activity,
+            &mut activity,
+            &Arc::new(RwLock::new(IndexSnapshot::default())),
             0,
             None,
             None,
             &index,
+            None,
+            None,
         );
         assert!(index
             .candidates("CREATED_SUBTREE_TOKEN")
@@ -5187,6 +8116,7 @@ mod tests {
             None,
             &index,
             None,
+            None,
         );
         assert!(index.candidates("METADATA_GUARD_TOKEN").unwrap().is_empty());
     }
@@ -5203,6 +8133,7 @@ mod tests {
         for path in [ignored.clone(), document.clone()] {
             index
                 .replace_indexed_document(&IndexedDocument {
+                    stamp: None,
                     path,
                     size: 1,
                     mtime_ns: 1,
@@ -5257,8 +8188,6 @@ mod tests {
             .is_empty());
     }
 
-    #[cfg(feature = "ocr")]
-    #[test]
     fn pending_ocr_status_preserves_underlying_walk_failure() {
         let mut manager = IndexManager::disabled();
         let config = OcrConfig {
@@ -5589,7 +8518,7 @@ mod tests {
                 .connection()
                 .unwrap()
                 .query_row(
-                    "SELECT fts_rowid FROM grepmesh_document_rows WHERE path=?1",
+                    "SELECT fts_rowid FROM grepmesh_document_paths WHERE path=?1",
                     params![path.display().to_string()],
                     |row| row.get::<_, i64>(0),
                 )
@@ -5597,6 +8526,7 @@ mod tests {
         };
         index
             .replace_indexed_document(&IndexedDocument {
+                stamp: None,
                 path: first.clone(),
                 body: "stable searchable text".into(),
                 size: 12,
@@ -5605,6 +8535,7 @@ mod tests {
             .unwrap();
         index
             .replace_indexed_document(&IndexedDocument {
+                stamp: None,
                 path: second.clone(),
                 body: "second searchable text".into(),
                 size: 13,
@@ -5616,6 +8547,7 @@ mod tests {
 
         index
             .replace_indexed_document(&IndexedDocument {
+                stamp: None,
                 path: first.clone(),
                 body: "stable searchable text".into(),
                 size: 14,
@@ -5638,6 +8570,7 @@ mod tests {
         let path = dir.path().join("transcript.md");
         index
             .replace_indexed_document(&IndexedDocument {
+                stamp: None,
                 path: path.clone(),
                 body: "complete searchable transcript text".into(),
                 size: 20,
@@ -5661,6 +8594,7 @@ mod tests {
         assert!(index
             .replace_scanned_document(
                 &IndexedDocument {
+                    stamp: None,
                     path: path.clone(),
                     body: "transcript.md\\npath: placeholder\\nsize: 27\\nmodified_ns: 200".into(),
                     size: 27,
@@ -5679,7 +8613,7 @@ mod tests {
         let (fts_body, cache_body): (String, String) = connection
             .query_row(
                 "SELECT documents.body, cache.body \
-                 FROM grepmesh_document_rows AS rows \
+                 FROM grepmesh_document_paths AS rows \
                  JOIN grepmesh_documents AS documents ON documents.rowid=rows.fts_rowid \
                  JOIN grepmesh_extraction_cache AS cache ON cache.path=rows.path \
                  WHERE rows.path=?1",
@@ -5689,6 +8623,56 @@ mod tests {
             .unwrap();
         assert_eq!(fts_body, "complete searchable transcript text");
         assert!(cache_body.is_empty());
+    }
+
+    #[test]
+    fn cached_body_lookup_does_not_scan_the_whole_index() {
+        // Real SQLite. Counts VM steps, so machine speed does not matter:
+        // reading one file's body must cost the same in a small and a large index.
+        let steps_with = |documents: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let store = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+            let wanted = dir.path().join("wanted.txt");
+            let twin = dir.path().join("twin.txt");
+            for path in [&wanted, &twin] {
+                fs::write(path, "needle body").unwrap();
+                store.replace_document(path, "needle body").unwrap();
+            }
+            for n in 0..documents {
+                store
+                    .replace_document(
+                        &dir.path().join(format!("other-{n}.txt")),
+                        &format!("unrelated body {n}"),
+                    )
+                    .unwrap();
+            }
+            let connection = store.connection().unwrap();
+            let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed = steps.clone();
+            connection.progress_handler(
+                1,
+                Some(move || {
+                    observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }),
+            );
+            for path in [&wanted, &twin] {
+                let metadata = fs::metadata(path).unwrap();
+                let body = store
+                    .cached_body_with_connection(
+                        &connection,
+                        path,
+                        metadata.len(),
+                        metadata_mtime_ns(&metadata),
+                    )
+                    .unwrap();
+                assert_eq!(body.as_deref(), Some("needle body"));
+            }
+            steps.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let small = steps_with(5);
+        let large = steps_with(400);
+        assert!(large < small * 2, "steps small/large: {small}/{large}");
     }
 
     #[test]
@@ -5727,6 +8711,7 @@ mod tests {
                     "needle",
                     dir.path(),
                     globs,
+                    None,
                     deadline,
                     |path| path == pdf,
                     |path, body| {
@@ -5749,6 +8734,35 @@ mod tests {
         );
         assert!(exact_glob_basenames(&["**/*.pdf".into()]).is_none());
         assert!(exact_glob_basenames(&["**/wanted.pdf".into(), "**/*.pdf".into()]).is_none());
+    }
+
+    #[test]
+    fn recent_literal_hit_precedes_cold_postings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PersistentIndex::open(dir.path().join("db")).unwrap();
+        let newest = dir.path().join("new.txt");
+        store
+            .replace_document(&dir.path().join("old.txt"), "distinctive old")
+            .unwrap();
+        store.replace_document(&newest, "distinctive new").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let c = store.read_connection(deadline).unwrap();
+        let mut hits = Vec::new();
+        store
+            .visit_matching_documents(
+                &c,
+                "distinctive",
+                dir.path(),
+                deadline,
+                |_| true,
+                |path, _| {
+                    hits.push(path);
+                    true
+                },
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0], newest);
     }
 
     #[test]
@@ -5817,6 +8831,57 @@ mod tests {
             .unwrap();
         assert_eq!(only_pdf.len(), 1);
         assert_eq!(only_pdf[0].path, pdf);
+    }
+
+    /// Deadline, damaged row, oversized text: whatever ends the reading, found places stay.
+    #[test]
+    fn places_found_before_an_index_problem_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let search = |files: &[(&str, String)], broken: Option<&str>| {
+            let paths: Vec<_> = files.iter().map(|(name, _)| root.join(name)).collect();
+            let documents: Vec<_> = paths
+                .iter()
+                .zip(files)
+                .map(|(path, (_, body))| (path.as_path(), body.as_str()))
+                .collect();
+            let database = root.join(format!("index-{}.sqlite", broken.is_some()));
+            let index = IndexManager::cached_test_index(root, database, &documents);
+            let store = index.persistent.as_ref().unwrap();
+            store.recent.lock().unwrap().clear();
+            if let Some(name) = broken {
+                store
+                    .connection()
+                    .unwrap()
+                    .execute(
+                        "UPDATE grepmesh_documents SET body=CAST(body AS BLOB) WHERE path=?1",
+                        params![root.join(name).display().to_string()],
+                    )
+                    .unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let page = index
+                .search_text_hits_filtered_until("needle", root, 9, 0, true, &[], &[], deadline)
+                .unwrap()
+                .unwrap();
+            let mut names: Vec<_> = page
+                .hits
+                .iter()
+                .map(|hit| hit.path.file_name().unwrap().to_str().unwrap().to_owned())
+                .collect();
+            names.sort();
+            (names, page.problem.is_some())
+        };
+        let small = |name| (name, format!("needle in {name}"));
+        let big = ("big.log", format!("needle{}", " x".repeat(BODY_BUDGET / 2)));
+        assert_eq!(
+            search(&[small("a.txt"), small("b.txt")], Some("b.txt")),
+            (vec!["a.txt".into()], true)
+        );
+        assert_eq!(
+            search(&[small("a.txt"), big, small("z.txt")], None),
+            (vec!["a.txt".into(), "z.txt".into()], true)
+        );
     }
 
     #[test]
@@ -5895,6 +8960,9 @@ mod tests {
             .unwrap();
         assert_eq!(bodies, vec!["needle initial"]);
         assert!(reader.execute("DELETE FROM grepmesh_metadata", []).is_err());
+        drop(reader);
+        assert_eq!(store.readers.lock().unwrap().len(), 1);
+        assert_eq!(store.candidates("changed").unwrap(), vec![pdf]);
     }
 
     #[test]
@@ -6055,6 +9123,270 @@ mod tests {
     }
 
     #[test]
+    fn rebuild_charges_delayed_writes_without_banking_idle_time() {
+        let previous = (100, Instant::now());
+        let now = previous.1 + Duration::from_secs(5);
+        let (previous, idle) = rebuild_delay(previous, 100, now);
+        assert_eq!(idle, Duration::ZERO);
+        let (previous, delay) = rebuild_delay(previous, 300_100, now + Duration::from_millis(100));
+        assert_eq!(delay, Duration::from_millis(200));
+        assert_eq!(
+            rebuild_delay(previous, 400_100, now + Duration::from_millis(400)).1,
+            Duration::ZERO
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_budget_ignores_sibling_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sibling");
+        let before = written_bytes().unwrap();
+        thread::spawn(move || fs::write(path, vec![1u8; 1048576]).unwrap())
+            .join()
+            .unwrap();
+        assert_eq!(written_bytes(), Some(before));
+    }
+
+    #[test]
+    fn write_budget_counts_only_new_bytes_and_subtracts_commit_time() {
+        assert_eq!(
+            write_delay(10, 500_010, Duration::from_millis(80)),
+            Duration::from_millis(420)
+        );
+        assert_eq!(write_delay(10, 0, Duration::ZERO), Duration::ZERO);
+        assert_eq!(write_delay(0, 1, Duration::from_secs(1)), Duration::ZERO);
+    }
+
+    #[test]
+    fn native_watch_registers_only_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("nested")).unwrap();
+        let mut calls = Vec::new();
+        assert!(
+            register_root_backend(dir.path(), &GlobSet::default(), true, |path, mode| {
+                calls.push((path.to_owned(), mode));
+                Ok(())
+            })
+            .is_empty()
+        );
+        assert_eq!(calls, [(dir.path().to_owned(), RecursiveMode::Recursive)]);
+    }
+
+    #[test]
+    fn earliest_hot_bucket_wakes_first() {
+        let mut batches = HotBatches::new();
+        assert_eq!(next_hot_deadline(&batches), None);
+        let first = Instant::now();
+        batches.insert(
+            "a".into(),
+            (first + Duration::from_secs(1), BTreeSet::new()),
+        );
+        batches.insert("b".into(), (first, BTreeSet::new()));
+        assert_eq!(next_hot_deadline(&batches), Some(first));
+    }
+
+    #[test]
+    fn watcher_recovers_children_created_before_subtree_arrives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("watched");
+        fs::create_dir(&root).unwrap();
+        let probe = root.join("probe.txt");
+        fs::write(&probe, "beforewatch").unwrap();
+        let manager = IndexManager::start(
+            BTreeMap::from([("test".into(), vec![root.clone()])]),
+            vec![],
+            1 << 20,
+            604_800_000,
+            Default::default(),
+            Some(base.join("index.sqlite")),
+            Default::default(),
+            Default::default(),
+        );
+        let index = manager.persistent.as_ref().unwrap();
+        wait_for(|| manager.status().search_ready);
+        fs::write(&probe, "watcherready").unwrap();
+        wait_for(|| index.candidates("watcherready").unwrap() == [probe.clone()]);
+        // No child create event under the watched root: only the parent moves in.
+        let incoming = base.join("incoming");
+        fs::create_dir_all(incoming.join("nested")).unwrap();
+        fs::write(incoming.join("nested/note.txt"), "missedchild").unwrap();
+        fs::rename(incoming, root.join("tree")).unwrap();
+        let child = root.join("tree/nested/note.txt");
+        wait_for(|| index.candidates("missedchild").unwrap() == [child.clone()]);
+        fs::write(&child, "afterrecovery").unwrap();
+        wait_for(|| index.candidates("afterrecovery").unwrap() == [child.clone()]);
+        assert!(index.candidates("missedchild").unwrap().is_empty());
+    }
+
+    #[test]
+    fn continuous_edits_keep_first_deadline_and_removals_cancel_pending_work() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let edit = |name: &str, ms| (PathBuf::from(name), PathBuf::from("hot"), ms);
+        let (q, ready) = schedule_paths(
+            HotBatches::new(),
+            [
+                edit("a", 8000),
+                edit("b", 8000),
+                ("c".into(), "quiet".into(), 2000),
+            ],
+            start,
+            at(2),
+        );
+        assert_eq!(ready, BTreeSet::from([PathBuf::from("c")]));
+        let (q, ready) = schedule_paths(q, [edit("a", 8000), edit("b", 0)], at(5), at(7));
+        assert_eq!(ready, BTreeSet::from([PathBuf::from("b")]));
+        assert_eq!(next_hot_deadline(&q), Some(at(8)));
+        let (q, ready) = schedule_paths(q, [], at(8), at(8));
+        assert_eq!(ready, BTreeSet::from([PathBuf::from("a")]));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn hot_directory_batches_without_blocking_quiet_edits() {
+        // The kernel write counter includes every other test in the process.
+        if std::env::var_os("GREPMESH_ISOLATED_HOT_TEST").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("GREPMESH_ISOLATED_HOT_TEST", "1")
+                .args([
+                    "--exact",
+                    "index::tests::hot_directory_batches_without_blocking_quiet_edits",
+                    "--nocapture",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("files");
+        let hot = root.join("hot");
+        let quiet = root.join("quiet");
+        fs::create_dir_all(&hot).unwrap();
+        fs::create_dir(&quiet).unwrap();
+        let file = hot.join("note.txt");
+        let other = quiet.join("other.txt");
+        fs::write(&file, "initialneedle").unwrap();
+        fs::write(&other, "originalquiet").unwrap();
+        let manager = IndexManager::start(
+            BTreeMap::from([("test".into(), vec![root])]),
+            vec![],
+            1 << 20,
+            604_800_000,
+            IndexActivityConfig {
+                hot_event_threshold: 6,
+                hot_debounce_ms: 8_000,
+                ..Default::default()
+            },
+            Some(tmp.path().join("index.sqlite")),
+            Default::default(),
+            Default::default(),
+        );
+        let index = manager.persistent.as_ref().unwrap();
+        let hits = |text| index.candidates(text).unwrap();
+        wait_for(|| manager.status().search_ready && hits("initialneedle") == [file.clone()]);
+        let before = written_bytes();
+        let start = Instant::now();
+        for i in 0..10 {
+            fs::write(&file, format!("burstneedle{i}")).unwrap();
+        }
+        fs::write(&other, "quietneedle").unwrap();
+        wait_for(|| hits("quietneedle") == [other.clone()]);
+        let quiet_time = start.elapsed();
+        fs::write(&file, "finalneedle").unwrap();
+        wait_for(|| hits("finalneedle") == [file.clone()]);
+        let final_time = start.elapsed();
+        let renamed = hot.join("renamed.txt");
+        fs::rename(&file, &renamed).unwrap();
+        wait_for(|| hits("finalneedle") == [renamed.clone()]);
+        fs::remove_file(&renamed).unwrap();
+        wait_for(|| hits("finalneedle").is_empty());
+        assert_eq!(hits("quietneedle"), [other]);
+        assert_eq!(index.document_count().unwrap(), 1);
+        eprintln!(
+            "quiet={quiet_time:?} final={final_time:?} total={:?} bytes={:?}",
+            start.elapsed(),
+            written_bytes().zip(before).map(|(a, b)| a - b)
+        );
+        assert!(hits("burstneedle").is_empty());
+    }
+
+    #[test]
+    fn directory_metadata_does_not_rewrite_activity_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let index = PersistentIndex::open(root.join("index.sqlite")).unwrap();
+        let guard = index.activity_guard_path();
+        let roots = BTreeMap::from([("test".to_string(), vec![root.clone()])]);
+        let mut activity = BTreeMap::new();
+        let mut apply = |path: &Path| {
+            reconcile_event_paths(
+                &BTreeSet::from([path.to_owned()]),
+                &BTreeMap::new(),
+                &roots,
+                &[],
+                &IndexActivityConfig::default(),
+                &mut activity,
+                &Arc::default(),
+                0,
+                None,
+                None,
+                &index,
+                Some(&guard),
+                None,
+            )
+        };
+        apply(&root);
+        assert!(!guard.exists());
+        let path = root.join("change.txt");
+        fs::write(&path, "searchneedle").unwrap();
+        apply(&path);
+        assert!(guard.exists());
+        assert_eq!(
+            index.candidates("searchneedle").unwrap(),
+            vec![path.clone()]
+        );
+        fs::remove_file(&path).unwrap();
+        apply(&path);
+        assert!(index.candidates("searchneedle").unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn initial_persistent_build_continues_after_unreadable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files");
+        fs::create_dir(&root).unwrap();
+        let denied = root.join("denied.txt");
+        let readable = root.join("readable.txt");
+        fs::write(&denied, "unreadable").unwrap();
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(&readable, "survivingtoken").unwrap();
+        let index = PersistentIndex::open(dir.path().join("db")).unwrap();
+        assert!(rebuild_index(
+            &BTreeMap::from([("docs".into(), vec![root])]),
+            &[],
+            0,
+            None,
+            None,
+            &Default::default(),
+            RebuildState {
+                snapshot: &Arc::default(),
+                candidates: &Arc::default(),
+                ready_roots: &Arc::default(),
+                persistent: Some(&index),
+                serving_existing: false
+            },
+            None,
+            &mut 0
+        ));
+        assert_eq!(index.candidates("survivingtoken").unwrap(), vec![readable]);
+    }
+
+    #[test]
     fn persistent_rebuild_is_read_only_when_unchanged_and_tracks_changes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("files");
@@ -6086,7 +9418,9 @@ mod tests {
                     candidates: &candidates,
                     ready_roots: &ready_roots,
                     persistent: Some(&index),
+                    serving_existing: false,
                 },
+                None,
                 &mut generation,
             );
             assert!(snapshot.read().unwrap().last_error.is_none());
@@ -6241,7 +9575,7 @@ mod tests {
         let connection = index.connection().unwrap();
         connection
             .execute_batch(
-                "DELETE FROM grepmesh_metadata WHERE key='cache_update_trigger_v3';
+                "DELETE FROM grepmesh_metadata WHERE key='cache_update_trigger_v4';
              INSERT OR REPLACE INTO grepmesh_metadata VALUES('cache_update_trigger_v2','1');
              DROP TRIGGER grepmesh_cache_rows_after_update;
              CREATE TRIGGER grepmesh_cache_rows_after_update
@@ -6520,6 +9854,647 @@ mod tests {
         );
     }
 
+    fn seeded_root(dir: &Path, name: &str, body: &str) -> (PathBuf, PathBuf) {
+        let root = dir.join("roots");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(name);
+        fs::write(&path, body).unwrap();
+        (root, path)
+    }
+
+    #[test]
+    fn restart_with_existing_index_serves_search_before_any_walk() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, path) = seeded_root(temp.path(), "served.rs", "immediatesearchtoken");
+        let db = temp.path().join("index.sqlite");
+        PersistentIndex::open(db.clone())
+            .unwrap()
+            .replace_document(&path, "immediatesearchtoken")
+            .unwrap();
+
+        let index = IndexManager::start_with_guard(
+            BTreeMap::from([("docs".into(), vec![root.clone()])]),
+            vec![],
+            1 << 20,
+            604_800_000,
+            RebuildGuardConfig::default(),
+            Default::default(),
+            Some(db),
+            Default::default(),
+            Default::default(),
+        );
+
+        // No wait loop: readiness is decided from the existing rows alone.
+        let status = index.status();
+        assert!(
+            status.search_ready,
+            "existing rows must be searchable at once"
+        );
+        assert_eq!(status.state, IndexState::Ready);
+        assert!(index
+            .search_text_hits("immediatesearchtoken", &root, 10, 0, true)
+            .is_some_and(|hits| hits.iter().any(|hit| hit.path == path)));
+    }
+
+    #[test]
+    fn status_remains_readable_while_refreshing_file_count() {
+        let state = Arc::new(RwLock::new(IndexSnapshot::default()));
+        let roots = Arc::new(RwLock::new(BTreeSet::new()));
+        serve_existing_roots(&roots, &state, &BTreeSet::new(), || {
+            assert!(
+                state.try_read().is_ok(),
+                "count blocks status and event updates"
+            );
+            Some(42)
+        });
+        assert_eq!(state.read().unwrap().indexed_files, 42);
+    }
+
+    #[test]
+    fn restart_serves_search_before_counting_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, path) = seeded_root(temp.path(), "counted.rs", "countlatertoken");
+        let db = temp.path().join("index.sqlite");
+        PersistentIndex::open(db.clone())
+            .unwrap()
+            .replace_document(&path, "countlatertoken")
+            .unwrap();
+        fs::write(
+            db.with_extension("activity-guard.json"),
+            r#"{"version":1,"captured_at_ms":0,"buckets":{},"isolated_roots":[]}"#,
+        )
+        .unwrap();
+        // A cold disk makes the row count take minutes; startup must not wait.
+        let gate = DOCUMENT_COUNT_GATE.write().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let roots = BTreeMap::from([("docs".into(), vec![root.clone()])]);
+        let starter = thread::spawn(move || {
+            let index = IndexManager::start_with_guard(
+                roots,
+                vec![],
+                1 << 20,
+                604_800_000,
+                RebuildGuardConfig {
+                    min_free_percent: 0.,
+                    max_io_pressure_percent: 0.,
+                },
+                Default::default(),
+                Some(db),
+                Default::default(),
+                Default::default(),
+            );
+            let _ = sender.send(index.status().search_ready);
+            index
+        });
+        let ready = receiver.recv_timeout(std::time::Duration::from_secs(5));
+        let changed = root.join("early.rs");
+        let index = starter.join().unwrap();
+        let until = Instant::now() + Duration::from_secs(6);
+        let mut observed = false;
+        while Instant::now() < until {
+            fs::write(&changed, "earlywatchtoken").unwrap();
+            thread::sleep(Duration::from_millis(150));
+            if index
+                .persistent
+                .as_ref()
+                .unwrap()
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM grepmesh_events WHERE path=?1)",
+                    [changed.to_str().unwrap()],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+            {
+                observed = true;
+                break;
+            }
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        let started = loop {
+            if index
+                .snapshot
+                .read()
+                .unwrap()
+                .maintenance
+                .scan_generation
+                .is_some()
+            {
+                break true;
+            }
+            if Instant::now() >= until {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        drop(gate);
+        assert!(started, "cold row count blocked reconciliation");
+        assert!(observed, "cold row count blocked event intake");
+        assert_eq!(
+            ready,
+            Ok(true),
+            "a slow row count must not hold back startup"
+        );
+        wait_for(|| index.status().indexed_files >= 1);
+    }
+
+    #[test]
+    fn fresh_index_is_building_until_its_first_walk() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _) = seeded_root(temp.path(), "fresh.rs", "freshindextoken");
+        let index = IndexManager::start_with_guard(
+            BTreeMap::from([("docs".into(), vec![root.clone()])]),
+            vec![],
+            1 << 20,
+            604_800_000,
+            RebuildGuardConfig::default(),
+            Default::default(),
+            Some(temp.path().join("index.sqlite")),
+            Default::default(),
+            Default::default(),
+        );
+        assert!(!index.status().search_ready);
+        wait_for(|| index.status().state == IndexState::Ready && index.status().search_ready);
+    }
+
+    #[test]
+    #[cfg(feature = "ocr")]
+    fn pending_ocr_is_reported_without_degrading_search() {
+        let mut manager = IndexManager::disabled();
+        let ocr = OcrEngine::new(OcrConfig {
+            backend: "mesh".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        ocr.defer_path(Path::new(".tmp/pending-status-input.png"))
+            .unwrap();
+        manager.ocr = Some(Arc::new(ocr));
+        manager.snapshot.write().unwrap().last_error = Some("underlying walk failure".into());
+        let status = manager.status();
+        assert_eq!(status.state, IndexState::Ready);
+        assert_eq!(status.pending_ocr, 1);
+        assert_eq!(
+            status.last_error.as_deref(),
+            Some("underlying walk failure")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "ocr")]
+    fn reconcile_leaves_deferred_ocr_inputs_to_the_ocr_queue() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, path) = seeded_root(temp.path(), "deferred.txt", "queued for OCR");
+        let persistent = PersistentIndex::open(temp.path().join("index.sqlite")).unwrap();
+        let ocr = OcrEngine::new(OcrConfig {
+            backend: "mesh".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        ocr.attach_pending_store(persistent.clone()).unwrap();
+        ocr.defer_path(&path).unwrap();
+
+        let scan = scan_directory_unit(
+            &path,
+            &root,
+            &compile_excludes(&[]).unwrap(),
+            1 << 20,
+            false,
+            None,
+            Some(&ocr),
+            Some(&persistent),
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            scan.0, 0,
+            "a deferred input is never re-extracted by a walk"
+        );
+        assert!(scan.2.is_empty());
+        assert_eq!(persistent.document_count().unwrap(), 0);
+        assert!(ocr.is_deferred(&path), "the durable OCR entry is untouched");
+    }
+
+    #[test]
+    #[cfg(all(feature = "ocr", unix))]
+    fn retry_worker_consumes_a_durable_mesh_result() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, path) = seeded_root(temp.path(), "held.png", "fixture bytes");
+        let index = PersistentIndex::open(temp.path().join("index.sqlite")).unwrap();
+        let ocr = OcrEngine::new(OcrConfig {
+            backend: "mesh".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        ocr.attach_pending_store(index.clone()).unwrap();
+        ocr.defer_path(&path).unwrap();
+        let task = crate::mesh_ocr_task::stable_task_id(&fs::read(&path).unwrap());
+        index.claim_mesh_ocr(&path, &task).unwrap();
+        // A restart can leave the claim without a reply. Only unfinished work can resume.
+        index.claim_mesh_ocr(&path, &task).unwrap();
+        index.save_mesh_result(&path, &task, "heldneedle").unwrap();
+        assert!(index.claim_mesh_ocr(&path, &task).is_err());
+        retry_ocr_path(
+            &path,
+            &BTreeMap::from([("docs".into(), vec![root])]),
+            &[],
+            &Default::default(),
+            1 << 20,
+            None,
+            &ocr,
+            &index,
+        );
+        assert_eq!(index.candidates("heldneedle").unwrap(), vec![path.clone()]);
+        assert!(!ocr.is_deferred(&path));
+        assert!(index.load_pending_ocr().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn paced_scan_does_not_wait_a_second_interval_after_restart() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE grepmesh_metadata(key TEXT PRIMARY KEY,value TEXT)")
+            .unwrap();
+        scan_journal::begin(&mut c, "scope", 100).unwrap();
+        scan_journal::finish_cycle(&c).unwrap();
+        assert!(reconcile_due(
+            scan_journal::cycle_start(&c).unwrap(),
+            false,
+            200,
+            100
+        ));
+        assert!(!reconcile_due(
+            scan_journal::cycle_start(&c).unwrap(),
+            false,
+            199,
+            100
+        ));
+    }
+
+    #[test]
+    fn reconcile_waits_so_one_cycle_spans_the_rebuild_interval() {
+        // 86400 files over a day is one file per second.
+        assert_eq!(reconcile_pace(Some(86_400), 86_400_000), Some(1.0));
+        assert_eq!(reconcile_pace(Some(1), 604_800_000), Some(1.0));
+        assert_eq!(reconcile_pace(Some(0), 86_400_000), None);
+        assert_eq!(reconcile_pace(None, 86_400_000), None);
+        assert_eq!(
+            reconcile_delay(10, Duration::from_secs(1), Some(2.5)),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            reconcile_delay(1, Duration::from_secs(10), Some(2.5)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            reconcile_delay(1_000_000, Duration::from_secs(1), None),
+            Duration::ZERO
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drain_retires_only_unindexed_retry_beneath_known_root() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("root");
+        fs::create_dir(&root).unwrap();
+        let transient = root.join("removed/deep/transient.txt");
+        let stored = root.join("removed/deep/stored.txt");
+        let stored_descendant = root.join("removed/stored-tree/file.txt");
+        let sibling = root.join("removed/free-sibling/file.txt");
+        let exact = root.join("removed/exact-state");
+        fs::create_dir_all(transient.parent().unwrap()).unwrap();
+        fs::create_dir_all(stored_descendant.parent().unwrap()).unwrap();
+        fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+        fs::write(&transient, "temporary content").unwrap();
+        fs::write(&stored, "stored_content").unwrap();
+        fs::write(&stored_descendant, "subtree_descendant").unwrap();
+        fs::write(&sibling, "prefix_sibling").unwrap();
+        fs::write(&exact, "exact_state").unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        index.replace_document(&stored, "stored_content").unwrap();
+        index
+            .replace_document(&stored_descendant, "subtree_descendant")
+            .unwrap();
+        index.replace_document(&sibling, "prefix_sibling").unwrap();
+        index.replace_document(&exact, "exact_state").unwrap();
+        fs::remove_dir_all(root.join("removed")).unwrap();
+        let mut c = index.connection().unwrap();
+        event_queue::init(&c).unwrap();
+        scan_journal::begin(&mut c, "known root", 1).unwrap();
+        let device = device_id(&fs::symlink_metadata(&root).unwrap()).unwrap();
+        assert!(scan_journal::same_mount(&c, &root, Some(device)).unwrap());
+        let queued_child = root.join("gone/branch/child.txt");
+        event_queue::enqueue(
+            &mut c,
+            &BTreeMap::from([(queued_child.clone(), PendingIndexEvent::default())]),
+            1,
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO grepmesh_renames VALUES(?1,?2)",
+            params![
+                root.join("target-elsewhere").to_str(),
+                root.join("gone/rename-source/child").to_str()
+            ],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO grepmesh_renames VALUES(?1,?2)",
+            params![
+                root.join("gone/rename-target/child").to_str(),
+                root.join("source-elsewhere").to_str()
+            ],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO grepmesh_rename_cursor VALUES(?1,'after')",
+            [root.join("gone/cursor-branch/child").to_str()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO grepmesh_renames VALUES(?1,?2)",
+            params![
+                root.join("ancestor-target").to_str(),
+                root.join("rename-ancestor").to_str()
+            ],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO grepmesh_scan_queue VALUES(?1,?2)",
+            params![root.to_str(), root.join("gone/scan-queued/child").to_str()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO grepmesh_scan_skipped VALUES(?1,?2,'unreadable')",
+            params![root.to_str(), root.join("gone/scan-skipped/child").to_str()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO grepmesh_scan_skipped VALUES(?1,?2,'unreadable')",
+            params![root.to_str(), root.join("skipped-ancestor").to_str()],
+        )
+        .unwrap();
+
+        let unknown = root.with_file_name("unknown");
+        let changed = root.with_file_name("changed");
+        let detached = root.with_file_name("detached");
+        fs::create_dir(&unknown).unwrap();
+        fs::create_dir(&changed).unwrap();
+        fs::create_dir(&detached).unwrap();
+        assert!(scan_journal::same_mount(&c, &changed, Some(device ^ 1)).unwrap());
+        assert!(scan_journal::same_mount(&c, &detached, Some(device)).unwrap());
+        fs::remove_dir(&detached).unwrap();
+        symlink(&unknown, root.join("alias")).unwrap();
+
+        let nested_root = root.join("gone/overlap-branch/nested-root");
+        let ordinary = PendingIndexEvent::default();
+        let subtree = PendingIndexEvent {
+            new_subtree: true,
+            ..Default::default()
+        };
+        let rows = [
+            (
+                transient.clone(),
+                root.clone(),
+                ordinary.clone(),
+                true,
+                true,
+            ),
+            (stored.clone(), root.clone(), ordinary.clone(), true, false),
+            (
+                root.join("gone/branch"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                false,
+            ),
+            (
+                root.join("removed/free"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                true,
+            ),
+            (
+                root.join("removed/stored-tree"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                false,
+            ),
+            (exact.clone(), root.clone(), subtree.clone(), true, false),
+            (
+                root.join("gone/rename-source"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                false,
+            ),
+            (
+                root.join("gone/rename-target"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                false,
+            ),
+            (
+                root.join("gone/cursor-branch"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                false,
+            ),
+            (
+                root.join("rename-ancestor/gone/subtree"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                false,
+            ),
+            (
+                root.join("gone/overlap-branch"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                false,
+            ),
+            (
+                root.join("gone/scan-queued"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                false,
+            ),
+            (
+                root.join("gone/scan-skipped"),
+                root.clone(),
+                subtree.clone(),
+                true,
+                false,
+            ),
+            (
+                root.join("skipped-ancestor/deep/subtree"),
+                root.clone(),
+                subtree,
+                true,
+                false,
+            ),
+            (
+                root.join("gone/renamed.txt"),
+                root.clone(),
+                PendingIndexEvent {
+                    renamed: true,
+                    ..Default::default()
+                },
+                true,
+                false,
+            ),
+            (
+                root.join("alias/gone/file.txt"),
+                root.clone(),
+                ordinary.clone(),
+                true,
+                false,
+            ),
+            (
+                unknown.join("gone/file.txt"),
+                unknown,
+                ordinary.clone(),
+                true,
+                false,
+            ),
+            (
+                changed.join("gone/file.txt"),
+                changed,
+                ordinary.clone(),
+                true,
+                false,
+            ),
+            (
+                detached.join("gone/file.txt"),
+                detached,
+                ordinary.clone(),
+                true,
+                false,
+            ),
+            (root.join("gone/fresh.txt"), root, ordinary, false, false),
+        ];
+        let queue = Mutex::new(Some(c));
+        for (path, root, event, retried, expected) in rows {
+            let version = {
+                let mut slot = queue.lock().unwrap();
+                let c = slot.as_mut().unwrap();
+                event_queue::enqueue(c, &BTreeMap::from([(path.clone(), event)]), 2).unwrap();
+                let version: i64 = c
+                    .query_row(
+                        "SELECT version FROM grepmesh_events WHERE path=?1",
+                        [path.to_str().unwrap()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if retried {
+                    event_queue::finish(c, &path, version, false, 2).unwrap();
+                }
+                version
+            };
+            let jobs = {
+                let slot = queue.lock().unwrap();
+                event_queue::select_page(
+                    event_queue::candidates(slot.as_ref().unwrap(), 1_000_000, 0)
+                        .unwrap()
+                        .into_iter()
+                        .filter(|row| row.0 == path)
+                        .collect(),
+                )
+            };
+            assert!(jobs.contains_key(&path));
+            let paths = BTreeSet::from([path.clone()]);
+            let done = reconcile_event_paths(
+                &paths,
+                &BTreeMap::new(),
+                &BTreeMap::from([("docs".into(), vec![root, nested_root.clone()])]),
+                &[],
+                &Default::default(),
+                &mut BTreeMap::new(),
+                &Arc::new(RwLock::new(IndexSnapshot::default())),
+                1 << 20,
+                None,
+                None,
+                &index,
+                None,
+                Some(EventSchedule {
+                    batches: &mut HotBatches::new(),
+                    started: Instant::now(),
+                    immediate: &paths,
+                    jobs: &jobs,
+                }),
+            );
+            let outcome = if done.contains(&path) {
+                event_queue::Outcome::Done
+            } else {
+                event_queue::Outcome::Retry
+            };
+            event_queue::complete(&index, &queue, &[(path.clone(), version, outcome)], &[], 3)
+                .unwrap();
+            let remaining: bool = queue
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM grepmesh_events WHERE version=?1)",
+                    [version],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(!remaining, expected, "{path:?}");
+        }
+        assert_eq!(index.candidates("stored_content").unwrap(), vec![stored]);
+        assert_eq!(
+            index.candidates("subtree_descendant").unwrap(),
+            vec![stored_descendant]
+        );
+        assert_eq!(index.candidates("prefix_sibling").unwrap(), vec![sibling]);
+        assert_eq!(index.candidates("exact_state").unwrap(), vec![exact]);
+        assert!(queue
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM grepmesh_events WHERE path=?1)",
+                [queued_child.to_str()],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap());
+    }
+
+    #[test]
+    fn missing_parent_does_not_prove_file_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            row_evidence(&dir.path().join("offline/file")),
+            RowEvidence::Unreadable
+        );
+        assert_eq!(
+            row_evidence(&dir.path().join("deleted")),
+            RowEvidence::Missing
+        );
+    }
+
+    #[test]
+    fn only_confirmed_loss_removes_an_unseen_row() {
+        assert!(row_is_removable(RowEvidence::Missing, false));
+        assert!(row_is_removable(RowEvidence::Present, true));
+        assert!(!row_is_removable(RowEvidence::Present, false));
+        // Unreadable is not deletion: a detached disk must keep its rows.
+        assert!(!row_is_removable(RowEvidence::Unreadable, false));
+        assert!(row_is_removable(RowEvidence::NotRegular, false));
+    }
+
     #[test]
     fn persistent_index_replaces_documents_and_survives_reopen() {
         let dir = tempfile::tempdir().unwrap();
@@ -6544,5 +10519,601 @@ mod tests {
                 .unwrap(),
             vec![document]
         );
+    }
+}
+
+#[cfg(test)]
+mod content_hash_tests {
+    use super::*;
+
+    fn stored_content_hashes(index: &PersistentIndex) -> Vec<Option<String>> {
+        let connection = index.connection().unwrap();
+        let mut statement = connection
+            .prepare("SELECT content_hash FROM grepmesh_extraction_cache ORDER BY path")
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| row.get::<_, Option<String>>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        rows
+    }
+
+    #[test]
+    fn equal_bodies_share_a_digest_and_different_bodies_do_not() {
+        assert_eq!(
+            body_content_hash("same body"),
+            body_content_hash("same body")
+        );
+        assert_ne!(
+            body_content_hash("same body"),
+            body_content_hash("other body")
+        );
+        assert_eq!(
+            body_content_hash(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn missing_content_hash_column_is_detected_from_table_columns() {
+        let legacy = ["path", "size", "mtime_ns", "body"].map(String::from);
+        let migrated = ["path", "size", "mtime_ns", "body", "content_hash"].map(String::from);
+        assert!(content_hash_column_missing(&legacy));
+        assert!(!content_hash_column_missing(&migrated));
+        assert!(content_hash_column_missing(&[]));
+    }
+
+    #[test]
+    fn identical_bodies_keep_every_path_and_digests_follow_removal_and_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let first = dir.path().join("a.txt");
+        let copy = dir.path().join("nested/copy.txt");
+        let shared = body_content_hash("shared needle body");
+
+        index
+            .replace_document(&first, "shared needle body")
+            .unwrap();
+        index.replace_document(&copy, "shared needle body").unwrap();
+        let mut found = index.candidates("needle").unwrap();
+        found.sort();
+        let mut expected = vec![first.clone(), copy.clone()];
+        expected.sort();
+        assert_eq!(found, expected);
+        assert_eq!(
+            stored_content_hashes(&index),
+            vec![Some(shared.clone()), Some(shared.clone())]
+        );
+
+        index.remove_document(&first).unwrap();
+        assert_eq!(index.candidates("needle").unwrap(), vec![copy.clone()]);
+        index.replace_document(&copy, "changed other body").unwrap();
+        assert!(index.candidates("needle").unwrap().is_empty());
+        assert_eq!(index.candidates("changed").unwrap(), vec![copy.clone()]);
+
+        index
+            .replace_document(&first, "shared needle body")
+            .unwrap();
+        assert_eq!(index.candidates("needle").unwrap(), vec![first]);
+        assert_eq!(
+            stored_content_hashes(&index),
+            vec![Some(shared), Some(body_content_hash("changed other body")),]
+        );
+    }
+
+    #[test]
+    fn lines_found_before_the_time_ran_out_are_kept() {
+        let looks = std::cell::Cell::new(0);
+        let expired = || {
+            looks.set(looks.get() + 1);
+            looks.get() > 2
+        };
+        let body = "needle one\nother\nneedle two";
+        let (found, late) = lines_with("needle", true, Path::new("/a"), body, 0, 9, expired);
+        assert!(late);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].text, "needle one");
+    }
+
+    #[test]
+    fn a_preferred_file_without_the_text_does_not_hide_its_copy() {
+        let dir = tempfile::Builder::new().prefix("home").tempdir().unwrap();
+        let folder = dir.path().join("exmanager");
+        let (named, other) = (folder.join("a-ExManager.conf"), folder.join("z.md"));
+        let body = "unrelated text";
+        let index = IndexManager::cached_test_index(
+            dir.path(),
+            dir.path().join("index.sqlite"),
+            &[(&named, body), (&other, body)],
+        );
+        let preference = Preference {
+            project: Some("exmanager".into()),
+            folders: vec![folder],
+        };
+        let page = index
+            .search_text_hits_preferring(
+                Some(&preference),
+                "ExManager",
+                dir.path(),
+                10,
+                0,
+                true,
+                &[],
+                &[],
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap()
+            .unwrap();
+        let paths: Vec<_> = page.hits.into_iter().map(|hit| hit.path).collect();
+        assert_eq!(paths, [named]);
+    }
+
+    #[test]
+    fn legacy_cache_table_gains_nullable_content_hash_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy.sqlite");
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE grepmesh_extraction_cache (path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns TEXT NOT NULL, body TEXT NOT NULL);
+                 INSERT INTO grepmesh_extraction_cache(path, size, mtime_ns, body) VALUES ('/legacy/a.txt', 3, '1', '');",
+            )
+            .unwrap();
+
+        let index = PersistentIndex::open(db.clone()).unwrap();
+        assert_eq!(stored_content_hashes(&index), vec![None]);
+        index
+            .replace_document(&dir.path().join("new.txt"), "fresh legacy body")
+            .unwrap();
+        assert_eq!(
+            index.candidates("fresh").unwrap(),
+            vec![dir.path().join("new.txt")]
+        );
+        assert_eq!(stored_content_hashes(&index).len(), 2);
+
+        PersistentIndex::open(db).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod digest_source_tests {
+    use super::*;
+
+    fn digest(size: u64, mtime_ns: &str) -> CachedDigest {
+        CachedDigest {
+            size,
+            mtime_ns: mtime_ns.to_string(),
+            sha256: "abc".to_string(),
+        }
+    }
+
+    #[test]
+    fn digest_comes_from_the_index_only_for_the_recorded_fingerprint() {
+        let cached = digest(12, "42");
+        let cases: [(Option<&CachedDigest>, u64, u128, DigestSource); 4] = [
+            (None, 12, 42, DigestSource::Disk),
+            (
+                Some(&cached),
+                12,
+                42,
+                DigestSource::Index("abc".to_string()),
+            ),
+            (Some(&cached), 13, 42, DigestSource::Disk),
+            (Some(&cached), 12, 43, DigestSource::Disk),
+        ];
+        for (cached, size, mtime_ns, expected) in cases {
+            assert_eq!(digest_source(cached, size, mtime_ns), expected);
+        }
+    }
+}
+
+#[cfg(test)]
+mod content_hash_backfill_tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_document_backfills_a_missing_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "backfill body").unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        index.replace_document(&file, "backfill body").unwrap();
+        index
+            .connection()
+            .unwrap()
+            .execute("UPDATE grepmesh_extraction_cache SET content_hash=NULL", [])
+            .unwrap();
+        index.replace_document(&file, "backfill body").unwrap();
+        let digest: Option<String> = index
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT content_hash FROM grepmesh_extraction_cache",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(digest, Some(body_content_hash("backfill body")));
+    }
+}
+
+#[cfg(test)]
+mod body_ref_schema_tests {
+    use super::*;
+
+    fn count(connection: &Connection, sql: &str) -> i64 {
+        connection.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    fn schema_names(connection: &Connection, kind: &str) -> Vec<String> {
+        let mut statement = connection
+            .prepare("SELECT name FROM sqlite_master WHERE type=?1 ORDER BY name")
+            .unwrap();
+        statement
+            .query_map([kind], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    fn row_counts(db: &std::path::Path) -> (i64, i64, i64) {
+        let connection = Connection::open(db).unwrap();
+        (
+            count(&connection, "SELECT count(*) FROM grepmesh_documents"),
+            count(&connection, "SELECT count(*) FROM grepmesh_document_rows"),
+            count(
+                &connection,
+                "SELECT count(*) FROM grepmesh_extraction_cache",
+            ),
+        )
+    }
+
+    #[test]
+    fn opening_a_legacy_index_adds_body_tables_and_keeps_rows_and_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.sqlite");
+        let file = dir.path().join("legacy.txt");
+        {
+            let legacy = PersistentIndex::open(db.clone()).unwrap();
+            legacy
+                .replace_document(&file, "legacy searchable body")
+                .unwrap();
+            legacy
+                .connection()
+                .unwrap()
+                .execute_batch("DROP TABLE IF EXISTS grepmesh_body_refs; DROP TABLE IF EXISTS grepmesh_path_bodies;")
+                .unwrap();
+        }
+        let before = row_counts(&db);
+
+        let index = PersistentIndex::open(db.clone()).unwrap();
+        let connection = index.connection().unwrap();
+        let tables = schema_names(&connection, "table");
+        assert!(tables.contains(&"grepmesh_body_refs".to_string()));
+        assert!(tables.contains(&"grepmesh_path_bodies".to_string()));
+        assert!(schema_names(&connection, "index")
+            .contains(&"grepmesh_path_bodies_content_hash".to_string()));
+        assert_eq!(index.candidates("legacy").unwrap(), vec![file.clone()]);
+        drop(connection);
+        drop(index);
+        assert_eq!(row_counts(&db), before);
+
+        let reopened = PersistentIndex::open(db.clone()).unwrap();
+        assert_eq!(reopened.candidates("legacy").unwrap(), vec![file]);
+        assert_eq!(
+            count(
+                &reopened.connection().unwrap(),
+                "SELECT count(*) FROM grepmesh_body_refs"
+            ),
+            0
+        );
+        assert_eq!(row_counts(&db), before);
+    }
+    fn legacy_row_map(db: &std::path::Path) -> Vec<(i64, String, i64)> {
+        let connection = Connection::open(db).unwrap();
+        let mut statement = connection
+            .prepare("SELECT rowid, path, fts_rowid FROM grepmesh_document_rows ORDER BY rowid")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn opening_a_large_legacy_index_rewrites_no_row_and_finds_legacy_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.sqlite");
+        // Inserted in reverse path order: a row-map rebuild would renumber rowids.
+        let names: Vec<String> = (0..200).rev().map(|n| format!("doc-{n:03}.txt")).collect();
+        {
+            let legacy = PersistentIndex::open(db.clone()).unwrap();
+            for name in &names {
+                legacy
+                    .replace_document(&dir.path().join(name), &format!("legacy marker {name}"))
+                    .unwrap();
+            }
+            // Main-era layout: one row per path, v3 trigger marker, no shared-body tables, no v4 marker.
+            legacy
+                .connection()
+                .unwrap()
+                .execute_batch(
+                    "DELETE FROM grepmesh_document_rows; INSERT INTO grepmesh_document_rows(path, fts_rowid) SELECT path, rowid FROM grepmesh_documents ORDER BY rowid; DROP TABLE IF EXISTS grepmesh_body_refs; DROP TABLE IF EXISTS grepmesh_path_bodies; DELETE FROM grepmesh_metadata WHERE key='cache_update_trigger_v4'; INSERT OR REPLACE INTO grepmesh_metadata(key, value) VALUES ('cache_update_trigger_v3', '1');",
+                )
+                .unwrap();
+        }
+        let before = legacy_row_map(&db);
+        assert_eq!(before.len(), 200);
+
+        drop(PersistentIndex::open(db.clone()).unwrap());
+        assert_eq!(legacy_row_map(&db), before);
+
+        let reopened = PersistentIndex::open(db.clone()).unwrap();
+        let mut hits = reopened.candidates("marker").unwrap();
+        hits.sort();
+        let mut expected: Vec<PathBuf> = names.iter().map(|name| dir.path().join(name)).collect();
+        expected.sort();
+        assert_eq!(hits, expected);
+    }
+
+    #[test]
+    fn trigger_upgrade_reconciles_rows_only_when_v3_never_ran() {
+        assert!(trigger_upgrade_reconciles_rows(false));
+        assert!(!trigger_upgrade_reconciles_rows(true));
+    }
+}
+
+#[cfg(test)]
+mod body_dedup_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn scalar(index: &PersistentIndex, sql: &str) -> i64 {
+        index
+            .connection()
+            .unwrap()
+            .query_row(sql, [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn sorted(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        paths.sort();
+        paths
+    }
+
+    fn write_file(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn two_paths_with_one_body_store_one_fts_row_and_search_finds_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let a = write_file(dir.path(), "a.txt", "dedupe marker body");
+        let b = write_file(dir.path(), "b.txt", "dedupe marker body");
+        index.replace_document(&a, "dedupe marker body").unwrap();
+        index.replace_document(&b, "dedupe marker body").unwrap();
+        assert_eq!(scalar(&index, "SELECT count(*) FROM grepmesh_documents"), 1);
+        assert_eq!(
+            scalar(&index, "SELECT count(*) FROM grepmesh_path_bodies"),
+            2
+        );
+        assert_eq!(scalar(&index, "SELECT refs FROM grepmesh_body_refs"), 2);
+        assert_eq!(
+            sorted(index.candidates("marker").unwrap()),
+            sorted(vec![a, b])
+        );
+    }
+
+    #[test]
+    fn removing_one_path_keeps_the_shared_body_for_the_other_and_last_removal_drops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let a = write_file(dir.path(), "a.txt", "removal marker body");
+        let b = write_file(dir.path(), "b.txt", "removal marker body");
+        index.replace_document(&a, "removal marker body").unwrap();
+        index.replace_document(&b, "removal marker body").unwrap();
+
+        index.remove_document(&a).unwrap();
+        assert_eq!(index.candidates("marker").unwrap(), vec![b.clone()]);
+        assert_eq!(scalar(&index, "SELECT count(*) FROM grepmesh_documents"), 1);
+        assert_eq!(scalar(&index, "SELECT refs FROM grepmesh_body_refs"), 1);
+
+        index.remove_document(&b).unwrap();
+        assert!(index.candidates("marker").unwrap().is_empty());
+        assert_eq!(scalar(&index, "SELECT count(*) FROM grepmesh_documents"), 0);
+        assert_eq!(scalar(&index, "SELECT count(*) FROM grepmesh_body_refs"), 0);
+        assert_eq!(
+            scalar(&index, "SELECT count(*) FROM grepmesh_path_bodies"),
+            0
+        );
+    }
+
+    #[test]
+    fn changing_one_path_leaves_the_other_on_the_old_body_and_both_stay_correct() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let a = write_file(dir.path(), "a.txt", "shared original text");
+        let b = write_file(dir.path(), "b.txt", "shared original text");
+        index.replace_document(&a, "shared original text").unwrap();
+        index.replace_document(&b, "shared original text").unwrap();
+
+        index
+            .replace_document(&a, "changed replacement text")
+            .unwrap();
+        assert_eq!(index.candidates("original").unwrap(), vec![b.clone()]);
+        assert_eq!(index.candidates("replacement").unwrap(), vec![a.clone()]);
+        assert_eq!(scalar(&index, "SELECT count(*) FROM grepmesh_documents"), 2);
+        assert_eq!(
+            scalar(
+                &index,
+                "SELECT count(*) FROM grepmesh_body_refs WHERE refs=1"
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn reindexing_an_unchanged_shared_path_does_not_touch_the_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let a = write_file(dir.path(), "a.txt", "stable marker body");
+        let b = write_file(dir.path(), "b.txt", "stable marker body");
+        index.replace_document(&a, "stable marker body").unwrap();
+        index.replace_document(&b, "stable marker body").unwrap();
+        let rowid_before = scalar(&index, "SELECT rowid FROM grepmesh_documents");
+        index.replace_document(&a, "stable marker body").unwrap();
+        index.replace_document(&b, "stable marker body").unwrap();
+        assert_eq!(
+            scalar(&index, "SELECT rowid FROM grepmesh_documents"),
+            rowid_before
+        );
+        assert_eq!(scalar(&index, "SELECT refs FROM grepmesh_body_refs"), 2);
+        assert_eq!(scalar(&index, "SELECT count(*) FROM grepmesh_documents"), 1);
+    }
+
+    #[test]
+    fn prune_releases_a_removed_shared_path_and_keeps_the_survivor() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let a = write_file(dir.path(), "a.txt", "prune marker body");
+        let b = write_file(dir.path(), "b.txt", "prune marker body");
+        index.replace_document(&a, "prune marker body").unwrap();
+        index.replace_document(&b, "prune marker body").unwrap();
+        fs::remove_file(&a).unwrap();
+
+        index.prune_except(&BTreeSet::from([b.clone()])).unwrap();
+        assert_eq!(index.candidates("marker").unwrap(), vec![b]);
+        assert_eq!(scalar(&index, "SELECT count(*) FROM grepmesh_documents"), 1);
+        assert_eq!(
+            scalar(&index, "SELECT count(*) FROM grepmesh_path_bodies"),
+            1
+        );
+    }
+
+    /// SQLite steps, in thousands, that one call spends on this connection.
+    fn thousands_of_steps(connection: &mut Connection, run: impl FnOnce(&mut Connection)) -> usize {
+        let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&steps);
+        connection.progress_handler(
+            1000,
+            Some(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                false
+            }),
+        );
+        run(connection);
+        connection.progress_handler(0, None::<fn() -> bool>);
+        steps.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn dropping_or_rewriting_a_duplicate_never_scans_the_whole_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let [a, b, c] = ["a.txt", "b.txt", "c.txt"]
+            .map(|name| write_file(dir.path(), name, "one body in three files"));
+        for path in [&a, &b, &c] {
+            index
+                .replace_document(path, "one body in three files")
+                .unwrap();
+        }
+        let mut connection = index.connection().unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO grepmesh_documents(path, body) \
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4000) \
+                 SELECT '/filler/' || i, 'filler' FROM n",
+            )
+            .unwrap();
+
+        let removal = thousands_of_steps(&mut connection, |connection| {
+            index
+                .remove_document_with_connection(connection, &b)
+                .unwrap()
+        });
+        assert!(removal < 4, "removal took {removal} thousand steps");
+
+        let rewritten = IndexedDocument {
+            stamp: None,
+            path: c.clone(),
+            body: "rewritten text".to_string(),
+            size: 14,
+            mtime_ns: 1,
+        };
+        let rewrite = thousands_of_steps(&mut connection, |connection| {
+            index
+                .replace_indexed_document_with_connection(connection, &rewritten, None)
+                .unwrap()
+        });
+        assert!(rewrite < 4, "rewrite took {rewrite} thousand steps");
+        drop(connection);
+        assert_eq!(index.candidates("three files").unwrap(), vec![a]);
+        assert_eq!(index.candidates("rewritten").unwrap(), vec![c]);
+    }
+
+    #[test]
+    fn opening_a_legacy_database_keeps_its_rows_and_new_duplicates_share_one_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.sqlite");
+        let legacy = write_file(dir.path(), "legacy.txt", "legacy row body");
+        {
+            let index = PersistentIndex::open(db.clone()).unwrap();
+            let connection = index.connection().unwrap();
+            let path = legacy.display().to_string();
+            connection
+                .execute(
+                    "INSERT INTO grepmesh_extraction_cache(path,size,mtime_ns,body,content_hash) VALUES (?1,0,'0','',NULL)",
+                    params![path],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO grepmesh_documents(path, body) VALUES (?1, 'legacy row body')",
+                    params![path],
+                )
+                .unwrap();
+            let rowid = connection.last_insert_rowid();
+            connection
+                .execute(
+                    "INSERT INTO grepmesh_document_rows(path, fts_rowid) VALUES (?1, ?2)",
+                    params![path, rowid],
+                )
+                .unwrap();
+        }
+
+        let index = PersistentIndex::open(db.clone()).unwrap();
+        assert_eq!(index.candidates("legacy").unwrap(), vec![legacy.clone()]);
+        let b = write_file(dir.path(), "b.txt", "fresh duplicate body");
+        let c = write_file(dir.path(), "c.txt", "fresh duplicate body");
+        index.replace_document(&b, "fresh duplicate body").unwrap();
+        index.replace_document(&c, "fresh duplicate body").unwrap();
+        assert_eq!(scalar(&index, "SELECT count(*) FROM grepmesh_documents"), 2);
+        assert_eq!(scalar(&index, "SELECT count(*) FROM grepmesh_body_refs"), 1);
+        assert_eq!(
+            sorted(index.candidates("duplicate").unwrap()),
+            sorted(vec![b, c])
+        );
+        assert_eq!(index.candidates("legacy").unwrap(), vec![legacy]);
+    }
+
+    #[test]
+    fn a_body_ref_without_its_fts_row_fails_open_to_a_plain_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
+        let a = write_file(dir.path(), "a.txt", "orphan marker body");
+        index.replace_document(&a, "orphan marker body").unwrap();
+        index
+            .connection()
+            .unwrap()
+            .execute_batch("DELETE FROM grepmesh_documents")
+            .unwrap();
+        let b = write_file(dir.path(), "b.txt", "orphan marker body");
+        index.replace_document(&b, "orphan marker body").unwrap();
+        assert!(index.candidates("marker").unwrap().contains(&b));
     }
 }

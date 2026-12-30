@@ -287,6 +287,28 @@ class DurableLedger:
             raise ValueError('Checkpoint identity mismatch')
         state = manifest.get('state')
         segments = manifest.get('segments')
+        # Older manifests contain inline lists. New large lists are split into
+        # stable, content-addressed pages; verify each before accepting state.
+        if isinstance(state, dict) and isinstance(state.get('partitions'), list):
+            if len(state['partitions']) != self.partitions:
+                raise ValueError('Checkpoint partition layout mismatch')
+            for item in state['partitions']:
+                if not isinstance(item, dict) or 'part_pages' not in item:
+                    continue
+                pages = item.pop('part_pages')
+                if 'parts' in item or not isinstance(pages, list) or not 1 <= len(pages) <= 16:
+                    raise ValueError('Invalid checkpoint shard pages')
+                item['parts'] = []
+                for sha in pages:
+                    if not isinstance(sha, str) or not _HEX.fullmatch(sha):
+                        raise ValueError('Invalid checkpoint shard page identity')
+                    raw = self.store.get(self.prefix + '/shards/' + sha + '.json', MAX_MANIFEST)
+                    if digest(raw) != sha:
+                        raise ValueError('Checkpoint shard page integrity mismatch')
+                    page = json.loads(raw)
+                    if not isinstance(page, list) or not 1 <= len(page) <= 32:
+                        raise ValueError('Invalid checkpoint shard page size')
+                    item['parts'].extend(page)
         self._check_state(state, segments)
         if len(partitions) != self.partitions:
             raise ValueError('Checkpoint partition layout mismatch')
@@ -355,6 +377,29 @@ class DurableLedger:
                     'parts_done':ordinal,'partitions':self.partitions,
                     'segments':all_segments,'state':state}
         packed = json_bytes(manifest)
+        if len(packed) > 96 * 1024:
+            summaries = []
+            for partition in state['partitions']:
+                summary = dict(partition)
+                parts = summary.pop('parts')
+                if not parts:
+                    summary['parts'] = []
+                else:
+                    pages = []
+                    for start in range(0, len(parts), 32):
+                        page = json_bytes(parts[start:start + 32])
+                        if len(page) > MAX_MANIFEST:
+                            raise ValueError('Checkpoint shard page exceeds admission bound')
+                        page_sha = digest(page)
+                        key = self.prefix + '/shards/' + page_sha + '.json'
+                        if page_sha not in getattr(self, '_verified_pages', set()):
+                            self._write_readback(key, page)
+                        pages.append(page_sha)
+                    summary['part_pages'] = pages
+                summaries.append(summary)
+            manifest['state'] = dict(state, partitions=summaries)
+            packed = json_bytes(manifest)
+            self._verified_pages = {sha for item in summaries for sha in item.get('part_pages', [])}
         if len(packed) > MAX_MANIFEST:
             raise ValueError('Checkpoint manifest exceeds admission bound')
         manifest_sha = digest(packed)

@@ -1,0 +1,7 @@
+[Unit]
+Description=GrepMesh console health monitor
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/grepmesh-health-monitor.py

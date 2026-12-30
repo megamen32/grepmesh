@@ -31,16 +31,40 @@ fn verify_cache_compaction_resources() -> anyhow::Result<()> {
     anyhow::bail!("cache-body compaction is available only on Linux hosts")
 }
 
+#[cfg(unix)]
+fn serve_places(settings: &std::path::Path) -> anyhow::Result<()> {
+    let settings = serde_json::from_slice(&std::fs::read(settings)?)?;
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?
+        .block_on(grepmesh::places::serve(settings))
+}
+
+#[cfg(not(unix))]
+fn serve_places(_: &std::path::Path) -> anyhow::Result<()> {
+    anyhow::bail!("--places needs Unix sockets")
+}
+
 #[derive(Parser, Debug)]
 struct Args {
-    #[arg(long)]
-    config: PathBuf,
+    #[arg(long, required_unless_present = "places")]
+    config: Option<PathBuf>,
+    /// Run the small root service that tells where a typed value is written, then nothing else.
+    #[arg(long, conflicts_with = "config")]
+    places: Option<PathBuf>,
     /// Export an explicit sorted JSONL inventory of canonical source file paths, then exit.
     #[arg(long, conflicts_with = "compact_cache_bodies")]
     cloud_export: Option<PathBuf>,
     /// Walk configured roots and export originals without a persistent index.
     #[arg(long, conflicts_with_all = ["cloud_export", "compact_cache_bodies"])]
     cloud_export_roots: bool,
+    /// Measure disk_usage.roots, save the result for the disk_usage tool, then exit.
+    #[arg(long, conflicts_with_all = ["cloud_export", "cloud_export_roots", "compact_cache_bodies"])]
+    disk_usage_scan: bool,
+    /// Bring the text index of cloud_contents.disks up to date, then exit.
+    #[arg(long, conflicts_with_all = ["cloud_export", "cloud_export_roots", "disk_usage_scan", "compact_cache_bodies"])]
+    cloud_contents_update: bool,
     /// Compact one bounded batch of verified duplicate extraction-cache bodies and exit.
     #[arg(long)]
     compact_cache_bodies: bool,
@@ -61,7 +85,20 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
-    let config = AppConfig::from_path(&args.config)?;
+    if let Some(settings) = args.places {
+        return serve_places(&settings);
+    }
+    let config = args.config.expect("required by the argument parser");
+    let config = AppConfig::from_path(&config)?;
+    if args.disk_usage_scan {
+        #[cfg(unix)]
+        return grepmesh::disk_usage::scan::run(&config.disk_usage);
+        #[cfg(not(unix))]
+        anyhow::bail!("--disk-usage-scan needs Linux or macOS");
+    }
+    if args.cloud_contents_update {
+        return grepmesh::cloud_contents::update::run(&config);
+    }
     if args.cloud_export_roots || args.cloud_export.is_some() {
         return grepmesh::cloud_export::run(&config, args.cloud_export.as_deref());
     }

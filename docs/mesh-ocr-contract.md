@@ -4,7 +4,10 @@ Image OCR configured with `ocr.backend=mesh` uses the private Unix socket in
 `GREPMESH_MESH_CORE_SOCKET` when set. It submits `POST /v1/task/run`, class
 `ocr:image`, with base64 image bytes, a 30-second task deadline and a task ID
 derived from the image and class. A completed `result_base64` is decoded as
-UTF-8 text. The client caps input at 32 MiB and waits at most 31 seconds.
+UTF-8 text. The client waits at most 31 seconds. `ocr.max_input_bytes`
+defaults to 32 MiB and `ocr.max_response_bytes` to 64 MiB of decoded output.
+These limits also apply to transcription tasks. Workers enforce their own
+`compute.max_payload_bytes` (32 MiB by default). Restart after changing limits.
 
 A failed socket connection is definitely pre-dispatch and may use the existing
 GPU-peer path. Once connected, any request or response failure is treated
@@ -36,7 +39,7 @@ provider. The HTTP test verifies the consumer protocol, not transcription
 quality. No public service was changed.
 
 The first acceptance covered image OCR only. The isolated provider had a lower
-input limit than the client's 32 MiB cap; deployments must observe their
+input limit than the configured client cap; deployments must observe their
 provider's limits. The legacy socket API has no outcome lookup. Production
 rollout, searchable-index acceptance, and OCR/STT quality across providers
 remain unverified by this candidate.

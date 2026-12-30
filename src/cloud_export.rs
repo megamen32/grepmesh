@@ -14,6 +14,63 @@ const MAX_DOCUMENT: usize = 64 * 1024 * 1024;
 // Outlast the compute client's 60s failed-probe cooldown, then allow re-admission.
 const MESH_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(90);
 const MESH_RETRY_LIMIT: usize = 45;
+// An on-demand cloud file (Yandex Disk, iCloud, OneDrive) can block open/read
+// forever while it downloads; past this deadline the file is skipped.
+const READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Runs one blocking file operation on its own thread. A stuck read becomes
+/// TimedOut instead of hanging the whole export; the stuck thread is left
+/// behind (fail open: one file must not stop the source refresh).
+fn within<T: Send + 'static>(
+    deadline: std::time::Duration,
+    op: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = tx.send(op());
+    });
+    rx.recv_timeout(deadline).unwrap_or_else(|_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "source read deadline exceeded",
+        ))
+    })
+}
+
+const SNIFF_BYTES: usize = 8192;
+
+/// A NUL in the first block marks a binary file, as the text check does.
+fn looks_binary(prefix: &[u8]) -> bool {
+    prefix.contains(&0)
+}
+
+/// Reads a source body, or None for a binary that no converter accepts. The
+/// first block decides, so a large image or archive is not read whole just
+/// to be skipped (on a busy HDD that made the export take longer than 8 h).
+fn read_source(
+    path: &Path,
+    limit: u64,
+    convertible: bool,
+    deadline: std::time::Duration,
+) -> std::io::Result<Option<Vec<u8>>> {
+    let path = path.to_path_buf();
+    within(deadline, move || {
+        let mut file = File::open(path)?.take(limit.saturating_add(1));
+        let mut bytes = vec![0; SNIFF_BYTES];
+        let read = file.read(&mut bytes)?;
+        bytes.truncate(read);
+        if !convertible && looks_binary(&bytes) {
+            return Ok(None);
+        }
+        file.read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    })
+}
+
+fn open_within(path: &Path, deadline: std::time::Duration) -> std::io::Result<()> {
+    let path = path.to_path_buf();
+    within(deadline, move || File::open(path).map(drop))
+}
 
 fn record(out: &mut impl Write, value: &Value) -> Result<()> {
     serde_json::to_writer(&mut *out, value)?;
@@ -49,8 +106,10 @@ pub fn run(config: &AppConfig, inventory: Option<&Path>) -> Result<()> {
         exclusions.add(globset::Glob::new(pattern)?);
     }
     let exclusions = exclusions.build()?;
-    let ocr = OcrEngine::new(runtime_ocr_config(config));
-    let stt = SttEngine::new(config.stt.clone());
+    let ocr_config = runtime_ocr_config(config);
+    let limits = crate::media_limits::Limits::new(&ocr_config, &config.compute, &config.stt);
+    let ocr = OcrEngine::with_limits(ocr_config, limits);
+    let stt = SttEngine::with_limits(config.stt.clone(), limits);
     let mut out = BufWriter::new(std::io::stdout().lock());
     record(
         &mut out,
@@ -138,7 +197,7 @@ pub fn run(config: &AppConfig, inventory: Option<&Path>) -> Result<()> {
         };
         ensure!(canonical == path, "noncanonical source path: {name}");
         // Test source readability here, so a missing OCR model/remote failure is not a policy skip.
-        let Some(_) = readable(File::open(path), &mut skipped, false)? else {
+        let Some(_) = readable(open_within(path, READ_DEADLINE), &mut skipped, false)? else {
             continue;
         };
         let input_limit = if let Some(e) = stt.as_ref().filter(|e| e.is_media(path)) {
@@ -183,10 +242,16 @@ pub fn run(config: &AppConfig, inventory: Option<&Path>) -> Result<()> {
                         .or_default() += 1;
                     continue;
                 }
-                if readable(File::open(path), &mut skipped, false)?.is_none() {
+                if readable(open_within(path, READ_DEADLINE), &mut skipped, false)?.is_none() {
                     continue;
                 }
-                return Err(error).with_context(|| format!("extract {name}"));
+                // Fail open: one file that cannot be extracted right now (for
+                // example OCR deferred with no worker) must not discard the
+                // whole source refresh. The skip is counted in the footer.
+                let reason = extraction_skip_reason(&error);
+                tracing::warn!(path = %path.display(), reason, "skipping unextractable source file: {error:#}");
+                *skipped.entry(reason.into()).or_default() += 1;
+                continue;
             }
         };
         let Some(after) = readable(fs::metadata(path), &mut skipped, false)? else {
@@ -223,7 +288,7 @@ pub fn run(config: &AppConfig, inventory: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn extract(
+pub(crate) fn extract(
     config: &AppConfig,
     ocr: Option<&OcrEngine>,
     stt: Option<&SttEngine>,
@@ -233,8 +298,10 @@ fn extract(
     let name = path.display();
     let body = if let Some(engine) = stt.filter(|e| e.is_media(path)) {
         ensure!(
-            engine.max_media_bytes() != 0 && meta.len() <= engine.max_media_bytes(),
-            "media exceeds bounded extraction policy: {name}"
+            engine.max_media_bytes() == 0 || meta.len() <= engine.max_media_bytes(),
+            "stt.max_media_bytes byte limit exceeded ({} bytes > {} bytes): {name}",
+            meta.len(),
+            engine.max_media_bytes()
         );
         engine.transcribe(path)?
     } else if let Some(engine) = ocr.filter(|e| e.is_image(path)) {
@@ -252,10 +319,10 @@ fn extract(
             limit != 0 && meta.len() <= limit,
             "source exceeds bounded extraction policy: {name}"
         );
-        let mut bytes = Vec::new();
-        File::open(path)?
-            .take(limit.saturating_add(1))
-            .read_to_end(&mut bytes)?;
+        let convertible = pdf.is_some() || anydoc::Format::from_path(path).is_some();
+        let Some(bytes) = read_source(path, limit, convertible, READ_DEADLINE)? else {
+            return Ok(None);
+        };
         let text = if !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok() {
             Some(String::from_utf8(bytes)?)
         } else if anydoc::Format::from_path(path).is_some() {
@@ -293,19 +360,28 @@ fn readable<T>(
             if !root
                 && matches!(
                     error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::PermissionDenied
+                        | std::io::ErrorKind::TimedOut
                 ) =>
         {
-            let reason = if error.kind() == std::io::ErrorKind::NotFound {
-                "disappeared"
-            } else {
-                "permission_denied"
+            let reason = match error.kind() {
+                std::io::ErrorKind::NotFound => "disappeared",
+                std::io::ErrorKind::TimedOut => "read_timeout",
+                _ => "permission_denied",
             };
             *skipped.entry(reason.into()).or_default() += 1;
             Ok(None)
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// The OCR of this host, if its settings have one.
+pub(crate) fn ocr_engine(config: &AppConfig) -> Option<OcrEngine> {
+    let ocr = runtime_ocr_config(config);
+    let limits = crate::media_limits::Limits::new(&ocr, &config.compute, &config.stt);
+    OcrEngine::with_limits(ocr, limits)
 }
 
 fn runtime_ocr_config(config: &AppConfig) -> crate::config::OcrConfig {
@@ -414,4 +490,121 @@ fn export_retry_allows_failed_worker_to_leave_cooldown() {
     let recovery = crate::compute_client::FAILED_PEER_COOLDOWN + std::time::Duration::from_secs(2);
     assert!(MESH_RETRY_WINDOW > recovery);
     assert!(std::time::Duration::from_secs(2 * MESH_RETRY_LIMIT as u64) > recovery);
+}
+
+/// Why an extraction error becomes a counted skip instead of aborting the export.
+fn extraction_skip_reason(error: &anyhow::Error) -> &'static str {
+    if format!("{error:#}").contains("mesh OCR deferred") {
+        "ocr_deferred"
+    } else if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+    }) {
+        "read_timeout"
+    } else {
+        "extraction_failed"
+    }
+}
+
+#[cfg(test)]
+mod skip_reason_tests {
+    use super::*;
+
+    #[test]
+    fn deferred_ocr_is_named_and_other_errors_are_generic() {
+        let deferred =
+            anyhow::anyhow!("mesh OCR deferred: no available OCR worker").context("extract a.png");
+        assert_eq!(extraction_skip_reason(&deferred), "ocr_deferred");
+        assert_eq!(
+            extraction_skip_reason(&anyhow::anyhow!("corrupt pdf")),
+            "extraction_failed"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod read_deadline_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    // External boundary: the body arrives through a pipe that stays open, so
+    // a reader that wants the whole file cannot finish within the deadline.
+    #[test]
+    fn binary_source_is_classified_from_its_first_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fifo(dir.path());
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .open(writer_path)
+                .unwrap();
+            out.write_all(b"RIFF\0\0\0\0WEBPVP8 ").unwrap();
+            out.flush().unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+        });
+        let started = Instant::now();
+        let body = read_source(&path, 1 << 20, false, Duration::from_secs(2)).unwrap();
+        assert!(body.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn text_and_convertible_sources_are_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = dir.path().join("a.txt");
+        let long = "line\n".repeat(5000);
+        std::fs::write(&text, &long).unwrap();
+        let body = read_source(&text, 1 << 20, false, Duration::from_secs(5)).unwrap();
+        assert_eq!(body.unwrap(), long.as_bytes());
+        let doc = dir.path().join("a.docx");
+        std::fs::write(&doc, b"PK\x03\x04\0zip").unwrap();
+        let body = read_source(&doc, 1 << 20, true, Duration::from_secs(5)).unwrap();
+        assert_eq!(body.unwrap(), b"PK\x03\x04\0zip");
+        assert!(looks_binary(b"a\0b") && !looks_binary(b"plain"));
+    }
+
+    fn fifo(dir: &Path) -> std::path::PathBuf {
+        let path = dir.join("on-demand");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        path
+    }
+
+    // External boundary: a file whose open blocks with no writer behaves like
+    // an on-demand cloud file that never finishes downloading.
+    #[test]
+    fn stuck_open_is_skipped_as_read_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fifo(dir.path());
+        let started = Instant::now();
+        let mut skipped = BTreeMap::new();
+        let opened = readable(
+            open_within(&path, Duration::from_millis(200)),
+            &mut skipped,
+            false,
+        )
+        .unwrap();
+        assert!(opened.is_none());
+        assert_eq!(skipped.get("read_timeout"), Some(&1));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Release the parked thread.
+        let _ = std::fs::OpenOptions::new().write(true).open(&path);
+    }
+
+    #[test]
+    fn within_returns_fast_results_and_timeouts_name_read_timeout() {
+        assert_eq!(within(Duration::from_secs(5), || Ok(7)).unwrap(), 7);
+        let error = anyhow::Error::from(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "source read deadline exceeded",
+        ))
+        .context("extract a.txt");
+        assert_eq!(extraction_skip_reason(&error), "read_timeout");
+    }
 }

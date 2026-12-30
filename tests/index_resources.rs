@@ -51,6 +51,10 @@ fn seed(dir: &Path) {
     }
     drop(store);
     rusqlite::Connection::open(&db).unwrap().execute("INSERT OR REPLACE INTO grepmesh_metadata(key,value) VALUES('last_full_rebuild_ms','1')", []).unwrap();
+    seed_quiet_guard(&db);
+}
+
+fn seed_quiet_guard(db: &Path) {
     fs::write(
         db.with_extension("activity-guard.json"),
         r#"{"version":1,"captured_at_ms":0,"buckets":{},"isolated_roots":[]}"#,
@@ -161,4 +165,52 @@ fn overdue_guarded_index_stays_idle() {
         compare("changedtoken");
         assert_eq!(index.status().generation, 0);
     }
+}
+#[test]
+fn recent_cycle_still_recovers_offline_files_on_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("files");
+    fs::create_dir(&root).unwrap();
+    let db = temp.path().join("index.sqlite3");
+    let seed = root.join("seed.txt");
+    fs::write(&seed, "seedproof").unwrap();
+    let store = grepmesh::index::PersistentIndex::open(db.clone()).unwrap();
+    store.replace_document(&seed, "seedproof").unwrap();
+    drop(store);
+    seed_quiet_guard(&db);
+    let c = rusqlite::Connection::open(&db).unwrap();
+    c.execute_batch("INSERT OR REPLACE INTO grepmesh_metadata(key,value) VALUES ('last_full_rebuild_ms',strftime('%s','now')*1000),('last_scan_start_ms',strftime('%s','now')*1000)").unwrap();
+    let offline = root.join("offline.txt");
+    fs::write(&offline, "offlineproof").unwrap();
+    let index = IndexManager::start_with_guard(
+        BTreeMap::from([("docs".into(), vec![root.clone()])]),
+        vec![],
+        1 << 20,
+        604_800_000,
+        RebuildGuardConfig {
+            max_io_pressure_percent: 0.,
+            ..Default::default()
+        },
+        Default::default(),
+        Some(db),
+        Default::default(),
+        Default::default(),
+    );
+    wait_for(|| {
+        assert!(index.status().search_ready);
+        c.query_row(
+            "SELECT count(*) FROM grepmesh_document_paths WHERE path=?1",
+            [offline.to_str().unwrap()],
+            |r| r.get::<_, usize>(0),
+        )
+        .unwrap()
+            == 1
+    });
+    assert_eq!(
+        index
+            .search_text_hits("offlineproof", &root, 10, 0, true)
+            .unwrap()[0]
+            .path,
+        offline
+    );
 }

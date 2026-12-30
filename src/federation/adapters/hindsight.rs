@@ -1,14 +1,24 @@
 use super::*;
-use reqwest::Client;
+
+pub(super) const SOURCE: Source = Source {
+    id: "hindsight",
+    label: "Hindsight",
+    description: "Long-term memories saved by agents.",
+    default_on: true,
+    budget_ms: 4000,
+    setup: "Set GREPMESH_HINDSIGHT_API_URL and, if needed, GREPMESH_HINDSIGHT_TOKEN.",
+    connect: |service| Box::new(Hindsight(&service.client)),
+};
 
 pub(super) struct Hindsight<'a>(pub &'a Client);
 
 impl SourceAdapter for Hindsight<'_> {
-    fn id(&self) -> &'static str {
-        "hindsight"
-    }
     fn capabilities(&self) -> Capabilities {
-        Capabilities::SEARCH
+        Capabilities {
+            search: true,
+            indexed: true,
+            ..Capabilities::NONE
+        }
     }
     fn configured(&self) -> bool {
         std::env::var_os("GREPMESH_HINDSIGHT_API_URL").is_some()
@@ -123,6 +133,7 @@ fn memory_page(value: Value, limit: usize) -> Result<Page> {
         hits,
         partial: false,
         timed_out: false,
+        ..Page::default()
     })
 }
 

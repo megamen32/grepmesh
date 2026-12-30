@@ -20,12 +20,12 @@ function fixture(options={}){
   const storage=options.storage || new Map(),requests=[],window=new Element();
   const document={hidden:false,getElementById:id=>nodes[id],createElement:name=>{const node=new Element();node.tagName=String(name).toUpperCase();return node;},querySelector:()=>window,querySelectorAll:selector=>selector==="[data-sort]"?sorts:selector===".result.selected"?nodes.results.children.filter(node=>node.className.includes("result")&&node.className.includes("selected")):[]};
   const catalog=options.catalog || {hosts:[{id:"server-100",roots:["/etc"],health:"healthy"}],roots:["/etc"]};
-  const responses={"/api/catalog":catalog,"/api/browse":{entries},"/api/host-status":{nodes:[{host_id:"server-100",roots:["/etc"],index_state:"Ready",index_db_bytes:32768,indexed_files:3}]},"/api/telemetry":{records:[{job_id:"j1",query:"needle",started_ms:1000,duration_ms:15,status:"complete",result_count:2,host_timings:[{host_id:"server-100",duration_ms:12,status:"complete",result_count:2}]}],retention:{max_records:500,max_age_days:30}},"/api/search":{state:"complete",results:[]},"/api/backup/availability":{state:"unconfigured"},...options.responses};
+  const responses={"/api/catalog":catalog,"/api/browse":{entries},"/api/host-status":{nodes:[{host_id:"server-100",roots:["/etc"],index_state:"Ready",index_db_bytes:32768,indexed_files:3}]},"/api/telemetry":{records:[{job_id:"j1",query_shape:"1 words, 6 characters",started_ms:1000,duration_ms:15,status:"complete",result_count:2,host_timings:[{host_id:"server-100",duration_ms:12,status:"complete",result_count:2}]}],retention:{max_records:500,max_age_days:30}},"/api/search":{state:"complete",results:[]},"/api/backup/availability":{state:"unconfigured"},...options.responses};
   if(options.catalog && !options.responses?.["/api/host-status"])responses["/api/host-status"]={nodes:options.catalog.hosts.filter(host=>host.health!=="offline").map(host=>({host_id:host.id,roots:(host.roots || []).map(root=>typeof root==="string"?root:root.path),index_state:"Ready",index_db_bytes:32768,indexed_files:3}))};
   const fetch=async(url,opts={})=>{requests.push({url,options:opts});const body=typeof responses[url]==="function"?await responses[url](opts):responses[url] || {};if(url==="/api/search/events"){let sent=false;return{ok:true,status:200,body:{getReader:()=>({read:async()=>{if(sent)return{done:true};sent=true;await new Promise(resolve=>setTimeout(resolve,110));return{done:false,value:new TextEncoder().encode(`data: ${JSON.stringify(body)}\n\n`)};},cancel:async()=>{}})}};}return{ok:true,status:200,text:async()=>JSON.stringify(body)};};
   let interval;
   const markdownit=options=>({options,render:source=>`<h1>${source.replace(/^#\s*/gm,"").replace(/</g,"&lt;").replace(/>/g,"&gt;")}</h1>`});
-  vm.runInNewContext(fs.readFileSync("web/console.js","utf8"),{document,fetch,Error,console,markdownit,TextDecoder,setTimeout,setInterval:callback=>{interval=callback;},localStorage:{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value)}});
+  vm.runInNewContext(fs.readFileSync("web/sources.js","utf8")+"\n"+fs.readFileSync("web/console.js","utf8"),{document,fetch,Error,console,markdownit,TextDecoder,setTimeout,setInterval:callback=>{interval=callback;},localStorage:{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value)}});
   return{nodes,sorts,requests,storage,pollStatus:()=>interval()};
 }
 const settle=async()=>{await new Promise(resolve=>setImmediate(resolve));await new Promise(resolve=>setImmediate(resolve));};
@@ -79,7 +79,7 @@ test("single click inspects; double click opens folder; breadcrumbs and back/for
 test("bookmarks preserve host and path after reload",async()=>{
   const f=fixture();await browse(f);f.nodes["bookmark-current"].click();assert.deepEqual(JSON.parse(f.storage.get("grepmesh.bookmarks")),[{host:"server-100",path:"/etc"}]);const reload=fixture({storage:f.storage});await settle();reload.nodes["bookmarks-sidebar"].children[0].children[0].click();await settle();assert.deepEqual(JSON.parse(reload.requests.find(x=>x.url==="/api/browse").options.body),{host:"server-100",path:"/etc"});
 });
-test("host index and saved per-host timing are real API values",async()=>{const f=fixture();await browse(f);assert.match(content(f.nodes["host-sidebar"]),/Ready · 32 KB index/);assert.match(content(f.nodes["host-detail"]),/32 KB/);assert.match(content(f.nodes["host-detail"]),/12 ms/);f.nodes["show-telemetry"].click();await settle();assert.match(content(f.nodes["telemetry-records"]),/needle/);assert.match(content(f.nodes["telemetry-records"]),/15 ms/);assert.equal(f.nodes["file-table"].hidden,true);});
+test("host index and saved per-host timing are real API values",async()=>{const f=fixture();await browse(f);assert.match(content(f.nodes["host-sidebar"]),/Ready · 32 KB index/);assert.match(content(f.nodes["host-detail"]),/32 KB/);assert.match(content(f.nodes["host-detail"]),/12 ms/);f.nodes["show-telemetry"].click();await settle();assert.match(content(f.nodes["telemetry-records"]),/6 characters/);assert.match(content(f.nodes["telemetry-records"]),/15 ms/);assert.equal(f.nodes["file-table"].hidden,true);});
 test("offline hosts stay visible, unknown index metrics are not invented",async()=>{const f=fixture({catalog:{hosts:[{id:"server-44",health:"offline",last_error:"Device timed out",roots:[]}]}});await settle();assert.match(content(f.nodes["host-sidebar"]),/server-44.*offline.*Device timed out/);assert.doesNotMatch(content(f.nodes["host-sidebar"]),/32 KB/);});
 test("offline host with no roots never shows another host's locations",async()=>{const f=fixture({catalog:{hosts:[{id:"server-100",health:"healthy",roots:["/etc"]},{id:"server-44",health:"offline",roots:[]}]}});await settle();assert.match(content(f.nodes["locations-sidebar"]),/etc/);f.nodes["host-sidebar"].children.find(node=>content(node).includes("server-44")).click();assert.match(content(f.nodes["locations-sidebar"]),/No configured Locations/);assert.doesNotMatch(content(f.nodes["locations-sidebar"]),/etc|server-100/);});
 test("selecting a device shows its configured folders in the center table",async()=>{
@@ -103,6 +103,7 @@ test("changing location clears stale search rows while the directory request is 
 test("empty views have visible instructions, not text hidden in class names",async()=>{const f=fixture();await settle();assert.match(content(f.nodes.results),/Select a Location to browse/);await browse(f);assert.match(content(f.nodes.preview),/No file selected/);assert.match(content(f.nodes.preview),/Choose a file or folder/);});
 test("full breadcrumb remains visible but ancestors outside indexed roots cannot navigate",async()=>{const f=fixture({catalog:{hosts:[{id:"server-100",roots:["/Users/operator/projects"]}]}});await browse(f);const crumbs=f.nodes.breadcrumbs.children;assert.match(content(f.nodes.breadcrumbs),/Users.*operator.*projects/);for(const name of ["/","Users","operator"]){const crumb=crumbs.find(node=>node.textContent===name);assert.equal(crumb.disabled,true);assert.match(crumb.title,/outside indexed locations/);const before=f.requests.length;crumb.click();assert.equal(f.requests.length,before);}const root=crumbs.find(node=>node.textContent==="projects");assert.equal(root.disabled,false);root.click();await settle();assert.equal(JSON.parse(f.requests.filter(x=>x.url==="/api/browse").at(-1).options.body).path,"/Users/operator/projects");});
 test("pending search streams completion and keeps host errors visible",async()=>{const f=fixture({responses:{"/api/search":{job_id:"j",state:"running",partial:true,pending_hosts:["server-100"],host_status:[{host_id:"server-44",ok:false,error:"Timed out"}]},"/api/search/events":{state:"complete",results:[]}}});await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();assert.match(f.nodes["search-state"].className,/running/);assert.match(content(f.nodes["search-state"]),/ожидает узлов: 1/);assert.match(content(f.nodes["host-failures"]),/Timed out/);assert.equal(f.nodes["host-failures"].open,false);assert.match(content(f.nodes.results),/Идёт поиск/);await new Promise(resolve=>setTimeout(resolve,150));assert.match(content(f.nodes.results),/No matching files/);assert.equal(f.requests.filter(r=>r.url==="/api/search/events").length,1);assert.equal(f.requests.filter(r=>r.url==="/api/search/status").length,0);});
+test("a finished search shows what a cloud disk never searches",async()=>{const f=fixture({responses:{"/api/search":{state:"complete",results:[],host_status:[{host_id:"yadisk",ok:true,note:"not searched: a/broken.docx"}]}}});await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();assert.equal(f.nodes["host-failures"].hidden,false);assert.match(content(f.nodes["host-failures"]),/yadisk.*broken\.docx/s);assert.doesNotMatch(content(f.nodes["host-failures"]),/Mesh errors/);assert.match(f.nodes["search-state"].className,/complete/);});
 test("many host errors are summarized below the file table and scroll inside the disclosure",async()=>{
   const failures=Array.from({length:18},(_,index)=>({host_id:`server-${index}`,ok:false,error:`Connection timed out ${index}`}));
   const f=fixture({responses:{"/api/search":{state:"complete",results:[{path:"/docs/result.txt",preview_id:"result",host_id:"server-100",line_number:3,snippet:"needle"}],partial:true,host_status:failures}}});
@@ -240,4 +241,46 @@ test("basic view groups service sources under one physical device", async () => 
   await settle();
   const body = JSON.parse(f.requests.find((request) => request.url === "/api/search").options.body);
   assert.deepEqual(body.hosts, ["server-100", "server-100-cloud-text", "server-100-cloud-ocr"]);
+});
+test("an unfinished search says that it is incomplete, with and without matches",async()=>{
+  const run=async(results,extra={})=>{const f=fixture({responses:{"/api/search":{state:"complete",results,partial:true,host_status:[{host_id:"server-100-cloud-full",ok:false,state:"partial",error:"Поиск неполный: не просмотрено частей архива: 20 из 30"}],...extra}}});await settle();f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();return f;};
+  const hit={path:"/docs/result.txt",preview_id:"result",host_id:"server-100",line_number:3,snippet:"needle"};
+  for(const extra of [{},{truncated:true}]){const f=await run([hit],extra);assert.match(content(f.nodes["search-state"]),/Поиск неполный.*server-100-cloud-full/);assert.match(content(f.nodes["host-failures"]),/20 из 30/);}
+  const empty=await run([]);
+  assert.match(content(empty.nodes.results),/поиск неполный/i);assert.doesNotMatch(content(empty.nodes.results),/No matching files/);
+});
+test("a search with one preview source and one other calls both endpoints",async()=>{
+  const sources=[
+    {id:"files",label:"Файлы",description:"Local files",configured:true,default:true,capabilities:{search:true,indexed:true,preview:true}},
+    {id:"web",label:"Веб",description:"Web search",configured:true,default:true,capabilities:{search:true,semantic:true,preview:false}}
+  ];
+  const f=fixture({responses:{
+    "/api/sources":{sources,capabilities:{semantic:"Finds by meaning."}},
+    "/api/search":{state:"complete",results:[]},
+    "/api/federated/search":{hits:[{source:"web",title:"Example page",snippet:"needle appears here",score:1,locator:{url:"https://example.com/a"}}],source_status:{web:{state:"ok",hits:1}}}
+  }});
+  await settle();
+  assert.equal(f.nodes["sources-section"].hidden,false);
+  f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();
+  assert.equal(f.requests.filter(request=>request.url==="/api/search").length,1);
+  const federated=f.requests.filter(request=>request.url==="/api/federated/search");
+  assert.equal(federated.length,1);
+  assert.deepEqual(JSON.parse(federated[0].options.body),{query:"needle",sources:["web"],limit:20});
+  assert.equal(f.nodes["source-results"].hidden,false);
+  assert.match(content(f.nodes["source-results"]),/Веб · 1 найдено/);
+  assert.match(content(f.nodes["source-results"]),/needle appears here/);
+  const link=descendants(f.nodes["source-results"]).find(node=>node.textContent==="Example page");
+  assert.equal(link.href,"https://example.com/a");assert.equal(link.target,"_blank");assert.equal(link.rel,"noopener noreferrer");
+});
+test("a failed /api/sources leaves file search working",async()=>{
+  const f=fixture({responses:{
+    "/api/sources":()=>{throw new Error("sources down");},
+    "/api/search":{state:"complete",results:[{path:"/etc/needle.txt",preview_id:"needle",host_id:"server-100",line_number:1,snippet:"needle"}]}
+  }});
+  await settle();
+  assert.equal(f.nodes["sources-section"].hidden,true);
+  f.nodes.query.value="needle";f.nodes["search-form"].dispatch("submit");await settle();
+  assert.deepEqual(names(f),["needle.txt"]);
+  assert.equal(f.nodes["source-results"].hidden,true);
+  assert.equal(f.requests.filter(request=>request.url==="/api/federated/search").length,0);
 });

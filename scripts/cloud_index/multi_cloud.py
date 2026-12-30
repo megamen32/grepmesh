@@ -6,12 +6,22 @@ peer per cloud corpus. Every scope's durable shards remain in Yandex.Disk,
 while each reader uses only bounded tmpfs cache. No native index is changed.
 """
 from __future__ import annotations
-import argparse, fnmatch, hashlib, json, os, re, time
+import argparse, contextlib, fnmatch, hashlib, json, os, re, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from cloud_index import CloudStore, Reader, ensure_tmpfs, safe_scope, serve, MIB, HOST, \
+from gram_filter import query_bits
+from shard_scan import Here, ScanPool
+from shards_ahead import SECTIONS_AHEAD
+from cloud_index import CloudStore, Reader, sre_literal_required, incomplete_note, SharedShardCache, ensure_tmpfs, safe_scope, serve, MIB, MAX_RESULTS, HOST, \
     compile_bounded_regex, regex_match_positions
 from oversize_support import OversizeIndex, oversize_pointer_key
+
+def in_view(path, root, authorized_roots, path_globs):
+    """Whether a query over this root may show this path."""
+    def under(top):return path==top or path.startswith(top.rstrip('/')+'/')
+    return (under(root) and (authorized_roots is None or any(map(under,authorized_roots)))
+            and (not path_globs or any(fnmatch.fnmatchcase(path,g) for g in path_globs)))
+
 
 def route_frozen_readers(readers, path):
     """Narrow only complete, explicitly identified frozen partition sets.
@@ -61,7 +71,7 @@ def route_live_readers(readers, path):
     return [r for r in readers if id(r) not in skipped]
 
 class MultiReader:
-    def __init__(self, store, root, scopes, cache_mib=512):
+    def __init__(self, store, root, scopes, cache_mib=512, scan_processes=0):
         if not 1 <= len(scopes) <= 128:
             raise ValueError('An explicit list of 1..128 scopes is required')
         self.store=store
@@ -69,8 +79,13 @@ class MultiReader:
         self.readers=[]
         self.limit=cache_mib*MIB
         quota=self.limit//len(scopes)
+        self.shared_cache=None
+        if quota < 64*MIB and self.limit >= 64*MIB:
+            self.shared_cache=SharedShardCache(self.limit)
+            quota=self.limit
         if quota < 4*MIB:
             raise ValueError('Give each scope at least 4 MiB of bounded cache')
+        self.scans=ScanPool(scan_processes) if scan_processes else Here()
         seen=set()
         self.oversize=[]
         for entry in scopes:
@@ -82,7 +97,8 @@ class MultiReader:
                 raise ValueError('Invalid cloud source admission')
             seen.add(scope)
             self.readers.append(Reader(store,root,scope,quota,source_host,source_root,
-                                       quadgram_overlay=entry.get('quadgram_overlay')))
+                                       quadgram_overlay=entry.get('quadgram_overlay'), shared_cache=self.shared_cache,
+                                       gram_spec=entry.get('gram_filter'), scans=self.scans))
             self.readers[-1].partition_count=entry.get('partition_count')
             spec=entry.get('oversize')
             if spec is not None:
@@ -100,17 +116,19 @@ class MultiReader:
                                       'source_host':source_host,
                                       'host':spec['host'],
                                       'snapshot':spec['snapshot'],
-                                      'pointer_key':pointer,'index':None})
+                                      'pointer_key':pointer,'index':None,
+                                      'gram_filter':spec.get('gram_filter')})
         self.manifest=None
 
     def _oversize_index(self,entry):
         """Lazy-load one oversize index; failures stay honest on first use."""
         if entry['index'] is None:
-            entry['index']=OversizeIndex(self.store,entry['host'],entry['snapshot'])
+            entry['index']=OversizeIndex(self.store,entry['host'],entry['snapshot'],entry['gram_filter'])
         return entry['index']
 
     @property
-    def used(self):return sum(x.used for x in self.readers)
+    def used(self):
+        return self.shared_cache.used if self.shared_cache is not None else sum(x.used for x in self.readers)
 
     @property
     def locations(self):
@@ -144,7 +162,18 @@ class MultiReader:
                                  'pointer_key':e['pointer_key']}
                                 for e in self.oversize],
         }
+        # The list and filters of a host's large documents take up to 44 s to
+        # load. Start now, so that neither startup nor the first query waits.
+        for entry in self.oversize:
+            threading.Thread(target=self._warm_oversize,args=(self._oversize_index(entry),),
+                             name='grepmesh-warm-oversize',daemon=True).start()
         return self.manifest
+
+    @staticmethod
+    def _warm_oversize(index):
+        try:
+            with index.lock:index._require()
+        except Exception:pass  # the query that needs this list loads it again and reports
 
     def read_text(self,path,start_line=1,end_line=None,authorized_roots=None,deadline_seconds=25,
                   byte_offset=None,byte_limit=None,expected_body_sha256=None,source_host=None):
@@ -224,23 +253,26 @@ class MultiReader:
         except Exception as error:
             return [],[entry['scope']+': '+type(error).__name__+': '+str(error)[:140]]
         try:
-            with index.lock:
+            with index.lock,contextlib.ExitStack() as stack:
                 index._require()
                 root=entry['source_root']
                 needle='' if glob else (query if case_sensitive else query.casefold())
-                records=sorted(index.by_path.values(),key=lambda r:r['path'])
+                records=[r for r in sorted(index.by_path.values(),key=lambda r:r['path'])
+                         if in_view(r['path'],root,authorized_roots,path_globs)]
+                literal='' if glob else (sre_literal_required(query) or '') if regex else query
+                wanted=query_bits(literal)
+                # The same body is often stored under many paths: scan it once.
+                bodies={r['body_sha256']:r for r in reversed(records)}
+                to_scan=[] if glob else [r for r in records if bodies[r['body_sha256']] is r
+                                         and index.may_contain(r,wanted)]
+                known={}
+                stack.enter_context(index.reading_ahead(to_scan))
                 for record in records:
                     if time.monotonic()>=deadline:
                         warnings.append(entry['scope']+
                             ': oversize scan deadline; remaining documents not searched')
                         break
                     path=record['path']
-                    if not (path==root or path.startswith(root.rstrip('/')+'/')):continue
-                    if authorized_roots is not None and not any(
-                            path==v or path.startswith(v.rstrip('/')+'/')
-                            for v in authorized_roots):continue
-                    if path_globs and not any(fnmatch.fnmatchcase(path,g)
-                                              for g in path_globs):continue
                     if glob:
                         probe=query.casefold()
                         if not (fnmatch.fnmatchcase(path.casefold(),probe) or
@@ -248,7 +280,10 @@ class MultiReader:
                             continue
                         line,column,text=0,0,''
                     else:
-                        if regex:
+                        body=record['body_sha256']
+                        if body in known:found=known[body]
+                        elif not index.may_contain(record,wanted):found=None
+                        elif regex:
                             if compiled is None:
                                 compiled=compile_bounded_regex(query)
                                 if compiled is None:
@@ -258,12 +293,24 @@ class MultiReader:
                         else:
                             found=index.first_match(record,deadline,
                                 needle=needle,case_sensitive=case_sensitive)
+                        known[body]=found
                         if found is None:
-                            probe=needle
-                            python_path=path if case_sensitive else path.casefold()
-                            if probe and probe in python_path:
-                                line,column,text=0,0,'[path match] '+path
-                            else:continue
+                            if regex:
+                                # The oversized path obeys the same regex
+                                # and deadline as ordinary FTS path matches.
+                                remaining=deadline-time.monotonic()
+                                if remaining<=0:
+                                    raise TimeoutError('Oversize regex path deadline')
+                                std_pattern,hard_pattern=compiled
+                                path_match=(hard_pattern.search(path,timeout=remaining)
+                                            if hard_pattern is not None
+                                            else std_pattern.search(path))
+                                if path_match is None:continue
+                            else:
+                                probe=needle
+                                python_path=path if case_sensitive else path.casefold()
+                                if not (probe and probe in python_path):continue
+                            line,column,text=0,0,'[path match] '+path
                         else:
                             line,column,text=found
                     hits.append({'host_id':HOST,'source_host':entry['source_host'],
@@ -280,12 +327,13 @@ class MultiReader:
             warnings.append(entry['scope']+': '+type(error).__name__+': '+str(error)[:160])
         return hits,warnings
 
+    def close(self):self.scans.close()
     def query(self,query,limit=20,glob=False,case_sensitive=False,roots=None,
               path_globs=None,deadline_seconds=55,authorized_roots=None,regex=False):
         if self.manifest is None:self.refresh()
         if regex and compile_bounded_regex(query) is None:
             raise ValueError('Invalid regular expression: not an empty result')
-        limit=max(1,min(int(limit),200))
+        limit=max(1,min(int(limit),MAX_RESULTS))
         selected=[]
         for r in self.readers:
             source=r.manifest['source_root']
@@ -299,6 +347,7 @@ class MultiReader:
         if not selected and roots:
             raise ValueError('Requested root is outside the cloud corpus set')
         results=[];seen=set();warnings=[];truncated=False;cloud_fetches=0
+        total=missed=unopened=0
         started=time.monotonic()
         def read_scope(reader,budget):
             try:
@@ -311,10 +360,12 @@ class MultiReader:
             except Exception as error:
                 return reader.scope,error
         def add_result(name,out):
-            nonlocal cloud_fetches,truncated
+            nonlocal cloud_fetches,truncated,total,missed,unopened
             if isinstance(out,Exception):
+                unopened+=1
                 warnings.append(name+': '+type(out).__name__+': '+str(out)[:160])
                 return
+            total+=out.get('shards_total',0);missed+=out.get('shards_missed',0)
             cloud_fetches+=out['cloud_fetches']
             truncated |= bool(out['truncated'])
             if out['partial']:
@@ -329,7 +380,7 @@ class MultiReader:
                 return reader.scope,TimeoutError('Global cloud text deadline; scope not searched')
             return read_scope(reader,budget)
         if selected:
-            # Four independent scopes at most. Each queued scope receives the
+            # Sections download side by side and are searched one at a time. Each receives the
             # remaining global budget, never a fresh per-scope deadline.
             if glob:
                 # Path SQL uses Python casefold callbacks. Parallel SQLite scans
@@ -338,9 +389,14 @@ class MultiReader:
                     name,out=read_with_shared_deadline(reader)
                     add_result(name,out)
             else:
-                with ThreadPoolExecutor(max_workers=min(4,len(selected))) as pool:
+                # Results keep scope order, so once there are enough of them the
+                # scopes still waiting cannot change the answer.
+                pool=ThreadPoolExecutor(max_workers=min(SECTIONS_AHEAD,len(selected)))
+                try:
                     for name,out in pool.map(read_with_shared_deadline,selected):
                         add_result(name,out)
+                        if len(results)>limit:break
+                finally:pool.shutdown(wait=False,cancel_futures=True)
         truncated |= len(results)>limit
         if self.oversize:
             if len(results)>=limit:
@@ -379,6 +435,8 @@ class MultiReader:
                             ident=(hit['source_host'],hit['path'])
                             if ident not in seen:
                                 seen.add(ident);results.append(hit)
+        note=incomplete_note(missed,total,unopened)
+        if note:warnings.insert(0,note)
         elapsed_ms=round((time.monotonic()-started)*1000,2)
         return {
             'results':results[:limit],'partial':bool(warnings),'truncated':truncated,
@@ -395,12 +453,13 @@ def main():
     ap.add_argument('--config',type=Path,required=True)
     ap.add_argument('--root',type=Path,default=Path('/run/user')/str(os.getuid())/'grepmesh-cloud-index')
     ap.add_argument('--cache-mib',type=int,default=512)
+    ap.add_argument('--scan-processes',type=int,default=8)
     ap.add_argument('--port',type=int,default=19435)
     args=ap.parse_args()
     ensure_tmpfs(args.root)
     scopes=json.loads(args.config.read_text())
     if not isinstance(scopes,list):raise ValueError('Cloud scope configuration must be a list')
-    reader=MultiReader(CloudStore(),args.root,scopes,args.cache_mib)
+    reader=MultiReader(CloudStore(),args.root,scopes,args.cache_mib,args.scan_processes)
     serve(reader,args.port)
 
 if __name__=='__main__':main()

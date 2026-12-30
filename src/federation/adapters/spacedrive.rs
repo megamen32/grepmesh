@@ -12,6 +12,16 @@ const BIN_ENV: &str = "GREPMESH_SPACEDRIVE_BIN";
 const MAX_BUDGET: Duration = Duration::from_secs(4);
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
+pub(super) const SOURCE: Source = Source {
+    id: "spacedrive",
+    label: "Spacedrive",
+    description: "Files in the configured Spacedrive library via its local MCP server.",
+    default_on: false,
+    budget_ms: 4000,
+    setup: "Set GREPMESH_SPACEDRIVE_BIN to the installed nightly or beta sd CLI and run sd start.",
+    connect: |_| Box::new(Spacedrive::from_env()),
+};
+
 #[derive(Clone, Debug)]
 struct Config {
     program: PathBuf,
@@ -39,12 +49,12 @@ impl Spacedrive {
 }
 
 impl SourceAdapter for Spacedrive {
-    fn id(&self) -> &'static str {
-        "spacedrive"
-    }
-
     fn capabilities(&self) -> Capabilities {
-        Capabilities::SEARCH
+        Capabilities {
+            search: true,
+            private: true,
+            ..Capabilities::NONE
+        }
     }
 
     fn configured(&self) -> bool {

@@ -3,15 +3,19 @@ use crate::{
     compute::{ComputeWorker, OcrExtractRequest},
     config::AppConfig,
     jobs::SearchJobs,
-    mcp::{compact_search_response_data, MeshService},
+    mcp::{compact_search_response_data, MeshService, SearchArgs},
+    search_wait::DEFAULT_SEARCH_WAIT_MS,
     topology::{PeerConfig, Topology},
 };
 use anyhow::{anyhow, Result};
 use axum::{
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, Request, State},
     http::{header, HeaderMap, StatusCode, Uri},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     routing::{get, post},
     Json, Router,
 };
@@ -20,7 +24,6 @@ use std::{env, fs, sync::Arc, time::Duration};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 const CURRENT_PROTOCOL_VERSION: &str = "2026-07-28";
-const DEFAULT_FOREGROUND_SEARCH_WAIT_MS: u64 = 500;
 
 #[derive(Clone)]
 struct AppState {
@@ -34,9 +37,10 @@ struct AppState {
 
 pub async fn run_server(mut config: AppConfig) -> Result<()> {
     let redaction_policy = Arc::new(std::sync::RwLock::new(
-        crate::redact::compile_policy(&config.redaction)
+        crate::redact::load_policy(&config.redaction)
             .map_err(|error| anyhow!("invalid redaction policy: {error}"))?,
     ));
+    crate::known_secrets::spawn_refresh(Arc::clone(&redaction_policy));
     let peer_auth_token = config
         .peer_auth_token_env
         .as_deref()
@@ -97,7 +101,6 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
         config.host_id.clone(),
         config.compute.clone(),
         config.ocr.clone(),
-        config.limits.max_response_bytes,
     ));
     if config.userio.enabled {
         // The cache root must exist before the index watcher registers its
@@ -154,9 +157,17 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
     ) {
         crate::remote_index::spawn_source_sync(sync, index_path, remote_index_auth_token.clone());
     }
+    // A cloud disk is as private as the archive: with an owner key only the owner searches it.
+    let has_owner = env::var_os("GREPMESH_OWNER_KEY").is_some();
+    let open_clouds = match has_owner {
+        true => Default::default(),
+        false => config.cloud_contents.clone(),
+    };
     let service = Arc::new(
         MeshService::new(local, topology)
             .with_redaction_policy(Arc::clone(&redaction_policy))
+            .with_disk_usage(config.disk_usage.clone())
+            .with_cloud_contents(open_clouds)
             .with_peer_auth_token(peer_auth_token.clone()),
     );
     let jobs = SearchJobs::persistent(config.job_store_root(), &service.local.limits)?;
@@ -189,7 +200,9 @@ pub async fn run_server(mut config: AppConfig) -> Result<()> {
                 .map(|v| serde_json::from_str(&v.to_string_lossy()))
                 .transpose()?
                 .unwrap_or_default();
-            let mut personal = service.for_native_owner(roots)?;
+            let mut personal = service
+                .for_native_owner(roots)?
+                .with_cloud_contents(config.cloud_contents.clone());
             let topology = personal
                 .topology
                 .read()
@@ -280,7 +293,9 @@ fn build_app(state: AppState) -> Router {
 fn build_with_owner(state: AppState, owner: Option<AppState>) -> Router {
     let max_request_bytes = state.compute.max_request_bytes().max(2 * 1024 * 1024);
     let admin = owner.as_ref().and_then(|s| s.peer_auth_token.clone());
-    let choose = move |State(base): State<AppState>, headers: HeaderMap, body: Json<Value>| {
+    let choose = move |State(base): State<AppState>,
+                       headers: HeaderMap,
+                       body: std::result::Result<Json<Value>, JsonRejection>| {
         let owner = owner.clone();
         async move {
             if let Some(personal) = owner {
@@ -292,9 +307,18 @@ fn build_with_owner(state: AppState, owner: Option<AppState>) -> Router {
                         return handle_rpc(State(personal), headers, body).await;
                     }
                     if let Some(profile) = crate::access::resolve(&headers) {
+                        if matches!(profile, crate::access::Profile::Searcher)
+                            && !body
+                                .as_ref()
+                                .is_ok_and(|json| crate::access::searcher_allows(&json.0))
+                        {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
                         let mut selected = match profile {
                             crate::access::Profile::Reader => base,
-                            crate::access::Profile::Owner => personal,
+                            crate::access::Profile::Owner | crate::access::Profile::Searcher => {
+                                personal
+                            }
                         };
                         selected.require_peer_auth = false;
                         return handle_rpc(State(selected), headers, body).await;
@@ -512,11 +536,26 @@ async fn compute_status(State(state): State<AppState>, headers: HeaderMap) -> Re
     (StatusCode::OK, Json(state.compute.status().await)).into_response()
 }
 
+fn ocr_json_rejection(worker: &ComputeWorker, error: JsonRejection) -> Response {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return (
+            error.status(),
+            Json(json!({"error": worker.request_limit_message()})),
+        )
+            .into_response();
+    }
+    error.into_response()
+}
+
 async fn compute_extract(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<OcrExtractRequest>,
+    request: std::result::Result<Json<OcrExtractRequest>, JsonRejection>,
 ) -> Response {
+    let Json(request) = match request {
+        Ok(request) => request,
+        Err(error) => return ocr_json_rejection(&state.compute, error),
+    };
     if let Err(error) = validate_private_compute(&state, &headers) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -541,8 +580,15 @@ async fn health() -> Response {
 async fn handle_rpc(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(payload): Json<Value>,
+    payload: std::result::Result<Json<Value>, JsonRejection>,
 ) -> Response {
+    let Json(payload) = match payload {
+        Ok(payload) => payload,
+        Err(error) if requires_bounded_intake("/mcp", &headers) => {
+            return ocr_json_rejection(&state.compute, error);
+        }
+        Err(error) => return error.into_response(),
+    };
     let id = payload.get("id").cloned().unwrap_or(Value::Null);
     let progress_token = payload.pointer("/params/_meta/progressToken").cloned();
     let accepts_events = headers
@@ -595,9 +641,23 @@ async fn handle_rpc(
         )
             .into_response();
     }
+    if let (true, Some(token), Some(wait)) = (
+        accepts_events,
+        &progress_token,
+        crate::search_stream::stream_wait(&payload),
+    ) {
+        return stream_search(state, payload, token.clone(), wait);
+    }
     let is_notification = payload.get("id").is_none();
     let response = match handle_rpc_inner(state, payload).await {
         Ok(v) => v,
+        Err(err) if err.is::<crate::media_limits::LimitExceeded>() => {
+            let error = err
+                .downcast_ref::<crate::media_limits::LimitExceeded>()
+                .unwrap();
+            json!({"jsonrpc":"2.0","error":{"code":-32044,"message":error.to_string(),
+                "data":{"key":error.limit.key,"limit":error.limit.bytes,"actual":error.actual}},"id":id})
+        }
         Err(err) if err.is::<crate::compute_client::InvalidOcrInput>() => {
             json!({"jsonrpc":"2.0","error":{"code":-32042,"message":"OCR input cannot be decoded"},"id":id})
         }
@@ -649,6 +709,24 @@ fn validate_peer_auth(headers: &HeaderMap, expected: Option<&str>) -> anyhow::Re
     Ok(())
 }
 
+/// One request to a service with these searches, without the HTTP around it.
+#[cfg(test)]
+pub(crate) async fn ask(service: &MeshService, jobs: &SearchJobs, payload: Value) -> Value {
+    let state = AppState {
+        service: Arc::new(service.clone()),
+        compute: Arc::new(ComputeWorker::new(
+            service.local.host_id.clone(),
+            Default::default(),
+            Default::default(),
+        )),
+        jobs: jobs.clone(),
+        peer_auth_token: None,
+        remote_index_auth_token: None,
+        require_peer_auth: false,
+    };
+    handle_rpc_inner(state, payload).await.unwrap()
+}
+
 async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
     let id = payload.get("id").cloned().unwrap_or(Value::Null);
     let method = payload
@@ -660,7 +738,7 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
         "server/discover" => json!({
             "resultType": "complete",
             "supportedVersions": [CURRENT_PROTOCOL_VERSION],
-            "capabilities": {"tools": {"listChanged": false}},
+            "capabilities": {"tools": {"listChanged": false}, "extensions": {crate::tasks::EXTENSION: {}}},
             "ttlMs": 30000,
             "cacheScope": "public",
             "_meta": {"io.modelcontextprotocol/serverInfo": {
@@ -673,29 +751,30 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
                 "protocolVersion": protocol_version,
                 "serverInfo": {"name": "grepmesh", "version": env!("CARGO_PKG_VERSION")},
                 "capabilities": {"tools": {"listChanged": false}},
-                "instructions": "Use GrepMesh when the location is unknown, the search may span multiple mesh hosts, or its configured cross-host scopes are needed. For a known local checkout or explicitly named local path, prefer bounded shell rg/find; it is faster and avoids unnecessary mesh fan-out. Search returns indexed passages first and scans authorized roots with live ripgrep in parallel. Set mode=literal or mode=regex for exact matching. Set rank=false for host/path/line order within the indexed and live groups. For multi-host search, set a small wait_ms and use read_text only for an exact result path and host. If a search returns state=running, call search_status with its job_id. Surface partial host_status failures rather than treating partial results as complete.",
+                "instructions": "Use GrepMesh when the location is unknown, the search may span multiple mesh hosts, or its configured cross-host scopes are needed. For a known local checkout or explicitly named local path, prefer bounded shell rg/find; it is faster and avoids unnecessary mesh fan-out. Search returns indexed passages first and scans authorized roots with live ripgrep in parallel. Set mode=literal or mode=regex for exact matching. Set rank=false for host/path/line order within the indexed and live groups. For multi-host search, set a small wait_ms and use read_text only for an exact result path and host. If a search returns state=running, it is not finished, even with empty results: call search_status with its job_id until state changes. Any answer with a cursor has more places: go on with search_status until no cursor is returned. Hits from a host named archive are older copies from the full cloud index and arrive after the live ones. A connected cloud disk is a host too: its paths look like yadisk:/folder, a root of that form is enough to search only there, and its host_status note says what was not searched. Surface partial host_status failures rather than treating partial results as complete.",
             })
         }
         "tools/list" => {
             let mut tools = vec![
-                tool_meta("search", "Search file names and indexed content across hosts, ranked by relevance by default; set rank=false to disable ranking."),
-                tool_meta("find_paths", "Find file paths across one or more hosts."),
+                tool_meta("search", "Search file names and indexed content across hosts, ranked by relevance by default; set rank=false to disable ranking. Several words are looked up separately: files with every word come first, files with fewer only when those do not fill the answer. A word that names a project shows that project's files first; settings, logs, program state and old copies come last. Use mode=literal for an exact phrase."),
+                tool_meta("find_paths", "Find files and folders by name across one or more hosts, for example a project by its name (*name*). Folders end with a slash and stand before what lies inside them. An archive of old copies is searched only when hosts names it."),
                 tool_meta("find_duplicates", "Hash a bounded sample from configured roots or validated subpaths and report duplicate paths and reclaimable bytes without deleting files."),
                 tool_meta("read_text", "Read a text file from a specific host."),
                 tool_meta("list_locations", "List configured browse locations across hosts."),
                 tool_meta("list_directory", "List immediate safe directory entries for one host."),
+                tool_meta("disk_usage", "Find what fills a disk or a connected cloud disk: biggest children of a folder, files by name, or rubbish candidates grouped by kind (build output, installed packages, caches, old copies, archives, logs, git worktrees with merge state). Reads a saved scan that also covers folders the search index skips. Deletes nothing."),
                 tool_meta("search_status", "Report search/status metadata for one or more hosts."),
                 tool_meta("compute_status", "Report OCR performance, fresh host/GPU load and bounded worker admission without inference."),
                 tool_meta("ocr_extract", "Extract bounded image/PDF bytes with this host's explicit CPU, CUDA or Apple CoreML worker."),
             ];
             tools.extend([
-                tool_meta("federated_sources", "List federated source IDs and their search, read, write, history and supersede capabilities."),
+                tool_meta("federated_sources", "List searchable sources with their capabilities (indexed, live, semantic, external and others), whether each is configured, and what each capability means."),
                 tool_meta("federated_search", "Search selected sources in parallel and merge by reciprocal rank. Use federated_sources to discover capabilities. A failed source does not discard other hits."),
             ]);
             if state.service.native_full_access && state.require_peer_auth {
                 tools.push(tool_meta("access","Manage GrepMesh client grants by SHA-256 digest. Never supply the raw credential."));
             }
-            json!({"tools":tools})
+            json!({"resultType":"complete", "tools":tools})
         }
 
         "tools/call" => match params.get("name").and_then(Value::as_str) {
@@ -712,13 +791,33 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
                 let request = serde_json::from_value(
                     params.get("arguments").cloned().unwrap_or(Value::Null),
                 )?;
-                tool_content(
-                    state.compute.extract(request).await?,
-                    state.service.as_ref(),
-                )?
+                let result = state.compute.extract(request).await?;
+                let content = json!({
+                    "resultType": "complete",
+                    "content": [{"type": "text", "text": serde_json::to_string(&result)?}],
+                    "isError": false,
+                });
+                state
+                    .compute
+                    .check_response(serde_json::to_vec(&content)?.len())?;
+                content
+            }
+            Some(name)
+                if crate::tasks::is_task_tool(name)
+                    && crate::tasks::client_supports_tasks(&params) =>
+            {
+                start_search_task(&state, params).await?
             }
             _ => call_tool(state.service.as_ref(), &state.jobs, params).await?,
         },
+        "tasks/get" | "tasks/update" | "tasks/cancel" => {
+            if !crate::tasks::client_supports_tasks(&params) {
+                return Ok(
+                    json!({"jsonrpc":"2.0","error":crate::tasks::missing_capability_error(),"id":id}),
+                );
+            }
+            handle_task_method(&state, method, &params)?
+        }
         _ => {
             return Ok(
                 json!({"jsonrpc":"2.0","error":{"code":-32601,"message":"method not found"},"id":id}),
@@ -771,13 +870,13 @@ fn tool_meta(name: &str, description: &str) -> Value {
                 "budget_ms": {"type": "integer", "minimum": 0, "description": "Optional shorter search deadline, capped by limits.search_budget_ms (default 1500)."},
                 "rank": {"type": "boolean", "default": true, "description": "Rank matches within the indexed and live groups. False uses host/path/line order within each group."},
                 "verbose": {"type": "boolean", "description": "Return legacy per-line search hits instead of compact ranges."},
-                "roots": {"type": "array", "items": {"type": "string"}},
+                "roots": {"type": "array", "items": {"type": "string"}, "description": "Folders or configured root names to search in; yadisk:/folder is a folder of a connected cloud disk."},
                 "mode": {"type": "string", "default": "ranked", "enum": ["ranked", "literal", "regex", "case_insensitive_literal"]},
                 "path_globs": {"type": "array", "items": {"type": "string"}},
                 "context_lines": {"type": "integer", "minimum": 0},
-                "max_matches": {"type": "integer", "minimum": 1},
-                "wait_ms": {"type": "integer", "minimum": 0, "default": DEFAULT_FOREGROUND_SEARCH_WAIT_MS,
-                    "description": "Foreground wait budget; defaults to 500 ms to return quickly. A running search returns an opaque job_id and can be polled."}
+                "max_matches": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Ask for up to 1000 when every place matters. Without it a typed key or password gets 1000, other text 64."},
+                "wait_ms": {"type": "integer", "minimum": 0, "default": DEFAULT_SEARCH_WAIT_MS,
+                    "description": "How long to wait when nothing is found yet; the first indexed hit returns at once. While state=running, call search_status with the returned job_id."}
             }
         }),
         "find_paths" => json!({
@@ -820,11 +919,13 @@ fn tool_meta(name: &str, description: &str) -> Value {
                 "host": {"type": "string"}, "path": {"type": "string"}
             }
         }),
+        "disk_usage" => crate::disk_usage::tool::schema(),
         "search_status" => json!({
             "type": "object",
             "properties": {
                 "hosts": hosts, "job_id": {"type": "string"},
-                "cursor": {"type": "string"}, "page_size": {"type": "integer", "minimum": 1}
+                "cursor": {"type": "string"}, "page_size": {"type": "integer", "minimum": 1},
+                "cancel": {"type": "boolean", "description": "Stop this search on every machine and keep what it has found."}
             }
         }),
         _ => json!({"type": "object", "properties": {"hosts": hosts}}),
@@ -877,7 +978,7 @@ pub(crate) async fn call_tool(
         "search" | "search_text" => {
             let mut arguments = arguments;
             let explicit_wait_ms = arguments.get("wait_ms").and_then(Value::as_u64);
-            let wait_ms = explicit_wait_ms.unwrap_or(DEFAULT_FOREGROUND_SEARCH_WAIT_MS);
+            let wait_ms = explicit_wait_ms.unwrap_or(DEFAULT_SEARCH_WAIT_MS);
             if let Some(object) = arguments.as_object_mut() {
                 object.remove("wait_ms");
             }
@@ -890,9 +991,10 @@ pub(crate) async fn call_tool(
                 jobs.wait(&job_id, Duration::from_millis(wait_ms)).await;
                 let mut data = jobs.status(&job_id, None, None)?;
                 let running = jobs.is_running(&job_id);
-                if !running {
+                if !running && data.get("cursor").is_none() {
                     // Explicit wait callers historically receive a normal
-                    // final search response, not a job envelope.
+                    // final search response, not a job envelope. With more
+                    // pages to come they need the job to go on.
                     for field in [
                         "state",
                         "job_id",
@@ -942,6 +1044,10 @@ pub(crate) async fn call_tool(
                 .call_list_directory(serde_json::from_value(arguments)?)
                 .await?
         }
+        "disk_usage" => {
+            let args = serde_json::from_value(arguments.clone())?;
+            service.call_disk_usage(args, arguments).await?
+        }
         "search_status" => {
             if let Some(job_id) = arguments.get("job_id").and_then(Value::as_str) {
                 let cursor = arguments.get("cursor").and_then(Value::as_str);
@@ -949,6 +1055,9 @@ pub(crate) async fn call_tool(
                     .get("page_size")
                     .and_then(Value::as_u64)
                     .map(|value| value as usize);
+                if arguments.get("cancel").and_then(Value::as_bool) == Some(true) {
+                    jobs.cancel(job_id)?;
+                }
                 let data = jobs.status(job_id, cursor, page_size)?;
                 let data = if data.get("state").and_then(Value::as_str) == Some("expired")
                     || jobs.is_verbose(job_id)?
@@ -997,9 +1106,144 @@ fn tool_content(data: Value, service: &MeshService) -> Result<Value> {
     let data = crate::redact::redact_mcp_value(data, &policy);
     let bounded = bound_tool_data(data, service.local.limits.max_response_bytes)?;
     Ok(json!({
+        "resultType": "complete",
         "content": [{"type": "text", "text": serde_json::to_string(&bounded)?}],
         "isError": false
     }))
+}
+
+/// Answer one search call as an event stream: news while it runs, then the full response.
+fn stream_search(state: AppState, payload: Value, token: Value, wait: Duration) -> Response {
+    enum Step {
+        Start(Value),
+        Run(String, crate::search_stream::Told),
+        End,
+    }
+    type News = std::result::Result<Event, std::convert::Infallible>;
+    let id = payload.get("id").cloned().unwrap_or(Value::Null);
+    let deadline = tokio::time::Instant::now() + wait;
+    let receiver = state.jobs.subscribe();
+    let start = Step::Start(payload["params"]["arguments"].clone());
+    let stream = futures::stream::unfold((start, receiver), move |(step, mut receiver)| {
+        let (state, token, id) = (state.clone(), token.clone(), id.clone());
+        async move {
+            let answer = |result: Result<Value>| {
+                let body = match result {
+                    Ok(result) => json!({"jsonrpc":"2.0","result":result,"id":id}),
+                    Err(error) => {
+                        json!({"jsonrpc":"2.0","error":{"code":-32000,"message":error.to_string()},"id":id})
+                    }
+                };
+                News::Ok(Event::default().event("message").data(body.to_string()))
+            };
+            let (job_id, mut told) = match step {
+                Step::End => return None,
+                Step::Run(job_id, told) => (job_id, told),
+                Step::Start(arguments) => match start_search(&state, arguments) {
+                    Ok(job_id) => (job_id, Default::default()),
+                    Err(error) => return Some((answer(Err(error)), (Step::End, receiver))),
+                },
+            };
+            loop {
+                let _ = receiver.borrow_and_update();
+                let snapshot = match state.jobs.snapshot(&job_id) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => return Some((answer(Err(error)), (Step::End, receiver))),
+                };
+                let over = tokio::time::Instant::now() >= deadline;
+                if over || snapshot["state"] != "running" {
+                    let result = finished_task_content(&state, &job_id, snapshot);
+                    return Some((answer(result), (Step::End, receiver)));
+                }
+                let policy = state.service.redaction_policy_snapshot();
+                let shown = crate::redact::redact_mcp_value(snapshot, &policy);
+                let (news, now_told) = crate::search_stream::news(&token, &shown, told);
+                told = now_told;
+                if let Some(news) = news {
+                    // Hits come in bursts; one notification for a burst is enough.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let event = Event::default().event("message").data(news.to_string());
+                    return Some((News::Ok(event), (Step::Run(job_id, told), receiver)));
+                }
+                let _ = tokio::time::timeout_at(deadline, receiver.changed()).await;
+            }
+        }
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+fn start_search(state: &AppState, mut arguments: Value) -> Result<String> {
+    if let Some(object) = arguments.as_object_mut() {
+        object.remove("filesystem_acl");
+        object.remove("wait_ms");
+    }
+    let args: SearchArgs = serde_json::from_value(arguments)?;
+    state.jobs.start(state.service.as_ref().clone(), args)
+}
+
+/// Start the search job and, if it is still running, hand back a task handle.
+/// A search that already finished answers inline: the server decides per request.
+async fn start_search_task(state: &AppState, params: Value) -> Result<Value> {
+    let job_id = start_search(state, params["arguments"].clone())?;
+    state.jobs.wait(&job_id, Duration::from_millis(1)).await;
+    let snapshot = state.jobs.snapshot(&job_id)?;
+    if !state.jobs.is_running(&job_id) {
+        return finished_task_content(state, &job_id, snapshot);
+    }
+    Ok(crate::tasks::create_task_result(
+        &job_id,
+        &snapshot,
+        unix_now_ms(),
+    ))
+}
+
+fn finished_task_content(state: &AppState, job_id: &str, snapshot: Value) -> Result<Value> {
+    let data = if state.jobs.is_verbose(job_id)? {
+        snapshot
+    } else {
+        compact_job_search_data(snapshot)?
+    };
+    tool_content(data, state.service.as_ref())
+}
+
+fn handle_task_method(state: &AppState, method: &str, params: &Value) -> Result<Value> {
+    let task_id = params
+        .get("taskId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("taskId is required"))?;
+    match method {
+        "tasks/get" => {
+            let snapshot = state.jobs.snapshot(task_id)?;
+            let finished = !state.jobs.is_running(task_id)
+                && snapshot.get("state").and_then(Value::as_str) == Some("complete");
+            let content = if finished {
+                Some(finished_task_content(state, task_id, snapshot.clone())?)
+            } else {
+                None
+            };
+            Ok(crate::tasks::get_task_result(
+                task_id,
+                &snapshot,
+                unix_now_ms(),
+                content,
+            ))
+        }
+        "tasks/cancel" => {
+            state.jobs.cancel(task_id)?;
+            Ok(json!({"resultType": "complete"}))
+        }
+        // Searches never request client input, so there is nothing to answer.
+        _ => Ok(json!({"resultType": "complete"})),
+    }
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn validate_transport_headers(headers: &HeaderMap, payload: &Value) -> anyhow::Result<()> {
@@ -1040,6 +1284,18 @@ fn validate_transport_headers(headers: &HeaderMap, payload: &Value) -> anyhow::R
             return Err(anyhow::anyhow!(
                 "Mcp-Method header does not match request method"
             ));
+        }
+        if matches!(method, "tasks/get" | "tasks/update" | "tasks/cancel") {
+            let task_id = payload
+                .pointer("/params/taskId")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let mirrored = headers
+                .get("mcp-name")
+                .and_then(|value| value.to_str().ok());
+            if mirrored != Some(task_id) {
+                return Err(anyhow::anyhow!("Mcp-Name header must equal params.taskId"));
+            }
         }
         if method == "tools/call" {
             let name = payload
@@ -1171,7 +1427,6 @@ mod tests {
                 "local".into(),
                 Default::default(),
                 Default::default(),
-                128 * 1024,
             )),
             jobs: SearchJobs::default(),
             peer_auth_token: Some("fixture-peer-token".into()),
@@ -1207,6 +1462,18 @@ mod tests {
             .json(&json!({"jsonrpc":"2.0", "id":2, "method":"server/discover", "params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}))
             .send().await.unwrap().json().await.unwrap();
         assert_eq!(discover["result"]["resultType"], "complete");
+        let listed: Value = client
+            .post(format!("http://{address}/mcp"))
+            .bearer_auth("fixture-peer-token")
+            .header("Accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(listed["result"]["resultType"], "complete");
         assert!(discover["result"]["supportedVersions"]
             .as_array()
             .unwrap()
@@ -1230,6 +1497,8 @@ mod tests {
             .unwrap();
         assert_eq!(allowed.status(), StatusCode::OK);
         let allowed_body = allowed.text().await.unwrap();
+        let reply: Value = serde_json::from_str(&allowed_body).unwrap();
+        assert_eq!(reply["result"]["resultType"], "complete");
         assert!(
             allowed_body.contains(marker),
             "authorized MCP search did not return its fixture hit"
@@ -1278,6 +1547,32 @@ mod tests {
         assert_eq!(compact["results"][0]["data"], "needle");
     }
 
+    #[test]
+    fn places_name_their_machine_while_other_machines_still_search() {
+        let host_shown = |finished: &[&str], pending: &[&str]| {
+            let finished: Vec<_> = finished
+                .iter()
+                .map(|host| json!({"host_id": host, "ok": true, "partial": false, "timed_out": false}))
+                .collect();
+            let compact = compact_job_search_data(json!({
+                "state": "running", "job_id": "j", "request_id": "j", "origin_host": "A",
+                "hop_count": 0, "host_id": "A", "partial": true, "truncated": false,
+                "results": [{"host_id": "B", "path": "/etc/b.env", "line_number": 1,
+                    "column": 1, "text": "needle", "context": []}],
+                "host_status": finished, "pending_hosts": pending
+            }))
+            .unwrap();
+            compact["results"][0]["host"].as_str().map(str::to_owned)
+        };
+        let named = Some("B".to_owned());
+        assert_eq!(host_shown(&[], &["A", "B"]), named);
+        assert_eq!(host_shown(&["B"], &["A"]), named);
+        assert_eq!(host_shown(&["A", "B"], &[]), named);
+        assert_eq!(host_shown(&[], &["B"]), None);
+        assert_eq!(host_shown(&["B"], &["B"]), None);
+        assert_eq!(host_shown(&["B"], &[]), None);
+    }
+
     #[tokio::test]
     async fn initialize_routes_known_local_searches_to_rg() {
         let temp = tempfile::tempdir().unwrap();
@@ -1289,7 +1584,6 @@ mod tests {
                 "local".into(),
                 Default::default(),
                 Default::default(),
-                128 * 1024,
             )),
             jobs: SearchJobs::default(),
             peer_auth_token: None,
@@ -1321,7 +1615,6 @@ mod tests {
                 "cpu-host".into(),
                 Default::default(),
                 Default::default(),
-                128 * 1024,
             )),
             jobs: SearchJobs::default(),
             peer_auth_token: None,
@@ -1336,6 +1629,134 @@ mod tests {
         assert_eq!(status["admission"], "ineligible");
         let extraction = handle_rpc_inner(state, json!({"id": 2, "method": "tools/call", "params": {"name": "ocr_extract", "arguments": {"content_base64": "YWJj", "input_type": "png"}}})).await;
         assert!(extraction.is_err());
+    }
+
+    fn task_test_state(dir: &std::path::Path) -> AppState {
+        let local = LocalBackend::new("task-host", dir, Default::default());
+        AppState {
+            service: Arc::new(MeshService::new(local, Topology::new("task-host", vec![]))),
+            compute: Arc::new(ComputeWorker::new(
+                "task-host".into(),
+                Default::default(),
+                Default::default(),
+            )),
+            jobs: SearchJobs::default(),
+            peer_auth_token: None,
+            remote_index_auth_token: None,
+            require_peer_auth: false,
+        }
+    }
+
+    fn task_caps() -> Value {
+        json!({"io.modelcontextprotocol/clientCapabilities": {"extensions": {"io.modelcontextprotocol/tasks": {}}}})
+    }
+
+    #[tokio::test]
+    async fn search_task_lifecycle_reaches_completed_with_inline_result() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a.txt"), "needle in a haystack\n").unwrap();
+        let state = task_test_state(temp.path());
+        let call = json!({"id": 1, "method": "tools/call", "params": {
+            "name": "search", "arguments": {"query": "needle", "mode": "literal", "hosts": "*"},
+            "_meta": task_caps()}});
+        let first = handle_rpc_inner(state.clone(), call).await.unwrap();
+        let result = &first["result"];
+        // Either still working (a task) or already finished (inline): both are valid.
+        let Some(task_id) = result["taskId"].as_str().map(str::to_owned) else {
+            assert!(result["content"][0]["text"].is_string());
+            return;
+        };
+        assert_eq!(result["resultType"], "task");
+        let mut done = Value::Null;
+        for _ in 0..100 {
+            let get = handle_rpc_inner(state.clone(), json!({"id": 2, "method": "tasks/get", "params": {"taskId": task_id, "_meta": task_caps()}})).await.unwrap();
+            if get["result"]["status"] != "working" {
+                done = get["result"].clone();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(done["status"], "completed");
+        assert_eq!(done["resultType"], "complete");
+        assert!(done["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("needle"));
+    }
+
+    #[tokio::test]
+    async fn task_methods_require_the_client_extension() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = task_test_state(temp.path());
+        let response = handle_rpc_inner(
+            state,
+            json!({"id": 3, "method": "tasks/get", "params": {"taskId": "job-x"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["error"]["code"], -32021);
+    }
+
+    #[tokio::test]
+    async fn clients_without_the_extension_keep_the_legacy_search_envelope() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = task_test_state(temp.path());
+        let call = json!({"id": 4, "method": "tools/call", "params": {
+            "name": "search", "arguments": {"query": "zzz", "mode": "literal", "wait_ms": 1000}}});
+        let response = handle_rpc_inner(state, call).await.unwrap();
+        assert!(response["result"].get("taskId").is_none());
+        assert!(response["result"]["content"][0]["text"].is_string());
+    }
+
+    #[tokio::test]
+    async fn explicit_file_root_search_is_complete_and_does_not_read_siblings() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let selected = root.join("one.txt");
+        let other = root.join("other.txt");
+        fs::write(&selected, "file-root-marker in selected\n").unwrap();
+        fs::write(&other, "file-root-marker in sibling\n").unwrap();
+        let state = task_test_state(&root);
+        for (id, globs, expected) in [
+            (10, vec![], 1),
+            (11, vec!["one.txt"], 1),
+            (12, vec!["other.txt"], 0),
+            (13, vec!["!one.txt"], 0),
+        ] {
+            let response = handle_rpc_inner(
+                state.clone(),
+                json!({"id": id, "method": "tools/call", "params": {
+                    "name": "search", "arguments": {
+                        "query": "file-root-marker", "mode": "literal",
+                        "roots": [selected.to_str().unwrap()], "hosts": "local",
+                        "path_globs": globs, "wait_ms": 5000
+                    }
+                }}),
+            )
+            .await
+            .unwrap();
+            let data: Value =
+                serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            // Completed legacy search replies omit the job envelope.
+            assert_eq!(data["partial"], false, "{data}");
+            let hits = data["results"].as_array().unwrap();
+            assert_eq!(hits.len(), expected, "{data}");
+            assert!(hits
+                .iter()
+                .all(|hit| hit["path"] == selected.to_str().unwrap()));
+        }
+    }
+
+    #[test]
+    fn task_methods_mirror_task_id_in_mcp_name() {
+        let mut headers = HeaderMap::new();
+        headers.insert("mcp-protocol-version", "2026-07-28".parse().unwrap());
+        headers.insert("mcp-method", "tasks/get".parse().unwrap());
+        let payload = json!({"method": "tasks/get", "params": {"taskId": "job-1"}});
+        assert!(validate_transport_headers(&headers, &payload).is_err());
+        headers.insert("mcp-name", "job-1".parse().unwrap());
+        assert!(validate_transport_headers(&headers, &payload).is_ok());
     }
 
     #[test]

@@ -1,6 +1,16 @@
 use crate::config::{default_exclude_globs, default_exclude_globs_for, LimitsConfig};
-use crate::index::IndexManager;
+use crate::index::{
+    digest_source,
+    recent::{Progress, Wanted},
+    DigestSource, IndexManager,
+};
+use crate::live_args::Target;
 use crate::rebuild_guard::RebuildGuardConfig;
+use crate::{
+    index::Preference,
+    path_walk::{self, Kinds, Walk},
+    standing::{standing, Standing},
+};
 use anyhow::{anyhow, Context, Result};
 use futures::{stream, FutureExt, StreamExt};
 use globset::Glob;
@@ -15,7 +25,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command as TokioCommand,
     time::{timeout, Instant},
 };
@@ -53,6 +63,36 @@ fn dedup_live_scan_roots(roots: &[PathBuf]) -> Vec<&PathBuf> {
                 .any(|parent| live_root_is_covered(parent, child))
         })
         .collect()
+}
+
+#[cfg(unix)]
+fn colocated_hot_index_path(index_path: &Path, requested_path: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let index_parent = index_path.parent()?;
+    let index_device = fs::metadata(index_parent).ok()?.dev();
+    let requested_parent = requested_path.parent().unwrap_or_else(|| Path::new("/"));
+    let requested_is_colocated =
+        fs::metadata(requested_parent).is_ok_and(|metadata| metadata.dev() == index_device);
+    let path = if requested_is_colocated {
+        requested_path.to_path_buf()
+    } else {
+        index_parent.join(requested_path.file_name()?)
+    };
+    if path == index_path || fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    if let (Ok(a), Ok(b)) = (fs::metadata(index_path), fs::metadata(&path)) {
+        if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+            return None;
+        }
+    }
+    Some(path)
+}
+
+#[cfg(not(unix))]
+fn colocated_hot_index_path(_index_path: &Path, requested_path: &Path) -> Option<PathBuf> {
+    Some(requested_path.to_path_buf())
 }
 
 fn rg_command() -> Option<TokioCommand> {
@@ -113,6 +153,12 @@ pub struct SearchHit {
     pub text: String,
     #[serde(default)]
     pub column: usize,
+    /// How many other files hold the same text, when the source stores it once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copies: Option<u64>,
+    /// Some of those files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copy_paths: Vec<String>,
 }
 
 impl SearchHit {
@@ -123,6 +169,32 @@ impl SearchHit {
             self.line_number,
         )
     }
+
+    /// Where the typed text starts in the line, from 1.
+    fn with_column(self, query: &str, mode: &SearchMode) -> Self {
+        let found = match mode {
+            // ripgrep uses the same engine; a pattern only it accepts points at the line.
+            SearchMode::Regex => regex::Regex::new(query)
+                .ok()
+                .and_then(|pattern| pattern.find(&self.text).map(|found| found.start())),
+            SearchMode::Ranked | SearchMode::Literal => self.text.find(query),
+            SearchMode::CaseInsensitiveLiteral => self
+                .text
+                .to_ascii_lowercase()
+                .find(&query.to_ascii_lowercase()),
+        };
+        Self {
+            column: found.unwrap_or(0) + 1,
+            ..self
+        }
+    }
+
+    /// About how many bytes this hit takes in an answer.
+    pub(crate) fn weight(&self) -> usize {
+        let lines = self.context.iter().map(|line| 40 + line.text.len());
+        let copies = self.copy_paths.iter().map(String::len);
+        300 + self.path.len() + self.text.len() + lines.sum::<usize>() + copies.sum::<usize>()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -132,6 +204,45 @@ pub struct SearchOutcome {
     pub partial: bool,
     pub partial_error: Option<String>,
     pub failed: bool,
+}
+
+/// Streams a candidate file through SHA-256. Fails if the file changes while it
+/// is opened or hashed, so a digest always describes one stable version.
+fn hash_candidate_from_disk(
+    canonical_path: &Path,
+    metadata: &fs::Metadata,
+    size: u64,
+) -> Result<(String, fs::Metadata)> {
+    let mut file = fs::File::open(canonical_path)
+        .with_context(|| format!("open candidate {}", canonical_path.display()))?;
+    let before = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(
+            before.dev() == metadata.dev() && before.ino() == metadata.ino(),
+            "candidate changed while opening: {}",
+            canonical_path.display()
+        );
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let after = file.metadata()?;
+    anyhow::ensure!(
+        before.len() == after.len()
+            && before.modified().ok() == after.modified().ok()
+            && before.len() == size,
+        "candidate changed while hashing: {}",
+        canonical_path.display()
+    );
+    Ok((format!("{:x}", hasher.finalize()), after))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,6 +332,32 @@ pub struct HostStatus {
     pub index_last_error: Option<String>,
     #[serde(default)]
     pub index_directory_activity: Vec<crate::index::IndexDirectoryActivity>,
+    /// Rows answer search now; background work never withdraws this.
+    #[serde(default)]
+    pub index_search_ready: bool,
+    #[serde(default)]
+    pub index_reconciling: bool,
+    #[serde(default)]
+    pub search_ready: bool,
+    #[serde(default)]
+    pub reconciling: bool,
+    #[serde(flatten)]
+    pub maintenance: crate::index::MaintenanceStatus,
+    #[serde(default)]
+    pub pending_ocr: usize,
+    /// Last successful event queue sample (normally every 60 seconds).
+    #[serde(default)]
+    pub pending_events: usize,
+    #[serde(default)]
+    pub oldest_pending_event_ms: Option<u64>,
+    #[serde(default)]
+    pub recovery_required: bool,
+    #[serde(default)]
+    pub db_bytes: Option<u64>,
+    #[serde(default)]
+    pub wal_bytes: Option<u64>,
+    #[serde(default)]
+    pub free_disk_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +375,9 @@ pub struct PerHostStatus {
     #[serde(default)]
     pub state: Option<HostSearchState>,
     pub error: Option<String>,
+    /// Limits that do not make the answer partial: how old an index is, what it never holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl PerHostStatus {
@@ -247,6 +387,7 @@ impl PerHostStatus {
             ok: true,
             state: Some(HostSearchState::Ok),
             error: None,
+            note: None,
         }
     }
 
@@ -256,6 +397,7 @@ impl PerHostStatus {
             ok: false,
             state: Some(HostSearchState::Partial),
             error: Some(error.into()),
+            note: None,
         }
     }
 
@@ -265,6 +407,7 @@ impl PerHostStatus {
             ok: false,
             state: Some(HostSearchState::Failed),
             error: Some(error.into()),
+            note: None,
         }
     }
 
@@ -429,10 +572,15 @@ impl LocalBackend {
             .collect::<BTreeMap<_, _>>();
         root_paths.insert("local".to_string(), vec![root.clone()]);
         let mut excludes = default_exclude_globs_for(index_secret_files);
-        excludes.extend(exclude_globs);
-        excludes.extend(limits.index_activity.exclude_globs.clone());
+        let mut limits = limits;
+        let own = [exclude_globs, limits.index_activity.exclude_globs.clone()].concat();
+        limits
+            .search_live_exclude_globs
+            .extend(crate::secret_search::own_credential_globs(&own));
+        excludes.extend(own);
         excludes.sort();
         excludes.dedup();
+        let primary_index_path = index_path.clone();
         let mut index = match index_path {
             Some(index_path) => IndexManager::start_with_guard(
                 root_paths
@@ -457,7 +605,33 @@ impl LocalBackend {
             ),
             None => IndexManager::disabled(),
         };
-        if let Some(path) = limits.hot_index_path.clone() {
+        let hot_index_path = limits.hot_index_path.as_deref().and_then(|requested| {
+            let Some(primary) = primary_index_path.as_deref() else {
+                tracing::warn!(
+                    requested = %requested.display(),
+                    "hot index disabled because the primary index is disabled"
+                );
+                return None;
+            };
+            let Some(path) = colocated_hot_index_path(primary, requested) else {
+                tracing::warn!(
+                    requested = %requested.display(),
+                    primary = %primary.display(),
+                    "hot index disabled because primary index storage is unavailable"
+                );
+                return None;
+            };
+            if path != requested {
+                tracing::warn!(
+                    requested = %requested.display(),
+                    resolved = %path.display(),
+                    primary = %primary.display(),
+                    "hot index moved beside primary index to avoid SSD writes"
+                );
+            }
+            Some(path)
+        });
+        if let Some(path) = hot_index_path {
             let hot_roots = root_paths
                 .iter()
                 .filter(|(name, _)| limits.hot_index_roots.contains(name))
@@ -571,6 +745,18 @@ impl LocalBackend {
             indexed_files: index.indexed_files,
             index_last_error: index.last_error,
             index_directory_activity: index.directory_activity,
+            index_search_ready: index.search_ready,
+            index_reconciling: index.reconciling,
+            search_ready: index.search_ready,
+            reconciling: index.reconciling,
+            maintenance: index.maintenance,
+            pending_ocr: index.pending_ocr,
+            pending_events: index.pending_events,
+            oldest_pending_event_ms: index.oldest_pending_event_ms,
+            recovery_required: index.recovery_required,
+            db_bytes: index.db_bytes,
+            wal_bytes: index.wal_bytes,
+            free_disk_bytes: index.free_disk_bytes,
         })
     }
 
@@ -660,7 +846,7 @@ impl LocalBackend {
 
     pub(crate) fn selected_ranked_roots(&self, names: &[String]) -> Result<Vec<PathBuf>> {
         if names.is_empty() {
-            return Ok(self.default_search_roots());
+            return self.admit_roots(&self.default_search_roots(), false);
         }
         let mut roots = Vec::new();
         for name in names {
@@ -681,20 +867,22 @@ impl LocalBackend {
         }
         roots.sort();
         roots.dedup();
-        self.check_selected_roots(&roots)?;
-        Ok(roots)
+        self.admit_roots(&roots, true)
     }
 
-    fn check_selected_roots(&self, paths: &[PathBuf]) -> Result<()> {
-        if let Some(roots) = self.root_paths.get("owner") {
-            for path in paths {
-                anyhow::ensure!(
-                    !excluded_path(path, roots, &self.exclude_globs),
-                    "path is excluded"
-                );
-            }
-        }
-        Ok(())
+    // Default searches fail open: excluded roots are skipped. An explicit
+    // request fails closed only when every requested root is excluded.
+    fn admit_roots(&self, requested: &[PathBuf], explicit: bool) -> Result<Vec<PathBuf>> {
+        let admitted = admissible_roots(
+            requested,
+            self.root_paths.get("owner").map(Vec::as_slice),
+            &self.exclude_globs,
+        );
+        anyhow::ensure!(
+            !rejects_explicit_roots(explicit, requested, &admitted),
+            "path is excluded"
+        );
+        Ok(admitted)
     }
 
     fn selected_roots(&self, names: &[String]) -> Result<Vec<PathBuf>> {
@@ -731,8 +919,7 @@ impl LocalBackend {
             !roots.iter().any(|p| p == Path::new("/")) || !self.root_paths.contains_key("owner"),
             "select a directory below / for live search"
         );
-        self.check_selected_roots(&roots)?;
-        Ok(roots)
+        self.admit_roots(&roots, !names.is_empty())
     }
 
     fn default_search_roots(&self) -> Vec<PathBuf> {
@@ -842,6 +1029,8 @@ impl LocalBackend {
         }
         .min(budget);
         let index_deadline = Instant::now() + index_budget;
+        // Reading stops a little earlier, so that the places found so far still arrive.
+        let index_reading = index_deadline - (index_budget / 10).min(Duration::from_secs(2));
         let explicitly_scoped = !root_names.is_empty();
         let snapshot_mode = match mode {
             SearchMode::Ranked => SearchMode::Literal,
@@ -853,6 +1042,9 @@ impl LocalBackend {
                 .remote_index
                 .as_ref()
                 .is_some_and(|store| store.owns_requested_roots(&root_names));
+        // Root-only files answer a caller with verified roots, for a search of the whole host.
+        #[cfg(unix)]
+        let places_roots = read_roots.clone().filter(|_| !explicitly_scoped);
         let mut roots = match self.selected_roots(&root_names) {
             Ok(roots) => roots,
             Err(_) if remote_index_only => Vec::new(),
@@ -913,9 +1105,20 @@ impl LocalBackend {
             }
         }
         roots = resolved_roots;
-        roots.retain(|root| !excluded_path(root, &configured, &self.exclude_globs));
+        let exclusions = std::sync::Arc::new(CompiledExclusions::new(&self.exclude_globs));
+        roots.retain(|root| !excluded_path(root, &configured, &exclusions));
         roots.sort();
         roots.dedup();
+        // A regular-file root is already canonical and authorized. Apply its
+        // path filter before any index or live lane; an empty relative path
+        // would otherwise cause a filename exclusion to miss the selected file.
+        let mut selected = Vec::with_capacity(roots.len());
+        for root in roots {
+            if !root.is_file() || wanted_explicit_file(&root, &path_globs, &self.exclude_globs)? {
+                selected.push(root);
+            }
+        }
+        let roots = selected;
         let remote_relevant = self.remote_index.as_ref().is_some_and(|store| {
             !explicitly_scoped || remote_index_only || store.overlaps_local_roots(&roots)
         });
@@ -934,7 +1137,7 @@ impl LocalBackend {
                 path_globs: path_globs.clone(),
                 limit,
                 context_lines,
-                overall_timeout: index_budget,
+                overall_timeout: index_reading.saturating_duration_since(Instant::now()),
             };
             Some(
                 async move {
@@ -978,6 +1181,8 @@ impl LocalBackend {
         } else {
             None
         };
+        let taste = crate::standing::Taste::of(query, &mode);
+        let (preferred, project) = (taste.prefers(), taste.project);
         let mut literal_pages = Vec::new();
         let mut literal_indexes = vec![(self.index.clone(), roots.clone())];
         if let Some(hot) = self.index.hot_index() {
@@ -1011,12 +1216,25 @@ impl LocalBackend {
                     let query = query.to_owned();
                     let globs = path_globs.clone();
                     let case_sensitive = !matches!(mode, SearchMode::CaseInsensitiveLiteral);
+                    let column_mode = mode.clone();
+                    let project = project.clone();
+                    let exclusions = exclusions.clone();
                     literal_pages.push(
                         async move {
+                            let folders = backend
+                                .project_folders(
+                                    project.as_deref(),
+                                    std::slice::from_ref(&root),
+                                    exclusions,
+                                    index_reading,
+                                )
+                                .await;
+                            let preference = preferred.then_some(Preference { project, folders });
                             tokio::task::spawn_blocking(move || {
                                 let page = backend
                                     .index
-                                    .search_text_hits_filtered_until(
+                                    .search_text_hits_preferring(
+                                        preference.as_ref(),
                                         &query,
                                         &root,
                                         limit,
@@ -1024,7 +1242,7 @@ impl LocalBackend {
                                         case_sensitive,
                                         &globs,
                                         &backend.exclude_globs,
-                                        index_deadline.into_std(),
+                                        index_reading.into_std(),
                                     )
                                     .map_err(|e| anyhow!("indexed search unavailable: {e}"))?;
                                 let Some(page) = page else {
@@ -1053,10 +1271,13 @@ impl LocalBackend {
                                             .collect(),
                                         ..Default::default()
                                     })
+                                    .map(|hit| hit.with_column(&query, &column_mode))
                                     .collect();
                                 Ok(SearchOutcome {
                                     hits,
                                     truncated: page.truncated,
+                                    partial: page.problem.is_some(),
+                                    partial_error: page.problem,
                                     ..Default::default()
                                 })
                             })
@@ -1100,7 +1321,7 @@ impl LocalBackend {
         }
 
         let (sender, mut received) = tokio::sync::mpsc::channel(16);
-        let mut live_excludes = self.exclude_globs.clone();
+        let mut live_excludes = crate::secret_search::live_exclude_globs(&self.exclude_globs);
         live_excludes.extend(self.limits.search_live_exclude_globs.iter().cloned());
         // Relative path globs can have different meaning for each root.
         let scan_roots = if self.limits.search_live_deduplicate_roots && path_globs.is_empty() {
@@ -1108,15 +1329,61 @@ impl LocalBackend {
         } else {
             roots.iter().collect()
         };
+        let (file_roots, scan_roots): (Vec<_>, Vec<_>) =
+            scan_roots.into_iter().partition(|root| root.is_file());
         let mut pending_scans = Vec::new();
-        for root in scan_roots {
+        #[cfg(unix)]
+        if let (Some(socket), Some(question), Some(places_roots)) = (
+            self.limits.search_places_socket.as_deref(),
+            crate::places::question(query, &mode, &path_globs),
+            places_roots,
+        ) {
+            let scan = self.root_only_places(socket, question, places_roots, sender.clone());
+            pending_scans.push(scan.boxed());
+        }
+        let lane_end = || {
+            deadline.min(
+                Instant::now() + Duration::from_millis(self.limits.search_live_lane_timeout_ms),
+            )
+        };
+        if !scan_roots.is_empty() {
+            pending_scans.push(
+                self.scan_recent_changes(
+                    query,
+                    context_lines,
+                    &mode,
+                    &scan_roots,
+                    &path_globs,
+                    &live_excludes,
+                    lane_end(),
+                    sender.clone(),
+                )
+                .boxed(),
+            );
+        }
+        for file in file_roots {
+            pending_scans.push(
+                self.scan_selected_file(
+                    file,
+                    query,
+                    context_lines,
+                    &mode,
+                    &path_globs,
+                    &live_excludes,
+                    lane_end(),
+                    sender.clone(),
+                )
+                .boxed(),
+            );
+        }
+        for (root, target) in scan_order(&scan_roots) {
             // A slow root must not consume the whole mesh search budget while
             // other configured roots still have useful indexed/live results.
             let sender = sender.clone();
             let mode = &mode;
             let path_globs = &path_globs;
             let live_excludes = &live_excludes;
-            pending_scans.push(async move {
+            let scan = async move {
                 search_text_impl(
                     &self.host_id,
                     root,
@@ -1125,8 +1392,10 @@ impl LocalBackend {
                     mode,
                     path_globs,
                     live_excludes,
+                    target,
+                    self.limits.search_live_threads,
                     self.limits.max_file_bytes,
-                    self.limits.max_response_bytes,
+                    self.limits.search_live_output_bytes,
                     deadline.min(
                         Instant::now()
                             + Duration::from_millis(self.limits.search_live_lane_timeout_ms),
@@ -1134,7 +1403,8 @@ impl LocalBackend {
                     sender,
                 )
                 .await
-            });
+            };
+            pending_scans.push(scan.boxed());
         }
         let scans = stream::iter(pending_scans).buffer_unordered(4);
         let mut scans = (!roots.is_empty()).then_some(scans);
@@ -1266,6 +1536,137 @@ impl LocalBackend {
         Ok(result)
     }
 
+    /// Search a selected regular file directly instead of using it as rg's
+    /// working directory. The file selection was already authorized.
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_selected_file(
+        &self,
+        file: &Path,
+        query: &str,
+        context_lines: usize,
+        mode: &SearchMode,
+        path_globs: &[String],
+        exclude_globs: &[String],
+        deadline: Instant,
+        sender: tokio::sync::mpsc::Sender<SearchHit>,
+    ) -> Result<SearchOutcome> {
+        let parent = file.parent().context("selected file has no parent")?;
+        if !wanted_explicit_file(file, path_globs, exclude_globs)? {
+            return Ok(SearchOutcome::default());
+        }
+        let metadata = fs::symlink_metadata(file).context("read selected file metadata")?;
+        anyhow::ensure!(
+            metadata.is_file(),
+            "selected root is no longer a regular file"
+        );
+        anyhow::ensure!(
+            metadata.len() <= self.limits.max_file_bytes,
+            "selected file exceeds the live search size limit"
+        );
+        let path = file.to_str().context("selected file path is not UTF-8")?;
+        search_text_impl(
+            &self.host_id,
+            parent,
+            query,
+            context_lines,
+            mode,
+            &[],
+            &[],
+            Target::ExactFile(path.to_owned()),
+            self.limits.search_live_threads,
+            self.limits.max_file_bytes,
+            self.limits.search_live_output_bytes,
+            deadline,
+            sender,
+        )
+        .await
+    }
+
+    /// Files that changed and are not in the index yet, newest first.
+    #[allow(clippy::too_many_arguments)]
+    async fn scan_recent_changes(
+        &self,
+        query: &str,
+        context_lines: usize,
+        mode: &SearchMode,
+        roots: &[&PathBuf],
+        path_globs: &[String],
+        exclude_globs: &[String],
+        deadline: Instant,
+        sender: tokio::sync::mpsc::Sender<SearchHit>,
+    ) -> Result<SearchOutcome> {
+        let wanted = Wanted::new(roots, path_globs, exclude_globs).map_err(|e| anyhow!(e))?;
+        let wanted = std::sync::Arc::new(wanted);
+        let mut progress = Progress::default();
+        loop {
+            let index = self.index.clone();
+            let wanted = wanted.clone();
+            let page = tokio::task::spawn_blocking(move || {
+                index.recent_changes(&wanted, progress, deadline)
+            })
+            .await?;
+            let (files, next) = page.map_err(|e| anyhow!("changed files were not read: {e}"))?;
+            for files in files.chunks(NAMED_FILES) {
+                search_text_impl(
+                    &self.host_id,
+                    Path::new("/"),
+                    query,
+                    context_lines,
+                    mode,
+                    &[],
+                    &[],
+                    Target::Files(files.to_vec()),
+                    self.limits.search_live_threads,
+                    self.limits.max_file_bytes,
+                    self.limits.search_live_output_bytes,
+                    deadline,
+                    sender.clone(),
+                )
+                .await?;
+            }
+            let Some(next) = next else {
+                return Ok(SearchOutcome::default());
+            };
+            progress = next;
+        }
+    }
+
+    /// Places in files this process cannot read, from the root service. If it does not
+    /// answer, the search goes on and says what is missing.
+    #[cfg(unix)]
+    async fn root_only_places(
+        &self,
+        socket: &Path,
+        question: crate::places::Question,
+        read_roots: Vec<String>,
+        sender: tokio::sync::mpsc::Sender<SearchHit>,
+    ) -> Result<SearchOutcome> {
+        let answer = match crate::places::ask(socket, &question).await {
+            Ok(answer) => answer,
+            Err(error) => {
+                tracing::warn!(%error, "root-only files were not searched");
+                crate::places::Answer {
+                    problems: vec!["root-only files were not searched".into()],
+                    ..Default::default()
+                }
+            }
+        };
+        for place in answer.places {
+            if crate::places::may_see(&place.path, &read_roots) {
+                let hit = SearchHit {
+                    host_id: self.host_id.clone(),
+                    ..place
+                };
+                sender.send(hit).await.context("live search cancelled")?;
+            }
+        }
+        Ok(SearchOutcome {
+            partial: !answer.problems.is_empty(),
+            partial_error: (!answer.problems.is_empty()).then(|| answer.problems.join(", ")),
+            ..Default::default()
+        })
+    }
+
     pub async fn find_paths(
         &self,
         query: &str,
@@ -1284,83 +1685,95 @@ impl LocalBackend {
         limit: usize,
         root_names: Vec<String>,
     ) -> Result<SearchOutcome> {
-        let host_id = self.host_id.clone();
         let roots = self.selected_roots(&root_names)?;
-        let query = query.to_string();
-        let exclude_globs = self.exclude_globs.clone();
-        let max_response_bytes = self.limits.max_response_bytes;
-        let deadline = Instant::now() + Duration::from_millis(self.limits.overall_timeout_ms);
+        self.walk_paths(query, limit, roots, Kinds::All).await
+    }
+
+    /// The folders near the roots that the query names, for example a project.
+    async fn project_folders(
+        &self,
+        project: Option<&str>,
+        roots: &[PathBuf],
+        excludes: std::sync::Arc<CompiledExclusions>,
+        reading_ends: Instant,
+    ) -> Vec<PathBuf> {
+        let Some(project) = project else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        let left = reading_ends.saturating_duration_since(now);
+        let found = path_walk::find(Walk {
+            roots: roots.to_vec(),
+            wanted: path_walk::Wanted::in_any_case(project),
+            limit: PROJECT_FOLDERS,
+            max_bytes: 0,
+            kinds: Kinds::Folders,
+            levels: Some(PROJECT_LEVELS),
+            excludes,
+            deadline: now + crate::standing::time_for_folders(left),
+        })
+        .await;
+        found
+            .paths
+            .into_iter()
+            .filter(|path| standing(path, None) != Standing::Service)
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    async fn walk_paths(
+        &self,
+        query: &str,
+        limit: usize,
+        roots: Vec<PathBuf>,
+        kinds: Kinds,
+    ) -> Result<SearchOutcome> {
         let total_roots = roots.len();
-        let mut hits = Vec::new();
-        let mut truncated = false;
-        let mut partial = false;
-        let mut partial_error = None;
-        let mut successful_roots = 0usize;
-        let mut failed_roots = 0usize;
+        let mut readable = Vec::new();
         let mut first_root_error = None;
         for root in roots {
-            let remaining = limit.saturating_sub(hits.len());
-            if remaining == 0 {
-                truncated = true;
-                break;
-            }
-            if deadline.saturating_duration_since(Instant::now()).is_zero() {
-                failed_roots += 1;
-                first_root_error
-                    .get_or_insert_with(|| "local rg path search timed out".to_string());
-                partial = true;
-                break;
-            }
-            let outcome = find_paths_impl(
-                &host_id,
-                &root,
-                &query,
-                remaining,
-                &exclude_globs,
-                max_response_bytes,
-                deadline,
-            )
-            .await;
-            let outcome = match outcome {
-                Ok(outcome) => {
-                    successful_roots += 1;
-                    outcome
+            match ensure_search_root_listable(&root, "find paths") {
+                Ok(()) => readable.push(root),
+                Err(error) => {
+                    first_root_error.get_or_insert_with(|| error.to_string());
                 }
-                Err(err) => {
-                    failed_roots += 1;
-                    first_root_error.get_or_insert_with(|| err.to_string());
-                    partial = true;
-                    continue;
-                }
-            };
-            hits.extend(outcome.hits);
-            partial |= outcome.partial;
-            if partial_error.is_none() {
-                partial_error = outcome.partial_error;
-            }
-            if outcome.truncated {
-                truncated = true;
-                break;
             }
         }
-        if successful_roots == 0 && failed_roots > 0 {
-            return Err(anyhow!(
-                "all selected search roots failed: {}",
-                first_root_error.unwrap_or_else(|| "unknown root error".to_string())
-            ));
+        let failed_roots = total_roots - readable.len();
+        if let Some(error) = first_root_error.filter(|_| readable.is_empty()) {
+            anyhow::bail!("all selected search roots failed: {error}");
         }
-        if failed_roots > 0 && partial_error.is_none() {
-            partial_error = Some(format!(
-                "{failed_roots} of {total_roots} selected search roots failed"
-            ));
-        }
-        hits.sort_by(|a, b| a.path.cmp(&b.path));
-        hits.truncate(limit);
+        // Ends a little before the callers stop waiting, so that the paths found still arrive.
+        let budget = Duration::from_millis(self.limits.overall_timeout_ms);
+        let found = path_walk::find(Walk {
+            roots: readable,
+            wanted: path_walk::Wanted::new(query),
+            limit,
+            max_bytes: self.limits.max_response_bytes,
+            kinds,
+            levels: None,
+            excludes: std::sync::Arc::new(CompiledExclusions::new(&self.exclude_globs)),
+            deadline: Instant::now() + budget - (budget / 10).min(Duration::from_secs(2)),
+        })
+        .await;
+        let mut hits: Vec<SearchHit> = found
+            .paths
+            .into_iter()
+            .map(|path| SearchHit {
+                host_id: self.host_id.clone(),
+                path,
+                ..Default::default()
+            })
+            .collect();
         self.enrich_search_metadata(&mut hits);
+        let partial_error = found.problem.or_else(|| {
+            (failed_roots > 0)
+                .then(|| format!("{failed_roots} of {total_roots} selected search roots failed"))
+        });
         Ok(SearchOutcome {
             hits,
-            truncated,
-            partial,
+            truncated: found.truncated,
+            partial: partial_error.is_some(),
             partial_error,
             failed: false,
         })
@@ -1387,14 +1800,8 @@ impl LocalBackend {
             .into_iter()
             .filter_map(|root| fs::canonicalize(root).ok())
             .collect::<Vec<_>>();
-        let mut truncated = false;
-        let mut partial = false;
-        let mut hits = Vec::new();
-        if requested_paths.is_empty() {
-            let result = self.find_paths_bounded("", max_files, root_names).await?;
-            hits = result.hits;
-            truncated = result.truncated;
-            partial = result.partial;
+        let searched = if requested_paths.is_empty() {
+            configured_roots
         } else {
             let mut canonical_paths = BTreeSet::new();
             for requested in requested_paths {
@@ -1411,36 +1818,26 @@ impl LocalBackend {
                 anyhow::ensure!(path.is_dir(), "duplicate scan path must be a directory");
                 canonical_paths.insert(path);
             }
-            let deadline = Instant::now() + Duration::from_millis(self.limits.overall_timeout_ms);
-            for root in canonical_paths {
-                let remaining = max_files.saturating_sub(hits.len());
-                if remaining == 0 {
-                    truncated = true;
-                    break;
-                }
-                let result = find_paths_impl(
-                    &self.host_id,
-                    &root,
-                    "",
-                    remaining,
-                    &self.exclude_globs,
-                    self.limits.max_response_bytes,
-                    deadline,
-                )
-                .await?;
-                hits.extend(result.hits);
-                partial |= result.partial;
-                if result.truncated {
-                    truncated = true;
-                    break;
-                }
-            }
-        }
+            canonical_paths.into_iter().collect()
+        };
+        let SearchOutcome {
+            hits,
+            truncated,
+            partial,
+            ..
+        } = self
+            .walk_paths("", max_files, searched, Kinds::Files)
+            .await?;
         let mut files = Vec::new();
         let mut bytes_hashed = 0u64;
         let mut skipped_oversized = 0usize;
         let mut skipped_unsafe_paths = 0usize;
         let mut seen_paths = BTreeSet::new();
+        let hit_paths = hits
+            .iter()
+            .map(|hit| PathBuf::from(&hit.path))
+            .collect::<Vec<_>>();
+        let digests = self.index.cached_digests(&hit_paths);
         for hit in &hits {
             let path = PathBuf::from(&hit.path);
             let canonical_path = match fs::canonicalize(&path) {
@@ -1458,40 +1855,26 @@ impl LocalBackend {
                 _ => continue,
             };
             let size = metadata.len();
-            if size > 64 * 1024 * 1024 || bytes_hashed.saturating_add(size) > 512 * 1024 * 1024 {
+            if size > 64 * 1024 * 1024 {
                 skipped_oversized += 1;
                 continue;
             }
-            let mut file = fs::File::open(&canonical_path)
-                .with_context(|| format!("open candidate {}", path.display()))?;
-            let before = file.metadata()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                anyhow::ensure!(
-                    before.dev() == metadata.dev() && before.ino() == metadata.ino(),
-                    "candidate changed while opening: {}",
-                    path.display()
-                );
-            }
-            let mut hasher = Sha256::new();
-            let mut buffer = [0u8; 64 * 1024];
-            loop {
-                let count = file.read(&mut buffer)?;
-                if count == 0 {
-                    break;
+            let (sha256, after) = match digest_source(
+                digests.get(&path),
+                size,
+                crate::index::metadata_mtime_ns(&metadata),
+            ) {
+                DigestSource::Index(sha256) => (sha256, metadata),
+                DigestSource::Disk => {
+                    if bytes_hashed.saturating_add(size) > 512 * 1024 * 1024 {
+                        skipped_oversized += 1;
+                        continue;
+                    }
+                    let hashed = hash_candidate_from_disk(&canonical_path, &metadata, size)?;
+                    bytes_hashed += size;
+                    hashed
                 }
-                hasher.update(&buffer[..count]);
-            }
-            let after = file.metadata()?;
-            anyhow::ensure!(
-                before.len() == after.len()
-                    && before.modified().ok() == after.modified().ok()
-                    && before.len() == size,
-                "candidate changed while hashing: {}",
-                path.display()
-            );
-            bytes_hashed += size;
+            };
             #[cfg(unix)]
             let (allocated_bytes, physical_file_id, hard_link_count) = {
                 use std::os::unix::fs::MetadataExt;
@@ -1507,7 +1890,7 @@ impl LocalBackend {
                 host_id: self.host_id.clone(),
                 path: path.to_string_lossy().to_string(),
                 size,
-                sha256: format!("{:x}", hasher.finalize()),
+                sha256,
                 allocated_bytes,
                 physical_file_id,
                 hard_link_count,
@@ -1578,7 +1961,7 @@ impl LocalBackend {
             .chain(self.root_paths.values().flatten().cloned())
             .collect::<Vec<_>>();
         let abs = normalize_absolute_path_any(&roots, path)?;
-        self.check_selected_roots(std::slice::from_ref(&abs))?;
+        self.admit_roots(std::slice::from_ref(&abs), true)?;
         anyhow::ensure!(abs.is_file(), "not a regular file");
         // Intersect the resolved document with the delegated roots before
         // opening it. A lexical ACL prefix alone admits symlink escapes into
@@ -1670,6 +2053,45 @@ impl LocalBackend {
     }
 }
 
+/// Named paths bypass ripgrep's globs. Apply the existing path policy to
+/// the basename relative to its parent before passing that one file to rg.
+fn wanted_explicit_file(
+    file: &Path,
+    path_globs: &[String],
+    exclude_globs: &[String],
+) -> Result<bool> {
+    let parent = file
+        .parent()
+        .context("selected file has no parent")?
+        .to_path_buf();
+    let wanted = Wanted::new(&[&parent], path_globs, exclude_globs).map_err(|e| anyhow!(e))?;
+    Ok(wanted.wants(file))
+}
+
+/// Settings and the files people name lie near the top of a tree; a home folder has millions of
+/// files below. Start with the settings of all roots, which are few and small, then take the
+/// tops, then go through everything.
+/// This is an order, not a barrier: one slow root must not hold up the others.
+const TOP_LEVELS: usize = 3;
+
+/// A search first looks for a few folders with the name asked for, close to the roots.
+const PROJECT_FOLDERS: usize = 16;
+const PROJECT_LEVELS: usize = 3;
+
+/// How many files one ripgrep process gets by name: a command line has a size limit.
+const NAMED_FILES: usize = 2_000;
+
+fn scan_order<'a>(roots: &[&'a PathBuf]) -> Vec<(&'a PathBuf, Target)> {
+    [
+        Target::Settings(TOP_LEVELS),
+        Target::Tops(TOP_LEVELS),
+        Target::Tree,
+    ]
+    .into_iter()
+    .flat_map(|target| roots.iter().map(move |root| (*root, target.clone())))
+    .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn search_text_impl(
     host_id: &str,
@@ -1679,50 +2101,36 @@ async fn search_text_impl(
     mode: &SearchMode,
     path_globs: &[String],
     exclude_globs: &[String],
+    target: Target,
+    threads: usize,
     max_file_bytes: u64,
-    max_response_bytes: usize,
+    max_output_bytes: usize,
     deadline: Instant,
     sender: tokio::sync::mpsc::Sender<SearchHit>,
 ) -> Result<SearchOutcome> {
     ensure_search_root_listable(root, "start rg search")?;
     let mut command = rg_command().context("live rg unavailable: ripgrep missing")?;
-    command.args([
-        "-n",
-        "--with-filename",
-        "--line-buffered",
-        "--threads=1",
-        "--hidden",
-        "--no-ignore",
-        "--one-file-system",
-    ]);
-    match mode {
-        SearchMode::Ranked | SearchMode::Literal => {
-            command.arg("-F");
-        }
-        SearchMode::CaseInsensitiveLiteral => {
-            command.args(["-F", "-i"]);
-        }
-        SearchMode::Regex => {}
-    }
-    for glob in path_globs {
-        command.arg("--glob").arg(glob);
-    }
-    for glob in exclude_globs {
-        command.arg("--glob").arg(format!("!{glob}"));
-    }
-    command
-        .arg("--max-filesize")
-        .arg(max_file_bytes.to_string())
-        .arg("--")
-        .arg(query)
-        .arg(".");
+    command.args(crate::live_args::live_args(
+        mode,
+        path_globs,
+        exclude_globs,
+        &target,
+        threads,
+        max_file_bytes,
+    ));
     let mut child = command
         .current_dir(root)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("start rg search in {}", root.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // rg may stop reading early on a bad pattern; its own diagnostic explains that.
+        let patterns = crate::secret_search::pattern_lines(query);
+        let _ = stdin.write_all(patterns.as_bytes()).await;
+    }
     let Some(mut stdout) = child.stdout.take() else {
         terminate_child(&mut child).await;
         return Err(anyhow!("rg search did not provide stdout"));
@@ -1757,10 +2165,9 @@ async fn search_text_impl(
     });
     let mut pending = Vec::new();
     let mut stdout_bytes = 0usize;
-    // A zero response limit is the existing configuration convention for an
-    // unbounded response. Otherwise, cap the total bytes consumed from this
+    // A zero limit means no bound. Otherwise, cap the total bytes consumed from this
     // rg invocation and stop as soon as the global match/byte bound is met.
-    let byte_limit = (max_response_bytes != 0).then_some(max_response_bytes);
+    let byte_limit = (max_output_bytes != 0).then_some(max_output_bytes);
     let mut stopped_early = false;
     let mut sent_hits = false;
     let mut buffer = [0u8; 8192];
@@ -1797,9 +2204,16 @@ async fn search_text_impl(
             break;
         }
         stdout_bytes = stdout_bytes.saturating_add(read);
+        // Only the new bytes can hold a line end: a line may be megabytes long.
+        let mut unread = pending.len();
         pending.extend_from_slice(&buffer[..read]);
 
-        while let Some(line_end) = pending.iter().position(|byte| *byte == b'\n') {
+        while let Some(line_end) = pending[unread..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map(|found| unread + found)
+        {
+            unread = 0;
             let line = pending.drain(..=line_end).collect::<Vec<_>>();
             let hit = match search_hit_from_rg_line(
                 host_id,
@@ -1875,7 +2289,13 @@ async fn search_text_impl(
             return Err(anyhow!("rg search diagnostics exceeded 65536 bytes"));
         }
         if status.code() == Some(2) {
-            if !(all_diagnostics_benign || permission_only_traversal_diagnostic(&stderr)) {
+            // A named file that is gone leaves no message.
+            let quiet = matches!(target, Target::Files(_)) && stderr.is_empty();
+            if matches!(target, Target::ExactFile(_))
+                || !(quiet
+                    || all_diagnostics_benign
+                    || permission_only_traversal_diagnostic(&stderr))
+            {
                 let diagnostic = non_readable_traversal_diagnostic(&stderr).ok_or_else(|| {
                     anyhow!(
                         "rg search failed with {}: {}",
@@ -1947,6 +2367,8 @@ fn ensure_search_root_listable(root: &Path, operation: &str) -> Result<()> {
     fs::read_dir(root).with_context(|| format!("{operation} in {}", root.display()))?;
     fs::canonicalize(root.join("."))
         .with_context(|| format!("{operation} in {}", root.display()))?;
+    // Names can be read here, but nothing below can be opened.
+    fs::metadata(root.join(".")).with_context(|| format!("{operation} in {}", root.display()))?;
     Ok(())
 }
 
@@ -1972,17 +2394,23 @@ async fn search_hit_from_rg_line(
     };
     let abs = root.join(strip_current_dir_prefix(rel_path));
     let remaining = deadline.saturating_duration_since(Instant::now());
-    let context = if context_lines == 0 {
+    let own_line = || {
         vec![MatchLine {
             line_number: line_no,
             text: text.to_owned(),
         }]
-    } else {
-        timeout(remaining, read_context(&abs, line_no, context_lines))
-            .await
-            .map_err(|_| anyhow!("rg search timed out"))??
     };
-    Ok(Some(SearchHit {
+    let context =
+        if context_lines == 0 || crate::secret_search::is_secret_file(&abs.display().to_string()) {
+            own_line()
+        } else {
+            // A file that is not UTF-8 or has just gone must not end the search of the rest.
+            timeout(remaining, read_context(&abs, line_no, context_lines))
+                .await
+                .map_err(|_| anyhow!("rg search timed out"))?
+                .unwrap_or_else(|_| own_line())
+        };
+    let hit = SearchHit {
         live_rg: true,
         score: None,
         host_id: host_id.to_string(),
@@ -1990,214 +2418,14 @@ async fn search_hit_from_rg_line(
         line_number: line_no,
         context,
         text: text.to_string(),
-        column: match mode {
-            SearchMode::Regex => 1,
-            SearchMode::Ranked | SearchMode::Literal => {
-                text.find(query).map(|index| index + 1).unwrap_or(1)
-            }
-            SearchMode::CaseInsensitiveLiteral => text
-                .to_ascii_lowercase()
-                .find(&query.to_ascii_lowercase())
-                .map(|index| index + 1)
-                .unwrap_or(1),
-        },
         ..Default::default()
-    }))
-}
-
-async fn find_paths_impl(
-    host_id: &str,
-    root: &Path,
-    query: &str,
-    limit: usize,
-    exclude_globs: &[String],
-    max_response_bytes: usize,
-    deadline: Instant,
-) -> Result<SearchOutcome> {
-    ensure_search_root_listable(root, "run rg --files")?;
-    let Some(mut command) = rg_command() else {
-        return Err(anyhow!(
-            "path search requires rg; install ripgrep (text search falls back to grep)"
-        ));
     };
-    command
-        .arg("--files")
-        .arg("--hidden")
-        .arg("--no-ignore")
-        .arg("--one-file-system");
-    for glob in exclude_globs {
-        command.arg("--glob").arg(format!("!{glob}"));
-    }
-    let mut child = command
-        .arg(".")
-        .current_dir(root)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| "run rg --files")?;
-    let Some(mut stdout) = child.stdout.take() else {
-        terminate_child(&mut child).await;
-        return Err(anyhow!("rg --files did not provide stdout"));
-    };
-    let Some(mut stderr) = child.stderr.take() else {
-        terminate_child(&mut child).await;
-        return Err(anyhow!("rg --files did not provide stderr"));
-    };
-    let stderr_task = tokio::spawn(async move {
-        let mut bytes = Vec::new();
-        stderr.read_to_end(&mut bytes).await.map(|_| bytes)
-    });
-    let mut hits = Vec::new();
-    let mut pending = Vec::new();
-    let mut stdout_bytes = 0usize;
-    let byte_limit = (max_response_bytes != 0).then_some(max_response_bytes);
-    let mut stopped_early = limit == 0;
-    let mut buffer = [0u8; 8192];
-
-    while !stopped_early {
-        let read_size = match byte_limit {
-            Some(byte_limit) => {
-                let remaining_bytes = byte_limit.saturating_sub(stdout_bytes);
-                if remaining_bytes == 0 {
-                    stopped_early = true;
-                    break;
-                }
-                remaining_bytes.min(buffer.len())
-            }
-            None => buffer.len(),
-        };
-        let read = match timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            stdout.read(&mut buffer[..read_size]),
-        )
-        .await
-        {
-            Ok(Ok(read)) => read,
-            Ok(Err(err)) => {
-                terminate_child(&mut child).await;
-                return Err(err).context("read rg path output");
-            }
-            Err(_) => {
-                terminate_child(&mut child).await;
-                return Err(anyhow!("rg path search timed out"));
-            }
-        };
-        if read == 0 {
-            break;
-        }
-        stdout_bytes = stdout_bytes.saturating_add(read);
-        pending.extend_from_slice(&buffer[..read]);
-
-        while let Some(line_end) = pending.iter().position(|byte| *byte == b'\n') {
-            let line = pending.drain(..=line_end).collect::<Vec<_>>();
-            if let Some(hit) = path_hit_from_rg_line(host_id, root, query, &line) {
-                hits.push(hit);
-            }
-            if hits.len() >= limit {
-                stopped_early = true;
-                break;
-            }
-        }
-    }
-
-    if !stopped_early && !pending.is_empty() {
-        if let Some(hit) = path_hit_from_rg_line(host_id, root, query, &pending) {
-            hits.push(hit);
-        }
-    }
-
-    drop(stdout);
-    if stopped_early {
-        terminate_child(&mut child).await;
-    } else {
-        let status = match timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            child.wait(),
-        )
-        .await
-        {
-            Ok(Ok(status)) => status,
-            Ok(Err(err)) => return Err(err).context("wait for rg --files"),
-            Err(_) => {
-                terminate_child(&mut child).await;
-                return Err(anyhow!("rg path search timed out"));
-            }
-        };
-        let stderr = stderr_task
-            .await
-            .context("collect rg --files diagnostics")??;
-        if status.code() == Some(2) {
-            if !permission_only_traversal_diagnostic(&stderr) {
-                let diagnostic = non_readable_traversal_diagnostic(&stderr).ok_or_else(|| {
-                    anyhow!(
-                        "rg --files failed with {}: {}",
-                        status,
-                        String::from_utf8_lossy(&stderr).trim()
-                    )
-                })?;
-                return Ok(SearchOutcome {
-                    hits,
-                    truncated: false,
-                    partial: true,
-                    partial_error: Some(diagnostic),
-                    failed: true,
-                });
-            }
-        } else if !status.success() && status.code() != Some(1) {
-            return Err(anyhow!("rg --files failed with {}", status));
-        }
-    }
-    Ok(SearchOutcome {
-        hits,
-        truncated: stopped_early,
-        partial: false,
-        partial_error: None,
-        failed: false,
-    })
-}
-
-fn path_hit_from_rg_line(
-    host_id: &str,
-    root: &Path,
-    query: &str,
-    raw_line: &[u8],
-) -> Option<SearchHit> {
-    let line = String::from_utf8_lossy(raw_line);
-    let line = line.strip_suffix('\n').unwrap_or(&line);
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    if !path_query_matches(query, line) {
-        return None;
-    }
-    let reported_path = Path::new(strip_current_dir_prefix(line));
-    let abs = if reported_path.is_absolute() {
-        reported_path.to_path_buf()
-    } else {
-        root.join(reported_path)
-    };
-    Some(SearchHit {
-        score: None,
-        host_id: host_id.to_string(),
-        path: abs.display().to_string(),
-        line_number: 0,
-        context: Vec::new(),
-        text: String::new(),
-        column: 0,
-        ..Default::default()
-    })
-}
-
-fn path_query_matches(pattern: &str, path: &str) -> bool {
-    if pattern.contains('*') || pattern.contains('?') {
-        return Glob::new(pattern)
-            .map(|glob| glob.compile_matcher().is_match(path))
-            .unwrap_or(false);
-    }
-    path.contains(pattern)
+    let hit = hit.with_column(query, mode);
+    Ok(crate::secret_search::visible_hit(hit, query, mode))
 }
 
 fn parse_rg_line(line: &str) -> Option<(&str, usize, &str)> {
-    let (path, rest) = line.split_once(':')?;
+    let (path, rest) = line.split_once('\0')?;
     let (line_no, text) = rest.split_once(':')?;
     Some((path, line_no.parse().ok()?, text))
 }
@@ -2246,9 +2474,9 @@ fn normalize_absolute_path_any(roots: &[PathBuf], path: &Path) -> Result<PathBuf
 }
 
 // Directory browsing checks many siblings; compile each rule once per listing.
-struct CompiledExclusions(Vec<globset::GlobMatcher>);
+pub(crate) struct CompiledExclusions(Vec<globset::GlobMatcher>);
 impl CompiledExclusions {
-    fn new(patterns: &[String]) -> Self {
+    pub(crate) fn new(patterns: &[String]) -> Self {
         Self(
             patterns
                 .iter()
@@ -2269,7 +2497,7 @@ impl CompiledExclusions {
         })
     }
 
-    fn matches(&self, relative: &Path) -> bool {
+    pub(crate) fn matches(&self, relative: &Path) -> bool {
         let path = relative.to_string_lossy().replace('\\', "/");
         self.0.iter().any(|matcher| matcher.is_match(&path))
     }
@@ -2282,15 +2510,39 @@ pub(crate) fn resolves_within(path: &Path, roots: &[PathBuf]) -> bool {
         .any(|root| path.starts_with(root))
 }
 
-fn excluded_path(path: &Path, roots: &[PathBuf], exclude_globs: &[String]) -> bool {
+// Pure admission rules: no I/O, so the owner boundary decision is unit-tested
+// on its own. Owner-excluded roots are dropped; owner_roots = None admits all.
+fn admissible_roots(
+    requested: &[PathBuf],
+    owner_roots: Option<&[PathBuf]>,
+    exclude_globs: &[String],
+) -> Vec<PathBuf> {
+    let Some(roots) = owner_roots else {
+        return requested.to_vec();
+    };
+    let exclusions = CompiledExclusions::new(exclude_globs);
+    requested
+        .iter()
+        .filter(|path| !excluded_path(path, roots, &exclusions))
+        .cloned()
+        .collect()
+}
+
+// An explicit request is rejected only when it named roots and none survived.
+fn rejects_explicit_roots(explicit: bool, requested: &[PathBuf], admitted: &[PathBuf]) -> bool {
+    explicit && !requested.is_empty() && admitted.is_empty()
+}
+
+fn excluded_path(path: &Path, roots: &[PathBuf], exclusions: &CompiledExclusions) -> bool {
     roots
         .iter()
         .filter(|root| path.starts_with(root))
         .max_by_key(|root| root.components().count())
         .and_then(|root| path.strip_prefix(root).ok())
-        .is_some_and(|relative| excluded_relative_path(relative, exclude_globs))
+        .is_some_and(|relative| exclusions.matches(relative))
 }
 
+#[cfg(test)]
 fn excluded_relative_path(path: &Path, exclude_globs: &[String]) -> bool {
     CompiledExclusions::new(exclude_globs).matches(path)
 }
@@ -2313,6 +2565,24 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_then_tops_of_all_roots_are_scanned_before_any_depth() {
+        let (home, etc) = (PathBuf::from("/home"), PathBuf::from("/etc"));
+        assert_eq!(
+            scan_order(&[&home, &etc]),
+            [
+                (&home, Target::Settings(TOP_LEVELS)),
+                (&etc, Target::Settings(TOP_LEVELS)),
+                (&home, Target::Tops(TOP_LEVELS)),
+                (&etc, Target::Tops(TOP_LEVELS)),
+                (&home, Target::Tree),
+                (&etc, Target::Tree),
+            ]
+        );
+    }
+
     #[test]
     fn nested_build_directory_itself_is_excluded() {
         let globs = vec!["**/target/**".to_owned(), "**/.cache/**".to_owned()];
@@ -2326,6 +2596,42 @@ mod tests {
             "src/pkg/targeted".as_ref(),
             &globs
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hot_index_cannot_reuse_primary_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let primary = temp.path().join("index.sqlite3");
+        let requested = temp.path().join("missing/index.sqlite3");
+        assert_eq!(colocated_hot_index_path(&primary, &requested), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hot_index_uses_primary_storage_when_requested_parent_is_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let primary = temp.path().join("index").join("projects.sqlite3");
+        fs::create_dir_all(primary.parent().unwrap()).unwrap();
+        let requested = temp.path().join("missing-mount").join("docker.sqlite3");
+
+        assert_eq!(
+            colocated_hot_index_path(&primary, &requested),
+            Some(primary.parent().unwrap().join("docker.sqlite3"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hot_index_preserves_requested_path_on_same_filesystem() {
+        let temp = tempfile::tempdir().unwrap();
+        let primary = temp.path().join("index.sqlite3");
+        let requested = temp.path().join("hot.sqlite3");
+
+        assert_eq!(
+            colocated_hot_index_path(&primary, &requested),
+            Some(requested)
+        );
     }
 
     #[tokio::test]
@@ -2449,7 +2755,8 @@ mod tests {
                         )
                         .await
                 });
-                let hit = tokio::time::timeout(Duration::from_millis(1200), rx.recv()).await;
+                // Sooner than the scan ends (3 s), yet long enough for a busy CI machine.
+                let hit = tokio::time::timeout(Duration::from_millis(2500), rx.recv()).await;
                 drop(writer);
                 task.abort();
                 assert!(
@@ -2464,7 +2771,7 @@ mod tests {
         let rg = temp.path().join("rg");
         fs::write(
             &rg,
-            "#!/bin/sh\nprintf './doc:1:marker\\n'\nexec /bin/sleep 3\n",
+            "#!/bin/sh\nprintf './doc\\0001:marker\\n'\nexec /bin/sleep 3\n",
         )
         .unwrap();
         fs::set_permissions(&rg, fs::Permissions::from_mode(0o700)).unwrap();
@@ -2475,6 +2782,83 @@ mod tests {
                 "--nocapture",
             ])
             .env("GREPMESH_TEST_BLOCKED_INDEX", temp.path())
+            .env("GREPMESH_TEST_RG_PATH", rg)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// On a home of millions of files the scan of the tree does not end within one search.
+    #[cfg(unix)]
+    #[test]
+    fn recent_changes_and_settings_are_found_before_the_tree_is_read() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command, time::Duration};
+        if let Some(dir) = std::env::var_os("GREPMESH_TEST_RECENT") {
+            let root = std::path::PathBuf::from(dir);
+            let limits = Default::default();
+            let mut backend = super::LocalBackend::new("test", &root, limits);
+            let database = root.join("index.sqlite3");
+            backend.index = crate::index::IndexManager::cached_test_index(&root, database, &[]);
+            backend.index.queue_change(&root.join("a/gone.txt"), false);
+            backend
+                .index
+                .queue_change(&root.join("a/b/c/d/e/new.txt"), false);
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let found = runtime
+                .block_on(backend.search_text_parallel(
+                    "marker",
+                    10,
+                    10,
+                    0,
+                    super::SearchMode::Literal,
+                    vec![],
+                    vec![],
+                    Duration::from_secs(2),
+                    None,
+                ))
+                .unwrap();
+            let paths: Vec<_> = found.hits.iter().map(|hit| hit.path.clone()).collect();
+            let wanted = [
+                "a/b/c/d/e/new.txt",
+                "app/.token",
+                "app/settings.json",
+                "app/settings.json.bak-1",
+            ]
+            .map(|name| root.join(name).display().to_string());
+            assert_eq!(paths, wanted, "{found:?}");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let deep = temp.path().join("a/b/c/d/e");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("new.txt"), "marker\n").unwrap();
+        fs::create_dir(temp.path().join("app")).unwrap();
+        for name in [
+            "settings.json",
+            "settings.json.bak-1",
+            ".token",
+            "other.log",
+        ] {
+            fs::write(temp.path().join("app").join(name), "marker\n").unwrap();
+        }
+        let rg = temp.path().join("rg");
+        fs::write(
+            &rg,
+            "#!/bin/sh\ncase \"$*\" in *' --type settings '*) ;; *' -- .') exec /bin/sleep 5;; esac\nexec rg \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&rg, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backend::tests::recent_changes_and_settings_are_found_before_the_tree_is_read",
+                "--nocapture",
+            ])
+            .env("GREPMESH_TEST_RECENT", temp.path())
             .env("GREPMESH_TEST_RG_PATH", rg)
             .output()
             .unwrap();
@@ -2538,7 +2922,11 @@ mod tests {
             fs::write(path.join("doc"), "marker\n").unwrap();
         }
         let rg = temp.path().join("rg");
-        fs::write(&rg, "#!/bin/sh\n/bin/sleep 1\nprintf './doc:1:marker\\n'\n").unwrap();
+        fs::write(
+            &rg,
+            "#!/bin/sh\n/bin/sleep 1\nprintf './doc\\0001:marker\\n'\n",
+        )
+        .unwrap();
         fs::set_permissions(&rg, fs::Permissions::from_mode(0o700)).unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -2555,6 +2943,91 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[tokio::test]
+    async fn owner_default_search_skips_excluded_roots_instead_of_failing() {
+        let temp = tempfile::tempdir().unwrap();
+        let owner = temp.path().to_path_buf();
+        let docs = owner.join("docs");
+        let sdk = owner.join("Android").join("Sdk");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(sdk.join("platform-tools")).unwrap();
+        let doc = docs.join("owner-fail-open-needle.txt");
+        std::fs::write(&doc, "owner-fail-open-needle\n").unwrap();
+        let backend = super::LocalBackend {
+            host_id: "test".into(),
+            root: owner.clone(),
+            root_paths: std::collections::BTreeMap::from([
+                ("owner".into(), vec![owner.clone()]),
+                ("projects".into(), vec![docs.clone(), sdk.clone()]),
+                ("sdk".into(), vec![sdk.clone()]),
+            ]),
+            limits: Default::default(),
+            exclude_globs: crate::config::default_exclude_globs(),
+            index: crate::index::IndexManager::disabled(),
+            remote_index: None,
+        };
+        assert_eq!(
+            backend.selected_roots(&[]).unwrap(),
+            vec![docs.clone()],
+            "default search roots must drop the excluded SDK root"
+        );
+        let found = backend
+            .find_paths_bounded("owner-fail-open-needle", 5, Vec::new())
+            .await
+            .expect("default search must not fail on an excluded default root");
+        assert!(
+            found
+                .hits
+                .iter()
+                .any(|hit| hit.path == doc.display().to_string()),
+            "default search must find the doc under the admitted root"
+        );
+        assert!(
+            backend.selected_roots(&["sdk".into()]).is_err(),
+            "an explicitly requested excluded root must still fail"
+        );
+    }
+
+    #[test]
+    fn admissible_roots_drops_only_owner_excluded_roots() {
+        let globs = vec!["**/Android/Sdk/**".to_owned()];
+        let owner = vec![std::path::PathBuf::from("/Users")];
+        let docs = std::path::PathBuf::from("/Users/me/docs");
+        let sdk = std::path::PathBuf::from("/Users/me/Android/Sdk");
+        let requested = vec![docs.clone(), sdk.clone()];
+        assert_eq!(
+            super::admissible_roots(&requested, Some(&owner), &globs),
+            vec![docs.clone()]
+        );
+        assert_eq!(super::admissible_roots(&requested, None, &globs), requested);
+        assert!(super::admissible_roots(&[], Some(&owner), &globs).is_empty());
+    }
+
+    #[test]
+    fn explicit_roots_are_rejected_only_when_all_requested_are_excluded() {
+        let docs = std::path::PathBuf::from("/Users/me/docs");
+        let sdk = std::path::PathBuf::from("/Users/me/Android/Sdk");
+        let cases = [
+            (false, vec![sdk.clone()], vec![], false),
+            (true, vec![], vec![], false),
+            (true, vec![sdk.clone()], vec![], true),
+            (
+                true,
+                vec![docs.clone(), sdk.clone()],
+                vec![docs.clone()],
+                false,
+            ),
+            (true, vec![docs.clone()], vec![docs.clone()], false),
+        ];
+        for (explicit, requested, admitted, expected) in cases {
+            assert_eq!(
+                super::rejects_explicit_roots(explicit, &requested, &admitted),
+                expected,
+                "requested={requested:?} admitted={admitted:?}"
+            );
+        }
     }
 
     #[test]
@@ -2606,6 +3079,55 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(duplicate_hashes.len(), 1);
         assert!(first.exists() && second.exists() && unique.exists());
+    }
+
+    #[tokio::test]
+    async fn find_duplicates_takes_digests_from_the_index_without_reading_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("docs");
+        std::fs::create_dir_all(&root).unwrap();
+        let first = root.join("first.md");
+        let second = root.join("second.md");
+        std::fs::write(&first, b"same content").unwrap();
+        std::fs::write(&second, b"same content").unwrap();
+        let index = crate::index::IndexManager::cached_test_index(
+            &root,
+            temp.path().join("index.sqlite"),
+            &[
+                (first.as_path(), "same content"),
+                (second.as_path(), "same content"),
+            ],
+        );
+        // Replace each file with same-length different bytes and restore its
+        // recorded mtime. Size and mtime still match the index, so only a disk
+        // read could observe the change.
+        for path in [&first, &second] {
+            let mtime = std::fs::metadata(path).unwrap().modified().unwrap();
+            std::fs::write(path, b"changed text").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        }
+        let backend = super::LocalBackend {
+            host_id: "test".into(),
+            root: root.clone(),
+            root_paths: std::collections::BTreeMap::from([("docs".into(), vec![root.clone()])]),
+            limits: Default::default(),
+            exclude_globs: Vec::new(),
+            index,
+            remote_index: None,
+        };
+        let scan = backend
+            .find_duplicates_bounded(10, vec!["docs".into()], vec![root])
+            .await
+            .unwrap();
+        let expected = crate::index::body_content_hash("same content");
+        assert_eq!(scan.files.len(), 2);
+        assert!(scan.files.iter().all(|file| file.sha256 == expected));
+        assert_eq!(scan.bytes_hashed, 0);
     }
 
     #[cfg(unix)]
@@ -2684,7 +3206,7 @@ mod tests {
         let command = temp.path().join("rg");
         fs::write(
             &command,
-            "#!/bin/bash\necho $$ > pid\nprintf './doc:1:marker\\n'\nexec /bin/sleep 20\n",
+            "#!/bin/bash\necho $$ > pid.$$; mv pid.$$ pid\nprintf './doc\\0001:marker\\n'\nexec /bin/sleep 20\n",
         )
         .unwrap();
         fs::set_permissions(command, fs::Permissions::from_mode(0o700)).unwrap();

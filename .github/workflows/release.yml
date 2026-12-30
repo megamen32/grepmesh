@@ -94,6 +94,7 @@ jobs:
           elif [[ "${{ matrix.target }}" == "macos-aarch64" ]]; then
             export CC="$(xcrun --find clang)"
             cargo build --release --locked --target "${{ matrix.rust_target }}" --features ocr-coreml
+            cargo test --release --locked --target "${{ matrix.rust_target }}" --features ocr-coreml --lib watcher_recovers_children_created_before_subtree_arrives -- --nocapture
           elif [[ "${{ matrix.target }}" == "linux-x86_64" ]]; then
             cargo build --release --locked --target "${{ matrix.rust_target }}" --features ocr-cuda
           else

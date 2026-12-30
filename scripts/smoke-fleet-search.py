@@ -110,7 +110,7 @@ def main():
         case = hosts[host]
         tool = case.get("tool", "search")
         with Session(origin, path, token) as child:
-            args = {"query":case["query"], "hosts":[host], "max_matches":20, "verbose":True}
+            args = {"query":case["query"], "hosts":[host], "max_matches":20, "verbose":True, "wait_ms":500}
             if case.get("root"):
                 args.update(mode="literal", roots=[case["root"]], path_globs=["**/" + case["file"]])
             if tool == "find_paths":

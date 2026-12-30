@@ -207,11 +207,12 @@ impl LocalBackend {
                 &roots,
                 &request.path_globs,
                 &backend.exclude_globs,
+                backend.limits.result_limit(Some(request.limit)),
                 deadline,
                 |path, indexed_body| {
                     if Instant::now() >= deadline {
                         outcome.partial = true;
-                        return;
+                        return false;
                     }
                     // Plain-text citations are verified against current bytes. Extracted
                     // PDF/OCR text cannot claim physical source line numbers.
@@ -222,15 +223,15 @@ impl LocalBackend {
                     });
                     let Ok(bytes) = current else {
                         outcome.partial = true;
-                        return;
+                        return false;
                     };
                     if bytes.len() as u64 > max_file_bytes || bytes.contains(&0) {
                         outcome.partial = true;
-                        return;
+                        return false;
                     }
                     let Ok(body) = String::from_utf8(bytes) else {
                         outcome.partial = true;
-                        return;
+                        return false;
                     };
                     if body != indexed_body {
                         outcome.partial = true;
@@ -243,18 +244,19 @@ impl LocalBackend {
                                 .warnings
                                 .push("changed source omitted until index catches up".into());
                         }
-                        return;
+                        return false;
                     }
-                    if let Some(hit) = score_document(
+                    let hit = score_document(
                         &backend.host_id,
                         &path,
                         &body,
                         &terms,
                         request.context_lines.min(12),
                         snapshot.generation,
-                    ) {
-                        outcome.hits.push(hit);
-                    }
+                    );
+                    let answers = hit.is_some();
+                    outcome.hits.extend(hit);
+                    answers
                 },
             );
             match result {
@@ -305,7 +307,7 @@ impl LocalBackend {
                     RankedCoverage::StrongMatch => {}
                 }
             }
-            let limit = request.limit.min(backend.limits.max_results);
+            let limit = backend.limits.result_limit(Some(request.limit));
             outcome.truncated |= outcome.hits.len() > limit;
             outcome.hits.truncate(limit);
             let mut response_bytes = 0;
@@ -435,7 +437,7 @@ fn open_regular_source(path: &std::path::Path) -> std::io::Result<fs::File> {
 /// Matching remains the caller's literal/regex mode; this is not query rewriting.
 pub(crate) fn rank_search_hits(
     query: &str,
-    _mode: &crate::backend::SearchMode,
+    mode: &crate::backend::SearchMode,
     hits: &mut [crate::backend::SearchHit],
 ) {
     let terms = query_terms(query).unwrap_or_default();
@@ -464,10 +466,15 @@ pub(crate) fn rank_search_hits(
             .unwrap_or(0.0)
         });
     }
+    let taste = crate::standing::Taste::of(query, mode);
+    let standings: std::collections::BTreeMap<String, _> = hits
+        .iter()
+        .map(|hit| (hit.path.clone(), taste.standing(&hit.path)))
+        .collect();
     hits.sort_by(|a, b| {
-        b.score
-            .unwrap_or(0.0)
-            .total_cmp(&a.score.unwrap_or(0.0))
+        standings[&a.path]
+            .cmp(&standings[&b.path])
+            .then(b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0)))
             .then(a.host_id.cmp(&b.host_id))
             .then(a.path.cmp(&b.path))
             .then(a.line_number.cmp(&b.line_number))
@@ -1363,6 +1370,78 @@ mod tests {
         assert_eq!(result.hits[1].score, isolated.hits[1].score);
     }
 
+    #[test]
+    fn only_a_search_without_an_exact_mode_puts_program_state_last() {
+        use crate::backend::{SearchHit, SearchMode};
+        let first = |mode| {
+            let hit = |path: &str, text: &str| SearchHit {
+                path: path.into(),
+                text: text.into(),
+                ..Default::default()
+            };
+            let mut hits = [
+                hit(
+                    "/r/readme.md",
+                    "one needle in a very long line of other words",
+                ),
+                hit("/r/needle-state.json", "needle needle needle"),
+            ];
+            rank_search_hits("needle", &mode, &mut hits);
+            hits[0].path.clone()
+        };
+        assert_eq!(first(SearchMode::Ranked), "/r/readme.md");
+        assert_eq!(first(SearchMode::Literal), "/r/needle-state.json");
+        assert_eq!(first(SearchMode::Regex), "/r/needle-state.json");
+    }
+
+    #[tokio::test]
+    async fn documents_with_every_word_are_found_among_many_with_a_common_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let wanted = temp.path().join("zz-design.md");
+        let documents: Vec<_> = (0..300)
+            .map(|i| {
+                (
+                    temp.path().join(format!("a{i:04}.md")),
+                    format!("the plan {i}\n"),
+                )
+            })
+            .chain([(wanted.clone(), "exmanager architecture plan\n".to_owned())])
+            .collect();
+        for (path, body) in &documents {
+            fs::write(path, body).unwrap();
+        }
+        let refs: Vec<_> = documents
+            .iter()
+            .map(|(p, b)| (p.as_path(), b.as_str()))
+            .collect();
+        let backend = fixture_backend(temp.path(), &refs);
+        let mut asked = request(temp.path(), "exmanager architecture plan");
+        asked.path_globs = vec!["*.md".into()];
+        let result = backend.ranked_search_bounded(asked).await.unwrap();
+        assert!(!result.partial, "{:?}", result.warnings);
+        assert_eq!(result.hits[0].path, wanted.display().to_string());
+    }
+
+    #[tokio::test]
+    async fn a_document_too_large_to_rank_does_not_end_the_search() {
+        let temp = tempfile::tempdir().unwrap();
+        let large = temp.path().join("a.md");
+        let small = temp.path().join("b.md");
+        let body = "index repair\n".repeat(90_000);
+        fs::write(&large, &body).unwrap();
+        fs::write(&small, "index repair\n").unwrap();
+        let backend = fixture_backend(
+            temp.path(),
+            &[(&large, body.as_str()), (&small, "index repair\n")],
+        );
+        let mut asked = request(temp.path(), "index repair");
+        asked.path_globs = vec!["*.md".into()];
+        let result = backend.ranked_search_bounded(asked).await.unwrap();
+        assert!(result.partial);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].path, small.display().to_string());
+    }
+
     #[tokio::test]
     async fn ranked_sqlite_multiword_filename_and_stale_source() {
         let temp = tempfile::tempdir().unwrap();
@@ -1401,6 +1480,85 @@ mod tests {
         let mut invalid = request(temp.path(), "index repair");
         invalid.roots = vec!["not-a-configured-root".into()];
         assert!(backend.ranked_search_bounded(invalid).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn ranked_exact_basename_ignores_unmatched_stale_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let stale = root.join("a").join("README.md");
+        let matched = root.join("b").join("README.md");
+        let denied = root.join("c").join("README.md");
+        let named = root.join("d").join("unusualcanary.rs");
+        for path in [&stale, &matched, &denied, &named] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        fs::write(&stale, "unrelated\n").unwrap();
+        fs::write(&matched, "unusualcanary definition\n").unwrap();
+        fs::write(&denied, "unusualcanary unusualcanary\n").unwrap();
+        fs::write(&named, "filename evidence\n").unwrap();
+        let backend = fixture_backend(
+            root,
+            &[
+                (&stale, "unrelated\n"),
+                (&matched, "unusualcanary definition\n"),
+                (&denied, "unusualcanary unusualcanary\n"),
+                (&named, "filename evidence\n"),
+            ],
+        );
+        // The stale document has the requested basename but is irrelevant to
+        // the term. It must not force a partial result.
+        fs::write(&stale, "still unrelated, now changed\n").unwrap();
+        let mut exact = request(root, "unusualcanary");
+        exact.path_globs = vec![
+            "**/README.md".into(),
+            "**/unusualcanary.rs".into(),
+            "!**/c/**".into(),
+        ];
+        let exact = backend.ranked_search_bounded(exact).await.unwrap();
+        let mut general = request(root, "unusualcanary");
+        general.path_globs = vec!["**/*.md".into(), "**/*.rs".into(), "!**/c/**".into()];
+        let general = backend.ranked_search_bounded(general).await.unwrap();
+        assert!(!exact.partial, "{:?}", exact.warnings);
+        assert!(!general.partial, "{:?}", general.warnings);
+        assert_eq!(exact.hits.len(), 2);
+        assert_eq!(exact.hits.len(), general.hits.len());
+        for (exact, general) in exact.hits.iter().zip(&general.hits) {
+            assert_eq!(exact.path, general.path);
+            assert_eq!(exact.score, general.score);
+        }
+    }
+
+    #[tokio::test]
+    async fn ranked_dense_basename_falls_back_without_truncating_matching_docs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        // More exact-name candidates than the bounded SQL prefilter admits.
+        // The only term match comes last in path order.
+        let documents: Vec<_> = (0..131)
+            .map(|i| {
+                let path = root.join(format!("repo-{i:03}")).join("README.md");
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let body = if i == 130 {
+                    "unusualcanary definition\n"
+                } else {
+                    "unrelated\n"
+                };
+                fs::write(&path, body).unwrap();
+                (path, body)
+            })
+            .collect();
+        let refs: Vec<_> = documents
+            .iter()
+            .map(|(path, body)| (path.as_path(), *body))
+            .collect();
+        let backend = fixture_backend(root, &refs);
+        let mut exact = request(root, "unusualcanary");
+        exact.path_globs = vec!["**/README.md".into()];
+        let result = backend.ranked_search_bounded(exact).await.unwrap();
+        assert!(!result.partial, "{:?}", result.warnings);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].path, documents[130].0.display().to_string());
     }
 
     #[cfg(unix)]

@@ -1,6 +1,7 @@
-use crate::compute_client::{mesh_input_limit, ComputeClient, MAX_PARALLEL_OCR};
+use crate::compute_client::{ComputeClient, MAX_PARALLEL_OCR};
 use crate::config::OcrConfig;
 use crate::index::PersistentIndex;
+use crate::media_limits::Limits;
 use anyhow::{anyhow, Context, Result};
 use image::ImageFormat;
 use oar_ocr::{
@@ -41,9 +42,11 @@ fn gpu_detection_config(config: &OcrConfig) -> Option<TextDetectionConfig> {
 
 pub struct OcrEngine {
     config: OcrConfig,
+    limits: Limits,
     pipeline: Mutex<Option<OcrRuntime>>,
     mesh: Mutex<Vec<ComputeClient>>,
     deferred: Mutex<BTreeSet<PathBuf>>,
+    retry_wake: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>>,
     active_paths: Mutex<BTreeSet<PathBuf>>,
     last_retry: Mutex<Instant>,
     retry_cursor: Mutex<Option<PathBuf>>,
@@ -51,6 +54,8 @@ pub struct OcrEngine {
     metadata_retry_cursor: Mutex<Option<PathBuf>>,
     deferred_overflow: AtomicBool,
     pending_store: Mutex<Option<PersistentIndex>>,
+    #[cfg(unix)]
+    mesh_batch: crate::mesh_ocr_task::Batch,
     pending_store_healthy: AtomicBool,
     pending_store_load_failed: AtomicBool,
     undurable: Mutex<BTreeSet<PathBuf>>,
@@ -126,15 +131,24 @@ impl OcrEngine {
             .unwrap_or(false)
     }
     pub fn new(config: OcrConfig) -> Option<Self> {
+        let limits = Limits::new(&config, &Default::default(), &Default::default());
+        Self::with_limits(config, limits)
+    }
+
+    pub(crate) fn with_limits(config: OcrConfig, limits: Limits) -> Option<Self> {
         let claimed = Arc::new(Mutex::new(BTreeSet::new()));
         let clients = (0..MAX_PARALLEL_OCR)
-            .map(|_| ComputeClient::with_shared_workers(config.clone(), Arc::clone(&claimed)))
+            .map(|_| {
+                ComputeClient::with_shared_workers(config.clone(), limits, Arc::clone(&claimed))
+            })
             .collect();
         config.enabled.then_some(Self {
             config,
+            limits,
             pipeline: Mutex::new(None),
             mesh: Mutex::new(clients),
             deferred: Mutex::new(BTreeSet::new()),
+            retry_wake: Default::default(),
             active_paths: Mutex::new(BTreeSet::new()),
             last_retry: Mutex::new(
                 Instant::now()
@@ -146,6 +160,8 @@ impl OcrEngine {
             metadata_retry_cursor: Mutex::new(None),
             deferred_overflow: AtomicBool::new(false),
             pending_store: Mutex::new(None),
+            #[cfg(unix)]
+            mesh_batch: Default::default(),
             pending_store_healthy: AtomicBool::new(true),
             pending_store_load_failed: AtomicBool::new(false),
             undurable: Mutex::new(BTreeSet::new()),
@@ -181,6 +197,10 @@ impl OcrEngine {
         }
     }
 
+    pub(crate) fn register_retry_worker(&self, wake: std::sync::mpsc::SyncSender<()>) {
+        let _ = self.retry_wake.set(wake);
+    }
+
     pub(crate) fn retry_poll_interval(&self) -> Duration {
         let Ok(paths) = self.deferred.lock() else {
             return Duration::from_secs(30);
@@ -214,6 +234,11 @@ impl OcrEngine {
             .map(|paths| paths.len())
             .unwrap_or(1)
             .saturating_add(usize::from(self.deferred_overflow.load(Ordering::Relaxed)))
+    }
+
+    /// Inputs in the queue, without the overflow latch.
+    pub(crate) fn queued_count(&self) -> usize {
+        self.deferred.lock().map_or(0, |paths| paths.len())
     }
 
     pub(crate) fn is_in_flight(&self, path: &Path) -> bool {
@@ -293,7 +318,7 @@ impl OcrEngine {
                 "deferred mesh OCR queue is full; input was not queued and requires reconciliation"
             ));
         }
-        paths.insert(path.to_path_buf());
+        let inserted = paths.insert(path.to_path_buf());
         if let Some(store) = self
             .pending_store
             .lock()
@@ -318,6 +343,11 @@ impl OcrEngine {
                 undurable.is_empty() && !self.pending_store_load_failed.load(Ordering::Relaxed),
                 Ordering::Relaxed,
             );
+        }
+        if inserted {
+            if let Some(wake) = self.retry_wake.get() {
+                let _ = wake.try_send(());
+            }
         }
         Ok(())
     }
@@ -471,11 +501,7 @@ impl OcrEngine {
     }
 
     pub fn max_image_bytes(&self) -> u64 {
-        if self.is_mesh() {
-            mesh_input_limit(self.config.max_image_bytes)
-        } else {
-            self.config.max_image_bytes
-        }
+        self.config.max_image_bytes
     }
 
     pub fn should_ocr_pdf(&self, extracted: Option<&str>) -> bool {
@@ -507,8 +533,10 @@ impl OcrEngine {
         if hold.is_none() && socket.as_deref().unwrap_or_default().is_empty() {
             return Ok(None);
         }
-        let bytes = fs::read(path)?;
+        let limit = self.limits.ocr_input(self.config.max_image_bytes);
+        let bytes = limit.read(fs::File::open(path)?)?;
         let task = crate::mesh_ocr_task::stable_task_id(&bytes);
+        let retry_single = matches!(&hold, Some((id, None)) if id == &task);
         match plan(socket.as_deref(), &task, hold) {
             OcrStep::Held => Err(anyhow!("mesh-core OCR outcome unknown; input held")),
             OcrStep::Reuse(text) => Ok(Some(text)),
@@ -517,8 +545,20 @@ impl OcrEngine {
                 if let Some(index) = &store {
                     index.claim_mesh_ocr(path, &task)?;
                 }
-                match crate::mesh_ocr_task::submit(Path::new(socket), &bytes) {
+                let result = if retry_single {
+                    crate::mesh_ocr_task::submit(Path::new(socket), &bytes, self.limits.response)
+                } else {
+                    self.mesh_batch
+                        .run(Path::new(socket), bytes, self.limits.response)
+                };
+                match result {
                     Ok(text) => {
+                        anyhow::ensure!(
+                            crate::mesh_ocr_task::stable_task_id(
+                                &limit.read(fs::File::open(path)?)?
+                            ) == task,
+                            "OCR input changed during dispatch"
+                        );
                         if let Some(index) = &store {
                             index.save_mesh_result(path, &task, &text)?;
                         }
@@ -718,6 +758,9 @@ impl OcrEngine {
             return Ok(String::new());
         }
         let result = (|| {
+            self.limits
+                .ocr_input(self.config.max_image_bytes)
+                .check(size)?;
             let mut lease = MeshClientLease {
                 pool: &self.mesh,
                 client: Some(
@@ -1122,6 +1165,19 @@ mod tests {
             "metadata selection must not consume GPU cooldown"
         );
         assert_eq!(ocr.deferred_count(), 71, "selection must not ACK");
+    }
+
+    #[test]
+    fn new_mesh_input_wakes_idle_dispatch_even_before_wait() {
+        let ocr = OcrEngine::new(OcrConfig {
+            backend: "mesh".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let (wake, ready) = std::sync::mpsc::sync_channel(1);
+        ocr.register_retry_worker(wake);
+        ocr.defer_path(Path::new("new.png")).unwrap();
+        assert_eq!(ready.try_recv(), Ok(()));
     }
 
     #[test]
