@@ -222,9 +222,17 @@ impl Handover {
                 &self.archive,
                 &self.route,
                 "read_text",
-                json!({"path": candidate.path, "source_host": self.host,
+                json!({
+                    // Use the same forwarded read envelope as a normal archive read.
+                    "host": "local",
+                    "origin_host": self.host,
+                    "hop_count": 1,
+                    "path": candidate.path,
+                    "source_host": self.host,
                     // Metadata after the reader verifies the body; transfer no file text.
-                    "start_line": 100_000_000, "end_line": 100_000_000}),
+                    "start_line": 100_000_000,
+                    "end_line": 100_000_000,
+                }),
                 4096,
                 30_000,
             )
