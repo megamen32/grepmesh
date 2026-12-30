@@ -252,8 +252,8 @@ fn page_from_output(output: &Value) -> Result<Page> {
         .collect::<Result<Vec<_>>>()?;
     Ok(Page {
         hits,
-        partial: output["total_is_exact"] == Some(&Value::Bool(false)),
-        truncated: output["pagination"]["has_next"] == Some(&Value::Bool(true)),
+        partial: output["total_is_exact"] == false,
+        truncated: output["pagination"]["has_next"] == true,
         timed_out: false,
         ..Page::default()
     })
