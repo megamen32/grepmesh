@@ -4,7 +4,7 @@
 
 Ищите один раз по своим машинам и подключённым источникам: находите файлы, код и связанную информацию, не угадывая, где она хранится.
 
-![Поиск GrepMesh по вымышленным результатам с условных машин и источников](docs/assets/readme-hero.png)
+![Один поиск находит фразу на трёх машинах и открывает нужную строку (данные вымышлены)](docs/assets/readme-hero.png)
 
 ## Установка
 
@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/megamen32/grepmesh/main/install.sh 
 ## Дополнительно
 
 - [Несколько машин](docs/MESH.md)
-- [Источники поиска](docs/search-sources.md): файлы, GitHub, Hindsight, Herder, KeenAble, расшифровки и UserIO
+- [Источники поиска](docs/search-sources.md): файлы, GitHub, Hindsight, Herder, KeenAble, Spacedrive, расшифровки и UserIO
 - [Использование и консоль](docs/USAGE.md)
 - [Настройка клиентов](docs/CLIENTS.md)
 - [Проверки и ограничения](docs/VERIFICATION.md)

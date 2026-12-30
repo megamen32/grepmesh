@@ -4,7 +4,7 @@
 
 Search once across your machines and connected sources to find files, code, and the information around them—without guessing where it lives.
 
-![GrepMesh searches invented results across fictional machines and connected sources](docs/assets/readme-hero.png)
+![One search finds a phrase on three machines and opens the matching line (invented data)](docs/assets/readme-hero.png)
 
 ## Install
 
@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/megamen32/grepmesh/main/install.sh 
 ## Advanced
 
 - [Multiple machines](docs/MESH.md)
-- [Search sources](docs/search-sources.md) (files, GitHub, Hindsight, Herder, KeenAble, transcripts, and UserIO)
+- [Search sources](docs/search-sources.md) (files, GitHub, Hindsight, Herder, KeenAble, Spacedrive, transcripts, and UserIO)
 - [Usage and console](docs/USAGE.md)
 - [Client setup](docs/CLIENTS.md)
 - [Verification and limits](docs/VERIFICATION.md)

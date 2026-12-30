@@ -4,7 +4,7 @@
 
 一次搜索你的所有机器和已连接的数据源，找到文件、代码及相关信息，不必先猜它们在哪里。
 
-![GrepMesh 在虚构机器和数据源中搜索虚构结果](docs/assets/readme-hero.png)
+![一次搜索即可在三台机器上找到短语并打开匹配的行（虚构数据）](docs/assets/readme-hero.png)
 
 ## 安装
 
@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/megamen32/grepmesh/main/install.sh 
 ## 进阶
 
 - [多机设置](docs/MESH.md)
-- [搜索数据源](docs/search-sources.md)：文件、GitHub、Hindsight、Herder、KeenAble、转录文本和 UserIO
+- [搜索数据源](docs/search-sources.md)：文件、GitHub、Hindsight、Herder、KeenAble、Spacedrive、转录文本和 UserIO
 - [使用与控制台](docs/USAGE.md)
 - [客户端配置](docs/CLIENTS.md)
 - [验证与限制](docs/VERIFICATION.md)
