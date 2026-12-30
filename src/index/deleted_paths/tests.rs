@@ -235,14 +235,21 @@ fn deleted_worktree_rows_go_before_queue_or_full_scan_finishes() {
             .unwrap(),
         generation
     );
+    // The sweep has its own thread, so its page may land after the barrier.
+    while !candidates("deletedworktreetoken").is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "a deleted worktree still has indexed rows"
+        );
+        thread::park_timeout(Duration::from_millis(10));
+    }
     assert_eq!(candidates("neighbortoken"), [neighbor]);
     assert_eq!(candidates("skippedmounttoken"), [skipped_file]);
     assert_eq!(candidates("detachedmounttoken"), [detached_file]);
     assert_eq!(candidates("unpluggedtoken"), [unplugged_file]);
-    assert!(
-        candidates("deletedworktreetoken").is_empty(),
-        "a deleted worktree still has indexed rows after an event page"
-    );
+    // The manager outlives the test; left with the backlog it takes a core
+    // from the tests that run beside it.
+    c.execute("DELETE FROM grepmesh_events", []).unwrap();
 }
 
 #[test]
@@ -295,4 +302,91 @@ fn a_sweep_leaves_rows_that_a_queued_rename_or_a_linked_root_still_needs() {
         "a linked root proves nothing"
     );
     assert_eq!(sweep(&root), 0);
+}
+
+#[test]
+fn the_sweep_goes_on_while_one_event_page_is_still_being_extracted() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let root = base.join("files");
+    fs::create_dir_all(&root).unwrap();
+    let db = base.join("index.sqlite");
+    let index = PersistentIndex::open(db.clone()).unwrap();
+    let mut c = index.connection().unwrap();
+    scan_journal::begin(&mut c, "unfinished", 1).unwrap();
+    scan_journal::seed(&mut c, &root, std::slice::from_ref(&root)).unwrap();
+    let seed = |path: &Path, body: &str| {
+        fs::write(path, body).unwrap();
+        let metadata = fs::symlink_metadata(path).unwrap();
+        index
+            .replace_indexed_document(&IndexedDocument {
+                path: path.into(),
+                body: body.into(),
+                size: metadata.len(),
+                mtime_ns: metadata_mtime_ns(&metadata),
+                stamp: Some(scan_journal::fingerprint(&metadata)),
+            })
+            .unwrap();
+    };
+    // More than two pages of rows sort before the one that will be deleted.
+    for i in 0..600 {
+        seed(&root.join(format!("{i:04}.txt")), "keptfiletoken");
+    }
+    let doomed = root.join("zz-doomed.txt");
+    seed(&doomed, "doomedfiletoken");
+
+    // A converter that accepts and never answers holds the event loop.
+    let converter = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = converter.local_addr().unwrap();
+    let recording = root.join("recording.wav");
+    fs::write(&recording, b"RIFF").unwrap();
+    event_queue::init(&c).unwrap();
+    event_queue::enqueue(
+        &mut c,
+        &BTreeMap::from([(
+            recording,
+            PendingIndexEvent {
+                count: 1,
+                renamed: true,
+                ..Default::default()
+            },
+        )]),
+        1,
+    )
+    .unwrap();
+    let index = IndexManager::start_with_guard(
+        BTreeMap::from([("docs".into(), vec![root.clone()])]),
+        vec![],
+        1 << 20,
+        86_400_000,
+        RebuildGuardConfig {
+            min_free_percent: 100.,
+            max_io_pressure_percent: 0.,
+        },
+        Default::default(),
+        Some(db),
+        crate::config::SttConfig {
+            enabled: true,
+            backend: "remote".into(),
+            remote_base_url: Some(format!("http://{address}")),
+            api_key_env: "PATH".into(),
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    let (held, _) = converter.accept().unwrap();
+    fs::remove_file(&doomed).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !index
+        .candidate_paths("doomedfiletoken", &root)
+        .unwrap_or_default()
+        .is_empty()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "a deleted file keeps its row while an event is being extracted"
+        );
+        thread::park_timeout(Duration::from_millis(50));
+    }
+    drop(held);
 }

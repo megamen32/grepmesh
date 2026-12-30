@@ -3865,7 +3865,9 @@ impl IndexManager {
             let mut draining = false;
             let mut sweep_cursor = 0;
             #[cfg(target_os = "linux")]
-            let mut deleted_paths = deleted_paths::Sweeper::new(ordered_roots(&roots));
+            let _sweeping = persistent_state
+                .clone()
+                .map(|index| deleted_paths::spawn(index, ordered_roots(&roots)));
             let mut cursors = DirectoryCursors::new();
             let mut hot_batches = HotBatches::new();
             let mut generation = 0;
@@ -3950,8 +3952,6 @@ impl IndexManager {
                     let mut jobs = BTreeMap::new();
                     let mut sweep = BTreeMap::new();
                     if let Some(index) = persistent_state.as_ref() {
-                        #[cfg(target_os = "linux")]
-                        deleted_paths.tick(index, Instant::now());
                         let staged = {
                             let now = unix_time_ms();
                             event_queue::stage(index, &queue, &mut event_batch, now).and_then(|c| {

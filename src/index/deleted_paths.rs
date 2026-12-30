@@ -14,17 +14,30 @@ const PAGE_INTERVAL: Duration = Duration::from_secs(2);
 const PASS_INTERVAL: Duration = Duration::from_secs(300);
 const CURSOR: &str = "deleted_path_cursor_v1";
 
-pub(super) struct Sweeper {
+/// Sweeps on a thread of its own, because one page of events can hold the
+/// event loop for hours. Dropping the returned sender stops it.
+pub(super) fn spawn(index: PersistentIndex, roots: Vec<PathBuf>) -> mpsc::Sender<()> {
+    let (alive, stopped) = mpsc::channel();
+    thread::spawn(move || {
+        let mut sweeper = Sweeper::new(roots);
+        while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(PAGE_INTERVAL) {
+            sweeper.tick(&index, Instant::now());
+        }
+    });
+    alive
+}
+
+struct Sweeper {
     roots: Vec<PathBuf>,
     next: Option<Instant>,
 }
 
 impl Sweeper {
-    pub(super) fn new(roots: Vec<PathBuf>) -> Self {
+    fn new(roots: Vec<PathBuf>) -> Self {
         Self { roots, next: None }
     }
 
-    pub(super) fn tick(&mut self, index: &PersistentIndex, now: Instant) {
+    fn tick(&mut self, index: &PersistentIndex, now: Instant) {
         if !schedule(self.next, now, None).run {
             return;
         }
