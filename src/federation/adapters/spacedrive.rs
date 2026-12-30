@@ -230,6 +230,7 @@ fn page_from_output(output: &Value) -> Result<Page> {
         partial: output["total_is_exact"] == Some(&Value::Bool(false)),
         truncated: output["pagination"]["has_next"] == Some(&Value::Bool(true)),
         timed_out: false,
+        ..Page::default()
     })
 }
 
