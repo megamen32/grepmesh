@@ -86,5 +86,5 @@ the service user and does not start the daemon or modify Spacedrive data.
 
 Only `search.files` results are imported. Each hit keeps the Spacedrive file
 ID and `sd_path` in its locator. The source has its own four-second budget;
-the deadline covers the handshake, search, and child exit. Each response
-line is limited to 4 MiB; dropping a timed-out child kills it.
+the deadline covers the handshake and the search. Each response line is limited
+to 4 MiB; the child is killed after its answer or at the deadline.

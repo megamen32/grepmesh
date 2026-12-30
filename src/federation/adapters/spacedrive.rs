@@ -76,14 +76,14 @@ impl SourceAdapter for Spacedrive {
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("{BIN_ENV} needs an absolute path to sd"))?;
             let budget = budget.min(Duration::from_millis(BUDGET_MS));
-            tokio::time::timeout(budget, run_mcp(config, request))
+            tokio::time::timeout(budget, run_mcp(config, &request.query, request.limit()))
                 .await
                 .map_err(|_| anyhow::anyhow!("Spacedrive search exceeded {budget:?}"))?
         })
     }
 }
 
-async fn run_mcp(config: &Config, request: &Search) -> Result<Page> {
+async fn run_mcp(config: &Config, query: &str, limit: usize) -> Result<Page> {
     let mut child = Command::new(&config.program)
         .arg("mcp")
         .stdin(Stdio::piped())
@@ -92,10 +92,10 @@ async fn run_mcp(config: &Config, request: &Search) -> Result<Page> {
         .kill_on_drop(true)
         .spawn()
         .map_err(|error| anyhow::anyhow!("start Spacedrive MCP: {error}"))?;
-    let page = mcp_search(&mut child, search_request(&request.query, request.limit())).await?;
-    // The stdin pipe is closed now. Wait for the child inside the deadline;
-    // on errors or cancellation kill_on_drop hands cleanup to Tokio.
-    child.wait().await?;
+    let page = mcp_search(&mut child, search_request(query, limit)).await?;
+    // The answer is in hand; a server slow to exit must not cost it the budget.
+    // On errors or cancellation kill_on_drop hands cleanup to Tokio.
+    let _ = child.kill().await;
     Ok(page)
 }
 
@@ -150,12 +150,18 @@ impl McpIo {
                 bytes as u64 <= MAX_RESPONSE_BYTES,
                 "Spacedrive MCP reply exceeds {MAX_RESPONSE_BYTES} bytes"
             );
-            let message: Value = serde_json::from_slice(&line)?;
-            if message.get("id") == Some(&json!(id)) {
+            if let Some(message) = answer_to(&line, id)? {
                 return Ok(message);
             }
         }
     }
+}
+
+/// The message on this line when it answers request `id`; notifications and
+/// answers to other requests are `None`.
+fn answer_to(line: &[u8], id: u64) -> Result<Option<Value>> {
+    let message: Value = serde_json::from_slice(line)?;
+    Ok((message.get("id") == Some(&json!(id))).then_some(message))
 }
 
 fn initialize_request() -> Value {
@@ -385,6 +391,42 @@ mod tests {
                 }}}
             })
         );
+    }
+
+    #[test]
+    fn only_the_answer_with_our_id_ends_the_wait() {
+        let ours = br#"{"id":2,"result":{}}"#;
+        assert_eq!(
+            answer_to(ours, 2).unwrap(),
+            Some(json!({"id":2,"result":{}}))
+        );
+        assert_eq!(answer_to(ours, 1).unwrap(), None);
+        assert_eq!(
+            answer_to(br#"{"method":"notifications/message"}"#, 2).unwrap(),
+            None
+        );
+        assert!(answer_to(b"not json", 2).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_answer_is_returned_even_when_the_server_lingers() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let program = temp.path().join("sd");
+        let answer: Value = serde_json::from_str(RECORDED_REAL_ANSWER).unwrap();
+        let script = format!(
+            "#!/bin/sh\nread a\necho '{{\"id\":1,\"result\":{{}}}}'\nread b\nread c\ncat <<'END'\n{answer}\nEND\nexec sleep 30\n"
+        );
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = Config { program };
+        let search = run_mcp(&config, "canary", 5);
+        let page = tokio::time::timeout(Duration::from_secs(5), search)
+            .await
+            .expect("must not wait for the server to exit")
+            .unwrap();
+        assert_eq!(page.hits.len(), 1);
     }
 
     #[test]
