@@ -16,8 +16,8 @@ file in that directory. It exports:
 - an implementation of `SourceAdapter`: `capabilities`, `configured`, `search`.
 
 Keep request building and response mapping pure and unit-tested; do I/O only in
-`search`. For a source that is itself an MCP server, `mcp_client::call_tool` does
-the transport.
+`search`. For an HTTP MCP source, `mcp_client::call_tool` does the transport.
+An adapter can override `default_on` to make its default depend on availability.
 
 ## Capabilities
 
@@ -47,24 +47,34 @@ capability does not work for a query, the adapter names it in `degraded`.
 | `userio` | `GREPMESH_USERIO_MCP_URL`, `GREPMESH_USERIO_TOKEN` |
 | `spacedrive` | `GREPMESH_SPACEDRIVE_BIN` (absolute path to the nightly/beta `sd` CLI) |
 
-
 ## Spacedrive
 
-Spacedrive is opt-in and private: `default_on` is false, and the adapter is
-configured only when `GREPMESH_SPACEDRIVE_BIN` is non-empty. Start the selected
-library's daemon before GrepMesh:
+Spacedrive is private. Setting `GREPMESH_SPACEDRIVE_BIN` to an absolute path
+adds it to the owner's default federated searches. When unset, it is not
+searched by default. Start the daemon and select the library as the same
+user that runs GrepMesh:
 
 ```sh
-sd start
+/path/to/sd start
+/path/to/sd library switch --name "My Library"
 export GREPMESH_SPACEDRIVE_BIN=/path/to/sd
 ```
 
+For a new test library, `sd start --no-default-sources` leaves broad roots
+unindexed. Track just the test directory with `sd sources track /path/to/test`.
+
 The adapter uses the documented local `sd mcp` child over stdio. It performs
-the MCP initialize handshake and calls the `search.files` tool with:
+the MCP initialize handshake and calls `search.files`. For example, an owner
+can call `federated_search` with:
 
 ```json
-{"input":{"query":"words to find"}}
+{"query":"invoice","sources":["spacedrive"]}
 ```
+
+The Linux nightly (`2.0.0-beta.1`, `628114d17c17`) requires more than the
+query-only example in the Spacedrive MCP docs. GrepMesh sends the query plus
+library scope, normal search mode, empty filters, relevance sorting, and
+first-page pagination bounded by the requested GrepMesh limit.
 
 The HTTP agent-access endpoint was not selected: it is for a scoped, expiring
 grant and exposes the grant tools (`search`, `grep`, `read`, and so on), not
@@ -74,4 +84,5 @@ the service user and does not start the daemon or modify Spacedrive data.
 
 Only `search.files` results are imported. Each hit keeps the Spacedrive file
 ID and `sd_path` in its locator. The source has its own four-second budget;
-timed-out children are killed and reaped.
+the deadline covers the handshake, search, and child exit. Each response
+line is limited to 4 MiB; dropping a timed-out child kills it.

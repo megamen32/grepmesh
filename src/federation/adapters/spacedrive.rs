@@ -1,7 +1,7 @@
 use super::*;
 use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
 };
 
@@ -9,7 +9,8 @@ use tokio::{
 /// GrepMesh service user is a trust decision, not a filesystem capability
 /// check. Set this to the installed nightly/beta CLI path.
 const BIN_ENV: &str = "GREPMESH_SPACEDRIVE_BIN";
-const MAX_BUDGET: Duration = Duration::from_secs(4);
+const BUDGET_MS: u64 = 4000;
+const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 pub(super) const SOURCE: Source = Source {
@@ -17,8 +18,8 @@ pub(super) const SOURCE: Source = Source {
     label: "Spacedrive",
     description: "Files in the configured Spacedrive library via its local MCP server.",
     default_on: false,
-    budget_ms: 4000,
-    setup: "Set GREPMESH_SPACEDRIVE_BIN to the installed nightly or beta sd CLI and run sd start.",
+    budget_ms: BUDGET_MS,
+    setup: "Set GREPMESH_SPACEDRIVE_BIN to the absolute path to the nightly or beta sd CLI and run sd start.",
     connect: |_| Box::new(Spacedrive::from_env()),
 };
 
@@ -29,10 +30,13 @@ struct Config {
 
 impl Config {
     fn from_env() -> Option<Self> {
-        let program = std::env::var_os(BIN_ENV)?;
-        (!program.is_empty()).then(|| Self {
-            program: PathBuf::from(program),
-        })
+        Self::from_program(std::env::var_os(BIN_ENV).map(PathBuf::from))
+    }
+
+    fn from_program(program: Option<PathBuf>) -> Option<Self> {
+        program
+            .filter(|path| path.is_absolute())
+            .map(|program| Self { program })
     }
 }
 
@@ -61,39 +65,41 @@ impl SourceAdapter for Spacedrive {
         self.config.is_some()
     }
 
+    fn default_on(&self, _declared: bool, available: bool) -> bool {
+        available
+    }
+
     fn search<'a>(&'a self, request: &'a Search, budget: Duration) -> BoxFuture<'a, Result<Page>> {
         Box::pin(async move {
             let config = self
                 .config
                 .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("{BIN_ENV} is not configured"))?;
-            let budget = budget.min(MAX_BUDGET);
-            let mut child = Command::new(&config.program)
-                .arg("mcp")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|error| anyhow::anyhow!("start Spacedrive MCP: {error}"))?;
-
-            let result = tokio::time::timeout(budget, mcp_search(&mut child, &request.query)).await;
-            let result = match result {
-                Ok(result) => result,
-                Err(_) => Err(anyhow::anyhow!("Spacedrive search exceeded {budget:?}")),
-            };
-            // `kill_on_drop` covers normal future cancellation; explicitly
-            // reap this child too so a timed-out source cannot accumulate.
-            if result.is_err() {
-                let _ = child.kill().await;
-            }
-            let _ = child.wait().await;
-            result
+                .ok_or_else(|| anyhow::anyhow!("{BIN_ENV} needs an absolute path to sd"))?;
+            let budget = budget.min(Duration::from_millis(BUDGET_MS));
+            tokio::time::timeout(budget, run_mcp(config, request))
+                .await
+                .map_err(|_| anyhow::anyhow!("Spacedrive search exceeded {budget:?}"))?
         })
     }
 }
 
-async fn mcp_search(child: &mut Child, query: &str) -> Result<Page> {
+async fn run_mcp(config: &Config, request: &Search) -> Result<Page> {
+    let mut child = Command::new(&config.program)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| anyhow::anyhow!("start Spacedrive MCP: {error}"))?;
+    let page = mcp_search(&mut child, search_request(&request.query, request.limit())).await?;
+    // The stdin pipe is closed now. Wait for the child inside the deadline;
+    // on errors or cancellation kill_on_drop hands cleanup to Tokio.
+    child.wait().await?;
+    Ok(page)
+}
+
+async fn mcp_search(child: &mut Child, request: Value) -> Result<Page> {
     let stdin = child
         .stdin
         .take()
@@ -108,9 +114,9 @@ async fn mcp_search(child: &mut Child, query: &str) -> Result<Page> {
     };
 
     io.send(initialize_request()).await?;
-    io.response(1).await?;
+    mcp_result(&io.response(1).await?)?;
     io.send(initialized_notification()).await?;
-    io.send(search_request(query)).await?;
+    io.send(request).await?;
     map_mcp_response(&io.response(2).await?)
 }
 
@@ -129,14 +135,22 @@ impl McpIo {
     }
 
     async fn response(&mut self, id: u64) -> Result<Value> {
-        let mut line = String::new();
+        let mut line = Vec::new();
         loop {
             line.clear();
-            let bytes = self.stdout.read_line(&mut line).await?;
-            if bytes == 0 {
-                anyhow::bail!("Spacedrive MCP closed stdout before response {id}");
-            }
-            let message: Value = serde_json::from_str(line.trim_end())?;
+            let bytes = (&mut self.stdout)
+                .take(MAX_RESPONSE_BYTES + 1)
+                .read_until(b'\n', &mut line)
+                .await?;
+            anyhow::ensure!(
+                bytes > 0,
+                "Spacedrive MCP closed stdout before response {id}"
+            );
+            anyhow::ensure!(
+                bytes as u64 <= MAX_RESPONSE_BYTES,
+                "Spacedrive MCP reply exceeds {MAX_RESPONSE_BYTES} bytes"
+            );
+            let message: Value = serde_json::from_slice(&line)?;
             if message.get("id") == Some(&json!(id)) {
                 return Ok(message);
             }
@@ -161,27 +175,38 @@ fn initialized_notification() -> Value {
     json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}})
 }
 
-fn search_request(query: &str) -> Value {
+fn search_request(query: &str, limit: usize) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": 2,
         "method": "tools/call",
         "params": {
             "name": "search.files",
-            "arguments": {"input": {"query": query}}
+            "arguments": {"input": {
+                "query": query,
+                "scope": "Library",
+                "mode": "Normal",
+                "filters": {},
+                "sort": {"field": "Relevance", "direction": "Desc"},
+                "pagination": {"limit": limit, "offset": 0}
+            }}
         }
     })
+}
+
+fn mcp_result(response: &Value) -> Result<&Value> {
+    if let Some(error) = response.get("error") {
+        anyhow::bail!("Spacedrive MCP error: {}", error);
+    }
+    response
+        .get("result")
+        .ok_or_else(|| anyhow::anyhow!("Spacedrive MCP response has no result"))
 }
 
 /// Convert the actual `search.files` MCP answer into the source-neutral
 /// federation page. This is deliberately independent of a process or clock.
 fn map_mcp_response(response: &Value) -> Result<Page> {
-    if let Some(error) = response.get("error") {
-        anyhow::bail!("Spacedrive MCP error: {}", error);
-    }
-    let result = response
-        .get("result")
-        .ok_or_else(|| anyhow::anyhow!("Spacedrive MCP response has no result"))?;
+    let result = mcp_result(response)?;
     if result.get("isError") == Some(&Value::Bool(true)) {
         anyhow::bail!("Spacedrive search failed: {}", result);
     }
@@ -248,16 +273,17 @@ fn file_hit(file: &Value, result: Option<&Value>) -> Result<Hit> {
         .get("sd_path")
         .and_then(path_string)
         .unwrap_or_else(|| file["name"].as_str().unwrap_or(&id).to_owned());
-    let title = file["name"].as_str().unwrap_or(&path).to_owned();
-    let snippet = result
-        .and_then(|row| row["matched_content"].as_str())
-        .or_else(|| file["name"].as_str())
-        .unwrap_or(&path);
+    let title = file_title(file, &path);
+    let snippet = excerpt(
+        result
+            .and_then(|row| row["matched_content"].as_str())
+            .unwrap_or(&title),
+    );
     Ok(Hit {
         source: "spacedrive",
         id: format!("spacedrive:{id}"),
         title,
-        snippet: excerpt(snippet),
+        snippet,
         score: result.and_then(|row| row["score"].as_f64()).unwrap_or(0.0),
         timestamp: file.get("modified_at").cloned(),
         key: None,
@@ -269,6 +295,21 @@ fn file_hit(file: &Value, result: Option<&Value>) -> Result<Hit> {
             "path": path,
         }),
     })
+}
+
+fn file_title(file: &Value, fallback: &str) -> String {
+    let Some(name) = file["name"].as_str() else {
+        return fallback.to_owned();
+    };
+    let Some(extension) = file["extension"].as_str().filter(|ext| !ext.is_empty()) else {
+        return name.to_owned();
+    };
+    let suffix = format!(".{extension}");
+    if name.ends_with(&suffix) {
+        name.to_owned()
+    } else {
+        format!("{name}{suffix}")
+    }
 }
 
 fn path_string(value: &Value) -> Option<String> {
@@ -288,36 +329,111 @@ fn path_string(value: &Value) -> Option<String> {
 mod tests {
     use super::*;
 
-    const RECORDED_REAL_ANSWER: &str = r#"{
-        "jsonrpc":"2.0","id":2,"result":{
-            "content":[{"type":"text","text":"{\"files\":[{\"id\":\"4f7c7e2b-2b6b-4d1e-a9de-3e43d4f9ad4f\",\"sd_path\":{\"Physical\":{\"device_slug\":\"linux\",\"path\":\"/home/demo/library/notes.md\"}},\"name\":\"notes.md\",\"modified_at\":\"2026-10-12T09:15:00Z\"}],\"results\":[],\"total_found\":1,\"total_is_exact\":true,\"pagination\":{\"has_next\":false}}"}],
-            "structuredContent":{"files":[{"id":"4f7c7e2b-2b6b-4d1e-a9de-3e43d4f9ad4f","sd_path":{"Physical":{"device_slug":"linux","path":"/home/demo/library/notes.md"}},"name":"notes.md","modified_at":"2026-10-12T09:15:00Z"}],"results":[],"total_found":1,"total_is_exact":true,"pagination":{"has_next":false}}
-        }
-    }"#;
+    // Captured from `sd mcp` on Linux, nightly 628114d17c17 (2.0.0-beta.1),
+    // with an isolated, single-file library. Only the device slug and temp root
+    // are normalized; both MCP output representations are retained.
+    const RECORDED_REAL_ANSWER: &str =
+        include_str!("../../../tests/fixtures/spacedrive-search.json");
 
     #[test]
-    fn builds_the_documented_search_files_call() {
+    fn only_a_configured_absolute_program_is_default_for_the_owner() {
+        let absolute = if cfg!(windows) {
+            r"C:\bin\sd.exe"
+        } else {
+            "/bin/sd"
+        };
+        for (program, configured) in [
+            (None, false),
+            (Some(""), false),
+            (Some("sd"), false),
+            (Some(absolute), true),
+        ] {
+            let adapter = Spacedrive {
+                config: Config::from_program(program.map(PathBuf::from)),
+            };
+            assert_eq!(adapter.configured(), configured);
+            for owner in [false, true] {
+                let available = adapter.configured() && owner;
+                assert_eq!(
+                    adapter.default_on(SOURCE.default_on, available),
+                    owner && configured
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn builds_the_stdio_handshake_and_beta_search_call() {
         assert_eq!(
-            search_request("quarterly notes"),
+            initialize_request(),
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion":"2024-11-05","capabilities":{},
+                "clientInfo":{"name":"grepmesh","version":env!("CARGO_PKG_VERSION")}
+            }})
+        );
+        assert_eq!(
+            initialized_notification(),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}})
+        );
+        assert_eq!(
+            search_request("quarterly notes", 7),
             json!({
                 "jsonrpc":"2.0","id":2,"method":"tools/call",
-                "params":{"name":"search.files","arguments":{"input":{"query":"quarterly notes"}}}
+                "params":{"name":"search.files","arguments":{"input":{
+                    "query":"quarterly notes","scope":"Library","mode":"Normal","filters":{},
+                    "sort":{"field":"Relevance","direction":"Desc"},"pagination":{"limit":7,"offset":0}
+                }}}
             })
         );
     }
 
     #[test]
     fn maps_recorded_real_answer_to_a_routable_file_hit() {
-        let response: Value = serde_json::from_str(RECORDED_REAL_ANSWER).unwrap();
-        let page = map_mcp_response(&response).unwrap();
-        assert_eq!(page.hits.len(), 1);
-        let hit = &page.hits[0];
-        assert_eq!(hit.source, "spacedrive");
-        assert_eq!(hit.title, "notes.md");
-        assert_eq!(hit.snippet, "notes.md");
-        assert_eq!(hit.id, "spacedrive:4f7c7e2b-2b6b-4d1e-a9de-3e43d4f9ad4f");
-        assert_eq!(hit.locator["path"], "/home/demo/library/notes.md");
-        assert_eq!(hit.locator["tool"], "search.files");
+        for structured in [true, false] {
+            let mut response: Value = serde_json::from_str(RECORDED_REAL_ANSWER).unwrap();
+            if !structured {
+                response["result"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("structuredContent");
+            }
+            let page = map_mcp_response(&response).unwrap();
+            assert_eq!(page.hits.len(), 1);
+            let hit = &page.hits[0];
+            assert_eq!(hit.source, "spacedrive");
+            assert_eq!(hit.title, "grepmesh-spacedrive-canary.txt");
+            assert_eq!(hit.snippet, hit.title);
+            assert_eq!(hit.id, "spacedrive:01a2c54b-bd77-7a30-a861-db9b93f3884e");
+            assert_eq!(hit.score, 1.0);
+            assert_eq!(hit.timestamp, Some(json!("2026-12-30T04:50:44Z")));
+            assert_eq!(
+                hit.locator["path"],
+                "/tmp/spacedrive-canary/files/grepmesh-spacedrive-canary.txt"
+            );
+            assert_eq!(hit.locator["tool"], "search.files");
+            assert!(!page.partial && !page.truncated);
+        }
+    }
+
+    #[test]
+    fn reports_protocol_tool_and_missing_result_errors() {
+        for (response, expected) in [
+            (
+                json!({"error":{"message":"method not found"}}),
+                "method not found",
+            ),
+            (
+                json!({"result":{"isError":true,"content":[{"type":"text","text":"missing field `scope`"}]}}),
+                "missing field `scope`",
+            ),
+            (json!({}), "no result"),
+        ] {
+            assert!(map_mcp_response(&response)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains(expected));
+        }
     }
 
     #[test]
