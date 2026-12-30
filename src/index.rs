@@ -2241,28 +2241,38 @@ impl PersistentIndex {
         self.remove_document_if(connection, path, empty, retirement, |_| Ok(true))
     }
 
-    fn remove_document_if(
+    /// Removes the rows `allowed` still approves in one transaction: the
+    /// trigram index writes far less than with a commit for each path.
+    #[cfg(target_os = "linux")]
+    fn remove_documents_if<T>(
         &self,
         connection: &mut Connection,
-        path: &Path,
-        empty: Option<(u64, u128)>,
-        retirement: Option<(&handover::Candidate, &str)>,
-        allowed: impl FnOnce(&Connection) -> Result<bool, String>,
+        rows: &[T],
+        path: impl Fn(&T) -> &Path,
+        allowed: impl Fn(&Connection, &T) -> Result<bool, String>,
     ) -> Result<(), String> {
         let _writer = self.write_lease()?;
         let transaction = connection
             .transaction()
             .map_err(|error| error.to_string())?;
-        if !allowed(&transaction)? {
-            return Ok(());
-        }
-        if let Some((candidate, _)) = retirement {
-            if !handover::retirement_current(&transaction, candidate)? {
-                return Ok(());
+        for row in rows {
+            if allowed(&transaction, row)? {
+                self.forget(&transaction, path(row), None, None)?;
             }
         }
+        transaction.commit().map_err(|error| error.to_string())
+    }
+
+    /// Every trace of one path, inside the caller's transaction.
+    fn forget(
+        &self,
+        transaction: &Connection,
+        path: &Path,
+        empty: Option<(u64, u128)>,
+        retirement: Option<(&handover::Candidate, &str)>,
+    ) -> Result<(), String> {
         let path = path.display().to_string();
-        let was_shared = release_shared_path(&transaction, &path)?;
+        let was_shared = release_shared_path(transaction, &path)?;
         let rowid = transaction
             .query_row(
                 "SELECT fts_rowid FROM grepmesh_document_rows WHERE path=?1",
@@ -2305,7 +2315,7 @@ impl PersistentIndex {
                 params![&path],
             )
             .map_err(|error| error.to_string())?;
-        mark_document_rows_ready(&transaction)?;
+        mark_document_rows_ready(transaction)?;
         transaction
             .execute(
                 "DELETE FROM grepmesh_pending_ocr WHERE path=?1",
@@ -2319,10 +2329,34 @@ impl PersistentIndex {
             }
             transaction.execute("INSERT INTO grepmesh_ocr_empty_results(path,size,mtime_ns,disposition) VALUES (?1,?2,?3,?4) ON CONFLICT(path) DO UPDATE SET size=excluded.size,mtime_ns=excluded.mtime_ns,disposition=excluded.disposition",params![path,size as i64,mtime_ns.to_string(),if size==0 {"empty_input"} else {"empty_output"}]).map_err(|error|error.to_string())?;
         }
-        handover::remember(&transaction, &path, retirement).map_err(|e| e.to_string())?;
+        handover::remember(transaction, &path, retirement).map_err(|e| e.to_string())?;
         if retirement.is_some() {
             self.archived_versions.store(true, Ordering::Relaxed);
         }
+        Ok(())
+    }
+
+    fn remove_document_if(
+        &self,
+        connection: &mut Connection,
+        path: &Path,
+        empty: Option<(u64, u128)>,
+        retirement: Option<(&handover::Candidate, &str)>,
+        allowed: impl FnOnce(&Connection) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let _writer = self.write_lease()?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        if !allowed(&transaction)? {
+            return Ok(());
+        }
+        if let Some((candidate, _)) = retirement {
+            if !handover::retirement_current(&transaction, candidate)? {
+                return Ok(());
+            }
+        }
+        self.forget(&transaction, path, empty, retirement)?;
         transaction.commit().map_err(|error| error.to_string())
     }
 
