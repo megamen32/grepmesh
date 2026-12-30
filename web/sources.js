@@ -1,15 +1,41 @@
 (() => {
   "use strict";
-  // Pure decisions for the "Где искать" sidebar. No DOM, no I/O.
+  // Pure decisions for the source sidebar. No DOM, no I/O.
   // The core knows sources only by their declared capabilities; nothing here branches on a source id.
-  const LABELS = Object.freeze([
-    ["indexed", "по индексу"], ["live", "живой"], ["semantic", "по смыслу"], ["summary", "с ответом LLM"], ["external", "внешний"],
+  const LABELS = Object.freeze({
+    indexed: ["by index", "по индексу", "Ищет по готовому индексу."],
+    live: ["live", "вживую", "Ищет в актуальных данных, даже если их ещё нет в индексе."],
+    semantic: ["by meaning", "по смыслу", "Ищет по смыслу, а не только по словам."],
+    summary: ["with LLM summary", "с ответом LLM", "Может дать ответ с помощью языковой модели."],
+    external: ["external", "внешний", "Запрос отправляется за пределы серверов владельца."],
+  });
+  // Built-in source copy is localized; configured names and result content are not.
+  const RU_SOURCE_COPY = new Map([
+    ["Files", ["Файлы", "Поиск по тексту файлов на узлах GrepMesh; file_hosts и file_roots ограничивают область поиска."]],
+    ["Local transcripts", ["Локальные журналы", "Журналы сеансов агентов на этом узле: сообщения со всеми словами запроса, один результат на сеанс.", "Журналы сеансов не найдены. Задайте GREPMESH_TRANSCRIPT_ROOTS."]],
+    ["Web (Keenable)", ["Веб (Keenable)", "Общедоступные веб-страницы. Запрос отправляется внешнему сервису, поэтому поиск выполняется только при явном выборе."]],
+    ["GitHub", ["GitHub", "Репозитории, задачи и запросы на слияние."]],
+    ["Spacedrive", ["Spacedrive", "Файлы из настроенной библиотеки Spacedrive через её локальный сервер MCP.", "Укажите в GREPMESH_SPACEDRIVE_BIN абсолютный путь к nightly- или beta-версии CLI sd и выполните sd start."]],
+    ["Hindsight", ["Hindsight", "Долговременные заметки, сохранённые агентами.", "Задайте GREPMESH_HINDSIGHT_API_URL и, при необходимости, GREPMESH_HINDSIGHT_TOKEN."]],
+    ["Agent sessions (herder)", ["Сеансы агентов (herder)", "Сообщения агентов и людей во всех сеансах agent-herder.", "Задайте GREPMESH_HERDER_MCP_URL и GREPMESH_HERDER_TOKEN."]],
+    ["Messages (UserIO)", ["Сообщения (UserIO)", "Чаты и почта владельца: Telegram, VK, WhatsApp, Matrix, электронная почта и другие.", "Задайте GREPMESH_USERIO_MCP_URL и GREPMESH_USERIO_TOKEN."]],
   ]);
   const CHIP_CAPABILITIES = Object.freeze(["semantic", "indexed", "summary"]);
   const text = (value) => (value == null ? "" : String(value));
   const has = (source, name) => source?.capabilities?.[name] === true;
   const unique = (items) => items.filter((item, index) => items.indexOf(item) === index);
-  const labelOf = (name) => LABELS.find(([key]) => key === name)?.[1] ?? name;
+  const hitsText = (count, language) => language === "ru" ? `Найдено: ${count}` : `Found: ${count}`;
+  const capabilityLabel = (name, catalog, language) => {
+    const [en, ru, meaning] = LABELS[name];
+    return { name: language === "ru" ? ru : en, meaning: language === "ru" ? meaning : text(catalog?.[name]) };
+  };
+
+  const sourcePresentation = (source, language) => {
+    const configured = source.configured === true;
+    const label = source.label || source.id;
+    const [name, description, setup] = language === "ru" ? RU_SOURCE_COPY.get(label) ?? [] : [];
+    return { label: name ?? label, tooltip: configured ? description ?? text(source.description) : setup ?? text(source.setup) };
+  };
 
   const sourceList = (payload) => {
     const list = Array.isArray(payload?.sources) ? payload.sources.filter((source) => source && typeof source.id === "string") : [];
@@ -30,28 +56,28 @@
       remote: chosen.filter((source) => !has(source, "preview")).map((source) => source.id),
     };
   };
-  const badges = (source, catalog = {}) => LABELS
-    .filter(([name]) => has(source, name))
-    .map(([name, label]) => ({ name: label, meaning: text(catalog?.[name]) }));
-  const chips = (sources, catalog = {}) => CHIP_CAPABILITIES
+  const badges = (source, catalog = {}, language = "en") => Object.keys(LABELS)
+    .filter((name) => has(source, name))
+    .map((name) => capabilityLabel(name, catalog, language));
+  const chips = (sources, catalog = {}, language = "en") => CHIP_CAPABILITIES
     .filter((name) => sources.some((source) => has(source, name)))
-    .map((name) => ({ capability: name, name: labelOf(name), meaning: text(catalog?.[name]) }));
+    .map((name) => ({ capability: name, ...capabilityLabel(name, catalog, language) }));
   const activeChips = (sources, active = []) => {
-    const available = chips(sources).map((chip) => chip.capability);
+    const available = CHIP_CAPABILITIES.filter((name) => sources.some((source) => has(source, name)));
     return unique(active.filter((name) => available.includes(name)));
   };
-  const statusText = (status) => {
-    const state = status?.state;
+  const statusText = (status, language = "en") => {
+    const ru = language === "ru", state = status?.state;
     if (state === "ok") {
       const notes = [
-        ...(Array.isArray(status.degraded) && status.degraded.includes("semantic") ? ["поиск по смыслу недоступен"] : []),
-        ...(status.partial === true ? ["неполно"] : []),
+        ...(Array.isArray(status.degraded) && status.degraded.includes("semantic") ? [ru ? "поиск по смыслу недоступен" : "semantic search unavailable"] : []),
+        ...(status.partial === true ? [ru ? "неполно" : "incomplete"] : []),
       ];
-      return [`${Number(status.hits) || 0} найдено`, ...notes].join(", ");
+      return [hitsText(Number(status.hits) || 0, language), ...notes].join(", ");
     }
-    if (state === "timeout") return "не успел ответить";
-    if (state === "error") return `ошибка: ${text(status.message) || "неизвестно"}`;
-    return "недоступен";
+    if (state === "timeout") return ru ? "не успел ответить" : "timed out";
+    if (state === "error") return ru ? `ошибка: ${text(status.message) || "неизвестно"}` : `error: ${text(status.message) || "unknown"}`;
+    return ru ? "недоступен" : "unavailable";
   };
   const sourceOutcome = (payload, id) => ({
     status: payload?.source_status?.[id] ?? { state: "unknown" },
@@ -59,12 +85,12 @@
     summary: text(payload?.summaries?.[id]),
   });
   const failedOutcome = (message) => ({ status: { state: "error", message: text(message) }, hits: [], summary: "" });
-  const remoteFooter = (outcomes) => {
+  const remoteFooter = (outcomes, language = "en") => {
     const total = outcomes.reduce((sum, outcome) => sum + outcome.hits.length, 0);
     const failed = outcomes.filter((outcome) => outcome.status.state !== "ok" || outcome.status.partial === true).length;
     return failed
-      ? { kind: "partial", count: total, text: `не ответили полностью: ${failed} из ${outcomes.length}` }
-      : { kind: "complete", count: total, text: "Поиск завершён." };
+      ? { kind: "partial", count: total, text: language === "ru" ? `не ответили полностью: ${failed} из ${outcomes.length}` : `Incomplete sources: ${failed} of ${outcomes.length}` }
+      : { kind: "complete", count: total, text: language === "ru" ? "Поиск завершён." : "Search complete." };
   };
   const httpUrl = (locator) => {
     const url = typeof locator?.url === "string" ? locator.url.trim() : "";
@@ -90,8 +116,8 @@
   });
 
   const api = Object.freeze({
-    sourceList, initialSelection, toggle, matching, searchPlan, badges, chips, activeChips,
-    statusText, sourceOutcome, failedOutcome, remoteFooter, httpUrl, timestampText,
+    sourceList, sourcePresentation, initialSelection, toggle, matching, searchPlan, badges, chips, activeChips,
+    hitsText, statusText, sourceOutcome, failedOutcome, remoteFooter, httpUrl, timestampText,
     fileRequest, remoteRequest,
   });
   globalThis.GrepMeshSources = api;
