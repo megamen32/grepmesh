@@ -28,6 +28,7 @@ the rest name a folder in roots, use a longer name, or raise max_matches.";
 pub(crate) struct Wanted {
     text: String,
     glob: Option<Option<GlobMatcher>>,
+    any_case: bool,
 }
 
 /// How a path answers. The order is the order of the results.
@@ -46,12 +47,23 @@ impl Wanted {
             glob: text
                 .contains(['*', '?'])
                 .then(|| Glob::new(text).ok().map(|glob| glob.compile_matcher())),
+            any_case: false,
+        }
+    }
+
+    /// `text` is a plain name in small letters.
+    pub(crate) fn in_any_case(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            glob: None,
+            any_case: true,
         }
     }
 
     fn matches(&self, path: &str) -> bool {
         match &self.glob {
             Some(glob) => glob.as_ref().is_some_and(|glob| glob.is_match(path)),
+            None if self.any_case => path.to_lowercase().contains(&self.text),
             None => path.contains(&self.text),
         }
     }
@@ -81,13 +93,32 @@ impl Wanted {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kinds {
+    All,
+    Files,
+    Folders,
+}
+
+impl Kinds {
+    fn admits(self, is_folder: bool) -> bool {
+        match self {
+            Kinds::All => true,
+            Kinds::Files => !is_folder,
+            Kinds::Folders => is_folder,
+        }
+    }
+}
+
 pub(crate) struct Walk {
     pub roots: Vec<PathBuf>,
     pub wanted: Wanted,
     pub limit: usize,
     pub max_bytes: usize,
-    pub files_only: bool,
-    pub excludes: CompiledExclusions,
+    pub kinds: Kinds,
+    /// How many levels below the roots are read, all when none is given.
+    pub levels: Option<usize>,
+    pub excludes: Arc<CompiledExclusions>,
     pub deadline: Instant,
 }
 
@@ -188,7 +219,8 @@ fn read_levels(walk: &Walk, stop: &AtomicBool, gathered: &Mutex<Gathered>) {
     let devices: Vec<_> = walk.roots.iter().map(|root| device(root)).collect();
     let mut level: Vec<Folder> = walk.roots.iter().cloned().zip(0..).collect();
     let halted = || stop.load(Ordering::Relaxed) || Instant::now() >= walk.deadline;
-    while !level.is_empty() {
+    let mut levels = 0..walk.levels.unwrap_or(usize::MAX);
+    while !level.is_empty() && levels.next().is_some() {
         let next_folder = AtomicUsize::new(0);
         let deeper = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
@@ -293,7 +325,7 @@ fn read_folder(
         if walk.excludes.matches(relative) {
             continue;
         }
-        if kind.is_file() || !walk.files_only {
+        if walk.kinds.admits(kind.is_dir()) {
             let slash = if kind.is_dir() { "/" } else { "" };
             match walk.wanted.fit(&relative.to_string_lossy()) {
                 Some(Fit::Name) => names.push(format!("{}{slash}", path.display())),

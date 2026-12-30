@@ -205,12 +205,15 @@ pub(crate) fn only_place(hit: SearchHit, query: &str, ignore_case: bool) -> Opti
 /// How many places to return. Someone who types a key or a password wants every place, not the
 /// first few; for ordinary text the settings decide.
 pub(crate) fn asked_results(query: &str, asked: Option<usize>) -> Option<usize> {
+    asked.or(looks_like_a_secret(query).then_some(EVERY_PLACE))
+}
+
+/// A typed key or password, as far as its shape tells.
+pub(crate) fn looks_like_a_secret(query: &str) -> bool {
     let value = query.trim();
     let one_word = !value.contains(char::is_whitespace);
     let mixed = value.contains(|c: char| c.is_ascii_digit()) && value.contains(char::is_alphabetic);
-    let is_value =
-        KEY_KINDS.contains(&value) || (one_word && mixed && value.chars().count() >= LONG_RUN);
-    asked.or(is_value.then_some(EVERY_PLACE))
+    KEY_KINDS.contains(&value) || (one_word && mixed && value.chars().count() >= LONG_RUN)
 }
 
 /// What search history keeps instead of the typed text, which may be a password.

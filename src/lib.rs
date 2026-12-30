@@ -60,6 +60,9 @@ mod search_stream;
 mod search_wait;
 mod secret_search;
 pub mod server;
+mod standing;
+#[cfg(test)]
+mod standing_tests;
 pub mod stt;
 pub mod tasks;
 pub mod topology;

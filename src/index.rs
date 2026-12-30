@@ -17,6 +17,7 @@ use notify::{
 use rusqlite::{ffi, params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
@@ -2501,6 +2502,7 @@ impl PersistentIndex {
             query,
             root,
             &[],
+            None,
             deadline,
             allow,
             visit,
@@ -2513,6 +2515,7 @@ impl PersistentIndex {
         query: &str,
         root: &Path,
         path_globs: &[String],
+        preference: Option<&Preference>,
         deadline: Instant,
         mut allow: impl FnMut(&Path) -> bool,
         mut visit: impl FnMut(PathBuf, String) -> bool,
@@ -2586,6 +2589,41 @@ impl PersistentIndex {
             "SELECT body FROM grepmesh_documents WHERE rowid=?1 AND length(CAST(body AS BLOB))<=?2")
             .map_err(|e| e.to_string())?;
         let recent_count = queries.len() - normal_queries;
+        // Reads one file and shows it; false ends the search.
+        let mut read = |id: i64, path: PathBuf, recent: bool| -> Result<bool, String> {
+            if !path.starts_with(root)
+                || !self.source_allows_file(&path)
+                || !allow(&path)
+                || seen.contains(&id)
+            {
+                return Ok(true);
+            }
+            if seen.len() >= 20_000 {
+                return Err("indexed search candidate budget".into());
+            }
+            let largest = if recent { 65536 } else { BODY_BUDGET };
+            let text: Option<String> = body
+                .query_row(params![id, largest as i64], |r| r.get(0))
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if recent && !text.as_ref().is_some_and(|s| s.contains(query)) {
+                return Ok(true);
+            }
+            seen.insert(id);
+            let Some(text) = text else {
+                too_large = true;
+                return Ok(true);
+            };
+            Ok(visit(path, text))
+        };
+        let project = preference.and_then(|preference| preference.project.as_deref());
+        for folder in preference.map_or(&[][..], |preference| &preference.folders) {
+            for (id, path) in preferred_files(connection, folder, project)? {
+                if !read(id, path, false)? {
+                    return Ok(false);
+                }
+            }
+        }
         for (position, (sql, term)) in queries.into_iter().enumerate() {
             let mut statement = connection.prepare(sql).map_err(|e| e.to_string())?;
             let mut rows = statement
@@ -2597,31 +2635,7 @@ impl PersistentIndex {
                 }
                 let id: i64 = row.get(0).map_err(|e| e.to_string())?;
                 let path = PathBuf::from(row.get::<_, String>(1).map_err(|e| e.to_string())?);
-                if !path.starts_with(root)
-                    || !self.source_allows_file(&path)
-                    || !allow(&path)
-                    || seen.contains(&id)
-                {
-                    continue;
-                }
-                if seen.len() >= 20_000 {
-                    return Err("indexed search candidate budget".into());
-                }
-                let recent = position < recent_count;
-                let largest = if recent { 65536 } else { BODY_BUDGET };
-                let text: Option<String> = body
-                    .query_row(params![id, largest as i64], |r| r.get(0))
-                    .optional()
-                    .map_err(|e| e.to_string())?;
-                if recent && !text.as_ref().is_some_and(|s| s.contains(query)) {
-                    continue;
-                }
-                seen.insert(id);
-                let Some(text) = text else {
-                    too_large = true;
-                    continue;
-                };
-                if !visit(path, text) {
+                if !read(id, path, position < recent_count)? {
                     return Ok(false);
                 }
             }
@@ -2631,6 +2645,115 @@ impl PersistentIndex {
         }
         Ok(true)
     }
+}
+
+/// The first `most` lines of a file with the needle, or its path when only that has it.
+/// Nothing when the time ran out.
+fn lines_with(
+    needle: &str,
+    case_sensitive: bool,
+    path: &Path,
+    body: &str,
+    context_lines: usize,
+    most: usize,
+    expired: impl Fn() -> bool,
+) -> Option<Vec<IndexTextHit>> {
+    let has_needle = |text: &str| {
+        if case_sensitive {
+            text.contains(needle)
+        } else {
+            text.to_lowercase().contains(needle)
+        }
+    };
+    let lines: Vec<&str> = body.lines().collect();
+    let mut found = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if found.len() >= most {
+            return Some(found);
+        }
+        if expired() {
+            return None;
+        }
+        if has_needle(line) {
+            let start = index.saturating_sub(context_lines);
+            let end = (index + context_lines + 1).min(lines.len());
+            found.push(IndexTextHit {
+                path: path.to_path_buf(),
+                line_number: index + 1,
+                text: (*line).to_string(),
+                context: (start..end)
+                    .map(|i| (i + 1, lines[i].to_string()))
+                    .collect(),
+            });
+        }
+    }
+    let path_text = path.to_string_lossy();
+    if found.is_empty() && most > 0 && has_needle(&path_text) {
+        found.push(IndexTextHit {
+            path: path.to_path_buf(),
+            line_number: 0,
+            text: path_text.to_string(),
+            context: Vec::new(),
+        });
+    }
+    Some(found)
+}
+
+/// What a search without an exact order shows first.
+pub(crate) struct Preference {
+    /// The project named by the query, in small letters.
+    pub project: Option<String>,
+    /// Folders with that name.
+    pub folders: Vec<PathBuf>,
+}
+
+/// How many documents one ranked search reads. Tests need not write thousands of files.
+const RANKED_DOCUMENTS: usize = if cfg!(test) { 256 } else { 4096 };
+
+const FILES_LOOKED_AT: usize = 2_000;
+/// Of one named folder only its best files go first; the others have their usual turn.
+const FILES_OF_ONE_FOLDER: usize = 12;
+
+/// The best files of one folder: documents and code before the rest, the highest level first.
+fn preferred_files(
+    connection: &Connection,
+    folder: &Path,
+    project: Option<&str>,
+) -> Result<Vec<(i64, PathBuf)>, String> {
+    let separator = std::path::MAIN_SEPARATOR;
+    let stem = folder.to_string_lossy();
+    let stem = stem.trim_end_matches(separator);
+    let upper = format!("{stem}{}", char::from_u32(separator as u32 + 1).unwrap());
+    let mut statement = connection
+        .prepare(
+            "SELECT fts_rowid,path FROM grepmesh_document_paths WHERE path>=?1 AND path<?2 LIMIT ?3",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows = statement
+        .query(params![
+            format!("{stem}{separator}"),
+            upper,
+            FILES_LOOKED_AT as i64
+        ])
+        .map_err(|e| e.to_string())?;
+    let mut files = Vec::new();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let id: i64 = row.get(0).map_err(|e| e.to_string())?;
+        let path = PathBuf::from(row.get::<_, String>(1).map_err(|e| e.to_string())?);
+        let text = path.to_string_lossy();
+        // Inside the project its folder's name says nothing about a file.
+        let place = (
+            crate::standing::standing(&text, project),
+            crate::standing::standing(&text, None),
+            text.matches(separator).count(),
+        );
+        if place.0 != crate::standing::Standing::Service {
+            files.push((place, id, path));
+        }
+    }
+    files.sort();
+    files.truncate(FILES_OF_ONE_FOLDER);
+    Ok(files.into_iter().map(|(_, id, path)| (id, path)).collect())
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -4123,7 +4246,7 @@ impl IndexManager {
                     complete = false;
                     continue;
                 }
-                if seen.len() > 4096 || bytes >= 16 * 1024 * 1024 {
+                if seen.len() > RANKED_DOCUMENTS || bytes >= 16 * 1024 * 1024 {
                     return Ok(Some(false));
                 }
                 let remaining = (16 * 1024 * 1024 - bytes).min(1024 * 1024);
@@ -4170,6 +4293,33 @@ impl IndexManager {
 
     pub fn search_text_hits_filtered_until(
         &self,
+        query: &str,
+        root: &Path,
+        limit: usize,
+        context_lines: usize,
+        case_sensitive: bool,
+        path_globs: &[String],
+        exclude_globs: &[String],
+        deadline: Instant,
+    ) -> Result<Option<IndexedSearch>, String> {
+        self.search_text_hits_preferring(
+            None,
+            query,
+            root,
+            limit,
+            context_lines,
+            case_sensitive,
+            path_globs,
+            exclude_globs,
+            deadline,
+        )
+    }
+
+    /// With a preference the files it names come first and what programs write last.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn search_text_hits_preferring(
+        &self,
+        preference: Option<&Preference>,
         query: &str,
         root: &Path,
         limit: usize,
@@ -4228,13 +4378,38 @@ impl IndexManager {
         } else {
             query.to_lowercase()
         };
+        let started = Instant::now();
+        let project = preference.and_then(|preference| preference.project.as_deref());
+        let is_service = |path: &Path| {
+            preference.is_some()
+                && crate::standing::standing(&path.to_string_lossy(), project)
+                    == crate::standing::Standing::Service
+        };
+        // What programs write for themselves fills an answer only after a while: until then
+        // the reading goes on for something better.
+        let filled = Arc::new(AtomicBool::new(false));
+        if preference.is_some() {
+            let filled = filled.clone();
+            connection.progress_handler(
+                256,
+                Some(move || {
+                    let now = Instant::now();
+                    now >= deadline
+                        || filled.load(Ordering::Relaxed)
+                            && crate::standing::is_patience_over(now - started)
+                }),
+            );
+        }
         let mut hits = Vec::new();
+        let mut service = Vec::new();
+        let service_full = std::cell::Cell::new(false);
         let mut parse_deadline = false;
         let visited = persistent.visit_matching_documents_with_paths(
             &connection,
             query,
             root,
             &positive,
+            preference,
             deadline,
             |path| {
                 if !path.starts_with(root) || excluded(path, root, &excludes) {
@@ -4242,69 +4417,48 @@ impl IndexManager {
                 }
                 let relative = path.strip_prefix(root).unwrap_or(path);
                 let matches = |set: &GlobSet| set.is_match(path) || set.is_match(relative);
-                (positive.is_empty() || matches(&includes)) && !matches(&rejects)
+                (positive.is_empty() || matches(&includes))
+                    && !matches(&rejects)
+                    && !(service_full.get() && is_service(path))
             },
             |path, body| {
-                let mut content_match = false;
-                let lines: Vec<&str> = body.lines().collect();
-                for (index, line) in lines.iter().enumerate() {
-                    if Instant::now() >= deadline {
-                        parse_deadline = true;
-                        return false;
-                    }
-                    let haystack = if case_sensitive {
-                        (*line).to_string()
-                    } else {
-                        line.to_lowercase()
-                    };
-                    if !haystack.contains(&needle) {
-                        continue;
-                    }
-                    content_match = true;
-                    let start = index.saturating_sub(context_lines);
-                    let end = (index + context_lines + 1).min(lines.len());
-                    hits.push(IndexTextHit {
-                        path: path.clone(),
-                        line_number: index + 1,
-                        text: (*line).to_string(),
-                        context: (start..end)
-                            .map(|i| (i + 1, lines[i].to_string()))
-                            .collect(),
-                    });
-                    if hits.len() >= limit {
-                        return false;
-                    }
-                }
-                let path_text = path.to_string_lossy();
-                let path_haystack = if case_sensitive {
-                    path_text.to_string()
+                let list = if is_service(&path) {
+                    &mut service
                 } else {
-                    path_text.to_lowercase()
+                    &mut hits
                 };
-                if !content_match && path_haystack.contains(&needle) {
-                    hits.push(IndexTextHit {
-                        path: path.clone(),
-                        line_number: 0,
-                        text: path_text.to_string(),
-                        context: Vec::new(),
-                    });
-                    if hits.len() >= limit {
-                        return false;
-                    }
+                let room = limit - list.len();
+                let expired = || Instant::now() >= deadline;
+                match lines_with(
+                    &needle,
+                    case_sensitive,
+                    &path,
+                    &body,
+                    context_lines,
+                    room,
+                    expired,
+                ) {
+                    Some(found) => list.extend(found),
+                    None => parse_deadline = true,
                 }
-                true
+                service_full.set(service.len() >= limit);
+                filled.store(hits.len() + service.len() >= limit, Ordering::Relaxed);
+                !parse_deadline && hits.len() < limit
             },
         );
-        let visited = if parse_deadline {
-            Err("indexed search deadline".to_owned())
-        } else {
-            visited
+        let visited = match visited {
+            _ if parse_deadline => Err("indexed search deadline".to_owned()),
+            Err(_) if filled.load(Ordering::Relaxed) && Instant::now() < deadline => Ok(false),
+            visited => visited,
         };
+        let cut = hits.len() + service.len() > limit || service_full.get();
+        hits.extend(service);
+        hits.truncate(limit);
         match visited {
             Err(problem) if hits.is_empty() => Err(problem),
             visited => Ok(Some(IndexedSearch {
                 hits,
-                truncated: visited == Ok(false),
+                truncated: cut || visited == Ok(false),
                 problem: visited.err(),
             })),
         }
@@ -8529,6 +8683,7 @@ mod tests {
                     "needle",
                     dir.path(),
                     globs,
+                    None,
                     deadline,
                     |path| path == pdf,
                     |path, body| {

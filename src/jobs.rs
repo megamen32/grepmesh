@@ -1,3 +1,4 @@
+use crate::standing::Standing;
 use crate::{
     backend::{HostSearchState, PerHostStatus, SearchHit},
     config::LimitsConfig,
@@ -93,6 +94,20 @@ struct SearchJob {
     durability_error: Option<String>,
     /// The searches of the single hosts; dropping one ends its scans.
     tasks: Vec<tokio::task::AbortHandle>,
+    /// How many results the client has been given; those keep their place.
+    shown: usize,
+    order: Order,
+}
+
+/// How the results not shown yet are ordered. Lives only as long as the search runs.
+#[derive(Default)]
+struct Order {
+    /// By relevance; without it by host, path and line.
+    ranked: bool,
+    /// The project named by the query, in small letters.
+    project: Option<String>,
+    /// Remembered, because every new result sorts the others again.
+    standings: BTreeMap<String, Standing>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -232,6 +247,12 @@ impl SearchJobs {
                     cancelled: false,
                     durability_error: None,
                     tasks: Vec::new(),
+                    shown: 0,
+                    order: Order {
+                        ranked: args.rank,
+                        project: crate::standing::project_name(&args.query),
+                        standings: BTreeMap::new(),
+                    },
                 },
             );
             let saved = self.persist(&job_id, jobs.get_mut(&job_id).expect("inserted job"));
@@ -716,6 +737,9 @@ impl SearchJobs {
         };
         let end = start + count;
         let page = ready[..count].to_vec();
+        if !all {
+            job.shown = job.shown.max(end);
+        }
         if page.iter().any(|hit| hit.live_rg) {
             job.index_window_closed = true;
         }
@@ -820,43 +844,64 @@ impl SearchJobs {
                     continue;
                 };
                 let key = hit.location();
-                if job.index_window_closed {
-                    if !job.seen_results.contains(&key) {
-                        if job.results.len() < job.limit {
-                            job.seen_results.insert(key);
-                            job.results.push(hit);
-                        } else {
-                            job.truncated = true;
-                        }
-                    }
+                if job.seen_results.insert(key.clone()) {
+                    job.results.push(hit);
                     continue;
                 }
-                let first_live = job.results.partition_point(|entry| !entry.live_rg);
-                if job.seen_results.contains(&key) {
-                    if hit.live_rg {
-                        continue;
+                // The index says more about a place than the scan that found it first.
+                let known = job.results[job.shown..]
+                    .iter_mut()
+                    .find(|entry| entry.location() == key);
+                if let Some(known) = known {
+                    if (known.live_rg && !hit.live_rg)
+                        || (known.live_rg == hit.live_rg && known.score.is_none())
+                    {
+                        *known = hit;
                     }
-                    let Some(offset) = job.results[first_live..]
-                        .iter()
-                        .position(|entry| entry.location() == key)
-                    else {
-                        continue;
-                    };
-                    job.results.remove(first_live + offset);
-                } else if job.results.len() == job.limit {
-                    job.truncated = true;
-                    if hit.live_rg || first_live == job.limit {
-                        continue;
-                    }
-                    let evicted = job.results.pop().unwrap();
-                    job.seen_results.remove(&evicted.location());
                 }
-                job.seen_results.insert(key);
-                if hit.live_rg {
-                    job.results.push(hit);
-                } else {
-                    job.results.insert(first_live, hit);
+            }
+            Self::arrange(job);
+        }
+    }
+
+    /// Puts the best results first, except for those already shown, and drops what is over the
+    /// limit from the end.
+    fn arrange(job: &mut SearchJob) {
+        let Order {
+            ranked,
+            project,
+            standings,
+        } = &mut job.order;
+        let shown = job.shown.min(job.results.len());
+        if *ranked {
+            for hit in &job.results[shown..] {
+                if !standings.contains_key(&hit.path) {
+                    let standing = crate::standing::standing(&hit.path, project.as_deref());
+                    standings.insert(hit.path.clone(), standing);
                 }
+            }
+            job.results[shown..].sort_by(|a, b| {
+                let standing = |hit: &SearchHit| standings.get(&hit.path);
+                let score = |hit: &SearchHit| hit.score.unwrap_or(0.0);
+                a.live_rg
+                    .cmp(&b.live_rg)
+                    .then(standing(a).cmp(&standing(b)))
+                    .then(score(b).total_cmp(&score(a)))
+            });
+        } else {
+            job.results[shown..].sort_by(|a, b| {
+                (a.live_rg, &a.host_id, &a.path, a.line_number).cmp(&(
+                    b.live_rg,
+                    &b.host_id,
+                    &b.path,
+                    b.line_number,
+                ))
+            });
+        }
+        while job.results.len() > job.limit.max(shown) {
+            job.truncated = true;
+            if let Some(dropped) = job.results.pop() {
+                job.seen_results.remove(&dropped.location());
             }
         }
     }
@@ -1045,6 +1090,8 @@ impl PersistedSearchJob {
             cancelled: self.cancelled,
             durability_error: self.durability_error,
             tasks: Vec::new(),
+            shown: 0,
+            order: Order::default(),
         }
     }
 }
@@ -1155,6 +1202,8 @@ mod tests {
             cancelled: false,
             durability_error: None,
             tasks: Vec::new(),
+            shown: 0,
+            order: Order::default(),
         };
         SearchJobs::merge_result(
             &mut job,
@@ -1373,6 +1422,8 @@ mod tests {
             cancelled: false,
             durability_error: None,
             tasks: Vec::new(),
+            shown: 0,
+            order: Order::default(),
         };
         // A native host completes first and fills the limit with live matches.
         job.limit = 2;
@@ -1427,6 +1478,8 @@ mod tests {
                 cancelled: false,
                 durability_error: None,
                 tasks: Vec::new(),
+                shown: 0,
+                order: Order::default(),
             },
         );
         let job = entries.get_mut(job_id).unwrap();
@@ -1468,6 +1521,8 @@ mod tests {
                 cancelled: false,
                 durability_error: None,
                 tasks: Vec::new(),
+                shown: 0,
+                order: Order::default(),
             },
         );
         drop(entries);
@@ -1505,6 +1560,8 @@ mod tests {
             cancelled: false,
             durability_error: None,
             tasks: Vec::new(),
+            shown: 0,
+            order: Order::default(),
         };
         SearchJobs::merge_result(
             &mut job,
@@ -1563,6 +1620,8 @@ mod tests {
                 cancelled: false,
                 durability_error: None,
                 tasks: Vec::new(),
+                shown: 0,
+                order: Order::default(),
             },
         );
 
@@ -1628,6 +1687,8 @@ mod tests {
                 cancelled: false,
                 durability_error: None,
                 tasks: Vec::new(),
+                shown: 0,
+                order: Order::default(),
             },
         );
         jobs.persist(job_id, entries.get_mut(job_id).unwrap())

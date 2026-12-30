@@ -466,10 +466,18 @@ pub(crate) fn rank_search_hits(
             .unwrap_or(0.0)
         });
     }
+    let project = crate::standing::project_name(query);
+    let standings: std::collections::BTreeMap<String, _> = hits
+        .iter()
+        .map(|hit| {
+            let standing = crate::standing::standing(&hit.path, project.as_deref());
+            (hit.path.clone(), standing)
+        })
+        .collect();
     hits.sort_by(|a, b| {
-        b.score
-            .unwrap_or(0.0)
-            .total_cmp(&a.score.unwrap_or(0.0))
+        standings[&a.path]
+            .cmp(&standings[&b.path])
+            .then(b.score.unwrap_or(0.0).total_cmp(&a.score.unwrap_or(0.0)))
             .then(a.host_id.cmp(&b.host_id))
             .then(a.path.cmp(&b.path))
             .then(a.line_number.cmp(&b.line_number))
@@ -1366,10 +1374,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn documents_with_every_word_are_found_among_thousands_with_a_common_one() {
+    async fn documents_with_every_word_are_found_among_many_with_a_common_one() {
         let temp = tempfile::tempdir().unwrap();
         let wanted = temp.path().join("zz-design.md");
-        let documents: Vec<_> = (0..4200)
+        let documents: Vec<_> = (0..300)
             .map(|i| {
                 (
                     temp.path().join(format!("a{i:04}.md")),

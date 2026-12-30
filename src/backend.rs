@@ -6,6 +6,11 @@ use crate::index::{
 };
 use crate::live_args::Target;
 use crate::rebuild_guard::RebuildGuardConfig;
+use crate::{
+    index::Preference,
+    path_walk::{self, Kinds, Walk},
+    standing::{standing, Standing},
+};
 use anyhow::{anyhow, Context, Result};
 use futures::{stream, FutureExt, StreamExt};
 use globset::Glob;
@@ -1100,7 +1105,7 @@ impl LocalBackend {
             }
         }
         roots = resolved_roots;
-        let exclusions = CompiledExclusions::new(&self.exclude_globs);
+        let exclusions = std::sync::Arc::new(CompiledExclusions::new(&self.exclude_globs));
         roots.retain(|root| !excluded_path(root, &configured, &exclusions));
         roots.sort();
         roots.dedup();
@@ -1176,6 +1181,12 @@ impl LocalBackend {
         } else {
             None
         };
+        // A typed password is looked for everywhere alike, settings included.
+        let preferred =
+            matches!(mode, SearchMode::Ranked) && !crate::secret_search::looks_like_a_secret(query);
+        let project = preferred
+            .then(|| crate::standing::project_name(query))
+            .flatten();
         let mut literal_pages = Vec::new();
         let mut literal_indexes = vec![(self.index.clone(), roots.clone())];
         if let Some(hot) = self.index.hot_index() {
@@ -1210,12 +1221,23 @@ impl LocalBackend {
                     let globs = path_globs.clone();
                     let case_sensitive = !matches!(mode, SearchMode::CaseInsensitiveLiteral);
                     let column_mode = mode.clone();
+                    let project = project.clone();
+                    let exclusions = exclusions.clone();
                     literal_pages.push(
                         async move {
+                            let folders = backend
+                                .project_folders(
+                                    project.as_deref(),
+                                    std::slice::from_ref(&root),
+                                    exclusions,
+                                )
+                                .await;
+                            let preference = preferred.then_some(Preference { project, folders });
                             tokio::task::spawn_blocking(move || {
                                 let page = backend
                                     .index
-                                    .search_text_hits_filtered_until(
+                                    .search_text_hits_preferring(
+                                        preference.as_ref(),
                                         &query,
                                         &root,
                                         limit,
@@ -1667,7 +1689,36 @@ impl LocalBackend {
         root_names: Vec<String>,
     ) -> Result<SearchOutcome> {
         let roots = self.selected_roots(&root_names)?;
-        self.walk_paths(query, limit, roots, false).await
+        self.walk_paths(query, limit, roots, Kinds::All).await
+    }
+
+    /// The folders near the roots that the query names, for example a project.
+    async fn project_folders(
+        &self,
+        project: Option<&str>,
+        roots: &[PathBuf],
+        excludes: std::sync::Arc<CompiledExclusions>,
+    ) -> Vec<PathBuf> {
+        let Some(project) = project else {
+            return Vec::new();
+        };
+        let found = path_walk::find(Walk {
+            roots: roots.to_vec(),
+            wanted: path_walk::Wanted::in_any_case(project),
+            limit: PROJECT_FOLDERS,
+            max_bytes: 0,
+            kinds: Kinds::Folders,
+            levels: Some(PROJECT_LEVELS),
+            excludes,
+            deadline: Instant::now() + PROJECT_BUDGET,
+        })
+        .await;
+        found
+            .paths
+            .into_iter()
+            .filter(|path| standing(path, None) != Standing::Service)
+            .map(PathBuf::from)
+            .collect()
     }
 
     async fn walk_paths(
@@ -1675,7 +1726,7 @@ impl LocalBackend {
         query: &str,
         limit: usize,
         roots: Vec<PathBuf>,
-        files_only: bool,
+        kinds: Kinds,
     ) -> Result<SearchOutcome> {
         let total_roots = roots.len();
         let mut readable = Vec::new();
@@ -1694,13 +1745,14 @@ impl LocalBackend {
         }
         // Ends a little before the callers stop waiting, so that the paths found still arrive.
         let budget = Duration::from_millis(self.limits.overall_timeout_ms);
-        let found = crate::path_walk::find(crate::path_walk::Walk {
+        let found = path_walk::find(Walk {
             roots: readable,
-            wanted: crate::path_walk::Wanted::new(query),
+            wanted: path_walk::Wanted::new(query),
             limit,
             max_bytes: self.limits.max_response_bytes,
-            files_only,
-            excludes: CompiledExclusions::new(&self.exclude_globs),
+            kinds,
+            levels: None,
+            excludes: std::sync::Arc::new(CompiledExclusions::new(&self.exclude_globs)),
             deadline: Instant::now() + budget - (budget / 10).min(Duration::from_secs(2)),
         })
         .await;
@@ -1773,7 +1825,9 @@ impl LocalBackend {
             truncated,
             partial,
             ..
-        } = self.walk_paths("", max_files, searched, true).await?;
+        } = self
+            .walk_paths("", max_files, searched, Kinds::Files)
+            .await?;
         let mut files = Vec::new();
         let mut bytes_hashed = 0u64;
         let mut skipped_oversized = 0usize;
@@ -2019,6 +2073,11 @@ fn wanted_explicit_file(
 /// tops, then go through everything.
 /// This is an order, not a barrier: one slow root must not hold up the others.
 const TOP_LEVELS: usize = 3;
+
+/// A search first looks for a few folders with the name asked for, close to the roots.
+const PROJECT_FOLDERS: usize = 16;
+const PROJECT_LEVELS: usize = 3;
+const PROJECT_BUDGET: Duration = Duration::from_secs(1);
 
 /// How many files one ripgrep process gets by name: a command line has a size limit.
 const NAMED_FILES: usize = 2_000;

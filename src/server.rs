@@ -756,7 +756,7 @@ async fn handle_rpc_inner(state: AppState, payload: Value) -> Result<Value> {
         }
         "tools/list" => {
             let mut tools = vec![
-                tool_meta("search", "Search file names and indexed content across hosts, ranked by relevance by default; set rank=false to disable ranking. Several words are looked up separately: files with every word come first, files with fewer only when those do not fill the answer. Use mode=literal for an exact phrase."),
+                tool_meta("search", "Search file names and indexed content across hosts, ranked by relevance by default; set rank=false to disable ranking. Several words are looked up separately: files with every word come first, files with fewer only when those do not fill the answer. A word that names a project shows that project's files first; settings, logs, program state and old copies come last. Use mode=literal for an exact phrase."),
                 tool_meta("find_paths", "Find files and folders by name across one or more hosts, for example a project by its name (*name*). Folders end with a slash and stand before what lies inside them. An archive of old copies is searched only when hosts names it."),
                 tool_meta("find_duplicates", "Hash a bounded sample from configured roots or validated subpaths and report duplicate paths and reclaimable bytes without deleting files."),
                 tool_meta("read_text", "Read a text file from a specific host."),
