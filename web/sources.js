@@ -12,13 +12,21 @@
   // Built-in source copy is localized; configured names and result content are not.
   const RU_SOURCE_COPY = new Map([
     ["Files", ["Файлы", "Поиск по тексту файлов на узлах GrepMesh; file_hosts и file_roots ограничивают область поиска."]],
-    ["Local transcripts", ["Локальные журналы", "Журналы сеансов агентов на этом узле: сообщения со всеми словами запроса, один результат на сеанс.", "Журналы сеансов не найдены. Задайте GREPMESH_TRANSCRIPT_ROOTS."]],
+    ["Local transcripts", ["Локальные журналы", "Журналы сеансов агентов на этом узле: сообщения со всеми словами запроса, один результат на сеанс."]],
     ["Web (Keenable)", ["Веб (Keenable)", "Общедоступные веб-страницы. Запрос отправляется внешнему сервису, поэтому поиск выполняется только при явном выборе."]],
     ["GitHub", ["GitHub", "Репозитории, задачи и запросы на слияние."]],
-    ["Spacedrive", ["Spacedrive", "Файлы из настроенной библиотеки Spacedrive через её локальный сервер MCP.", "Укажите в GREPMESH_SPACEDRIVE_BIN абсолютный путь к nightly- или beta-версии CLI sd и выполните sd start."]],
-    ["Hindsight", ["Hindsight", "Долговременные заметки, сохранённые агентами.", "Задайте GREPMESH_HINDSIGHT_API_URL и, при необходимости, GREPMESH_HINDSIGHT_TOKEN."]],
-    ["Agent sessions (herder)", ["Сеансы агентов (herder)", "Сообщения агентов и людей во всех сеансах agent-herder.", "Задайте GREPMESH_HERDER_MCP_URL и GREPMESH_HERDER_TOKEN."]],
-    ["Messages (UserIO)", ["Сообщения (UserIO)", "Чаты и почта владельца: Telegram, VK, WhatsApp, Matrix, электронная почта и другие.", "Задайте GREPMESH_USERIO_MCP_URL и GREPMESH_USERIO_TOKEN."]],
+    ["Spacedrive", ["Spacedrive", "Файлы из настроенной библиотеки Spacedrive через её локальный сервер MCP."]],
+    ["Hindsight", ["Hindsight", "Долговременные заметки, сохранённые агентами."]],
+    ["Agent sessions (herder)", ["Сеансы агентов (herder)", "Сообщения агентов и людей во всех сеансах agent-herder."]],
+    ["Messages (UserIO)", ["Сообщения (UserIO)", "Чаты и почта владельца: Telegram, VK, WhatsApp, Matrix, электронная почта и другие."]],
+  ]);
+  // Only translate standard setup instructions, not diagnostics returned in their place.
+  const RU_SETUP_COPY = new Map([
+    ["No agent session logs here. Set GREPMESH_TRANSCRIPT_ROOTS.", "Журналы сеансов не найдены. Задайте GREPMESH_TRANSCRIPT_ROOTS."],
+    ["Set GREPMESH_SPACEDRIVE_BIN to the absolute path to the nightly or beta sd CLI and run sd start.", "Укажите в GREPMESH_SPACEDRIVE_BIN абсолютный путь к nightly- или beta-версии CLI sd и выполните sd start."],
+    ["Set GREPMESH_HINDSIGHT_API_URL and, if needed, GREPMESH_HINDSIGHT_TOKEN.", "Задайте GREPMESH_HINDSIGHT_API_URL и, при необходимости, GREPMESH_HINDSIGHT_TOKEN."],
+    ["Set GREPMESH_HERDER_MCP_URL and GREPMESH_HERDER_TOKEN.", "Задайте GREPMESH_HERDER_MCP_URL и GREPMESH_HERDER_TOKEN."],
+    ["Set GREPMESH_USERIO_MCP_URL and GREPMESH_USERIO_TOKEN.", "Задайте GREPMESH_USERIO_MCP_URL и GREPMESH_USERIO_TOKEN."],
   ]);
   const CHIP_CAPABILITIES = Object.freeze(["semantic", "indexed", "summary"]);
   const text = (value) => (value == null ? "" : String(value));
@@ -33,8 +41,10 @@
   const sourcePresentation = (source, language) => {
     const configured = source.configured === true;
     const label = source.label || source.id;
-    const [name, description, setup] = language === "ru" ? RU_SOURCE_COPY.get(label) ?? [] : [];
-    return { label: name ?? label, tooltip: configured ? description ?? text(source.description) : setup ?? text(source.setup) };
+    const [name, description] = language === "ru" ? RU_SOURCE_COPY.get(label) ?? [] : [];
+    const setup = text(source.setup);
+    const setupLabel = language === "ru" ? RU_SETUP_COPY.get(setup) ?? setup : setup;
+    return { label: name ?? label, tooltip: configured ? description ?? text(source.description) : setupLabel };
   };
 
   const sourceList = (payload) => {
