@@ -1,0 +1,110 @@
+name: Windows installer fallback with spaces
+
+on:
+  push:
+    branches: [test/install-ps1-path-spaces-windows-proof]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: install-ps1-path-spaces-windows-proof
+  cancel-in-progress: false
+
+jobs:
+  fallback-health:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Reproduce with the unquoted installer, then verify the quoted installer
+        shell: powershell
+        run: |
+          Write-Host "Windows $([Environment]::OSVersion.Version); PowerShell $($PSVersionTable.PSVersion)"
+          $env:GREPMESH_VERSION = 'v0.2.38'
+          $env:GREPMESH_CONFIG_DIR = $null
+          $lab = Join-Path $env:RUNNER_TEMP ("grepmesh-fallback-" + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $lab | Out-Null
+          $uri = 'http://127.0.0.1:9419/health'
+
+          # Intercept only task creation to make the real schtasks.exe reject /Create.
+          # Forward the server's ArgumentList unchanged to Windows PowerShell.
+          function Start-Process {
+            param([string]$FilePath, [string[]]$ArgumentList, [string]$WindowStyle,
+                  [switch]$Wait, [switch]$PassThru)
+            if ($FilePath -eq 'schtasks.exe') {
+              if ($ArgumentList[0] -ne '/Create') { throw 'Expected scheduled-task creation.' }
+              $PSBoundParameters['ArgumentList'] = @('/Create', '/GREPMESH_SMOKE_INVALID_OPTION')
+              $task = Microsoft.PowerShell.Management\Start-Process @PSBoundParameters -ErrorAction Stop
+              $observed.TaskExit = $task.ExitCode
+              Write-Host "Forced schtasks.exe /Create exit: $($task.ExitCode)"
+              return $task
+            }
+            $PSBoundParameters['PassThru'] = $true
+            $observed.Server = Microsoft.PowerShell.Management\Start-Process @PSBoundParameters -ErrorAction Stop
+          }
+
+          $cases = [ordered]@{
+            unquoted = '988fc5aefff0f02d56ad814a6a2f7fb886beb317'
+            quoted   = '65f0562f5db4176bcf34b1eb894579133fea6455'
+          }
+          foreach ($case in $cases.Keys) {
+            $observed = @{}
+            $caseDir = Join-Path $lab $case
+            $env:APPDATA = Join-Path $caseDir 'User With Spaces\AppData\Roaming'
+            $env:GREPMESH_PREFIX = Join-Path $caseDir 'bin'
+            Set-Variable -Name HOME -Scope Global -Force -Value (New-Item -ItemType Directory -Force -Path (Join-Path $caseDir 'empty-root')).FullName
+            $installer = Join-Path $caseDir 'install.ps1'
+            git show "$($cases[$case]):install.ps1" | Set-Content -Encoding UTF8 -LiteralPath $installer
+            if ($LASTEXITCODE -ne 0) { throw "Cannot read the $case installer." }
+
+            try {
+              Write-Host "Running $case installer ($($cases[$case]))"
+              & $installer
+              $configPath = Join-Path $env:APPDATA 'GrepMesh\config.json'
+              $startup = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup\grepmesh.cmd'
+              if (($null -eq $observed.TaskExit -or $observed.TaskExit -eq 0) -or -not $observed.Server -or
+                  -not (Test-Path -LiteralPath $startup) -or -not (Test-Path -LiteralPath $configPath)) {
+                throw 'Expected failed task creation, fallback launch, and a generated config.'
+              }
+              Write-Host "Config: $configPath"
+              $server = $observed.Server
+              if ($case -eq 'unquoted') {
+                if (-not $server.WaitForExit(15000) -or $server.ExitCode -ne 2) {
+                  throw 'Expected the unquoted path to be rejected by the CLI parser (exit 2).'
+                }
+                $response = $null
+                try { $response = Invoke-WebRequest -UseBasicParsing -Uri $uri -TimeoutSec 3 }
+                catch [System.Net.WebException] {
+                  if ($_.Exception.Status -ne [System.Net.WebExceptionStatus]::ConnectFailure) { throw }
+                }
+                if ($response) { throw 'Unexpected /health response from the unquoted install.' }
+                Write-Host "Reproduced: unquoted server exited $($server.ExitCode); GET $uri -> connection refused"
+              } else {
+                $deadline = (Get-Date).AddSeconds(60)
+                do {
+                  if ($server.HasExited) { throw "Quoted fallback exited $($server.ExitCode) before serving /health." }
+                  try {
+                    $response = Invoke-WebRequest -UseBasicParsing -Uri $uri -TimeoutSec 3
+                    break
+                  } catch {
+                    if ((Get-Date) -ge $deadline) { throw }
+                    Start-Sleep -Seconds 1
+                  }
+                } while ($true)
+                Write-Host "GET $uri -> HTTP $($response.StatusCode) $($response.Content)"
+                if ($response.StatusCode -ne 200 -or -not ($response.Content | ConvertFrom-Json).ok) {
+                  throw 'Quoted fallback failed its health check.'
+                }
+              }
+            } finally {
+              if ($observed.Server -and -not $observed.Server.HasExited) {
+                Stop-Process -InputObject $observed.Server -Force
+                $observed.Server.WaitForExit()
+              }
+              Remove-Item -LiteralPath $caseDir -Recurse -Force
+            }
+          }
