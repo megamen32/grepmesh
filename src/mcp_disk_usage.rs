@@ -1,5 +1,8 @@
 use super::*;
-use crate::disk_usage::tool::{answer, Question};
+use crate::disk_usage::{
+    copies::{self, Probe, Stage},
+    tool::{answer, Question},
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -52,6 +55,55 @@ impl MeshService {
         decode_tool_result::<Value>(self.call_remote(&peer, "disk_usage", forwarded).await?)
     }
 
+    async fn compare_copies(
+        &self,
+        targets: Vec<String>,
+        question: &Question,
+        original: &Value,
+        request_id: &str,
+        origin_host: &str,
+    ) -> copies::Comparison {
+        let limit = question.limit.unwrap_or(15).clamp(1, 500);
+        copies::compare(limit, 64 * 1024, |stage| {
+            let targets = targets.clone();
+            let original = original.clone();
+            let question = question.clone();
+            let request_id = request_id.to_owned();
+            let origin_host = origin_host.to_owned();
+            async move {
+                let mut answers = Vec::with_capacity(targets.len());
+                for target in targets {
+                    let mut staged = question.clone();
+                    staged.copy_stage = Some(stage.clone());
+                    let mut forwarded = original.clone();
+                    forwarded["copy_stage"] = serde_json::to_value(&stage)
+                        .unwrap_or_else(|_| serde_json::json!({"stage": "sizes"}));
+                    let result = self
+                        .disk_usage_for_target(
+                            &target,
+                            &staged,
+                            &forwarded,
+                            &request_id,
+                            &origin_host,
+                        )
+                        .await
+                        .and_then(|value| {
+                            serde_json::from_value::<Probe>(
+                                value
+                                    .get("copy_probe")
+                                    .cloned()
+                                    .ok_or_else(|| anyhow!("peer returned no copy probe"))?,
+                            )
+                            .map_err(Into::into)
+                        });
+                    answers.push((target, result));
+                }
+                answers
+            }
+        })
+        .await
+    }
+
     pub async fn call_disk_usage(
         &self,
         args: DiskUsageArgs,
@@ -70,6 +122,52 @@ impl MeshService {
             args.hop_count,
         )?;
         self.claim_request(&normalized.request_id)?;
+
+        if args.question.copies {
+            let targets = if args.host == "*" || normalized.hosts.len() > 1 {
+                normalized.hosts.clone()
+            } else {
+                vec![normalized
+                    .hosts
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| self.local.host_id.clone())]
+            };
+            let comparison = self
+                .compare_copies(
+                    targets,
+                    &args.question,
+                    &original,
+                    &normalized.request_id,
+                    &normalized.origin_host,
+                )
+                .await;
+            let statuses: Vec<_> = comparison
+                .statuses
+                .iter()
+                .map(|(host, error)| match error {
+                    Some(error) => PerHostStatus::failed(host.clone(), error.clone()),
+                    None => PerHostStatus::complete(host.clone()),
+                })
+                .collect();
+            let data = json!({
+                "copies": {
+                    "groups": comparison.groups,
+                    "partial": comparison.partial,
+                    "truncated": comparison.truncated,
+                },
+                "host_status": statuses,
+            });
+            return Ok(self.wrap_result(
+                normalized.request_id,
+                normalized.origin_host,
+                normalized.hop_count,
+                comparison.partial,
+                comparison.truncated,
+                statuses,
+                data,
+            ));
+        }
 
         if args.host == "*" || normalized.hosts.len() > 1 {
             let futures = normalized.hosts.iter().map(|target| {
@@ -165,7 +263,10 @@ mod tests {
     #[test]
     fn wildcard_aggregates_each_host_and_reports_failures() {
         let (data, statuses, partial) = aggregate_answers(vec![
-            ("server-44".to_owned(), Ok(json!({"measured": {"hours_ago": 1}}))),
+            (
+                "server-44".to_owned(),
+                Ok(json!({"measured": {"hours_ago": 1}})),
+            ),
             ("server-88".to_owned(), Err(anyhow!("snapshot missing"))),
         ]);
 
@@ -173,7 +274,11 @@ mod tests {
         assert_eq!(data["hosts"][0]["host"], "server-44");
         assert_eq!(data["hosts"][0]["measured"]["hours_ago"], 1);
         assert_eq!(data["hosts"][1]["error"], "snapshot missing");
-        assert!(statuses.iter().any(|status| status.host_id == "server-44" && status.ok));
-        assert!(statuses.iter().any(|status| status.host_id == "server-88" && !status.ok));
+        assert!(statuses
+            .iter()
+            .any(|status| status.host_id == "server-44" && status.ok));
+        assert!(statuses
+            .iter()
+            .any(|status| status.host_id == "server-88" && !status.ok));
     }
 }

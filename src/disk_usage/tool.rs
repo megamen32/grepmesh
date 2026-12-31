@@ -1,7 +1,7 @@
 //! The `disk_usage` tool: answers from this host's snapshot. Peers answer for themselves.
 use super::{
     classify::{self, Kind},
-    cloud, query, snapshot, DiskUsageConfig,
+    cloud, copies, query, snapshot, DiskUsageConfig,
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Deserialize;
@@ -22,6 +22,12 @@ pub struct Question {
     pub idle_days: Option<i64>,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Compare equal standalone files and whole folders in the explicitly configured copy roots.
+    #[serde(default)]
+    pub copies: bool,
+    /// Internal staged request used by the mesh comparison; not part of the public query.
+    #[serde(default, skip_serializing)]
+    pub(crate) copy_stage: Option<copies::Stage>,
 }
 
 const DEFAULT_IDLE_DAYS: i64 = 7;
@@ -38,7 +44,8 @@ pub fn schema() -> Value {
             "name": {"type": "string", "description": "Part of a file or folder name, any letter case: list the matches, biggest first. Cloud disks know every file; local disks only big ones."},
             "kind": {"type": "string", "enum": ["build_output", "dependencies", "cache", "old_copy", "archive", "log", "worktree"]},
             "idle_days": {"type": "integer", "minimum": 0, "default": DEFAULT_IDLE_DAYS, "description": "Only candidates unchanged for this many days."},
-            "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT, "description": "Items per group."}
+            "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT, "description": "Items per group."},
+            "copies": {"type": "boolean", "default": false, "description": "Group equal files and whole folders above the configured 10 MB threshold."}
         }
     })
 }
@@ -52,6 +59,25 @@ fn root_of<'a>(roots: &'a [PathBuf], path: &str) -> Option<&'a PathBuf> {
 }
 
 pub fn answer(config: &DiskUsageConfig, question: &Question, now: i64) -> Result<Value> {
+    if question.copies {
+        ensure!(
+            !config.copy_roots.is_empty(),
+            "copies needs explicit disk_usage.copy_roots on this host"
+        );
+        let stage = question
+            .copy_stage
+            .as_ref()
+            .ok_or_else(|| anyhow!("copies is only available through the mesh comparison"))?;
+        let probe = copies::scan::probe(
+            config,
+            &config.copy_roots,
+            &[],
+            None,
+            stage,
+            std::time::Instant::now() + std::time::Duration::from_secs(90),
+        )?;
+        return Ok(json!({"copy_probe": probe}));
+    }
     ensure!(
         !config.roots.is_empty() || !config.remotes.is_empty(),
         "this host has no disk_usage.roots or remotes in its config"
