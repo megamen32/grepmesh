@@ -251,6 +251,10 @@ pub struct LimitsConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct IndexActivityConfig {
+    /// Linux: maximum percentage of available per-user inotify watches.
+    /// Zero uses periodic reconciliation only.
+    #[serde(default = "default_linux_watch_budget_percent")]
+    pub linux_watch_budget_percent: u8,
     /// Optional subset of named search roots to watch and index locally.
     #[serde(default)]
     pub indexed_roots: Vec<String>,
@@ -278,6 +282,10 @@ pub struct IndexActivityConfig {
     pub activity_bucket_roots: Vec<PathBuf>,
 }
 
+fn default_linux_watch_budget_percent() -> u8 {
+    50
+}
+
 fn default_activity_window_ms() -> u64 {
     60_000
 }
@@ -297,6 +305,7 @@ fn default_hot_cooldown_ms() -> u64 {
 impl Default for IndexActivityConfig {
     fn default() -> Self {
         Self {
+            linux_watch_budget_percent: default_linux_watch_budget_percent(),
             window_ms: default_activity_window_ms(),
             source_manifest: None,
             indexed_roots: Vec::new(),

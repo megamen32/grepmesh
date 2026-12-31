@@ -33,6 +33,7 @@
     "full_rebuild_min_free_percent": 20.0,
     "full_rebuild_max_io_pressure_percent": 20.0,
     "index_activity": {
+      "linux_watch_budget_percent": 50,
       "window_ms": 60000,
       "hot_event_threshold": 300,
       "hot_changed_bytes_threshold": 268435456,

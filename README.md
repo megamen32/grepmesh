@@ -25,6 +25,19 @@ Invoke-Expression ((Invoke-WebRequest -UseBasicParsing https://raw.githubusercon
 
 ## Advanced
 
+On Linux, `limits.index_activity.linux_watch_budget_percent` (default `50`)
+caps GrepMesh's inotify watches at that percentage of the per-user allowance
+remaining after other processes' visible watches. Set it to `0` for scan-only
+indexing. GrepMesh does not change the kernel limit. It watches roots and
+recently modified directories first, preferring normal project directories
+over archive and dependency trees. Folders without a watch are covered by the
+existing periodic reconciliation (`limits.full_rebuild_min_interval_ms`);
+disk and resource guards can defer that pass. Index maintenance status reports
+`watch_budget`, `watched_folders`, and `scanned_folders` from the directory
+inventory. The Linux quota census is best-effort: permissions and concurrent
+allocations can affect what is visible.
+
+
 - [Multiple machines](docs/MESH.md)
 - [Search sources](docs/search-sources.md) (files, GitHub, Hindsight, Herder, KeenAble, Spacedrive, transcripts, and UserIO)
 - [Usage and console](docs/USAGE.md)
