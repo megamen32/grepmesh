@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Read-only artifact acquisition, outside the measurement unit. No install or
+# build on this runner. Expect fresh destinations and fail closed on digests.
+set -euo pipefail
+
+bins=$1
+logs=$2
+mkdir -p "$bins"/{grepmesh,latest,compatible} "$logs"
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+
+cat > "$logs/versions.txt" <<'VERSIONS'
+GrepMesh: v0.2.38 be45fcab388592b7ed061b03e56b590fff1e6f0a, native release archive (includes the same rg used in column 1).
+Spacedrive standalone: Linux nightly f5f70d7a6a8bc5f4f1bbcece17990d7a39b9256b, run 52904260427, artifact 18308253058.
+Spacedrive adapter + direct MCP oracle: Linux nightly 628114d17c1789bdcccabf1991c5f14793d921a4, run 52424640159, artifact 18103349381 (2.0.0-beta.1).
+Fixture: f796b6c (also see fixture-sha256.txt).
+VERSIONS
+
+verify() {
+  printf '%s  %s\n' "$1" "$2" | sha256sum --check
+}
+curl --proto '=https' --fail --silent --show-error --location --max-time 180 \
+  https://github.com/megamen32/grepmesh/releases/download/v0.2.38/grepmesh-linux-x86_64.tar.gz \
+  -o "$scratch/grepmesh.tar.gz"
+verify 307b150b3b5362279f10b57ae803ad93b419cde9bdcb89773c13631fe9d129e1 "$scratch/grepmesh.tar.gz"
+tar -xzf "$scratch/grepmesh.tar.gz" -C "$bins/grepmesh"
+
+spacedrive() {
+  local name=$1 artifact=$2 digest=$3 archive="$scratch/$1.zip"
+  # Try the workflow token (or an explicit read-only upstream token). A
+  # repo-scoped installation token may not work cross-repository, so retain
+  # the public, anonymous API route as a fallback, with the same digest gate.
+  local endpoint="repos/spacedriveapp/spacedrive/actions/artifacts/$artifact/zip"
+  if ! GH_TOKEN="\${SPACEDRIVE_ARTIFACT_READ_TOKEN:-$GH_TOKEN}" gh api "$endpoint" > "$archive"; then
+    curl --proto '=https' --fail --silent --show-error --location --max-time 180 \
+      "https://api.github.com/$endpoint" -o "$archive"
+  fi
+  verify "$digest" "$archive"
+  unzip -jq "$archive" sd-linux-x86_64 sd-daemon-linux-x86_64 -d "$bins/$name"
+  chmod 0700 "$bins/$name/"sd*-linux-x86_64
+}
+spacedrive latest 18308253058 79b494ef1d4c3c30d17011ecb9a4d96c5a2df5a6c1ff8a23391a44944895f660
+spacedrive compatible 18103349381 37f05b148e9218a8db83126389173cbfcd04bf242b32a8b4a51f52370fbe9e18
+sha256sum bench/corpus.jsonl bench/questions.jsonl > "$logs/fixture-sha256.txt"
+sha256sum "$bins"/grepmesh/{grepmesh-mcp,rg} "$bins"/{latest,compatible}/sd*-linux-x86_64 \
+  > "$logs/binary-sha256.txt"
