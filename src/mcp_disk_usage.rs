@@ -70,3 +70,23 @@ impl MeshService {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_aggregates_each_host_and_reports_failures() {
+        let (data, statuses, partial) = aggregate_answers(vec![
+            ("server-44".to_owned(), Ok(json!({"measured": {"hours_ago": 1}}))),
+            ("server-88".to_owned(), Err(anyhow!("snapshot missing"))),
+        ]);
+
+        assert!(partial);
+        assert_eq!(data["hosts"][0]["host"], "server-44");
+        assert_eq!(data["hosts"][0]["measured"]["hours_ago"], 1);
+        assert_eq!(data["hosts"][1]["error"], "snapshot missing");
+        assert!(statuses.iter().any(|status| status.host_id == "server-44" && status.ok));
+        assert!(statuses.iter().any(|status| status.host_id == "server-88" && !status.ok));
+    }
+}
