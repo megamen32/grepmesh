@@ -31,16 +31,17 @@ spacedrive() {
   # repo-scoped installation token may not work cross-repository, so retain
   # the public, anonymous API route as a fallback, with the same digest gate.
   local endpoint="repos/spacedriveapp/spacedrive/actions/artifacts/$artifact/zip"
-  if ! GH_TOKEN="\${SPACEDRIVE_ARTIFACT_READ_TOKEN:-$GH_TOKEN}" gh api "$endpoint" > "$archive"; then
+  if ! GH_TOKEN="${SPACEDRIVE_ARTIFACT_READ_TOKEN:-$GH_TOKEN}" gh api "$endpoint" > "$archive"; then
     curl --proto '=https' --fail --silent --show-error --location --max-time 180 \
       "https://api.github.com/$endpoint" -o "$archive"
   fi
   verify "$digest" "$archive"
   unzip -jq "$archive" sd-linux-x86_64 sd-daemon-linux-x86_64 -d "$bins/$name"
-  chmod 0700 "$bins/$name/"sd*-linux-x86_64
+  mv "$bins/$name/sd-daemon-linux-x86_64" "$bins/$name/sd-daemon"
+  chmod 0700 "$bins/$name/sd-linux-x86_64" "$bins/$name/sd-daemon"
 }
 spacedrive latest 18308253058 79b494ef1d4c3c30d17011ecb9a4d96c5a2df5a6c1ff8a23391a44944895f660
 spacedrive compatible 18103349381 37f05b148e9218a8db83126389173cbfcd04bf242b32a8b4a51f52370fbe9e18
 sha256sum bench/corpus.jsonl bench/questions.jsonl > "$logs/fixture-sha256.txt"
-sha256sum "$bins"/grepmesh/{grepmesh-mcp,rg} "$bins"/{latest,compatible}/sd*-linux-x86_64 \
+sha256sum "$bins"/grepmesh/{grepmesh-mcp,rg} "$bins"/{latest,compatible}/{sd-linux-x86_64,sd-daemon} \
   > "$logs/binary-sha256.txt"

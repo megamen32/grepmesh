@@ -16,23 +16,28 @@ def bundle(path):
             for name in ("queries", "resources", "errors")}
 
 
-def render(out, questions):
-    data = bundle(out)
+def matrix_summary(rows, resource_count, questions, arm_count, phases):
     by_query = {}
-    for row in data["queries"]:
+    for row in rows:
         key = row["repeat"], row["phase"], row["id"]
         by_query.setdefault(key, {})[row["arm"]] = row
-    checks = [
-        federation_check(arms["combined"], arms["sd-oracle"], arms["files"],
-                         arms["files-control"], arms["spacedrive"])
-        for arms in by_query.values()
-        if arms.keys() >= {"combined", "sd-oracle", "files", "files-control", "spacedrive"}
-    ]
+    needed = {"combined", "sd-oracle", "files", "files-control", "spacedrive"}
+    groups = list(by_query.values())
+    complete = [arms for arms in groups if arms.keys() >= needed]
+    expected = len(questions) * 3 * len(phases)
+    incomplete = (len(complete) != expected or resource_count != 3 * arm_count
+                  or len(rows) != expected * (arm_count + 2))
+    return groups, complete, incomplete
+
+
+def render(out, questions):
+    data = bundle(out)
+    _, groups, incomplete = matrix_summary(data["queries"], len(data["resources"]),
+                                            questions, len(ARMS), PHASES)
+    checks = [federation_check(arms["combined"], arms["sd-oracle"], arms["files"],
+                               arms["files-control"], arms["spacedrive"]) for arms in groups]
     (out / "federation.jsonl").write_text("".join(json.dumps(row) + "\n" for row in checks))
     report = markdown(questions, data["queries"], data["resources"], checks)
-    expected = len(questions) * 3 * len(PHASES)
-    incomplete = (len(checks) != expected or len(data["resources"]) != 3 * len(ARMS)
-                  or len(data["queries"]) != expected * (len(ARMS) + 2))
     report += f"\nRaw arm setup errors: {len(data['errors'])}. Incomplete run matrix: {incomplete}.\n"
     if data["errors"]:
         report += "\n" + "\n".join(f"- {row['arm']} repeat {row['repeat']}: "

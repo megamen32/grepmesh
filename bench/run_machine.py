@@ -46,20 +46,36 @@ def append(path, value):
         out.write(json.dumps(value, separators=(",", ":")) + "\n")
 
 
+def unit_allowed(environment, hostname, cgroup, limits):
+    dirname = Path('/sys/fs/cgroup') / cgroup
+    try:
+        quota, period = map(int, limits['cpu.max'].split())
+    except (ValueError, KeyError):
+        return False
+    return (environment == 'github-hosted'
+            and not any(word in hostname for word in ('server-100', 'server-88', 'server-44'))
+            and dirname.name.startswith('grepmesh-bench-')
+            and quota <= 2 * period and limits.get('memory.high') == str(4 << 30)
+            and limits.get('memory.max') == str(6 << 30)
+            and limits.get('memory.swap.max') == str(1 << 30)
+            and limits.get('pids.max') == '384')
+
+
+def call_plan(arm, repeat, offset):
+    labels = {'rg': ('rg',), 'spacedrive': ('spacedrive',), 'files': ('files',),
+              'combined': ('combined', 'files-control', 'sd-oracle')}[arm]
+    if arm == 'combined' and (repeat + offset) % 2 == 0:
+        labels = (labels[1], labels[0], labels[2])
+    return labels
+
+
 def unit():
     cgroup = Path("/proc/self/cgroup").read_text().strip().removeprefix("0::/")
     dirname = Path("/sys/fs/cgroup") / cgroup
-    if (os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
-            or any(word in socket.gethostname() for word in ("server-100", "server-88", "server-44"))
-            or not dirname.name.startswith("grepmesh-bench-")):
-        raise SystemExit("Run only in the benchmark transient unit on GitHub-hosted Ubuntu.")
     limits = {name: (dirname / name).read_text().strip() for name in
               ("cpu.max", "memory.high", "memory.max", "memory.swap.max", "pids.max", "io.weight")}
-    quota, period = map(int, limits["cpu.max"].split())
-    if (quota > 2 * period or limits["memory.high"] != str(4 << 30)
-            or limits["memory.max"] != str(6 << 30) or limits["memory.swap.max"] != str(1 << 30)
-            or limits["pids.max"] != "384"):
-        raise SystemExit(f"Unexpected benchmark cgroup limits: {limits}")
+    if not unit_allowed(os.environ.get("RUNNER_ENVIRONMENT"), socket.gethostname(), cgroup, limits):
+        raise SystemExit(f"Unsafe host or unexpected benchmark cgroup limits: {limits}")
     return dirname, limits
 
 
@@ -442,21 +458,19 @@ def run_arm(out, work, bins, question_list, corpus, documents, arm, repeat, cgro
                 "file_hosts": ["alder", "birch"],
             }))
 
-        if arm == "rg":
-            calls = [(arm, lambda q: rg_search(grepmesh / "rg", corpus, q))]
-        elif arm == "spacedrive":
-            calls = [(arm, lambda q: sd_search(json.loads(cmd(
+        implementations = {
+            "rg": lambda q: rg_search(grepmesh / "rg", corpus, q),
+            "spacedrive": lambda q: sd_search(json.loads(cmd(
                 [*cli, "search", "files", "--mode", "normal", "--sort-field", "relevance",
-                 "--sort-direction", "desc", "--limit", str(LIMIT), "--", q], env=env))))]
-        elif arm == "files":
-            calls = [(arm, lambda q: federated(q, ["files"]))]
-        else:
-            calls = [(arm, lambda q: federated(q, ["files", "spacedrive"])),
-                     ("files-control", lambda q: federated(q, ["files"])),
-                     ("sd-oracle", lambda q: sd_search(direct_sd(args, env, q)))]
+                 "--sort-direction", "desc", "--limit", str(LIMIT), "--", q], env=env))),
+            "files": lambda q: federated(q, ["files"]),
+            "combined": lambda q: federated(q, ["files", "spacedrive"]),
+            "files-control": lambda q: federated(q, ["files"]),
+            "sd-oracle": lambda q: sd_search(direct_sd(args, env, q)),
+        }
         for offset, question in enumerate(question_list):
-            order = calls if (repeat + offset) % 2 else calls[1:2] + calls[:1] + calls[2:]
-            for label, call in order:
+            for label in call_plan(arm, repeat, offset):
+                call = implementations[label]
                 drop_cache()
                 for phase in PHASES:
                     exchanges.clear()

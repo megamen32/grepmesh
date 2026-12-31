@@ -6,8 +6,9 @@ from pathlib import Path
 from machine_report import (compare_runs, comparison, federation_check, fixture_id,
                             job_state, markdown, mcp_value, parity, query_cell, ratio,
                             reach, readiness, regression, score, sd_paths, values)
-from run_machine import (gm_config, gm_search, message, proc_usage, ripgrep_hits,
-                         sd_request, sd_search)
+from run_machine import (call_plan, gm_config, gm_search, message, proc_usage, ripgrep_hits,
+                         sd_request, sd_search, unit_allowed)
+from render_machine import matrix_summary
 
 
 class Normalize(unittest.TestCase):
@@ -112,6 +113,24 @@ class Report(unittest.TestCase):
         report = markdown([q], [row], [], [])
         for text in ("## Warm queries", "GrepMesh + Spacedrive", "–,1; flagged 1", "index_bytes"):
             self.assertIn(text, report)
+
+    def test_machine_policy_and_call_planning(self):
+        limits = {"cpu.max": "200000 100000", "memory.high": str(4 << 30),
+                  "memory.max": str(6 << 30), "memory.swap.max": str(1 << 30),
+                  "pids.max": "384"}
+        self.assertTrue(unit_allowed("github-hosted", "runner", "system.slice/grepmesh-bench-x", limits))
+        self.assertFalse(unit_allowed("self-hosted", "runner", "system.slice/grepmesh-bench-x", limits))
+        self.assertFalse(unit_allowed("github-hosted", "server-100", "system.slice/grepmesh-bench-x", limits))
+        self.assertEqual(call_plan("combined", 1, 0), ("combined", "files-control", "sd-oracle"))
+        self.assertEqual(call_plan("combined", 1, 1), ("files-control", "combined", "sd-oracle"))
+        self.assertEqual(call_plan("rg", 1, 0), ("rg",))
+
+    def test_matrix_summary(self):
+        rows = [{"repeat": 1, "phase": "cold", "id": "q", "arm": arm}
+                for arm in ("combined", "sd-oracle", "files", "files-control", "spacedrive")]
+        groups, complete, incomplete = matrix_summary(rows, 4, [{"id": "q"}], 1, ("cold",))
+        self.assertEqual((len(groups), len(complete)), (1, 1))
+        self.assertTrue(incomplete)  # Deliberately partial expected matrix.
 
     def test_rerun_order(self):
         for a, b, expected in [(None, 1, "unavailable"), (0, 0, "same"), (0, 5, "zero baseline"),
