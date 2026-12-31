@@ -38,7 +38,7 @@ impl MeshService {
                 let question = question.clone();
                 move || answer(&config, &question, now)
             })
-            .await??;
+            .await?;
         }
 
         let peer = self
@@ -67,21 +67,23 @@ impl MeshService {
         )?;
         self.claim_request(&normalized.request_id)?;
 
-        if normalized.hosts.len() > 1 {
-            let mut answers = Vec::with_capacity(normalized.hosts.len());
-            for target in &normalized.hosts {
-                answers.push((
-                    target.clone(),
-                    self.disk_usage_for_target(
-                        target,
-                        &args.question,
-                        &original,
-                        &normalized.request_id,
-                        &normalized.origin_host,
-                    )
-                    .await,
-                ));
-            }
+        if args.host == "*" || normalized.hosts.len() > 1 {
+            let futures = normalized.hosts.iter().map(|target| {
+                let target = target.clone();
+                async move {
+                    let result = self
+                        .disk_usage_for_target(
+                            &target,
+                            &args.question,
+                            &original,
+                            &normalized.request_id,
+                            &normalized.origin_host,
+                        )
+                        .await;
+                    (target, result)
+                }
+            });
+            let answers = futures::future::join_all(futures).await;
             let (data, statuses, partial) = aggregate_answers(answers);
             return Ok(self.wrap_result(
                 normalized.request_id,
@@ -141,7 +143,15 @@ fn aggregate_answers(results: Vec<(String, Result<Value>)>) -> (Value, Vec<PerHo
         }
     }
 
-    (json!({"hosts": hosts}), statuses, partial)
+    (
+        json!({
+            "hosts": hosts,
+            "partial": partial,
+            "host_status": statuses,
+        }),
+        statuses,
+        partial,
+    )
 }
 
 #[cfg(test)]
