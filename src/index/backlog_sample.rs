@@ -21,7 +21,7 @@ impl BacklogSampler {
         clock: impl Fn() -> Instant,
     ) -> Option<(usize, Option<u64>)> {
         let started = clock();
-        if self.next_count.is_none_or(|due| started >= due) {
+        if count_due(self.next_count, started) {
             let pair = event_queue::backlog(c).ok()?;
             let ended = clock();
             self.count = pair.0;
@@ -29,11 +29,18 @@ impl BacklogSampler {
             return Some(pair);
         }
         let oldest = event_queue::oldest(c).ok()?;
-        if oldest.is_none() {
-            self.count = 0;
-        }
+        self.count = standing_count(self.count, oldest);
         Some((self.count, oldest))
     }
+}
+
+fn count_due(next: Option<Instant>, now: Instant) -> bool {
+    next.is_none_or(|due| now >= due)
+}
+
+/// The count to show between counts: a queue with no oldest event is empty.
+fn standing_count(last: usize, oldest: Option<u64>) -> usize {
+    oldest.map_or(0, |_| last)
 }
 
 /// How long after a count that took `took` the next one may run.
@@ -131,5 +138,20 @@ mod tests {
         assert_eq!(count_pause(Duration::ZERO), secs(60));
         assert_eq!(count_pause(secs(90)), secs(1800));
         assert_eq!(count_pause(secs(600)), secs(3600));
+    }
+
+    #[test]
+    fn a_count_is_due_at_the_start_and_after_its_pause() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        assert!(count_due(None, now));
+        assert!(!count_due(Some(later), now));
+        assert!(count_due(Some(later), later));
+    }
+
+    #[test]
+    fn the_last_count_stands_until_the_queue_is_empty() {
+        assert_eq!(standing_count(7, Some(1)), 7);
+        assert_eq!(standing_count(7, None), 0);
     }
 }
