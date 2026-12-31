@@ -73,7 +73,7 @@ try {
             "@start `"`" $taskCommand" + [Environment]::NewLine,
             [System.Text.Encoding]::ASCII
         )
-        Start-Process -WindowStyle Hidden -FilePath $binary -ArgumentList @('--config', $configPath)
+        Start-Process -WindowStyle Hidden -FilePath $binary -ArgumentList @("--config `"$configPath`"")
     }
     if ($env:GREPMESH_FLEET_SMOKE -or (Test-Path (Join-Path $HOME '.config/grepmesh/fleet-smoke.json'))) {
         & python (Join-Path $temp 'smoke-fleet-search.py')
