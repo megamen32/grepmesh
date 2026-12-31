@@ -30,6 +30,11 @@ impl BacklogSampler {
         }
         let oldest = event_queue::oldest(c).ok()?;
         self.count = standing_count(self.count, oldest);
+        if oldest.is_none() {
+            // The kept count is gone: count again once events arrive. Counting
+            // a queue that was just empty is cheap.
+            self.next_count = None;
+        }
         Some((self.count, oldest))
     }
 }
@@ -129,6 +134,15 @@ mod tests {
         assert_eq!(
             sampler.sample(&c, || start + Duration::from_secs(150)),
             Some((0, None))
+        );
+        // Refilled before the old pause ends: never "0 with an oldest event".
+        c.execute_batch(
+            "INSERT INTO grepmesh_events SELECT 9,'e9',1,0,0,0,2000,0,0 UNION ALL SELECT 10,'e10',1,0,0,0,2001,0,0",
+        )
+        .unwrap();
+        assert_eq!(
+            sampler.sample(&c, || start + Duration::from_secs(210)),
+            Some((2, Some(2000)))
         );
     }
 
