@@ -15,6 +15,20 @@ pub struct DiskUsageArgs {
     pub hop_count: Option<u8>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DiskUsageRoute<'a> {
+    Local { now: i64 },
+    Peer(&'a str),
+}
+
+fn disk_usage_route<'a>(local: &str, target: &'a str, now: i64) -> DiskUsageRoute<'a> {
+    if target == local {
+        DiskUsageRoute::Local { now }
+    } else {
+        DiskUsageRoute::Peer(target)
+    }
+}
+
 impl MeshService {
     pub fn with_disk_usage(mut self, config: crate::disk_usage::DiskUsageConfig) -> Self {
         self.disk_usage = Arc::new(config);
@@ -29,27 +43,28 @@ impl MeshService {
         request_id: &str,
         origin_host: &str,
     ) -> Result<Value> {
-        if target == self.local.host_id {
-            let config = self.disk_usage.clone();
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_secs() as i64);
-            return tokio::task::spawn_blocking({
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs() as i64);
+        match disk_usage_route(&self.local.host_id, target, now) {
+            DiskUsageRoute::Local { now } => {
+                let config = self.disk_usage.clone();
                 let question = question.clone();
-                move || answer(&config, &question, now)
-            })
-            .await?;
+                tokio::task::spawn_blocking(move || answer(&config, &question, now)).await?
+            }
+            DiskUsageRoute::Peer(target) => {
+                let peer = self
+                    .peer_config(target)
+                    .ok_or_else(|| anyhow!("unknown peer {target}"))?;
+                let mut forwarded = original.clone();
+                forwarded["host"] = json!("local");
+                forwarded["request_id"] = json!(request_id);
+                forwarded["origin_host"] = json!(origin_host);
+                forwarded["hop_count"] = json!(1);
+                decode_tool_result(self.call_remote(&peer, "disk_usage", forwarded).await?)
+                    .map(Value::Object)
+            }
         }
-
-        let peer = self
-            .peer_config(target)
-            .ok_or_else(|| anyhow!("unknown peer {target}"))?;
-        let mut forwarded = original.clone();
-        forwarded["host"] = json!("local");
-        forwarded["request_id"] = json!(request_id);
-        forwarded["origin_host"] = json!(origin_host);
-        forwarded["hop_count"] = json!(1);
-        decode_tool_result::<Value>(self.call_remote(&peer, "disk_usage", forwarded).await?)
     }
 
     pub async fn call_disk_usage(
@@ -71,21 +86,16 @@ impl MeshService {
         )?;
         self.claim_request(&normalized.request_id)?;
 
-        if args.host == "*" || normalized.hosts.len() > 1 {
-            let futures = normalized.hosts.iter().map(|target| {
-                let target = target.clone();
-                async move {
-                    let result = self
-                        .disk_usage_for_target(
-                            &target,
-                            &args.question,
-                            &original,
-                            &normalized.request_id,
-                            &normalized.origin_host,
-                        )
-                        .await;
-                    (target, result)
-                }
+        if args.host == "*" {
+            let question = &args.question;
+            let original = &original;
+            let request_id = &normalized.request_id;
+            let origin_host = &normalized.origin_host;
+            let futures = normalized.hosts.iter().map(|target| async move {
+                let result = self
+                    .disk_usage_for_target(target, question, original, request_id, origin_host)
+                    .await;
+                (target.clone(), result)
             });
             let answers = futures::future::join_all(futures).await;
             let (data, statuses, partial) = aggregate_answers(answers);
@@ -135,14 +145,28 @@ fn aggregate_answers(results: Vec<(String, Result<Value>)>) -> (Value, Vec<PerHo
     for (host, result) in results {
         match result {
             Ok(mut data) => {
-                data["host"] = json!(host.clone());
+                let status = match data["disks"].as_array() {
+                    Some(disks)
+                        if !disks.is_empty()
+                            && disks.iter().all(|disk| disk["error"].is_string()) =>
+                    {
+                        PerHostStatus::failed(host.clone(), "all disk snapshots failed")
+                    }
+                    Some(disks) if disks.iter().any(|disk| disk["error"].is_string()) => {
+                        PerHostStatus::partial(host.clone(), "some disk snapshots failed")
+                    }
+                    _ => PerHostStatus::complete(host.clone()),
+                };
+                partial |= !status.ok;
+                data["host"] = json!(host);
                 hosts.push(data);
-                statuses.push(PerHostStatus::complete(host));
+                statuses.push(status);
             }
             Err(error) => {
                 partial = true;
-                hosts.push(json!({"host": host, "error": error.to_string()}));
-                statuses.push(PerHostStatus::failed(host, error.to_string()));
+                let error = error.to_string();
+                hosts.push(json!({"host": host, "error": error}));
+                statuses.push(PerHostStatus::failed(host, error));
             }
         }
     }
@@ -151,7 +175,7 @@ fn aggregate_answers(results: Vec<(String, Result<Value>)>) -> (Value, Vec<PerHo
         json!({
             "hosts": hosts,
             "partial": partial,
-            "host_status": statuses.clone(),
+            "host_status": statuses,
         }),
         statuses,
         partial,
@@ -163,9 +187,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn disk_usage_routes_without_effects() {
+        for (target, now, expected) in [
+            ("mac", 42, DiskUsageRoute::Local { now: 42 }),
+            ("server", 7, DiskUsageRoute::Peer("server")),
+        ] {
+            assert_eq!(disk_usage_route("mac", target, now), expected);
+        }
+    }
+
+    #[test]
+    fn wildcard_reports_snapshot_errors_in_successful_rpc_responses() {
+        for (disks, state, partial) in [
+            (json!([{"measured": {}}]), "ok", false),
+            (
+                json!([{"measured": {}}, {"error": "missing"}]),
+                "partial",
+                true,
+            ),
+            (json!([{"error": "missing"}]), "failed", true),
+        ] {
+            let (data, _, is_partial) =
+                aggregate_answers(vec![("mac".into(), Ok(json!({"disks": disks})))]);
+            assert_eq!(is_partial, partial);
+            assert_eq!(data["partial"], partial);
+            assert_eq!(data["host_status"][0]["state"], state);
+            assert_eq!(data["hosts"][0]["disks"], disks);
+        }
+    }
+
+    #[test]
     fn wildcard_aggregates_each_host_and_reports_failures() {
         let (data, statuses, partial) = aggregate_answers(vec![
-            ("server-44".to_owned(), Ok(json!({"measured": {"hours_ago": 1}}))),
+            (
+                "server-44".to_owned(),
+                Ok(json!({"measured": {"hours_ago": 1}})),
+            ),
             ("server-88".to_owned(), Err(anyhow!("snapshot missing"))),
         ]);
 
@@ -173,7 +230,11 @@ mod tests {
         assert_eq!(data["hosts"][0]["host"], "server-44");
         assert_eq!(data["hosts"][0]["measured"]["hours_ago"], 1);
         assert_eq!(data["hosts"][1]["error"], "snapshot missing");
-        assert!(statuses.iter().any(|status| status.host_id == "server-44" && status.ok));
-        assert!(statuses.iter().any(|status| status.host_id == "server-88" && !status.ok));
+        assert!(statuses
+            .iter()
+            .any(|status| status.host_id == "server-44" && status.ok));
+        assert!(statuses
+            .iter()
+            .any(|status| status.host_id == "server-88" && !status.ok));
     }
 }
