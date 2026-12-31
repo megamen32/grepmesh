@@ -513,6 +513,45 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_walk_resumes_and_publishes_indexed_folder_pages() {
+        use super::super::tool::{answer, Question};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("disk");
+        fs::create_dir_all(root.join("logs")).unwrap();
+        fs::write(root.join("logs/old.log"), vec![1u8; 64 << 10]).unwrap();
+        fs::write(root.join("notes"), vec![1u8; 128 << 10]).unwrap();
+        let config = DiskUsageConfig {
+            roots: vec![root.clone()],
+            snapshot_dir: temp.path().join("out"),
+            min_kib: 0,
+            ..Default::default()
+        };
+        let input = globs(&[]).unwrap();
+        let path = root.to_str().unwrap();
+        let page = |offset| Question {
+            path: Some(path.into()),
+            limit: Some(1),
+            offset,
+            ..Default::default()
+        };
+        assert!(scan_local(&config, &root, &input, 100, || false, 1).is_err());
+        assert!(answer(&config, &page(0), 110).is_err());
+        scan_local(&config, &root, &input, 120, || true, 1).unwrap();
+        let first = answer(&config, &page(0), i64::MAX).unwrap();
+        assert_eq!(first["measured"]["started_at"], 100);
+        assert!(first["measured"]["age_seconds"].is_number());
+        assert_eq!(first["folder"]["file_count"], 2);
+        assert_eq!(first["folder"]["next_offset"], 1);
+        assert_eq!(first["folder"]["children"][0]["path"], format!("{path}/notes"));
+        let second = answer(&config, &page(1), i64::MAX).unwrap();
+        assert_eq!(second["folder"]["children"][0]["kind"], "log");
+        assert_eq!(second["folder"]["children"][0]["file_count"], 1);
+        assert!(second["folder"]["children"][0]["changed_at"].is_number());
+        assert!(second["folder"]["children"][0]["allocated_bytes"].as_u64().unwrap() >= 64 << 10);
+        assert!(second["folder"]["next_offset"].is_null());
+    }
+
+    #[test]
     fn a_scan_publishes_a_snapshot_that_the_reader_understands() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("disk");
