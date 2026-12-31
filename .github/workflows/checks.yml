@@ -47,6 +47,9 @@ jobs:
           key: ${{ matrix.check }}
       - if: matrix.check == 'clippy'
         run: cargo clippy --locked --no-default-features --lib --bins --tests
+      - name: Test public benchmark data and scoring
+        if: matrix.check == 'unit'
+        run: python3 -m unittest discover -s bench -p test_bench_data.py
       - name: Install unit test prerequisites
         if: matrix.check == 'unit'
         run: |
