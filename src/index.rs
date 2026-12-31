@@ -10,14 +10,14 @@ use crate::{
     stt::SttEngine,
 };
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use notify::{
-    event::{CreateKind, ModifyKind, RenameMode},
-    EventKind, RecommendedWatcher,
-};
 #[cfg(any(not(target_os = "linux"), test))]
 use notify::RecursiveMode;
 #[cfg(not(target_os = "linux"))]
 use notify::Watcher;
+use notify::{
+    event::{CreateKind, ModifyKind, RenameMode},
+    EventKind, RecommendedWatcher,
+};
 use rusqlite::{ffi, params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -3618,8 +3618,10 @@ impl IndexManager {
                         watch_with_capacity_retry(path, |p| watcher.watch(p, mode), || {}).or_else(
                             |e| {
                                 if matches!(e.kind, notify::ErrorKind::MaxFilesWatch) {
-                                    missing
-                                        .push_back((path.to_owned(), mode == RecursiveMode::Recursive));
+                                    missing.push_back((
+                                        path.to_owned(),
+                                        mode == RecursiveMode::Recursive,
+                                    ));
                                     gap();
                                     Ok(())
                                 } else {
@@ -3665,27 +3667,31 @@ impl IndexManager {
                     let mut next_retry = Instant::now();
                     loop {
                         if !missing.is_empty() && Instant::now() >= next_retry {
-                            let restored = retry_watch_page(&mut missing, 128, |path, recursive| {
-                                let mode = if recursive {
-                                    RecursiveMode::Recursive
-                                } else {
-                                    RecursiveMode::NonRecursive
-                                };
-                                match fs::symlink_metadata(path) {
-                                    Ok(m) if m.is_dir() && !recursive => watch_roots
-                                        .iter()
-                                        .filter(|root| path.starts_with(root))
-                                        .max_by_key(|root| root.components().count())
-                                        .is_some_and(|root| {
-                                            restore_watch(path, root, &watch_excludes, &mut |p| {
-                                                watcher.watch(p, mode)
-                                            })
-                                        }),
-                                    Ok(m) if m.is_dir() => watcher.watch(path, mode).is_ok(),
-                                    Err(e) => e.kind() == ErrorKind::NotFound,
-                                    _ => true,
-                                }
-                            });
+                            let restored =
+                                retry_watch_page(&mut missing, 128, |path, recursive| {
+                                    let mode = if recursive {
+                                        RecursiveMode::Recursive
+                                    } else {
+                                        RecursiveMode::NonRecursive
+                                    };
+                                    match fs::symlink_metadata(path) {
+                                        Ok(m) if m.is_dir() && !recursive => watch_roots
+                                            .iter()
+                                            .filter(|root| path.starts_with(root))
+                                            .max_by_key(|root| root.components().count())
+                                            .is_some_and(|root| {
+                                                restore_watch(
+                                                    path,
+                                                    root,
+                                                    &watch_excludes,
+                                                    &mut |p| watcher.watch(p, mode),
+                                                )
+                                            }),
+                                        Ok(m) if m.is_dir() => watcher.watch(path, mode).is_ok(),
+                                        Err(e) => e.kind() == ErrorKind::NotFound,
+                                        _ => true,
+                                    }
+                                });
                             if restored > 0 {
                                 if let Some(index) = &recovery_index {
                                     if let Err(error) =
@@ -3706,7 +3712,8 @@ impl IndexManager {
                                 delay = Duration::from_millis(100);
                             }
                             next_retry = Instant::now() + delay;
-                            delay = (delay * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
+                            delay =
+                                (delay * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
                         }
                         let path = if missing.is_empty() {
                             let Ok(path) = watch_rx.recv() else { break };
@@ -3958,9 +3965,8 @@ impl IndexManager {
             let mut hot_batches = HotBatches::new();
             let mut generation = 0;
             let mut next_memory_scan = None;
-            let memory_scan_interval = Duration::from_millis(
-                full_rebuild_min_interval_ms.clamp(1_000, 604_800_000),
-            );
+            let memory_scan_interval =
+                Duration::from_millis(full_rebuild_min_interval_ms.clamp(1_000, 604_800_000));
             loop {
                 // Without a durable index the in-memory candidates are the index.
                 if persistent_state.is_none()
@@ -3984,11 +3990,14 @@ impl IndexManager {
                         &mut generation,
                     );
                     if cfg!(target_os = "linux") {
-                        next_memory_scan = Some(Instant::now() + if pending {
-                            Duration::from_secs(30).min(memory_scan_interval)
-                        } else {
-                            memory_scan_interval
-                        });
+                        next_memory_scan = Some(
+                            Instant::now()
+                                + if pending {
+                                    Duration::from_secs(30).min(memory_scan_interval)
+                                } else {
+                                    memory_scan_interval
+                                },
+                        );
                     }
                 }
                 let hot_deadline = next_hot_deadline(&hot_batches);
@@ -3998,7 +4007,9 @@ impl IndexManager {
                     Err(mpsc::RecvTimeoutError::Timeout)
                 } else if persistent_state.is_some() {
                     rx.recv_timeout(Duration::from_secs(2))
-                } else if let Some(deadline) = hot_deadline.into_iter().chain(next_memory_scan).min() {
+                } else if let Some(deadline) =
+                    hot_deadline.into_iter().chain(next_memory_scan).min()
+                {
                     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 } else if pending {
                     rx.recv_timeout(Duration::from_secs(30))
