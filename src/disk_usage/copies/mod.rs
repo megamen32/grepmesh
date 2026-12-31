@@ -128,13 +128,12 @@ fn groups(probes: Vec<(String, Probe)>, limit: usize, budget: usize) -> (Vec<Gro
                     private_bytes,
                 })
                 .collect();
-            // Keep the member that owns the most physical space. A zero-byte member is
-            // commonly a hard-linked view of another member and must not make the real
-            // allocation look reclaimable.
+            // Keep the member with the fewest private blocks. Each other member
+            // independently releases only its own blocks; shared blocks are not credited.
             members.sort_by(|a, b| {
-                b.private_bytes
+                a.private_bytes
                     .unwrap_or(0)
-                    .cmp(&a.private_bytes.unwrap_or(0))
+                    .cmp(&b.private_bytes.unwrap_or(0))
                     .then_with(|| (&a.host, &a.path).cmp(&(&b.host, &b.path)))
             });
             let reclaimable_bytes = members[1..].iter().fold(0u64, |sum, member| {
@@ -147,7 +146,6 @@ fn groups(probes: Vec<(String, Probe)>, limit: usize, budget: usize) -> (Vec<Gro
                 members,
             }
         })
-        .filter(|group| group.reclaimable_bytes > 0)
         .collect();
     groups.sort_by(|a, b| {
         b.reclaimable_bytes
@@ -198,19 +196,23 @@ where
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "tests.rs"]
+mod fixture;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn repeated_returns_only_keys_seen_on_more_than_one_host() {
+    fn copies_repeated_returns_only_keys_seen_more_than_once() {
         let (keys, truncated) = repeated(["a", "b", "a", "c", "b"].into_iter());
         assert_eq!(keys, BTreeSet::from(["a", "b"]));
         assert!(!truncated);
     }
 
     #[test]
-    fn zero_private_bytes_do_not_make_a_hard_link_reclaimable() {
+    fn copies_hard_link_with_no_private_blocks_does_not_count() {
         let result = groups(
             vec![(
                 "host".into(),
@@ -221,7 +223,7 @@ mod tests {
                             logical_bytes: 20,
                             hash: "same".into(),
                             path: "/first".into(),
-                            private_bytes: Some(20),
+                            private_bytes: Some(0),
                         },
                         Verified {
                             kind: Kind::File,
@@ -237,6 +239,7 @@ mod tests {
             10,
             64 * 1024,
         );
-        assert!(result.0.is_empty());
+        assert_eq!(result.0.len(), 1);
+        assert_eq!(result.0[0].reclaimable_bytes, 0);
     }
 }

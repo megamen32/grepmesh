@@ -70,9 +70,6 @@ pub fn answer(config: &DiskUsageConfig, question: &Question, now: i64) -> Result
             .ok_or_else(|| anyhow!("copies is only available through the mesh comparison"))?;
         let probe = copies::scan::probe(
             config,
-            &config.copy_roots,
-            &[],
-            None,
             stage,
             std::time::Instant::now() + std::time::Duration::from_secs(90),
         )?;

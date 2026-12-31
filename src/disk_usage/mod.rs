@@ -51,7 +51,7 @@ pub struct DiskUsageConfig {
     /// Never measured and never shown.
     pub exclude_globs: Vec<String>,
     pub min_kib: u64,
-    /// Explicit local subtrees that may be read to look for copies. Off by default.
+    /// Explicit local subtrees of `roots` that may be read to look for copies. Off by default.
     pub copy_roots: Vec<PathBuf>,
     /// Only standalone files and whole folders strictly larger than this are candidates.
     pub copy_min_bytes: u64,

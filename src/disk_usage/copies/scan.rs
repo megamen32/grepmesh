@@ -2,6 +2,7 @@
 use super::{Kind, Probe, Sample, Stage, Verified};
 use crate::disk_usage::DiskUsageConfig;
 use anyhow::{Context, Result};
+use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -9,16 +10,18 @@ use std::{
     fs,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Instant,
 };
 
 const END_BYTES: u64 = 64 * 1024;
 const MAX_FILES: usize = 100_000;
+static PROBE_SLOT: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Debug)]
 struct FileNode {
     path: PathBuf,
-    relative: String,
+    relative: Vec<u8>,
     size: u64,
     changed: u128,
     private_bytes: u64,
@@ -29,8 +32,8 @@ struct FileNode {
 struct DirectoryNode {
     path: PathBuf,
     changed: u128,
-    files: Vec<FileNode>,
-    directories: Vec<String>,
+    files: std::ops::Range<usize>,
+    descendants: std::ops::Range<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -38,18 +41,18 @@ struct Candidate {
     kind: Kind,
     path: PathBuf,
     logical_bytes: u64,
-    changed: u128,
+    revision: String,
     private_bytes: u64,
     shape: String,
     files: Vec<FileNode>,
-    directories: Vec<String>,
+    directories: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedHash {
     kind: Kind,
     size: u64,
-    changed: u128,
+    revision: String,
     ends: Option<String>,
     full: Option<String>,
 }
@@ -58,26 +61,47 @@ type Cache = BTreeMap<String, CachedHash>;
 
 /// Probe only explicitly configured roots. The caller chooses one stage so a peer never
 /// receives file contents or full hashes before the previous stage found a collision.
-pub(crate) fn probe(
-    config: &DiskUsageConfig,
-    roots: &[PathBuf],
-    _exclude: &[PathBuf],
-    _pressure_file: Option<&Path>,
-    stage: &Stage,
-    deadline: Instant,
-) -> Result<Probe> {
+pub(crate) fn probe(config: &DiskUsageConfig, stage: &Stage, deadline: Instant) -> Result<Probe> {
+    let Ok(_slot) = PROBE_SLOT.try_lock() else {
+        return Ok(Probe {
+            partial: true,
+            ..Probe::default()
+        });
+    };
+    #[cfg(target_os = "linux")]
+    let _idle = IdleIo::enter()?;
+    let mut exclude = GlobSetBuilder::new();
+    for pattern in &config.exclude_globs {
+        exclude.add(Glob::new(pattern)?);
+    }
+    let exclude = exclude.build()?;
+    let visible_roots: Vec<_> = config
+        .roots
+        .iter()
+        .filter_map(|root| root.canonicalize().ok())
+        .collect();
     let mut candidates = Vec::new();
     let mut partial = false;
-    for root in roots {
+    let mut owned_files = HashSet::new();
+    let mut seen_folders = HashSet::new();
+    for configured in &config.copy_roots {
         if Instant::now() >= deadline {
             partial = true;
             break;
         }
+        let Ok(root) = configured.canonicalize() else {
+            partial = true;
+            continue;
+        };
+        if !root_is_visible(&root, &visible_roots, &exclude) {
+            partial = true;
+            continue;
+        }
         let mut files = Vec::new();
         let mut directories = Vec::new();
         if let Err(error) = collect(
-            root,
-            root,
+            &root,
+            &exclude,
             &mut files,
             &mut directories,
             &mut partial,
@@ -88,78 +112,53 @@ pub(crate) fn probe(
                 return Err(error);
             }
         }
-        // Direct files are candidates independently. Directory candidates use logical bytes
-        // counted once per physical inode, so a hard link cannot inflate room.
-        let mut owned_files = HashSet::new();
-        let mut root_dirs = directories;
-        root_dirs.sort_by(|a, b| a.path.cmp(&b.path));
-        for file in files.iter().cloned() {
-            if owned_files.insert(file.identity.clone()) && file.size > config.copy_min_bytes {
+        // Directory snapshots refer to contiguous ranges in traversal order. Use a
+        // sorted view for standalone files so hard links have a stable representative.
+        let mut by_path: Vec<_> = files.iter().collect();
+        by_path.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        for file in by_path {
+            if file.size > config.copy_min_bytes && owned_files.insert(file.identity.clone()) {
                 candidates.push(Candidate {
                     kind: Kind::File,
                     path: file.path.clone(),
                     logical_bytes: file.size,
-                    changed: file.changed,
+                    revision: file.changed.to_string(),
                     private_bytes: file.private_bytes,
                     shape: format!("file:{}", file.size),
-                    files: vec![file],
+                    files: vec![file.clone()],
                     directories: Vec::new(),
                 });
             }
         }
-        for directory in root_dirs {
-            let mut seen = HashSet::new();
-            let mut logical_bytes = 0u64;
-            let mut private_bytes = 0u64;
-            let mut member_files = Vec::new();
-            for file in directory.files {
-                if seen.insert(file.identity.clone()) {
-                    logical_bytes = logical_bytes.saturating_add(file.size);
-                    private_bytes = private_bytes.saturating_add(file.private_bytes);
-                    member_files.push(file);
-                }
+        for directory in &directories {
+            if Instant::now() >= deadline {
+                partial = true;
+                break;
             }
-            member_files.sort_by(|a, b| a.relative.cmp(&b.relative));
-            if logical_bytes > config.copy_min_bytes {
-                let shape = format!("folder:{}:{}", logical_bytes, member_files.len());
-                candidates.push(Candidate {
-                    kind: Kind::Folder,
-                    path: directory.path,
-                    logical_bytes,
-                    changed: directory.changed,
-                    private_bytes,
-                    shape,
-                    files: member_files,
-                    directories: directory.directories,
-                });
+            if seen_folders.insert(directory.path.clone()) {
+                candidates.extend(folder_candidate(
+                    directory,
+                    &files[directory.files.clone()],
+                    &directories[directory.descendants.clone()],
+                    config.copy_min_bytes,
+                ));
             }
         }
     }
 
-    // A second folder made entirely from hard links has no additional occupied blocks. This
-    // ownership pass is deliberately separate from hashing, and never mutates the files.
-    let mut owned_by_kind = BTreeMap::<Kind, HashSet<String>>::new();
-    for candidate in &mut candidates {
-        let owned = owned_by_kind.entry(candidate.kind).or_default();
-        let mut private_bytes = 0u64;
-        for file in &candidate.files {
-            if owned.insert(file.identity.clone()) {
-                private_bytes = private_bytes.saturating_add(file.private_bytes);
-            }
-        }
-        candidate.private_bytes = private_bytes;
-    }
-
-    let mut cache = read_cache(&config.snapshot_dir)?;
-    let result = match stage {
-        Stage::Sizes => Probe {
+    if matches!(stage, Stage::Sizes) {
+        return Ok(Probe {
             shapes: candidates
                 .into_iter()
                 .map(|candidate| candidate.shape)
                 .collect(),
             partial,
             ..Probe::default()
-        },
+        });
+    }
+    let mut cache = read_cache(&config.snapshot_dir)?;
+    let result = match stage {
+        Stage::Sizes => unreachable!(),
         Stage::Ends { shapes } => {
             let mut samples = Vec::new();
             for candidate in candidates {
@@ -183,15 +182,18 @@ pub(crate) fn probe(
             }
         }
         Stage::Full { samples } => {
-            let wanted: HashSet<_> = samples.iter().cloned().collect();
+            let shapes: HashSet<_> = samples.iter().map(|sample| &sample.shape).collect();
             let mut verified = Vec::new();
             for candidate in candidates {
+                if !shapes.contains(&candidate.shape) {
+                    continue;
+                }
                 if Instant::now() >= deadline {
                     partial = true;
                     break;
                 }
                 let ends = cached_or_hash_ends(&mut cache, &candidate, deadline)?;
-                if !wanted.contains(&Sample {
+                if !samples.contains(&Sample {
                     shape: candidate.shape.clone(),
                     ends,
                 }) {
@@ -220,15 +222,69 @@ pub(crate) fn probe(
     })
 }
 
+// Compare names relative to the candidate folder, not the configured scan root.
+fn folder_candidate(
+    directory: &DirectoryNode,
+    files: &[FileNode],
+    descendants: &[DirectoryNode],
+    min_bytes: u64,
+) -> Option<Candidate> {
+    let logical_bytes = files
+        .iter()
+        .fold(0u64, |sum, file| sum.saturating_add(file.size));
+    if logical_bytes <= min_bytes {
+        return None;
+    }
+    let mut member_files = files.to_vec();
+    for file in &mut member_files {
+        file.relative = relative(&directory.path, &file.path);
+    }
+    member_files.sort_unstable_by(|a, b| a.relative.cmp(&b.relative));
+    let mut child_dirs: Vec<_> = descendants
+        .iter()
+        .map(|child| (relative(&directory.path, &child.path), child.changed))
+        .collect();
+    child_dirs.sort_unstable();
+    let mut revision = Sha256::new();
+    revision.update(directory.changed.to_le_bytes());
+    for file in &member_files {
+        update_name(&mut revision, &file.relative);
+        revision.update(file.size.to_le_bytes());
+        revision.update(file.changed.to_le_bytes());
+    }
+    for (name, changed) in &child_dirs {
+        update_name(&mut revision, name);
+        revision.update(changed.to_le_bytes());
+    }
+    let private_bytes = member_files
+        .iter()
+        .fold(0u64, |sum, file| sum.saturating_add(file.private_bytes));
+    Some(Candidate {
+        kind: Kind::Folder,
+        path: directory.path.clone(),
+        logical_bytes,
+        revision: format!("{:x}", revision.finalize()),
+        private_bytes,
+        shape: format!("folder:{logical_bytes}:{}", member_files.len()),
+        files: member_files,
+        directories: child_dirs.into_iter().map(|(name, _)| name).collect(),
+    })
+}
+
+fn root_is_visible(path: &Path, visible_roots: &[PathBuf], exclude: &GlobSet) -> bool {
+    visible_roots.iter().any(|root| path.starts_with(root))
+        && !path.ancestors().any(|ancestor| exclude.is_match(ancestor))
+}
+
 fn collect(
-    root: &Path,
     path: &Path,
+    exclude: &GlobSet,
     files: &mut Vec<FileNode>,
     directories: &mut Vec<DirectoryNode>,
     partial: &mut bool,
     deadline: Instant,
 ) -> Result<()> {
-    if files.len() >= MAX_FILES || Instant::now() >= deadline {
+    if files.len() >= MAX_FILES || Instant::now() >= deadline || exclude.is_match(path) {
         *partial = true;
         return Ok(());
     }
@@ -236,7 +292,7 @@ fn collect(
     if metadata.is_file() {
         files.push(FileNode {
             path: path.to_owned(),
-            relative: relative(root, path),
+            relative: Vec::new(),
             size: metadata.len(),
             changed: changed(&metadata),
             private_bytes: allocated(&metadata, path),
@@ -245,67 +301,50 @@ fn collect(
         return Ok(());
     }
     if !metadata.is_dir() {
+        // We cannot certify a whole folder when it contains an entry we did not compare.
+        *partial = true;
         return Ok(());
     }
-    let mut own_files = Vec::new();
-    let mut child_dirs = Vec::new();
-    let entries = match fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(_) => {
-            *partial = true;
-            return Ok(());
-        }
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            *partial = true;
-            continue;
-        };
-        let child = entry.path();
-        let before = fs::symlink_metadata(&child);
-        let Ok(before) = before else {
-            *partial = true;
-            continue;
-        };
-        if before.is_dir() {
-            collect(root, &child, files, directories, partial, deadline)?;
-            child_dirs.push(relative(root, &child));
-        } else if before.is_file() {
-            collect(root, &child, files, directories, partial, deadline)?;
-        }
+    let first_file = files.len();
+    let first_directory = directories.len();
+    let mut subtree_partial = false;
+    for entry in fs::read_dir(path)? {
+        let child = entry?.path();
+        collect(
+            &child,
+            exclude,
+            files,
+            directories,
+            &mut subtree_partial,
+            deadline,
+        )?;
         if files.len() >= MAX_FILES || Instant::now() >= deadline {
-            *partial = true;
+            subtree_partial = true;
             break;
         }
     }
-    let mut newest = changed(&metadata);
-    let mut seen = HashSet::new();
-    for file in files.iter().filter(|file| file.path.starts_with(path)) {
-        newest = newest.max(file.changed);
-        if seen.insert(file.identity.clone()) {
-            own_files.push(file.clone());
-        }
+    if subtree_partial {
+        *partial = true;
+    } else {
+        directories.push(DirectoryNode {
+            path: path.to_owned(),
+            changed: changed(&metadata),
+            files: first_file..files.len(),
+            descendants: first_directory..directories.len(),
+        });
     }
-    for directory in directories
-        .iter()
-        .filter(|directory| directory.path.starts_with(path))
-    {
-        newest = newest.max(directory.changed);
-    }
-    directories.push(DirectoryNode {
-        path: path.to_owned(),
-        changed: newest,
-        files: own_files,
-        directories: child_dirs,
-    });
     Ok(())
 }
 
-fn relative(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+fn relative(root: &Path, path: &Path) -> Vec<u8> {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    let mut bytes = Vec::new();
+    for component in relative.components() {
+        bytes.extend_from_slice(component.as_os_str().as_encoded_bytes());
+        // NUL cannot be present in a filesystem name on our platforms.
+        bytes.push(0);
+    }
+    bytes
 }
 
 fn changed(meta: &fs::Metadata) -> u128 {
@@ -326,19 +365,28 @@ fn changed(meta: &fs::Metadata) -> u128 {
     }
 }
 
-fn allocated(meta: &fs::Metadata, path: &Path) -> u64 {
-    #[cfg(target_os = "linux")]
-    if let Some(bytes) = shared_extent_free_bytes(path) {
-        return bytes;
-    }
+fn allocated(meta: &fs::Metadata, _path: &Path) -> u64 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        meta.blocks().saturating_mul(512)
+        // An entry with other links cannot independently release blocks.
+        if meta.nlink() > 1 {
+            return 0;
+        }
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "linux")]
     {
-        meta.len()
+        use std::os::unix::fs::MetadataExt;
+        return shared_extent_free_bytes(_path)
+            .unwrap_or(0)
+            .min(meta.blocks().saturating_mul(512));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = meta;
+        // Without extent-sharing information, do not claim that deleting
+        // a possible clone would free any space.
+        0
     }
 }
 
@@ -366,13 +414,14 @@ struct Fiemap {
     extents: [FiemapExtent; 32],
 }
 
-/// Return allocated bytes that are not marked shared by the filesystem. An unsupported
-/// filesystem simply returns `None`, retaining the conservative `st_blocks` estimate.
+/// Return the known private subset of the first batch of extents. Unsupported
+/// filesystems return `None`; an allocation without evidence is not credited.
 #[cfg(target_os = "linux")]
 fn shared_extent_free_bytes(path: &Path) -> Option<u64> {
     use std::{fs::File, os::fd::AsRawFd};
     const FS_IOC_FIEMAP: libc::c_ulong = 0xc020_660b;
-    const FIEMAP_EXTENT_SHARED: u32 = 0x0000_2000;
+    // Skip extents that are unknown, delayed, encoded, or shared.
+    const NOT_KNOWN_PRIVATE: u32 = 0x0000_0002 | 0x0000_0004 | 0x0000_0008 | 0x0000_2000;
     let file = File::open(path).ok()?;
     let mut map = Fiemap {
         start: 0,
@@ -391,7 +440,7 @@ fn shared_extent_free_bytes(path: &Path) -> Option<u64> {
     Some(
         map.extents[..map.mapped_extents.min(map.extent_count) as usize]
             .iter()
-            .filter(|extent| extent.flags & FIEMAP_EXTENT_SHARED == 0)
+            .filter(|extent| extent.flags & NOT_KNOWN_PRIVATE == 0)
             .map(|extent| extent.length)
             .sum(),
     )
@@ -424,11 +473,9 @@ fn read_cache(dir: &Path) -> Result<Cache> {
 
 fn write_cache(dir: &Path, cache: &Cache) -> Result<()> {
     fs::create_dir_all(dir)?;
-    let file = cache_file(dir);
-    let temporary = file.with_extension("json.tmp");
-    let text = serde_json::to_vec(cache)?;
-    fs::write(&temporary, text)?;
-    fs::rename(temporary, file)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(temporary.as_file_mut(), cache)?;
+    temporary.persist(cache_file(dir))?;
     Ok(())
 }
 
@@ -441,7 +488,7 @@ fn cached_or_hash_ends(
     if let Some(entry) = cache.get(&key) {
         if entry.kind == candidate.kind
             && entry.size == candidate.logical_bytes
-            && entry.changed == candidate.changed
+            && entry.revision == candidate.revision
         {
             if let Some(hash) = &entry.ends {
                 return Ok(hash.clone());
@@ -454,19 +501,19 @@ fn cached_or_hash_ends(
         if Instant::now() >= deadline {
             anyhow::bail!("copy scan deadline exceeded")
         }
-        hasher.update(file.relative.as_bytes());
+        update_name(&mut hasher, &file.relative);
         hasher.update(file.size.to_le_bytes());
         let mut handle = fs::File::open(&file.path)?;
         update_ends(&mut handle, file.size, &mut hasher)?;
     }
     for directory in &candidate.directories {
-        hasher.update(directory.as_bytes());
+        update_name(&mut hasher, directory);
     }
     let hash = format!("{:x}", hasher.finalize());
     let full = cache.get(&key).and_then(|entry| {
         (entry.kind == candidate.kind
             && entry.size == candidate.logical_bytes
-            && entry.changed == candidate.changed)
+            && entry.revision == candidate.revision)
             .then(|| entry.full.clone())
             .flatten()
     });
@@ -475,7 +522,7 @@ fn cached_or_hash_ends(
         CachedHash {
             kind: candidate.kind,
             size: candidate.logical_bytes,
-            changed: candidate.changed,
+            revision: candidate.revision.clone(),
             ends: Some(hash.clone()),
             full,
         },
@@ -492,7 +539,7 @@ fn cached_or_hash_full(
     if let Some(entry) = cache.get(&key) {
         if entry.kind == candidate.kind
             && entry.size == candidate.logical_bytes
-            && entry.changed == candidate.changed
+            && entry.revision == candidate.revision
         {
             if let Some(hash) = &entry.full {
                 return Ok(hash.clone());
@@ -505,11 +552,14 @@ fn cached_or_hash_full(
         if Instant::now() >= deadline {
             anyhow::bail!("copy scan deadline exceeded")
         }
-        hasher.update(file.relative.as_bytes());
+        update_name(&mut hasher, &file.relative);
         hasher.update(file.size.to_le_bytes());
         let mut handle = fs::File::open(&file.path)?;
         let mut buffer = [0u8; 64 * 1024];
         loop {
+            if Instant::now() >= deadline {
+                anyhow::bail!("copy scan deadline exceeded")
+            }
             let read = handle.read(&mut buffer)?;
             if read == 0 {
                 break;
@@ -522,13 +572,13 @@ fn cached_or_hash_full(
         }
     }
     for directory in &candidate.directories {
-        hasher.update(directory.as_bytes());
+        update_name(&mut hasher, directory);
     }
     let hash = format!("{:x}", hasher.finalize());
     let ends = cache.get(&key).and_then(|entry| {
         (entry.kind == candidate.kind
             && entry.size == candidate.logical_bytes
-            && entry.changed == candidate.changed)
+            && entry.revision == candidate.revision)
             .then(|| entry.ends.clone())
             .flatten()
     });
@@ -537,12 +587,17 @@ fn cached_or_hash_full(
         CachedHash {
             kind: candidate.kind,
             size: candidate.logical_bytes,
-            changed: candidate.changed,
+            revision: candidate.revision.clone(),
             ends,
             full: Some(hash.clone()),
         },
     );
     Ok(hash)
+}
+
+fn update_name(hasher: &mut Sha256, name: &[u8]) {
+    hasher.update((name.len() as u64).to_le_bytes());
+    hasher.update(name);
 }
 
 fn update_structure(hasher: &mut Sha256, candidate: &Candidate) {
@@ -551,6 +606,8 @@ fn update_structure(hasher: &mut Sha256, candidate: &Candidate) {
         Kind::Folder => b'd',
     }]);
     hasher.update(candidate.logical_bytes.to_le_bytes());
+    hasher.update((candidate.files.len() as u64).to_le_bytes());
+    hasher.update((candidate.directories.len() as u64).to_le_bytes());
 }
 
 fn update_ends(handle: &mut fs::File, size: u64, hasher: &mut Sha256) -> Result<()> {
@@ -565,4 +622,85 @@ fn update_ends(handle: &mut fs::File, size: u64, hasher: &mut Sha256) -> Result<
         hasher.update(&last);
     }
     Ok(())
+}
+
+/// Change only the blocking thread running this probe, then restore its old
+/// priority before Tokio reuses it for work unrelated to disk copies.
+#[cfg(target_os = "linux")]
+struct IdleIo(libc::c_long);
+
+#[cfg(target_os = "linux")]
+impl IdleIo {
+    fn enter() -> Result<Self> {
+        const PROCESS: libc::c_int = 1;
+        const IDLE: libc::c_int = 3 << 13;
+        // A zero `who` selects the calling thread.
+        let old = unsafe { libc::syscall(libc::SYS_ioprio_get, PROCESS, 0) };
+        if old < 0 || unsafe { libc::syscall(libc::SYS_ioprio_set, PROCESS, 0, IDLE) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("set idle disk priority");
+        }
+        Ok(Self(old))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for IdleIo {
+    fn drop(&mut self) {
+        let restored = unsafe { libc::syscall(libc::SYS_ioprio_set, 1, 0, self.0) };
+        if restored < 0 {
+            tracing::warn!("could not restore blocking worker I/O priority");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_roots_respect_visible_disks_and_exclusions() {
+        let roots = [PathBuf::from("/volume")];
+        let excludes = GlobSetBuilder::new()
+            .add(Glob::new("/volume/private").unwrap())
+            .build()
+            .unwrap();
+        for (path, expected) in [
+            ("/volume", true),
+            ("/volume/share", true),
+            ("/volume/private/share", false),
+            ("/volume-elsewhere", false),
+        ] {
+            assert_eq!(
+                root_is_visible(Path::new(path), &roots, &excludes),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn copies_folder_revision_uses_each_member_timestamp() {
+        let directory = DirectoryNode {
+            path: "/root/copy".into(),
+            changed: 100,
+            files: 0..1,
+            descendants: 0..0,
+        };
+        let mut file = FileNode {
+            path: directory.path.join("data"),
+            relative: Vec::new(),
+            size: 20,
+            changed: 10,
+            private_bytes: 0,
+            identity: "test".into(),
+        };
+        let old = folder_candidate(&directory, std::slice::from_ref(&file), &[], 19).unwrap();
+        assert_eq!(old.files[0].relative, b"data\0");
+        assert!(folder_candidate(&directory, std::slice::from_ref(&file), &[], 20).is_none());
+        for stamp in [10, 11] {
+            file.changed = stamp;
+            let current =
+                folder_candidate(&directory, std::slice::from_ref(&file), &[], 19).unwrap();
+            assert_eq!(current.revision == old.revision, stamp == 10);
+        }
+    }
 }

@@ -1,98 +1,138 @@
-use super::*;
+use crate::{
+    backend::LocalBackend,
+    disk_usage::DiskUsageConfig,
+    jobs::SearchJobs,
+    mcp::{DiskUsageArgs, MeshService},
+    topology::{PeerConfig, Topology},
+};
+use serde_json::{json, Value};
+use std::fs::{File, FileTimes, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::time::{Duration, SystemTime};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 async fn copies_across_hosts_with_real_folders() {
     let fixture = tempfile::tempdir().unwrap();
     let left = fixture.path().join("left");
     let right = fixture.path().join("right");
-    let data = vec![0x5a; 12_000_000];
-    for root in [&left, &right] {
-        let copy = root.join("copy");
-        std::fs::create_dir_all(copy.join("empty")).unwrap();
-        let mut file = std::fs::File::create(copy.join("data")).unwrap();
-        file.write_all(&data).unwrap();
-        file.sync_all().unwrap();
-        std::fs::write(copy.join("small"), b"also check small members").unwrap();
+    let left_copy = left.join("copy");
+    let right_copy = right.join("renamed-copy");
+    // Fully written, block-aligned payloads let us check data bytes without
+    // including blocks the filesystem may allocate for extent-tree metadata.
+    let data = vec![0x5a; 12 * 1024 * 1024];
+    let small = vec![0x35; 64 * 1024];
+    for copy in [&left_copy, &right_copy] {
+        std::fs::create_dir_all(copy.join("empty/nested")).unwrap();
+        for (name, contents) in [("data", data.as_slice()), ("small", small.as_slice())] {
+            let mut file = File::create(copy.join(name)).unwrap();
+            file.write_all(contents).unwrap();
+            file.sync_all().unwrap();
+        }
     }
-    std::fs::hard_link(left.join("copy/data"), left.join("hard-link")).unwrap();
-    std::fs::create_dir(right.join("not-a-copy")).unwrap();
-    let altered = right.join("not-a-copy/data");
-    std::fs::write(&altered, &data).unwrap();
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(altered)
-        .unwrap();
-    file.seek(SeekFrom::Start((data.len() / 2) as u64)).unwrap();
-    file.write_all(b"!").unwrap();
+    std::fs::hard_link(left_copy.join("data"), left.join("hard-link")).unwrap();
+    std::fs::write(right.join("not-a-copy"), &data).unwrap();
+    edit_middle(&right.join("not-a-copy"), data.len(), b'?');
 
-    let ask = || {
-        compare(15, 64 * 1024, |stage| {
-            std::future::ready(
-                [("left", &left), ("right", &right)]
-                    .into_iter()
-                    .map(|(host, root)| {
-                        let config = super::super::DiskUsageConfig {
-                            roots: vec![root.clone()],
-                            copy_roots: vec![root.clone()],
-                            snapshot_dir: fixture.path().join(format!("{host}-cache")),
-                            pause_io_pressure: 101,
-                            stop_io_pressure: 102,
-                            ..Default::default()
-                        };
-                        let report = scan::probe(
-                            &config,
-                            std::slice::from_ref(root),
-                            &[],
-                            None,
-                            &stage,
-                            Instant::now() + Duration::from_secs(30),
-                        );
-                        (host.to_owned(), report)
-                    })
-                    .collect(),
-            )
+    let service = |id, root: &Path, peers| {
+        MeshService::new(
+            LocalBackend::new(
+                id,
+                root,
+                crate::config::LimitsConfig {
+                    peer_timeout_ms: 30_000,
+                    ..Default::default()
+                },
+            ),
+            Topology::new(id, peers),
+        )
+        .with_disk_usage(DiskUsageConfig {
+            roots: vec![root.to_owned()],
+            copy_roots: vec![root.to_owned()],
+            snapshot_dir: fixture.path().join(format!("{id}-cache")),
+            ..Default::default()
         })
     };
-    let result = ask().await;
-    assert!(!result.partial, "{result:?}");
-    let folders: Vec<_> = result
-        .groups
-        .iter()
-        .filter(|g| g.kind == Kind::Folder)
-        .collect();
-    let files: Vec<_> = result
-        .groups
-        .iter()
-        .filter(|g| g.kind == Kind::File)
-        .collect();
-    assert_eq!(folders.len(), 1, "{result:?}");
-    assert_eq!(files.len(), 1, "{result:?}");
-    for group in [folders[0], files[0]] {
-        assert_eq!(group.members.len(), 2, "{group:?}");
-        assert_eq!(group.members[0].host, "left");
-        assert_eq!(group.members[1].host, "right");
-        assert!(group
-            .members
-            .iter()
-            .all(|member| member.path.contains("/copy")));
-        assert!(group.reclaimable_bytes >= data.len() as u64, "{group:?}");
-    }
-    assert_eq!(
-        files[0].reclaimable_bytes,
-        files[0].members[1].private_bytes.unwrap()
+    let peer = service("right", &right, vec![]);
+    let jobs = SearchJobs::default();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |axum::Json(payload): axum::Json<Value>| {
+            let peer = peer.clone();
+            let jobs = jobs.clone();
+            async move { axum::Json(crate::server::ask(&peer, &jobs, payload).await) }
+        }),
     );
-    assert_eq!(
-        folders[0].reclaimable_bytes,
-        folders[0].members[1].private_bytes.unwrap()
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
+    let peer_task = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stop.await;
+            })
+            .await
+    });
+    let local = service(
+        "left",
+        &left,
+        vec![PeerConfig {
+            host_id: "right".into(),
+            local_url: url.clone(),
+            routable_url: url,
+            gptadmin_proxy_url: None,
+            gptadmin_relay_url: None,
+        }],
     );
 
-    // A same-size edit in a small member invalidates the folder, not the large file.
-    std::fs::write(right.join("copy/small"), b"also Check small members").unwrap();
-    let after = ask().await;
-    assert!(!after.partial, "{after:?}");
-    assert_eq!(after.groups.len(), 1, "{after:?}");
-    assert_eq!(after.groups[0].kind, Kind::File);
+    let ask = |id| {
+        let local = local.clone();
+        async move {
+            let request = json!({"host":"*", "copies":true, "request_id":id});
+            let args: DiskUsageArgs = serde_json::from_value(request.clone()).unwrap();
+            local.call_disk_usage(args, request).await.unwrap()
+        }
+    };
+    let found = ask("initial-copies").await;
+    edit_middle(&right_copy.join("data"), data.len(), b'!');
+    let after = ask("after-middle-edit").await;
+    shutdown.send(()).unwrap();
+    peer_task.await.unwrap().unwrap();
+
+    assert!(!found.partial, "{:?}", found.data);
+    let groups = found.data["copies"]["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 2, "{groups:?}");
+    for (kind, suffix, bytes) in [
+        ("file", "/data", data.len() as u64),
+        ("folder", "", (data.len() + small.len()) as u64),
+    ] {
+        let group = groups.iter().find(|group| group["kind"] == kind).unwrap();
+        let members = group["members"].as_array().unwrap();
+        assert_eq!(members.len(), 2, "{group:?}");
+        for (member, (host, copy)) in members
+            .iter()
+            .zip([("left", &left_copy), ("right", &right_copy)])
+        {
+            assert_eq!(member["host"], host);
+            assert_eq!(
+                member["path"],
+                format!("{}{suffix}", copy.canonicalize().unwrap().display())
+            );
+        }
+        assert_eq!(group["reclaimable_bytes"], bytes, "{group:?}");
+    }
+    assert!(!after.partial, "{:?}", after.data);
+    assert_eq!(after.data["copies"]["groups"], json!([]));
+}
+
+fn edit_middle(path: &Path, size: usize, byte: u8) {
+    let mut file = OpenOptions::new().write(true).open(path).unwrap();
+    file.seek(SeekFrom::Start((size / 2) as u64)).unwrap();
+    file.write_all(&[byte]).unwrap();
+    // Force cache invalidation independently of the filesystem's timestamp resolution.
+    file.set_times(
+        FileTimes::new().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000)),
+    )
+    .unwrap();
+    file.sync_all().unwrap();
 }
