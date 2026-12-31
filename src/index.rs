@@ -255,12 +255,24 @@ fn register_root_backend(
     native_recursive: bool,
     mut watch: impl FnMut(&Path, RecursiveMode) -> notify::Result<()>,
     io: Option<&BackgroundIo>,
-    cache: Option<(&mut watch_cache::WatchCache, &mut watch_cache::WatchCache)>,
+    startup: Option<&mut StartupWatch<'_>>,
 ) -> Vec<(PathBuf, notify::Error)> {
     // notify 6 restarts FSEvents and clones every subscription on each watch().
     if native_recursive && !excluded(root, root, excludes) {
         if watch(root, RecursiveMode::Recursive).is_ok() {
-            return Vec::new();
+            // The native watch is already recursive. Only inspect the cached
+            // tree for startup changes; do not install per-directory watches.
+            return startup.map_or_else(Vec::new, |startup| {
+                register_watch_pages(
+                    root,
+                    root,
+                    excludes,
+                    &mut |_| Ok(()),
+                    MAX_WATCH_RECOVERY_UNITS,
+                    io,
+                    Some(startup),
+                )
+            });
         }
     }
     register_watch_pages(
@@ -270,7 +282,7 @@ fn register_root_backend(
         &mut |path| watch(path, RecursiveMode::NonRecursive),
         MAX_WATCH_RECOVERY_UNITS,
         io,
-        cache,
+        startup,
     )
 }
 
@@ -309,6 +321,50 @@ fn register_watch_subtree(
     )
 }
 
+struct StartupWatch<'a> {
+    index: &'a Path,
+    previous: watch_cache::WatchCache,
+    discovered: watch_cache::WatchCache,
+    audit_since: Option<SystemTime>,
+    dirty: bool,
+}
+
+impl StartupWatch<'_> {
+    fn observe(&mut self, metadata: &fs::Metadata) {
+        self.dirty |= self
+            .audit_since
+            .is_some_and(|started| startup_window::changed_during_startup(started, metadata));
+    }
+
+    fn audit_files(
+        &mut self,
+        files: &[PathBuf],
+        root: &Path,
+        excludes: &GlobSet,
+        io: Option<&BackgroundIo>,
+    ) {
+        for file in files {
+            if self.dirty || self.audit_since.is_none() {
+                break;
+            }
+            if excluded(file, root, excludes) {
+                continue;
+            }
+            if let Some(io) = io {
+                io.metadata();
+            }
+            if is_index_storage_path(file, self.index) {
+                continue;
+            }
+            match fs::symlink_metadata(file) {
+                Ok(metadata) => self.observe(&metadata),
+                // A cached file disappeared or cannot be checked.
+                Err(_) => self.dirty = true,
+            }
+        }
+    }
+}
+
 fn register_watch_pages(
     start: &Path,
     root: &Path,
@@ -316,7 +372,7 @@ fn register_watch_pages(
     watch: &mut impl FnMut(&Path) -> notify::Result<()>,
     page_size: usize,
     io: Option<&BackgroundIo>,
-    mut cache: Option<(&mut watch_cache::WatchCache, &mut watch_cache::WatchCache)>,
+    mut startup: Option<&mut StartupWatch<'_>>,
 ) -> Vec<(PathBuf, notify::Error)> {
     let mut failures = Vec::new();
     let mut remaining = VecDeque::from([start.to_path_buf()]);
@@ -364,12 +420,38 @@ fn register_watch_pages(
             // user's watches inside node_modules or build output.
             failures.push((unit.clone(), error));
         }
-        let cached = cache
+        // A pre-watch stat is enough for pruning, but cannot validate the
+        // directory listing: a child could have appeared before watch().
+        let meta = if let Some(startup) = startup.as_mut() {
+            if let Some(io) = io {
+                io.metadata();
+            }
+            match fs::symlink_metadata(&unit) {
+                Ok(meta) if meta.is_dir() && device_id(&meta) == root_device => {
+                    startup.observe(&meta);
+                    meta
+                }
+                Ok(_) => {
+                    startup.dirty = true;
+                    continue;
+                }
+                Err(error) => {
+                    startup.dirty = true;
+                    if unit == root || error.kind() != ErrorKind::NotFound {
+                        failures.push((unit, notify::Error::io(error)));
+                    }
+                    continue;
+                }
+            }
+        } else {
+            meta
+        };
+        let cached = startup
             .as_mut()
-            .and_then(|(previous, _)| previous.take_unchanged(&unit, &meta));
-        let children = cached.map_or_else(
+            .and_then(|startup| startup.previous.unchanged(&unit, &meta));
+        let entries = cached.map_or_else(
             || {
-                let entries = match fs::read_dir(&unit) {
+                let listing = match fs::read_dir(&unit) {
                     Ok(entries) => entries,
                     Err(error) => {
                         if unit == root || error.kind() != ErrorKind::NotFound {
@@ -378,14 +460,17 @@ fn register_watch_pages(
                         return None;
                     }
                 };
-                let mut children = Vec::new();
+                let mut entries = watch_cache::DirectoryEntries::default();
                 let mut complete = true;
-                for entry in entries {
+                for entry in listing {
                     if let Some(io) = io {
                         io.metadata();
                     }
                     match entry.and_then(|e| Ok((e.file_type()?, e.path()))) {
-                        Ok((kind, path)) if kind.is_dir() => children.push(path),
+                        Ok((kind, path)) if kind.is_dir() => entries.children.push(path),
+                        Ok((kind, path)) if kind.is_file() && startup.is_some() => {
+                            entries.files.push(path);
+                        }
                         Ok(_) => (),
                         Err(error) => {
                             complete = false;
@@ -395,14 +480,19 @@ fn register_watch_pages(
                         }
                     }
                 }
-                Some((children, complete))
+                Some((entries, complete))
             },
-            |children| Some((children, true)),
+            |entries| Some((entries, true)),
         );
-        if let Some((children, complete)) = children {
-            remaining.extend(children.iter().cloned());
-            if let Some((_, discovered)) = cache.as_mut().filter(|_| complete) {
-                discovered.record(unit, &meta, children);
+        if let Some((entries, complete)) = entries {
+            remaining.extend(entries.children.iter().cloned());
+            if let Some(startup) = startup.as_mut() {
+                startup.audit_files(&entries.files, root, excludes, io);
+                if complete {
+                    startup.discovered.record(unit, &meta, entries);
+                } else {
+                    startup.dirty = true;
+                }
             }
         }
     }
@@ -418,6 +508,7 @@ mod ranked_plan;
 pub(crate) mod recent;
 mod rename;
 mod scan_journal;
+mod startup_window;
 mod watch_cache;
 
 use background_io::BackgroundIo;
@@ -1471,31 +1562,41 @@ impl PersistentIndex {
             .read()
             .map_err(|error| error.to_string())?;
         let c = self.connection()?;
-        let count = || -> rusqlite::Result<usize> {
-            let mut total = 0;
-            for table in ["grepmesh_document_rows", "grepmesh_path_bodies"] {
-                let mut page = c.prepare(&format!(
+        let data_version = || {
+            c.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+                .map_err(|error| error.to_string())
+        };
+        let version = data_version()?;
+        let mut total = 0;
+        for table in ["grepmesh_document_rows", "grepmesh_path_bodies"] {
+            let mut page = c
+                .prepare(&format!(
                     "SELECT COALESCE(max(rowid),?1), count(*) FROM (
                         SELECT rowid FROM {table} WHERE rowid>?1 ORDER BY rowid LIMIT 128
                     )"
-                ))?;
-                let mut after = i64::MIN;
-                loop {
-                    if let Some(io) = &self.background_io {
-                        io.charge(64 * 1024);
-                    }
-                    let (next, count): (i64, usize) =
-                        page.query_row([after], |row| Ok((row.get(0)?, row.get(1)?)))?;
-                    total += count;
-                    after = next;
-                    if count < 128 {
-                        break;
-                    }
+                ))
+                .map_err(|error| error.to_string())?;
+            let mut after = i64::MIN;
+            loop {
+                if let Some(io) = &self.background_io {
+                    io.charge(64 * 1024);
+                }
+                let (next, count): (i64, usize) = page
+                    .query_row([after], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .map_err(|error| error.to_string())?;
+                // This count is best-effort. Discard it on concurrent writes
+                // instead of pinning WAL history across paced page reads.
+                if data_version()? != version {
+                    return Err("index changed while counting document pages".into());
+                }
+                total += count;
+                after = next;
+                if count < 128 {
+                    break;
                 }
             }
-            Ok(total)
-        };
-        count().map_err(|error| error.to_string())
+        }
+        Ok(total)
     }
 
     fn request_watch_recovery(&self) -> Result<(), String> {
@@ -3366,6 +3467,7 @@ impl IndexManager {
         stt_config: SttConfig,
         ocr_config: OcrConfig,
     ) -> Self {
+        let startup_began = SystemTime::now();
         let source_policy = match activity_config
             .source_manifest
             .as_ref()
@@ -3550,6 +3652,8 @@ impl IndexManager {
             let recovery_index = persistent_state.clone();
             let watch_io = Arc::clone(&worker_io);
             let cache_index = index_storage_path.clone();
+            let audit_since = had_persistent_index.then_some(startup_began);
+            let (watch_initialized, watch_initialization) = mpsc::channel();
             thread::spawn(move || {
                 let gap = || {
                     if let Ok(mut snapshot) = watch_state.write() {
@@ -3682,11 +3786,13 @@ impl IndexManager {
                     )
                 };
                 let mut recursive_roots = BTreeSet::new();
-                let mut previous = cache_index
-                    .as_deref()
-                    .filter(|_| !cfg!(target_os = "macos"))
-                    .map(|index| watch_cache::WatchCache::load(index, &watch_io));
-                let mut discovered = watch_cache::WatchCache::default();
+                let mut startup = cache_index.as_deref().map(|index| StartupWatch {
+                    index,
+                    previous: watch_cache::WatchCache::load(index, &watch_io),
+                    discovered: watch_cache::WatchCache::default(),
+                    audit_since,
+                    dirty: false,
+                });
                 for root in &watch_roots {
                     for (path, error) in register_root_backend(
                         root,
@@ -3700,37 +3806,36 @@ impl IndexManager {
                             Ok(())
                         },
                         Some(&watch_io),
-                        previous.as_mut().map(|cache| (cache, &mut discovered)),
+                        startup.as_mut(),
                     ) {
                         tracing::error!(root = %root.display(), path = %path.display(), error = ?error, "watch GrepMesh root failed");
                         gap();
                     }
                 }
-                if previous
-                    .as_ref()
-                    .is_some_and(watch_cache::WatchCache::changed)
-                {
-                    if let Some(index) = cache_index.as_deref() {
-                        if let Err(error) = discovered.save(index) {
-                            tracing::warn!(%error, "could not save index watch directory cache");
+                let incomplete = watch_state
+                    .read()
+                    .map(|snapshot| snapshot.maintenance.inaccessible_paths > 0)
+                    .unwrap_or(true);
+                let needs_recovery = incomplete || startup.as_ref().is_some_and(|s| s.dirty);
+                if needs_recovery {
+                    if let Some(index) = &recovery_index {
+                        if let Err(error) = retry_sqlite_write(|| index.request_watch_recovery()) {
+                            tracing::error!(%error, "persist startup watch recovery failed");
                         }
                     }
                 }
-                let incomplete = watch_state
-                    .write()
-                    .map(|mut snapshot| {
-                        snapshot
-                            .maintenance
-                            .watch_coverage
-                            .get_or_insert_with(|| "complete".into());
-                        snapshot.maintenance.inaccessible_paths > 0
-                    })
-                    .unwrap_or(true);
-                if incomplete {
-                    if let Some(index) = &recovery_index {
-                        let _ = index.request_watch_recovery();
+                if let Some(startup) = startup.filter(|s| s.previous.changed()) {
+                    if let Err(error) = startup.discovered.save(startup.index) {
+                        tracing::warn!(%error, "could not save index watch directory cache");
                     }
                 }
+                if let Ok(mut snapshot) = watch_state.write() {
+                    snapshot
+                        .maintenance
+                        .watch_coverage
+                        .get_or_insert_with(|| "complete".into());
+                }
+                let _ = watch_initialized.send(needs_recovery);
                 let mut delay = Duration::from_secs(1);
                 let mut next_retry = Instant::now();
                 loop {
@@ -4010,6 +4115,7 @@ impl IndexManager {
                 thread::spawn(move || {
                     reconcile_loop(
                         job,
+                        watch_initialization,
                         index,
                         walk_stt.as_ref(),
                         ocr.as_deref(),
@@ -4018,6 +4124,8 @@ impl IndexManager {
                         &ready_roots,
                     );
                 });
+            } else {
+                let _ = watch_initialization.recv();
             }
             let mut pending = persistent_state.is_none();
             let mut draining = false;
@@ -5245,7 +5353,7 @@ fn reconcile_event_paths(
             metadata_only.as_ref(),
             false,
             Some(&batch_connection),
-            None,
+            persistent.background_io.as_deref(),
         ) {
             Ok((_, _, documents, _)) if documents.is_empty() => {
                 if ocr.is_some_and(|engine| engine.is_deferred(path))
@@ -5574,6 +5682,7 @@ fn serve_existing_roots(
 /// from the durable completion marker. It never changes search readiness.
 fn reconcile_loop(
     job: ReconcileJob,
+    watch_initialization: mpsc::Receiver<bool>,
     index: PersistentIndex,
     stt: Option<&SttEngine>,
     ocr: Option<&OcrEngine>,
@@ -5598,7 +5707,7 @@ fn reconcile_loop(
                 scan_journal::completed_scope(&c).ok().flatten(),
             )
         });
-    let mut scope_changed = previous_scope.is_some_and(|old| old != scope);
+    let mut scope_changed = scan_scope_changed(last, previous_scope.as_deref(), &scope);
     let mut interrupted = interrupted;
     let mut cycle_start = previous_start.filter(|_| last.is_some()).or(last);
     if let Ok(mut snapshot) = state.write() {
@@ -5607,10 +5716,14 @@ fn reconcile_loop(
     let configured = ordered_roots(&job.roots)
         .into_iter()
         .collect::<BTreeSet<_>>();
+    // A write after scanning a file but before attaching its watch could
+    // otherwise escape both the initial build and watcher intake.
+    let mut startup_recovery = watch_initialization.recv().unwrap_or(true);
     thread::sleep(job.initial_delay);
     loop {
         let watch_recovery = index.watch_recovery();
-        let recovery_required = interrupted
+        let recovery_required = startup_recovery
+            || interrupted
             || scope_changed
             || !matches!(watch_recovery, Ok(None))
             || index.ocr_recovery_full_scan_required().unwrap_or(false);
@@ -5675,6 +5788,7 @@ fn reconcile_loop(
             }
             last = Some(completed_ms);
             interrupted = false;
+            startup_recovery = false;
             scope_changed = false;
             cycle_start = Some(if serving_existing {
                 generation
@@ -5687,6 +5801,10 @@ fn reconcile_loop(
         }
         thread::sleep(RECONCILE_TICK);
     }
+}
+
+fn scan_scope_changed(last: Option<u64>, previous: Option<&str>, current: &str) -> bool {
+    last.is_some() && previous != Some(current)
 }
 
 fn scan_scope(
@@ -6382,6 +6500,10 @@ fn deferred_input_action(metadata_only: bool, budget_exhausted: bool) -> Deferre
     }
 }
 
+fn exceeds_stt_media_limit(size: u64, limit: u64) -> bool {
+    limit != 0 && size > limit
+}
+
 fn walk(
     path: &PathBuf,
     context: &ScanContext<'_>,
@@ -6507,7 +6629,7 @@ fn walk(
         };
         let text = if let Some(stt) = context.stt.filter(|stt| stt.is_media(path)) {
             let limit = stt.max_media_bytes();
-            if limit != 0 && metadata.len() > limit {
+            if exceeds_stt_media_limit(metadata.len(), limit) {
                 tracing::warn!(path = %path.display(), bytes = metadata.len(), limit, "stt.max_media_bytes byte limit exceeded");
                 return Ok(0);
             }
@@ -9482,6 +9604,18 @@ mod tests {
     }
 
     #[test]
+    fn stt_media_limit_is_inclusive_and_zero_is_unlimited() {
+        for (size, limit, exceeds) in [
+            (u64::MAX, 0, false),
+            (9, 10, false),
+            (10, 10, false),
+            (11, 10, true),
+        ] {
+            assert_eq!(super::exceeds_stt_media_limit(size, limit), exceeds);
+        }
+    }
+
+    #[test]
     fn native_watch_registers_only_the_root() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("nested")).unwrap();
@@ -10439,6 +10573,21 @@ mod tests {
         assert_eq!(index.candidates("heldneedle").unwrap(), vec![path.clone()]);
         assert!(!ocr.is_deferred(&path));
         assert!(index.load_pending_ocr().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn only_a_known_matching_completed_scope_can_be_reused() {
+        for (last, previous, changed) in [
+            (None, None, false),
+            (Some(1), None, true),
+            (Some(1), Some("old"), true),
+            (Some(1), Some("current"), false),
+        ] {
+            assert_eq!(
+                super::scan_scope_changed(last, previous, "current"),
+                changed
+            );
+        }
     }
 
     #[test]

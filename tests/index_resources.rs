@@ -88,7 +88,10 @@ fn overdue_guarded_index_stays_idle() {
         RebuildGuardConfig {
             min_free_percent: 100.,
         },
-        Default::default(),
+        grepmesh::config::IndexActivityConfig {
+            background_io_pressure_path: base.join("test-io.pressure"),
+            ..Default::default()
+        },
         Some(db.clone()),
         Default::default(),
         Default::default(),
@@ -187,7 +190,10 @@ fn due_cycle_recovers_offline_files_after_reopen() {
         1 << 20,
         604_800_000,
         RebuildGuardConfig::default(),
-        Default::default(),
+        grepmesh::config::IndexActivityConfig {
+            background_io_pressure_path: temp.path().join("test-io.pressure"),
+            ..Default::default()
+        },
         Some(db),
         Default::default(),
         Default::default(),

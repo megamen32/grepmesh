@@ -1,5 +1,6 @@
 //! Recorded directory listings let the next watcher attach without opening
-//! unchanged directories. Every directory is still stat'ed and watched again.
+//! unchanged directories. Cached file names also allow a metadata-only audit
+//! of changes the watcher could not observe during startup.
 use super::{background_io::BackgroundIo, scan_journal};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -20,7 +21,13 @@ pub(super) struct WatchCache {
 #[derive(Deserialize, Serialize)]
 struct Listing {
     stamp: String,
-    children: Vec<PathBuf>,
+    entries: DirectoryEntries,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub(super) struct DirectoryEntries {
+    pub(super) children: Vec<PathBuf>,
+    pub(super) files: Vec<PathBuf>,
 }
 
 pub(super) fn path_for(index: &Path) -> PathBuf {
@@ -46,30 +53,41 @@ impl WatchCache {
             .unwrap_or_default()
     }
 
-    pub(super) fn take_unchanged(
+    pub(super) fn unchanged(
         &mut self,
         dir: &Path,
         metadata: &fs::Metadata,
-    ) -> Option<Vec<PathBuf>> {
+    ) -> Option<DirectoryEntries> {
         let listing = self
             .listings
-            .remove(dir)
+            .get(dir)
             .filter(|listing| reusable(dir, &scan_journal::fingerprint(metadata), listing));
         self.changed |= listing.is_none();
-        listing.map(|listing| listing.children)
+        listing.map(|listing| listing.entries.clone())
     }
 
     pub(super) fn changed(&self) -> bool {
         self.changed
     }
 
-    pub(super) fn record(&mut self, dir: PathBuf, metadata: &fs::Metadata, children: Vec<PathBuf>) {
-        if dir.to_str().is_some() && children.iter().all(|child| child.to_str().is_some()) {
+    pub(super) fn record(
+        &mut self,
+        dir: PathBuf,
+        metadata: &fs::Metadata,
+        entries: DirectoryEntries,
+    ) {
+        if dir.to_str().is_some()
+            && entries
+                .children
+                .iter()
+                .chain(&entries.files)
+                .all(|path| path.to_str().is_some())
+        {
             self.listings.insert(
                 dir,
                 Listing {
                     stamp: scan_journal::fingerprint(metadata),
-                    children,
+                    entries,
                 },
             );
         }
@@ -96,8 +114,10 @@ impl WatchCache {
 fn reusable(dir: &Path, stamp: &str, listing: &Listing) -> bool {
     listing.stamp == stamp
         && listing
+            .entries
             .children
             .iter()
+            .chain(&listing.entries.files)
             .all(|child| child.parent() == Some(dir))
 }
 
@@ -119,7 +139,10 @@ mod tests {
                     "same",
                     &Listing {
                         stamp: stamp.into(),
-                        children: vec![child.into()],
+                        entries: DirectoryEntries {
+                            children: vec![child.into()],
+                            files: vec![dir.join("file")],
+                        },
                     }
                 ),
                 expected

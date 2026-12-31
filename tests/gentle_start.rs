@@ -162,6 +162,49 @@ fn completed_index_reopens_without_enumerating_unchanged_directories() {
 }
 
 #[test]
+fn edit_before_watch_attachment_requests_recovery_on_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, config, pressure) = fixture(dir.path());
+    let source = root.join("proof.txt");
+    fs::write(&source, "oldproof").unwrap();
+    let first = Server::launch(&config);
+    wait(|| {
+        let local = first.status();
+        local["last_full_rebuild_ms"].is_u64() && local["watch_coverage"] == "complete"
+    });
+    drop(first);
+
+    // Keep recovery pending even on a runner with plenty of free disk, so the
+    // test can inspect the durable request without racing a completed pass.
+    let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    settings["limits"]["full_rebuild_min_free_percent"] = json!(100);
+    fs::write(&config, settings.to_string()).unwrap();
+    set_pressure(&pressure, 73);
+    let restarted = Server::launch(&config);
+    wait(|| {
+        let local = restarted.status();
+        local["search_ready"] == true && local["background_io_paused"] == true
+    });
+    assert!(restarted.status()["watch_coverage"].is_null());
+    // An in-place write does not invalidate the directory's cached listing.
+    fs::write(&source, "newproof").unwrap();
+    set_pressure(&pressure, 0);
+    wait(|| restarted.status()["watch_coverage"] == "complete");
+    let db = rusqlite::Connection::open(dir.path().join("index.sqlite")).unwrap();
+    let latched: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM grepmesh_metadata WHERE key='watch_recovery')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        latched,
+        "the edit preceded watch attachment but did not schedule recovery"
+    );
+}
+
+#[test]
 fn high_full_pressure_pauses_only_background_and_default_rate_limits_resume() {
     let dir = tempfile::tempdir().unwrap();
     let (root, config, pressure) = fixture(dir.path());
