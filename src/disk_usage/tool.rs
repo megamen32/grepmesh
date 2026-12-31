@@ -33,7 +33,7 @@ pub fn schema() -> Value {
         "type": "object",
         "required": ["host"],
         "properties": {
-            "host": {"type": "string"},
+            "host": {"type": "string", "description": "Host id, or \"*\" to collect every connected machine."},
             "path": {"type": "string", "description": "Absolute folder, or a cloud folder such as yadisk:/photos: list its biggest children. Omit it to get rubbish candidates grouped by kind."},
             "name": {"type": "string", "description": "Part of a file or folder name, any letter case: list the matches, biggest first. Cloud disks know every file; local disks only big ones."},
             "kind": {"type": "string", "enum": ["build_output", "dependencies", "cache", "old_copy", "archive", "log", "worktree"]},
