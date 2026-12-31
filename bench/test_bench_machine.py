@@ -140,3 +140,12 @@ class Report(unittest.TestCase):
              "resources": [{"arm": "files", "repeat": 1, "index_bytes": 4}]}
         b = {"queries": [{**a["queries"][0], "ms": 5}], "resources": []}
         self.assertEqual([row["order"] for row in compare_runs(a, b)], ["unavailable", "changed"])
+
+    def test_rerun_separates_failed_observations(self):
+        row = {"arm": "rg", "phase": "cold", "id": "q", "ms": 10}
+        first = {"queries": [row, {**row, "ms": 999, "incomplete": True}], "resources": []}
+        second = {"queries": [{**row, "ms": 1, "error": "timeout"}], "resources": []}
+        self.assertEqual(compare_runs(first, second), [{
+            "measurement": ("rg", "cold", "q", "query_ms"), "first": 10, "second": None,
+            "first_flagged": 1, "second_flagged": 1, "order": "unavailable",
+        }])

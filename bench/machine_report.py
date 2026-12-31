@@ -151,19 +151,25 @@ def comparison(first, second, factor=10):
 
 def compare_runs(left, right):
     def series(bundle):
-        values_by_key = {}
+        values_by_key, flagged_by_key = {}, {}
         for row in bundle["queries"]:
             key = row["arm"], row["phase"], row["id"], "query_ms"
-            values_by_key.setdefault(key, []).append(row["ms"])
+            if row.get("error") or row.get("incomplete"):
+                flagged_by_key[key] = flagged_by_key.get(key, 0) + 1
+            else:
+                values_by_key.setdefault(key, []).append(row["ms"])
         for row in bundle["resources"]:
             for key, value in row.items():
                 if key not in {"repeat", "arm"} and type(value) in (float, int):
                     values_by_key.setdefault((row["arm"], "resource", "", key), []).append(value)
-        return {key: median(series) for key, series in values_by_key.items()}
-    a, b = series(left), series(right)
+        return {key: median(series) for key, series in values_by_key.items()}, flagged_by_key
+
+    a, af = series(left)
+    b, bf = series(right)
     return [{"measurement": key, "first": a.get(key), "second": b.get(key),
+             "first_flagged": af.get(key, 0), "second_flagged": bf.get(key, 0),
              "order": comparison(a.get(key), b.get(key))}
-            for key in sorted(a.keys() | b.keys())]
+            for key in sorted(a.keys() | b.keys() | af.keys() | bf.keys())]
 
 
 def score(question, returned):

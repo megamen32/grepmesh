@@ -93,8 +93,11 @@ Run [Public machine benchmark](../.github/workflows/bench-machine.yml) via
 
 \`\`\`sh
 gh workflow run bench-machine.yml
-# After completion; repeat the dispatch on the same commit for a second run.
-gh run download RUN_ID -p 'machine-benchmark-*' -D /tmp/bench-run-1
+# After attempt 1 completes, rerun the same dispatch at the same commit:
+gh run rerun RUN_ID
+# After attempt 2 completes, download each attempt separately:
+gh run download RUN_ID -n machine-benchmark-RUN_ID-1 -D /tmp/bench-run-1
+gh run download RUN_ID -n machine-benchmark-RUN_ID-2 -D /tmp/bench-run-2
 \`\`\`
 
 Open \`table.md\` in the artifact. Use the artifact directory containing that
@@ -105,9 +108,10 @@ subdirectory):
 python3 bench/render_machine.py FIRST_ARTIFACT --compare SECOND_ARTIFACT > comparison.json
 \`\`\`
 
-Compare per-question latency medians (cold and warm separately) and resource
-medians. A ratio of 10× or more is a different order; zero baselines and
-unavailable measurements are explicit. Also inspect the raw ranks and
+Compare per-question latency medians from successful, complete replies (cold
+and warm separately) and resource medians. Failed or incomplete replies are
+counted separately. A ratio of 10× or more is a different order; zero baselines
+and unavailable measurements are explicit. Also inspect the raw ranks and
 diagnostics: timings alone are not evidence of equivalent retrieval. Commit
 the two runs' \`runner.json\`, \`versions.txt\`, digest lists, \`queries.jsonl\`,
 \`resources.jsonl\`, \`federation.jsonl\`, \`errors.jsonl\`, and \`table.md\`, plus
@@ -141,7 +145,8 @@ archives. Do not copy the files from failed runs as if they were successful.
   that exact commit, not the stable 0.4.3 desktop release or a moving tag.
   The combined arm uses the earlier Linux beta verified against the adapter
   in [#216](https://github.com/megamen32/grepmesh/pull/216). Both use the
-  upstream CLI instructions: private \`--data-dir\`, \`start --foreground
+  [upstream native CLI instructions](https://github.com/spacedriveapp/spacedrive/blob/628114d17c1789bdcccabf1991c5f14793d921a4/docs/cli/linux-deployment.mdx#native-binary-deployment):
+  install as adjacent \`sd-cli\` and \`sd-daemon\`, private \`--data-dir\`, \`start --foreground
   --no-default-sources\`, a selected library named \`Benchmark\`, and
   \`sources track --in-library\` for just \`cove\`. The artifact records saved
   source settings and the index job result. Standalone uses \`sd search
@@ -153,9 +158,10 @@ archives. Do not copy the files from failed runs as if they were successful.
 - Versions and SHA-256 digests are recorded in \`bench/fetch_machine.sh\`.
   The upstream Actions archives are public but download may require a token
   with Actions read access to that repository. The workflow tries its
-  GitHub token by default; \`SPACEDRIVE_ARTIFACT_READ_TOKEN\` can supply separate
-  read access if the API refuses it. These archives expire upstream in
-  March 2027; preserve the verified archives before expiration to replay
+  GitHub token (or an optional \`SPACEDRIVE_ARTIFACT_READ_TOKEN\`) first, then
+  uses the public nightly.link redirect to the same pinned run archive. Both
+  paths require the GitHub-published ZIP digest before extraction. These
+  archives expire upstream in March 2027; preserve the verified archives before expiration to replay
   the exact binaries, or repin the setup and report a **new series**. An
   expired archive is not silently replaced by a different version.
 

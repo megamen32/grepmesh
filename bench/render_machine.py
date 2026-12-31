@@ -36,6 +36,7 @@ def render(out, questions):
                                             questions, len(ARMS), PHASES)
     checks = [federation_check(arms["combined"], arms["sd-oracle"], arms["files"],
                                arms["files-control"], arms["spacedrive"]) for arms in groups]
+    out.mkdir(parents=True, exist_ok=True)
     (out / "federation.jsonl").write_text("".join(json.dumps(row) + "\n" for row in checks))
     report = markdown(questions, data["queries"], data["resources"], checks)
     report += f"\nRaw arm setup errors: {len(data['errors'])}. Incomplete run matrix: {incomplete}.\n"

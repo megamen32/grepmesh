@@ -37,6 +37,13 @@ jobs:
             -p IPAddressDeny=any -p IPAddressAllow=localhost \
             /usr/bin/python3 bench/run_machine.py "$RUNNER_TEMP/bench-bins" \
               "$RUNNER_TEMP/bench-work" "$RUNNER_TEMP/bench-report"
+      - name: Render available results after an interrupted measurement
+        if: failure()
+        run: |
+          report="$RUNNER_TEMP/bench-report"
+          if [[ ! -f "$report/table.md" ]]; then
+            python3 bench/render_machine.py "$report"
+          fi
       - name: Upload table and raw observations
         if: always()
         uses: actions/upload-artifact@v4
