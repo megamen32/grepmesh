@@ -44,6 +44,31 @@ impl Mesh {
     }
 }
 
+#[cfg(unix)]
+async fn remove_stale_socket(path: &std::path::Path) -> Result<()> {
+    use std::{os::unix::fs::FileTypeExt, os::unix::net::UnixStream};
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    ensure!(
+        path.symlink_metadata()?.file_type().is_socket(),
+        "meshd socket path is not a socket"
+    );
+    match tokio::task::spawn_blocking({
+        let path = path.to_owned();
+        move || UnixStream::connect(path)
+    })
+    .await?
+    {
+        Ok(_) => anyhow::bail!("meshd socket in use"),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            std::fs::remove_file(path)?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 #[cfg(not(unix))]
 pub(crate) async fn attach(_: &mut MeshService, _: SearchJobs) -> Result<()> {
     Ok(())
@@ -73,16 +98,10 @@ pub(crate) async fn attach(service: &mut MeshService, jobs: SearchJobs) -> Resul
         "meshd requires a private socket directory"
     );
     let uid = meta.uid();
+    // meshd owns the configured core socket. A refused connect identifies a
+    // stale filesystem entry; a successful connect means a live daemon.
+    remove_stale_socket(&socket).await?;
     let path = dir.join("grepmesh.sock");
-    if path.try_exists()? {
-        use std::os::unix::fs::FileTypeExt;
-        ensure!(
-            path.symlink_metadata()?.file_type().is_socket()
-                && matches!(UnixStream::connect(&path).await,Err(e) if e.kind()==std::io::ErrorKind::ConnectionRefused),
-            "GrepMesh service socket in use"
-        );
-        std::fs::remove_file(&path)?;
-    }
     let grants: BTreeMap<String, String> =
         serde_json::from_str(&env::var("GREPMESH_TRUSTED_READERS")?)?;
     let listener = UnixListener::bind(path)?;
@@ -237,6 +256,22 @@ pub(crate) mod tests {
 
     const BAD_GATEWAY: &[u8] =
         b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn stale_core_socket_is_replaced_but_live_daemon_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sock");
+        // A filesystem socket with no listener is the unclean-stop case.
+        let old = UnixListener::bind(&path).unwrap();
+        drop(old);
+        remove_stale_socket(&path).await.unwrap();
+        assert!(!path.exists());
+
+        let daemon = UnixListener::bind(&path).unwrap();
+        assert!(remove_stale_socket(&path).await.is_err());
+        assert!(path.exists(), "a live daemon's socket must remain");
+        drop(daemon);
+    }
 
     /// What meshd does with a question about a search.
     pub(crate) enum Fault {
