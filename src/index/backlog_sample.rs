@@ -25,7 +25,11 @@ impl BacklogSampler {
             let pair = event_queue::backlog(c).ok()?;
             let ended = clock();
             self.count = pair.0;
-            self.next_count = Some(ended + count_pause(ended.saturating_duration_since(started)));
+            // An empty queue gets no pause: a refill must be counted, and
+            // counting an empty queue is cheap.
+            self.next_count = pair
+                .1
+                .map(|_| ended + count_pause(ended.saturating_duration_since(started)));
             return Some(pair);
         }
         let oldest = event_queue::oldest(c).ok()?;
@@ -143,6 +147,26 @@ mod tests {
         assert_eq!(
             sampler.sample(&c, || start + Duration::from_secs(210)),
             Some((2, Some(2000)))
+        );
+    }
+
+    #[test]
+    fn a_slow_count_of_an_empty_queue_sets_no_pause() {
+        let (c, _) = counted(3);
+        c.execute("DELETE FROM grepmesh_events", []).unwrap();
+        let mut sampler = BacklogSampler::default();
+        let start = Instant::now();
+        let calls = Cell::new(0);
+        let slow = || {
+            calls.set(calls.get() + 1);
+            start + Duration::from_secs(4) * (calls.get() - 1)
+        };
+        assert_eq!(sampler.sample(&c, slow), Some((0, None)));
+        c.execute_batch("INSERT INTO grepmesh_events SELECT 9,'e9',1,0,0,0,2000,0,0")
+            .unwrap();
+        assert_eq!(
+            sampler.sample(&c, || start + Duration::from_secs(64)),
+            Some((1, Some(2000)))
         );
     }
 
