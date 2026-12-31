@@ -59,7 +59,11 @@ impl MeshService {
     ) -> Result<ToolResult> {
         let normalized = normalize_request(
             &self.local.host_id,
-            self.known_host_ids(),
+            if args.host == "*" {
+                self.live_host_ids()
+            } else {
+                self.known_host_ids()
+            },
             Some(HostsInput::One(args.host.clone())),
             args.request_id,
             args.origin_host,
@@ -147,7 +151,7 @@ fn aggregate_answers(results: Vec<(String, Result<Value>)>) -> (Value, Vec<PerHo
         json!({
             "hosts": hosts,
             "partial": partial,
-            "host_status": statuses,
+            "host_status": statuses.clone(),
         }),
         statuses,
         partial,
