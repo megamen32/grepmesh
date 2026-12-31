@@ -376,6 +376,7 @@ fn visit_watch_pages(
     failures
 }
 
+mod backlog_sample;
 #[cfg(target_os = "linux")]
 mod deleted_paths;
 mod event_queue;
@@ -3888,6 +3889,7 @@ impl IndexManager {
                 let metrics = Arc::downgrade(&state);
                 let db = index.path.clone();
                 thread::spawn(move || {
+                    let mut queue = backlog_sample::BacklogSampler::default();
                     while let Some(snapshot) = metrics.upgrade() {
                         let metrics_db = Connection::open_with_flags(
                             &db,
@@ -3904,7 +3906,7 @@ impl IndexManager {
                         // not the hot path that drains 16 jobs per page.
                         let backlog = metrics_db
                             .as_ref()
-                            .and_then(|c| event_queue::backlog(c).ok());
+                            .and_then(|c| queue.sample(c, Instant::now));
                         let failed = metrics_db.and_then(|c| {
                             c.query_row(
                                 "SELECT count(*) FROM grepmesh_ocr_attempts WHERE failures >= 4",
