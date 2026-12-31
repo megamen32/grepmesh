@@ -71,6 +71,14 @@ impl BackgroundIo {
         self.wait_for_pressure();
     }
 
+    pub(super) fn charge_file(&self, mut bytes: u64) {
+        while bytes > 0 {
+            let chunk = bytes.min(READ_CHUNK as u64) as usize;
+            self.charge(chunk);
+            bytes -= chunk as u64;
+        }
+    }
+
     pub(super) fn metadata(&self) {
         self.charge(METADATA_BYTES);
     }

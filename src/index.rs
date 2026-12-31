@@ -6502,10 +6502,15 @@ fn walk(
         // before dispatch, just as the chunked reader does for ordinary files.
         let reserve_media = || {
             if let Some(io) = context.background_io {
-                io.charge(metadata.len().min(usize::MAX as u64) as usize);
+                io.charge_file(metadata.len());
             }
         };
         let text = if let Some(stt) = context.stt.filter(|stt| stt.is_media(path)) {
+            let limit = stt.max_media_bytes();
+            if limit != 0 && metadata.len() > limit {
+                tracing::warn!(path = %path.display(), bytes = metadata.len(), limit, "stt.max_media_bytes byte limit exceeded");
+                return Ok(0);
+            }
             reserve_media();
             match stt.transcribe(path) {
                 Ok(text) if !text.trim().is_empty() => text,
