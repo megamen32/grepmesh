@@ -21,6 +21,37 @@ impl MeshService {
         self
     }
 
+    async fn disk_usage_for_target(
+        &self,
+        target: &str,
+        question: &Question,
+        original: &Value,
+        request_id: &str,
+        origin_host: &str,
+    ) -> Result<Value> {
+        if target == self.local.host_id {
+            let config = self.disk_usage.clone();
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs() as i64);
+            return tokio::task::spawn_blocking({
+                let question = question.clone();
+                move || answer(&config, &question, now)
+            })
+            .await??;
+        }
+
+        let peer = self
+            .peer_config(target)
+            .ok_or_else(|| anyhow!("unknown peer {target}"))?;
+        let mut forwarded = original.clone();
+        forwarded["host"] = json!("local");
+        forwarded["request_id"] = json!(request_id);
+        forwarded["origin_host"] = json!(origin_host);
+        forwarded["hop_count"] = json!(1);
+        decode_tool_result::<Value>(self.call_remote(&peer, "disk_usage", forwarded).await?)
+    }
+
     pub async fn call_disk_usage(
         &self,
         args: DiskUsageArgs,
@@ -35,30 +66,49 @@ impl MeshService {
             args.hop_count,
         )?;
         self.claim_request(&normalized.request_id)?;
+
+        if normalized.hosts.len() > 1 {
+            let mut answers = Vec::with_capacity(normalized.hosts.len());
+            for target in &normalized.hosts {
+                answers.push((
+                    target.clone(),
+                    self.disk_usage_for_target(
+                        target,
+                        &args.question,
+                        &original,
+                        &normalized.request_id,
+                        &normalized.origin_host,
+                    )
+                    .await,
+                ));
+            }
+            let (data, statuses, partial) = aggregate_answers(answers);
+            return Ok(self.wrap_result(
+                normalized.request_id,
+                normalized.origin_host,
+                normalized.hop_count,
+                partial,
+                false,
+                statuses,
+                data,
+            ));
+        }
+
         let target = normalized
             .hosts
             .first()
             .cloned()
             .unwrap_or_else(|| self.local.host_id.clone());
-        let mut data = if target == self.local.host_id {
-            let config = self.disk_usage.clone();
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_secs() as i64);
-            tokio::task::spawn_blocking(move || answer(&config, &args.question, now)).await??
-        } else {
-            let peer = self
-                .peer_config(&target)
-                .ok_or_else(|| anyhow!("unknown peer {target}"))?;
-            let mut forwarded = original;
-            forwarded["host"] = json!("local");
-            forwarded["request_id"] = json!(normalized.request_id);
-            forwarded["origin_host"] = json!(normalized.origin_host);
-            forwarded["hop_count"] = json!(1);
-            let answer = self.call_remote(&peer, "disk_usage", forwarded).await?;
-            decode_tool_result::<Value>(answer)?
-        };
-        data["host"] = json!(target);
+        let mut data = self
+            .disk_usage_for_target(
+                &target,
+                &args.question,
+                &original,
+                &normalized.request_id,
+                &normalized.origin_host,
+            )
+            .await?;
+        data["host"] = json!(target.clone());
         Ok(self.wrap_result(
             normalized.request_id,
             normalized.origin_host,
@@ -69,6 +119,29 @@ impl MeshService {
             data,
         ))
     }
+}
+
+fn aggregate_answers(results: Vec<(String, Result<Value>)>) -> (Value, Vec<PerHostStatus>, bool) {
+    let mut hosts = Vec::with_capacity(results.len());
+    let mut statuses = Vec::with_capacity(results.len());
+    let mut partial = false;
+
+    for (host, result) in results {
+        match result {
+            Ok(mut data) => {
+                data["host"] = json!(host.clone());
+                hosts.push(data);
+                statuses.push(PerHostStatus::complete(host));
+            }
+            Err(error) => {
+                partial = true;
+                hosts.push(json!({"host": host, "error": error.to_string()}));
+                statuses.push(PerHostStatus::failed(host, error.to_string()));
+            }
+        }
+    }
+
+    (json!({"hosts": hosts}), statuses, partial)
 }
 
 #[cfg(test)]
