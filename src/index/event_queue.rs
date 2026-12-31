@@ -330,6 +330,12 @@ pub(super) fn backlog(c: &Connection) -> rusqlite::Result<(usize, Option<u64>)> 
     )
 }
 
+pub(super) fn oldest(c: &Connection) -> rusqlite::Result<Option<u64>> {
+    c.query_row("SELECT min(created) FROM grepmesh_events", [], |row| {
+        row.get(0)
+    })
+}
+
 // Keep the last successful pair together when the periodic read fails.
 pub(super) fn publish_backlog(snapshot: &mut IndexSnapshot, sample: Option<(usize, Option<u64>)>) {
     if let Some((count, oldest)) = sample {

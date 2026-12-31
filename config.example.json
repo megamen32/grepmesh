@@ -34,6 +34,7 @@
     "index_activity": {
       "background_read_bytes_per_second": 1000000,
       "background_io_pressure_path": "/proc/pressure/io",
+      "linux_watch_budget_percent": 50,
       "window_ms": 60000,
       "hot_event_threshold": 300,
       "hot_changed_bytes_threshold": 268435456,

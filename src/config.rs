@@ -260,6 +260,10 @@ pub struct IndexActivityConfig {
         deserialize_with = "background_io_pressure_path"
     )]
     pub background_io_pressure_path: PathBuf,
+    /// Linux: maximum percentage of available per-user inotify watches.
+    /// Zero uses periodic reconciliation only.
+    #[serde(default = "default_linux_watch_budget_percent")]
+    pub linux_watch_budget_percent: u8,
     /// Optional subset of named search roots to watch and index locally.
     #[serde(default)]
     pub indexed_roots: Vec<String>,
@@ -308,6 +312,10 @@ fn background_io_pressure_path<'de, D: serde::Deserializer<'de>>(
     }
 }
 
+fn default_linux_watch_budget_percent() -> u8 {
+    50
+}
+
 fn default_activity_window_ms() -> u64 {
     60_000
 }
@@ -329,6 +337,7 @@ impl Default for IndexActivityConfig {
         Self {
             background_read_bytes_per_second: default_background_read_bytes_per_second(),
             background_io_pressure_path: default_background_io_pressure_path(),
+            linux_watch_budget_percent: default_linux_watch_budget_percent(),
             window_ms: default_activity_window_ms(),
             source_manifest: None,
             indexed_roots: Vec::new(),

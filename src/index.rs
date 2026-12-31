@@ -10,9 +10,13 @@ use crate::{
     stt::SttEngine,
 };
 use globset::{Glob, GlobSet, GlobSetBuilder};
+#[cfg(any(not(target_os = "linux"), test))]
+use notify::RecursiveMode;
+#[cfg(not(target_os = "linux"))]
+use notify::Watcher;
 use notify::{
     event::{CreateKind, ModifyKind, RenameMode},
-    EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+    EventKind, RecommendedWatcher,
 };
 use rusqlite::{ffi, params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -196,6 +200,7 @@ where
     unreachable!("SQLite write retry sequence always returns")
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn watch_with_capacity_retry(
     path: &Path,
     mut watch: impl FnMut(&Path) -> notify::Result<()>,
@@ -210,6 +215,7 @@ fn watch_with_capacity_retry(
     }
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn restore_watch(
     start: &Path,
     root: &Path,
@@ -234,6 +240,7 @@ fn restore_watch(
         .is_empty()
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn retry_watch_page(
     missing: &mut VecDeque<(PathBuf, bool)>,
     limit: usize,
@@ -249,6 +256,7 @@ fn retry_watch_page(
     before - missing.len()
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn register_root_backend(
     root: &Path,
     excludes: &GlobSet,
@@ -303,6 +311,7 @@ fn watch_path_not_found(error: &notify::Error) -> bool {
     }
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn register_watch_subtree(
     start: &Path,
     root: &Path,
@@ -365,11 +374,35 @@ impl StartupWatch<'_> {
     }
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn register_watch_pages(
     start: &Path,
     root: &Path,
     excludes: &GlobSet,
     watch: &mut impl FnMut(&Path) -> notify::Result<()>,
+    page_size: usize,
+    io: Option<&BackgroundIo>,
+    startup: Option<&mut StartupWatch<'_>>,
+) -> Vec<(PathBuf, notify::Error)> {
+    visit_watch_pages(
+        start,
+        root,
+        excludes,
+        &mut |path, _| {
+            watch(path)?;
+            Ok(true)
+        },
+        page_size,
+        io,
+        startup,
+    )
+}
+
+fn visit_watch_pages(
+    start: &Path,
+    root: &Path,
+    excludes: &GlobSet,
+    visit: &mut impl FnMut(&Path, &fs::Metadata) -> notify::Result<bool>,
     page_size: usize,
     io: Option<&BackgroundIo>,
     mut startup: Option<&mut StartupWatch<'_>>,
@@ -408,17 +441,11 @@ fn register_watch_pages(
             attempted = 0;
         }
         attempted += 1;
-        if let Err(error) = watch(&unit) {
-            if watch_path_not_found(&error) {
-                // The directory may disappear after metadata inspection and
-                // before watch registration. It cannot contain indexed files
-                // now, so retrying/logging this stale subtree only adds noise.
-                continue;
-            }
-            // Register individual directories on the same watcher: recursive
-            // notify6 traversal cannot apply our excludes and can exhaust the
-            // user's watches inside node_modules or build output.
-            failures.push((unit.clone(), error));
+        match visit(&unit, &meta) {
+            Ok(false) => continue,
+            Ok(true) => (),
+            Err(error) if watch_path_not_found(&error) => continue,
+            Err(error) => failures.push((unit.clone(), error)),
         }
         // A pre-watch stat is enough for pruning, but cannot validate the
         // directory listing: a child could have appeared before watch().
@@ -500,6 +527,7 @@ fn register_watch_pages(
 }
 
 mod background_io;
+mod backlog_sample;
 #[cfg(target_os = "linux")]
 mod deleted_paths;
 mod event_queue;
@@ -509,6 +537,8 @@ pub(crate) mod recent;
 mod rename;
 mod scan_journal;
 mod startup_window;
+#[cfg(target_os = "linux")]
+mod watch_budget;
 mod watch_cache;
 
 use background_io::BackgroundIo;
@@ -1556,7 +1586,21 @@ impl PersistentIndex {
         Ok(result)
     }
 
+    // Invariants need an exact count from one SQLite snapshot, even while
+    // the event worker commits. Status uses the paced sampler instead.
+    #[cfg(test)]
     fn document_count(&self) -> Result<usize, String> {
+        self.connection()?
+            .query_row(
+                "SELECT (SELECT count(*) FROM grepmesh_document_rows) + \
+                 (SELECT count(*) FROM grepmesh_path_bodies)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    fn sample_document_count(&self) -> Result<usize, String> {
         #[cfg(test)]
         let _gate = DOCUMENT_COUNT_GATE
             .read()
@@ -3065,6 +3109,12 @@ pub struct MaintenanceStatus {
     pub ocr_failed: Option<u64>,
     pub watch_coverage: Option<String>,
     pub background_io_paused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch_budget: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watched_folders: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scanned_folders: Option<usize>,
     pub inaccessible_paths: usize,
     #[serde(skip)]
     scan_gaps: usize,
@@ -3647,6 +3697,10 @@ impl IndexManager {
             let callback_source_policy = persistent_state
                 .as_ref()
                 .and_then(|index| index.source_policy.clone());
+            #[cfg(target_os = "linux")]
+            let watch_source_policy = callback_source_policy.clone();
+            #[cfg(target_os = "linux")]
+            let watch_percent = activity_config.linux_watch_budget_percent;
             let (watch_events, watch_rx) = mpsc::sync_channel(MAX_WATCH_RECOVERY_UNITS);
             let watch_state = Arc::clone(&state);
             let recovery_index = persistent_state.clone();
@@ -3661,7 +3715,7 @@ impl IndexManager {
                         snapshot.maintenance.inaccessible_paths += 1;
                     }
                 };
-                let mut watcher: RecommendedWatcher = match notify::recommended_watcher(
+                let watcher: RecommendedWatcher = match notify::recommended_watcher(
                     move |event: notify::Result<notify::Event>| {
                         if event.as_ref().map_or(true, |event| event.need_rescan()) {
                             if let Some(tx) = &intake {
@@ -3770,168 +3824,209 @@ impl IndexManager {
                         return;
                     }
                 };
-                let mut missing = VecDeque::new();
-                let mut register = |path: &Path, mode| {
-                    watch_with_capacity_retry(path, |p| watcher.watch(p, mode), || {}).or_else(
-                        |e| {
-                            if matches!(e.kind, notify::ErrorKind::MaxFilesWatch) {
-                                missing
-                                    .push_back((path.to_owned(), mode == RecursiveMode::Recursive));
-                                gap();
-                                Ok(())
-                            } else {
-                                Err(e)
-                            }
-                        },
-                    )
-                };
-                let mut recursive_roots = BTreeSet::new();
-                let mut startup = cache_index.as_deref().map(|index| StartupWatch {
+                let startup = cache_index.as_deref().map(|index| StartupWatch {
                     index,
                     previous: watch_cache::WatchCache::load(index, &watch_io),
                     discovered: watch_cache::WatchCache::default(),
                     audit_since,
                     dirty: false,
                 });
-                for root in &watch_roots {
-                    for (path, error) in register_root_backend(
-                        root,
-                        &watch_excludes,
-                        cfg!(target_os = "macos"),
-                        |path, mode| {
-                            register(path, mode)?;
-                            if mode == RecursiveMode::Recursive {
-                                recursive_roots.insert(root.clone());
+                let finish_startup = |needs_recovery,
+                                      startup: Option<StartupWatch<'_>>,
+                                      refresh_cache| {
+                    if needs_recovery {
+                        if let Some(index) = &recovery_index {
+                            if let Err(error) =
+                                retry_sqlite_write(|| index.request_watch_recovery())
+                            {
+                                tracing::error!(%error, "persist startup watch recovery failed");
                             }
-                            Ok(())
-                        },
-                        Some(&watch_io),
-                        startup.as_mut(),
-                    ) {
-                        tracing::error!(root = %root.display(), path = %path.display(), error = ?error, "watch GrepMesh root failed");
-                        gap();
-                    }
-                }
-                let incomplete = watch_state
-                    .read()
-                    .map(|snapshot| snapshot.maintenance.inaccessible_paths > 0)
-                    .unwrap_or(true);
-                let needs_recovery = incomplete || startup.as_ref().is_some_and(|s| s.dirty);
-                if needs_recovery {
-                    if let Some(index) = &recovery_index {
-                        if let Err(error) = retry_sqlite_write(|| index.request_watch_recovery()) {
-                            tracing::error!(%error, "persist startup watch recovery failed");
                         }
                     }
-                }
-                if let Some(startup) = startup.filter(|s| s.previous.changed()) {
-                    if let Err(error) = startup.discovered.save(startup.index) {
-                        tracing::warn!(%error, "could not save index watch directory cache");
-                    }
-                }
-                if let Ok(mut snapshot) = watch_state.write() {
-                    snapshot
-                        .maintenance
-                        .watch_coverage
-                        .get_or_insert_with(|| "complete".into());
-                }
-                let _ = watch_initialized.send(needs_recovery);
-                let mut delay = Duration::from_secs(1);
-                let mut next_retry = Instant::now();
-                loop {
-                    if !missing.is_empty() && Instant::now() >= next_retry {
-                        let restored = retry_watch_page(&mut missing, 128, |path, recursive| {
-                            let mode = if recursive {
-                                RecursiveMode::Recursive
-                            } else {
-                                RecursiveMode::NonRecursive
-                            };
-                            match fs::symlink_metadata(path) {
-                                Ok(m) if m.is_dir() && !recursive => watch_roots
-                                    .iter()
-                                    .filter(|root| path.starts_with(root))
-                                    .max_by_key(|root| root.components().count())
-                                    .is_some_and(|root| {
-                                        restore_watch(
-                                            path,
-                                            root,
-                                            &watch_excludes,
-                                            &mut |p| watcher.watch(p, mode),
-                                            Some(&watch_io),
-                                        )
-                                    }),
-                                Ok(m) if m.is_dir() => watcher.watch(path, mode).is_ok(),
-                                Err(e) => e.kind() == ErrorKind::NotFound,
-                                _ => true,
-                            }
-                        });
-                        if restored > 0 {
-                            if let Some(index) = &recovery_index {
-                                if let Err(error) =
-                                    retry_sqlite_write(|| index.request_watch_recovery())
-                                {
-                                    tracing::error!(%error, "watch recovery request failed");
-                                }
-                            }
-                            if let Ok(mut state) = watch_state.write() {
-                                state.maintenance.inaccessible_paths = state
-                                    .maintenance
-                                    .inaccessible_paths
-                                    .saturating_sub(restored);
-                                if state.maintenance.inaccessible_paths == 0 {
-                                    state.maintenance.watch_coverage = Some("complete".into());
-                                }
-                            }
-                            delay = Duration::from_millis(100);
-                        }
-                        next_retry = Instant::now() + delay;
-                        delay = (delay * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
-                    }
-                    let path = if missing.is_empty() {
-                        let Ok(path) = watch_rx.recv() else { break };
-                        path
-                    } else {
-                        match watch_rx
-                            .recv_timeout(next_retry.saturating_duration_since(Instant::now()))
-                        {
-                            Ok(path) => path,
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        }
-                    };
-                    if recursive_roots.iter().any(|root| path.starts_with(root)) {
-                        continue;
-                    }
-                    if let Some(root) = watch_roots
-                        .iter()
-                        .filter(|root| path.starts_with(root))
-                        .max_by_key(|root| root.components().count())
+                    if let Some(startup) = startup.filter(|s| refresh_cache || s.previous.changed())
                     {
-                        for (path, error) in register_watch_subtree(
-                            &path,
+                        if let Err(error) = startup.discovered.save(startup.index) {
+                            tracing::warn!(%error, "could not save index watch directory cache");
+                        }
+                    }
+                    let _ = watch_initialized.send(needs_recovery);
+                };
+
+                #[cfg(target_os = "linux")]
+                watch_budget::run(
+                    watcher,
+                    watch_rx,
+                    watch_budget::Settings {
+                        roots: watch_roots,
+                        excludes: watch_excludes,
+                        source: watch_source_policy.as_deref(),
+                        state: &watch_state,
+                        percent: watch_percent,
+                        scan_interval_ms: full_rebuild_min_interval_ms,
+                        io: &watch_io,
+                    },
+                    startup,
+                    finish_startup,
+                );
+
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let mut watcher = watcher;
+                    let mut startup = startup;
+                    let mut missing = VecDeque::new();
+                    let mut register = |path: &Path, mode| {
+                        watch_with_capacity_retry(path, |p| watcher.watch(p, mode), || {}).or_else(
+                            |e| {
+                                if matches!(e.kind, notify::ErrorKind::MaxFilesWatch) {
+                                    missing.push_back((
+                                        path.to_owned(),
+                                        mode == RecursiveMode::Recursive,
+                                    ));
+                                    gap();
+                                    Ok(())
+                                } else {
+                                    Err(e)
+                                }
+                            },
+                        )
+                    };
+                    let mut recursive_roots = BTreeSet::new();
+                    for root in &watch_roots {
+                        for (path, error) in register_root_backend(
                             root,
                             &watch_excludes,
-                            &mut |path| match watcher.watch(path, RecursiveMode::NonRecursive) {
-                                Err(error)
-                                    if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) =>
-                                {
-                                    missing.push_back((path.to_owned(), false));
-                                    gap();
-                                    if missing.len() == 1 {
-                                        if let Some(index) = &recovery_index {
-                                            let _ = index.request_watch_recovery();
-                                        }
-                                    }
-                                    Ok(())
+                            cfg!(target_os = "macos"),
+                            |path, mode| {
+                                register(path, mode)?;
+                                if mode == RecursiveMode::Recursive {
+                                    recursive_roots.insert(root.clone());
                                 }
-                                result => result,
+                                Ok(())
                             },
                             Some(&watch_io),
+                            startup.as_mut(),
                         ) {
-                            tracing::error!(root = %root.display(), path = %path.display(), error = ?error, "watch new GrepMesh subtree failed");
+                            tracing::error!(root = %root.display(), path = %path.display(), error = ?error, "watch GrepMesh root failed");
                             gap();
-                            if let Some(index) = &recovery_index {
-                                let _ = index.request_watch_recovery();
+                        }
+                    }
+                    let incomplete = watch_state
+                        .read()
+                        .map(|snapshot| snapshot.maintenance.inaccessible_paths > 0)
+                        .unwrap_or(true);
+                    finish_startup(
+                        incomplete || startup.as_ref().is_some_and(|s| s.dirty),
+                        startup,
+                        false,
+                    );
+                    if let Ok(mut snapshot) = watch_state.write() {
+                        snapshot
+                            .maintenance
+                            .watch_coverage
+                            .get_or_insert_with(|| "complete".into());
+                    }
+                    let mut delay = Duration::from_secs(1);
+                    let mut next_retry = Instant::now();
+                    loop {
+                        if !missing.is_empty() && Instant::now() >= next_retry {
+                            let restored =
+                                retry_watch_page(&mut missing, 128, |path, recursive| {
+                                    let mode = if recursive {
+                                        RecursiveMode::Recursive
+                                    } else {
+                                        RecursiveMode::NonRecursive
+                                    };
+                                    match fs::symlink_metadata(path) {
+                                        Ok(m) if m.is_dir() && !recursive => watch_roots
+                                            .iter()
+                                            .filter(|root| path.starts_with(root))
+                                            .max_by_key(|root| root.components().count())
+                                            .is_some_and(|root| {
+                                                restore_watch(
+                                                    path,
+                                                    root,
+                                                    &watch_excludes,
+                                                    &mut |p| watcher.watch(p, mode),
+                                                    Some(&watch_io),
+                                                )
+                                            }),
+                                        Ok(m) if m.is_dir() => watcher.watch(path, mode).is_ok(),
+                                        Err(e) => e.kind() == ErrorKind::NotFound,
+                                        _ => true,
+                                    }
+                                });
+                            if restored > 0 {
+                                if let Some(index) = &recovery_index {
+                                    if let Err(error) =
+                                        retry_sqlite_write(|| index.request_watch_recovery())
+                                    {
+                                        tracing::error!(%error, "watch recovery request failed");
+                                    }
+                                }
+                                if let Ok(mut state) = watch_state.write() {
+                                    state.maintenance.inaccessible_paths = state
+                                        .maintenance
+                                        .inaccessible_paths
+                                        .saturating_sub(restored);
+                                    if state.maintenance.inaccessible_paths == 0 {
+                                        state.maintenance.watch_coverage = Some("complete".into());
+                                    }
+                                }
+                                delay = Duration::from_millis(100);
+                            }
+                            next_retry = Instant::now() + delay;
+                            delay =
+                                (delay * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
+                        }
+                        let path = if missing.is_empty() {
+                            let Ok(path) = watch_rx.recv() else { break };
+                            path
+                        } else {
+                            match watch_rx
+                                .recv_timeout(next_retry.saturating_duration_since(Instant::now()))
+                            {
+                                Ok(path) => path,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            }
+                        };
+                        if recursive_roots.iter().any(|root| path.starts_with(root)) {
+                            continue;
+                        }
+                        if let Some(root) = watch_roots
+                            .iter()
+                            .filter(|root| path.starts_with(root))
+                            .max_by_key(|root| root.components().count())
+                        {
+                            for (path, error) in register_watch_subtree(
+                                &path,
+                                root,
+                                &watch_excludes,
+                                &mut |path| match watcher.watch(path, RecursiveMode::NonRecursive) {
+                                    Err(error)
+                                        if matches!(
+                                            error.kind,
+                                            notify::ErrorKind::MaxFilesWatch
+                                        ) =>
+                                    {
+                                        missing.push_back((path.to_owned(), false));
+                                        gap();
+                                        if missing.len() == 1 {
+                                            if let Some(index) = &recovery_index {
+                                                let _ = index.request_watch_recovery();
+                                            }
+                                        }
+                                        Ok(())
+                                    }
+                                    result => result,
+                                },
+                                Some(&watch_io),
+                            ) {
+                                tracing::error!(root = %root.display(), path = %path.display(), error = ?error, "watch new GrepMesh subtree failed");
+                                gap();
+                                if let Some(index) = &recovery_index {
+                                    let _ = index.request_watch_recovery();
+                                }
                             }
                         }
                     }
@@ -4058,6 +4153,7 @@ impl IndexManager {
                 let metrics = Arc::downgrade(&state);
                 let db = index.path.clone();
                 thread::spawn(move || {
+                    let mut queue = backlog_sample::BacklogSampler::default();
                     while let Some(snapshot) = metrics.upgrade() {
                         let metrics_db = Connection::open_with_flags(
                             &db,
@@ -4074,7 +4170,7 @@ impl IndexManager {
                         // not the hot path that drains 16 jobs per page.
                         let backlog = metrics_db
                             .as_ref()
-                            .and_then(|c| event_queue::backlog(c).ok());
+                            .and_then(|c| queue.sample(c, Instant::now));
                         let failed = metrics_db.and_then(|c| {
                             c.query_row(
                                 "SELECT count(*) FROM grepmesh_ocr_attempts WHERE failures >= 4",
@@ -4137,9 +4233,14 @@ impl IndexManager {
             let mut cursors = DirectoryCursors::new();
             let mut hot_batches = HotBatches::new();
             let mut generation = 0;
+            let mut next_memory_scan = None;
+            let memory_scan_interval =
+                Duration::from_millis(full_rebuild_min_interval_ms.clamp(1_000, 604_800_000));
             loop {
                 // Without a durable index the in-memory candidates are the index.
-                if pending && persistent_state.is_none() {
+                if persistent_state.is_none()
+                    && (pending || next_memory_scan.is_some_and(|due| Instant::now() >= due))
+                {
                     pending = !rebuild_index(
                         &roots,
                         &excludes,
@@ -4158,6 +4259,16 @@ impl IndexManager {
                         None,
                         &mut generation,
                     );
+                    if cfg!(target_os = "linux") {
+                        next_memory_scan = Some(
+                            Instant::now()
+                                + if pending {
+                                    Duration::from_secs(30).min(memory_scan_interval)
+                                } else {
+                                    memory_scan_interval
+                                },
+                        );
+                    }
                 }
                 let hot_deadline = next_hot_deadline(&hot_batches);
                 // A full durable page already waited for debounce. Drain the next page now.
@@ -4166,7 +4277,9 @@ impl IndexManager {
                     Err(mpsc::RecvTimeoutError::Timeout)
                 } else if persistent_state.is_some() {
                     rx.recv_timeout(Duration::from_secs(2))
-                } else if let Some(deadline) = hot_deadline {
+                } else if let Some(deadline) =
+                    hot_deadline.into_iter().chain(next_memory_scan).min()
+                {
                     rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 } else if pending {
                     rx.recv_timeout(Duration::from_secs(30))
@@ -5651,7 +5764,7 @@ static DOCUMENT_COUNT_GATE: RwLock<()> = RwLock::new(());
 
 /// Record the number of indexed files once a (possibly slow) count finishes.
 fn publish_indexed_files(state: &Arc<RwLock<IndexSnapshot>>, index: Option<&PersistentIndex>) {
-    if let Some(count) = index.and_then(|index| index.document_count().ok()) {
+    if let Some(count) = index.and_then(|index| index.sample_document_count().ok()) {
         if let Ok(mut current) = state.write() {
             current.indexed_files = count;
         }
