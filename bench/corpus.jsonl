@@ -1,0 +1,52 @@
+{"id": "alder/cards/card-01.png", "data": ["00100", "01110", "11111", "01110", "00100"]}
+{"id": "alder/cards/card-03.png", "data": ["00100", "00100", "11111", "00100", "00100"]}
+{"id": "alder/joins/archive-01.txt", "data": "juncobalt: batch 16 shipped in crate B7 before the inspection policy changed."}
+{"id": "alder/joins/junpapyrus-right.txt", "data": "junpapyrus: duty code T8 means the east kiosk."}
+{"id": "alder/joins/left-01.txt", "data": "juncobalt: batch 17 passed inspection."}
+{"id": "alder/joins/left-03.txt", "data": "junflint: the selected display kit is kit C9."}
+{"id": "alder/mixed/master-note.txt", "data": "marshseal: signed-off seal stored here."}
+{"id": "alder/notes/drawer-note.txt", "data": "PONDREED labels the calibration drawer."}
+{"id": "alder/notes/receipt-note.txt", "data": "FERNGLASS labels the crate of spare lenses."}
+{"id": "alder/notes/shift-note.txt", "data": "BIRDLIME labels the morning greenhouse shift."}
+{"id": "alder/notes/watering-note.txt", "data": "DUSKCLAY labels the second watering trial."}
+{"id": "alder/reports/entry-01.txt", "data": "A catch pan beneath the brine vat collected leaks."}
+{"id": "alder/reports/entry-03.txt", "data": "Removable glass cloches shielded young plants from frost."}
+{"id": "alder/reports/entry-05.txt", "data": "Clear sight strips showed the fill level of each hopper."}
+{"id": "alder/reports/other-01.txt", "data": "Puddles beside the gate were swept into a ditch. The pickling tank had already been removed."}
+{"id": "alder/reports/other-03.txt", "data": "The cold snap delayed the seed order, but the seedlings had not yet been planted."}
+{"id": "alder/reports/other-05.txt", "data": "The nearly empty bins were moved to the annex after the inventory count."}
+{"id": "birch/cards/card-02.png", "data": ["11111", "10001", "10001", "10001", "11111"]}
+{"id": "birch/cards/card-04.png", "data": ["00100", "01010", "10001", "01010", "00100"]}
+{"id": "birch/joins/archive-02.txt", "data": "junpapyrus: duty code V5 is the night-shift contact."}
+{"id": "birch/joins/juncobalt-right.txt", "data": "juncobalt: batch 17 ships in crate N4."}
+{"id": "birch/joins/left-02.txt", "data": "junpapyrus: the weekend contact has duty code T8."}
+{"id": "birch/joins/left-04.txt", "data": "junink: the workshop booked cabinet L2."}
+{"id": "birch/mixed/cinnabar-review.txt", "data": "cinnabarmap: review notes; do not print this draft."}
+{"id": "birch/mixed/salt-review.txt", "data": "saltslate: corrections for a retired layout."}
+{"id": "birch/mixed/stamp-note.txt", "data": "driftstamp: final stamped proof stored here."}
+{"id": "birch/notes/folder-note.txt", "data": "SILTSTAR is written on the folder for rejected sketches."}
+{"id": "birch/notes/paint-note.txt", "data": "COPPERFIN identifies the primer batch."}
+{"id": "birch/notes/parts-note.txt", "data": "KITEWAX is the stock code for wax blocks."}
+{"id": "birch/notes/shelf-note.txt", "data": "MOONBOLT labels the fasteners on shelf four."}
+{"id": "birch/reports/entry-02.txt", "data": "Crates reached the mezzanine on a manually winched platform."}
+{"id": "birch/reports/entry-04.txt", "data": "A cobalt lamp marked the western entryway after sundown."}
+{"id": "birch/reports/entry-06.txt", "data": "Continuous gentle agitation from a rotating vane suspended the ceramic slurry."}
+{"id": "birch/reports/other-02.txt", "data": "The parcels in the loft were empty cartons, carried down to be flattened."}
+{"id": "birch/reports/other-04.txt", "data": "Night visitors read a placard inside the museum, beyond the entrance."}
+{"id": "birch/reports/other-06.txt", "data": "The old glaze mix settled into a hard block and was thrown out."}
+{"id": "cove/joins/junflint-archive.txt", "data": "Kit D2 was assigned to the west gallery but was not selected."}
+{"id": "cove/joins/junflint-right.txt", "data": "junflint: kit C9 is assigned to the north gallery."}
+{"id": "cove/joins/junink-archive.txt", "data": "Cabinet L4 has a capacity of 28 trays."}
+{"id": "cove/joins/junink-right.txt", "data": "junink: cabinet L2 has a capacity of 24 trays."}
+{"id": "cove/library/amberpanel.txt", "data": "An inventory of display lighting spare parts."}
+{"id": "cove/library/micaindex.txt", "data": "A catalogue of discarded kiln patterns."}
+{"id": "cove/library/orchidledger.txt", "data": "Draft inventory for the winter seed swap."}
+{"id": "cove/library/pumicebinder.txt", "data": "An outline for the workshop handouts."}
+{"id": "cove/library/quartzfolio.txt", "data": "A collection of cover mock-ups for the field guide."}
+{"id": "cove/library/riverspool.txt", "data": "A register of textile samples awaiting review."}
+{"id": "cove/library/tidalplate.txt", "data": "A trial layout for a harbour exhibit."}
+{"id": "cove/library/willowframe.txt", "data": "A packing note for the travelling display case."}
+{"id": "cove/mixed/cinnabarmap-approved.txt", "data": "Approved map master for printing."}
+{"id": "cove/mixed/driftstamp-sample.txt", "data": "Rejected sample with the old border."}
+{"id": "cove/mixed/marshseal-preview.txt", "data": "Unapproved preview of a possible seal."}
+{"id": "cove/mixed/saltslate-master.txt", "data": "Master slate for the exhibit labels."}

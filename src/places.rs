@@ -76,9 +76,15 @@ pub(crate) fn question(query: &str, mode: &SearchMode, path_globs: &[String]) ->
 /// Whether a caller limited to `read_roots` may learn about this place. Kubernetes objects
 /// need the whole machine.
 pub(crate) fn may_see(path: &str, read_roots: &[String]) -> bool {
-    read_roots.iter().any(|root| match path.starts_with('/') {
-        true => Path::new(path).starts_with(root),
-        false => root == "/",
+    read_roots.iter().any(|root| {
+        if !path.starts_with('/') {
+            return root == "/";
+        }
+        // Path::starts_with compares components, but treats a string root as a
+        // relative path when it is converted through APIs inconsistently. Keep
+        // the filesystem-root delegation explicit and require absolute roots
+        // for absolute place paths.
+        root == "/" || (root.starts_with('/') && Path::new(path).starts_with(root))
     })
 }
 

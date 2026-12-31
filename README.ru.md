@@ -8,11 +8,17 @@
 
 ## Установка
 
+Linux (x86_64) и macOS (Apple silicon и Intel):
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/megamen32/grepmesh/main/install.sh | bash
 ```
 
-Linux (x86_64) и macOS (Apple silicon и Intel).
+Windows (x86_64), в PowerShell:
+
+```powershell
+Invoke-Expression ((Invoke-WebRequest -UseBasicParsing https://raw.githubusercontent.com/megamen32/grepmesh/main/install.ps1).Content)
+```
 
 1. Откройте `http://127.0.0.1:9419/ui/` и проверьте индексируемые папки.
 2. Подключите [MCP-клиент](docs/CLIENTS.md) к `http://127.0.0.1:9419/mcp` и ищите по локальным и доступным источникам.
