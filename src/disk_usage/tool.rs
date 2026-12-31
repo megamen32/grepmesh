@@ -1,7 +1,7 @@
 //! The `disk_usage` tool: answers from this host's snapshot. Peers answer for themselves.
 use super::{
     classify::{self, Kind},
-    cloud, query, snapshot, DiskUsageConfig,
+    cloud, indexed, query, snapshot, DiskUsageConfig,
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Deserialize;
@@ -22,6 +22,8 @@ pub struct Question {
     pub idle_days: Option<i64>,
     #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: u32,
 }
 
 const DEFAULT_IDLE_DAYS: i64 = 7;
@@ -38,6 +40,7 @@ pub fn schema() -> Value {
             "name": {"type": "string", "description": "Part of a file or folder name, any letter case: list the matches, biggest first. Cloud disks know every file; local disks only big ones."},
             "kind": {"type": "string", "enum": ["build_output", "dependencies", "cache", "old_copy", "archive", "log", "worktree"]},
             "idle_days": {"type": "integer", "minimum": 0, "default": DEFAULT_IDLE_DAYS, "description": "Only candidates unchanged for this many days."},
+            "offset": {"type": "integer", "minimum": 0, "maximum": u32::MAX, "default": 0, "description": "Folder children only: use next_offset from the previous page."},
             "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT, "description": "Items per group."}
         }
     })
@@ -66,15 +69,28 @@ pub fn answer(config: &DiskUsageConfig, question: &Question, now: i64) -> Result
         let root =
             root_of(&roots, path).ok_or_else(|| anyhow!("{path} is outside the measured roots"))?;
         let file = snapshot::file_for(&config.snapshot_dir, root);
-        let header = read_header(&file, root)?;
-        let level = snapshot::read_entries(&file, |entry| query::is_level(&entry.path, path))?;
-        let folder = query::folder(&level, path, limit, now).ok_or_else(|| {
-            anyhow!(
-                "{path} is not in the snapshot: smaller than {} KiB, excluded, or newer",
-                config.min_kib
-            )
-        })?;
-        return Ok(json!({"measured": measured(&header, now), "folder": folder}));
+        let reader = indexed::Reader::open(&file)?;
+        let header = match read_header(reader.as_ref(), &file, root) {
+            Ok(header) => header,
+            Err(error) => return Ok(missing(root, &error.to_string())),
+        };
+        let level = match reader {
+            Some(reader) => reader.folder(path, limit + 1, question.offset)?,
+            None => query::level_page(
+                snapshot::read_entries(&file, |entry| query::is_level(&entry.path, path))?,
+                path,
+                limit,
+                question.offset,
+            ),
+        };
+        let measured = measured(&header, now);
+        return Ok(match query::folder(&level, limit, question.offset, now) {
+            Some(folder) => json!({"measured": measured, "folder": folder}),
+            None => json!({
+                "measured": measured, "folder": null, "partial": true,
+                "error": format!("{path} is not a measured folder: absent, excluded, unreadable, or below the local scan size floor")
+            }),
+        });
     }
     let filter = query::Filter {
         kind: question.kind,
@@ -84,15 +100,13 @@ pub fn answer(config: &DiskUsageConfig, question: &Question, now: i64) -> Result
     // One root without a snapshot must not hide the others.
     let disks: Vec<Value> = roots
         .iter()
-        .map(
-            |root| match read_header(&snapshot::file_for(&config.snapshot_dir, root), root) {
-                Ok(header) => json!({
-                    "measured": measured(&header, now),
-                    "rubbish": query::rubbish(&header.candidates, &filter, now),
-                }),
-                Err(error) => json!({"root": root, "error": error.to_string()}),
-            },
-        )
+        .map(|root| match header_for(config, root) {
+            Ok(header) => json!({
+                "measured": measured(&header, now),
+                "rubbish": query::rubbish(&header.candidates, &filter, now),
+            }),
+            Err(error) => missing(root, &error.to_string()),
+        })
         .collect();
     Ok(json!({
         "note": "Candidates only, nothing is deleted. in_use is what this service could see; ask the owner before deleting.",
@@ -125,11 +139,16 @@ fn find(
     let one = one.transpose()?;
     let search = |root: &PathBuf| -> Result<Value> {
         let file = snapshot::file_for(&config.snapshot_dir, root);
-        let header = read_header(&file, root)?;
-        let entries = snapshot::read_entries(&file, |entry| {
+        let reader = indexed::Reader::open(&file)?;
+        let header = read_header(reader.as_ref(), &file, root)?;
+        let keep = |entry: &super::Entry| {
             query::has_name(&entry.path, &name)
                 && inside.is_none_or(|folder| classify::is_inside(&entry.path, folder))
-        })?;
+        };
+        let entries = match reader {
+            Some(reader) => reader.read_entries(keep)?,
+            None => snapshot::read_entries(&file, keep)?,
+        };
         Ok(json!({
             "measured": measured(&header, now),
             "count": entries.len(),
@@ -139,27 +158,55 @@ fn find(
     let disks: Vec<Value> = roots
         .iter()
         .filter(|root| one.is_none_or(|only| only == *root))
-        .map(|root| {
-            search(root).unwrap_or_else(|error| json!({"root": root, "error": error.to_string()}))
-        })
+        .map(|root| search(root).unwrap_or_else(|error| missing(root, &error.to_string())))
         .collect();
     Ok(json!({"disks": disks}))
 }
 
-fn read_header(file: &Path, root: &Path) -> Result<snapshot::Header> {
-    snapshot::read_header(file).with_context(|| {
+fn header_for(config: &DiskUsageConfig, root: &Path) -> Result<snapshot::Header> {
+    let file = snapshot::file_for(&config.snapshot_dir, root);
+    match indexed::Reader::open(&file)? {
+        Some(reader) => reader.header_with_candidates(),
+        None => read_header(None, &file, root),
+    }
+}
+
+fn read_header(
+    reader: Option<&indexed::Reader>,
+    file: &Path,
+    root: &Path,
+) -> Result<snapshot::Header> {
+    match reader {
+        Some(reader) => reader.header(),
+        None => snapshot::read_header(file),
+    }
+    .with_context(|| {
         format!(
-            "no snapshot of {} yet, run --disk-usage-scan",
+            "no readable snapshot of {} yet; run --disk-usage-scan",
             root.display()
         )
     })
 }
 
+fn missing(root: &Path, error: &str) -> Value {
+    json!({"root": root, "error": error, "partial": true,
+        "measured": {"root": root, "age_seconds": null, "hours_ago": null}})
+}
+
 fn measured(header: &snapshot::Header, now: i64) -> Value {
+    let age = now.saturating_sub(header.finished).max(0);
     json!({
         "root": header.root,
-        "hours_ago": (now - header.finished).max(0) / 3600,
+        "started_at": header.started,
+        "finished_at": header.finished,
+        "age_seconds": age,
+        "hours_ago": age / 3600,
+        "seen": header.seen,
         "unreadable_folders": header.unreadable,
+        "unreadable_entries": header.unreadable_entries,
+        "excluded_entries": header.excluded,
+        "other_filesystems": header.other_filesystems,
+        "min_kib": header.min_kib,
     })
 }
 
@@ -185,6 +232,8 @@ mod tests {
             kib,
             changed: 0,
             dir: true,
+            files: None,
+            allocated_bytes: None,
         };
         let entries = [
             entry("/", 4 << 20),
@@ -228,7 +277,7 @@ mod tests {
             )
         };
         assert_eq!(inside("/a/").unwrap()["folder"]["children"][0]["gib"], 3.0);
-        assert!(inside("/srv/storage/x").is_err());
+        assert!(inside("/srv/storage/x").unwrap()["measured"]["age_seconds"].is_null());
         assert!(answer(&DiskUsageConfig::default(), &Question::default(), now).is_err());
     }
 }

@@ -33,6 +33,14 @@ pub struct Header {
     pub finished: i64,
     pub seen: u64,
     pub unreadable: u64,
+    #[serde(default)]
+    pub unreadable_entries: Option<u64>,
+    #[serde(default)]
+    pub excluded: Option<u64>,
+    #[serde(default)]
+    pub other_filesystems: Option<u64>,
+    #[serde(default)]
+    pub min_kib: Option<u64>,
     pub candidates: Vec<Candidate>,
 }
 
@@ -50,6 +58,10 @@ impl Header {
             finished,
             seen: totals.seen,
             unreadable: totals.unreadable,
+            unreadable_entries: None,
+            excluded: None,
+            other_filesystems: None,
+            min_kib: None,
             candidates,
         }
     }
@@ -77,6 +89,8 @@ fn decode(line: &str) -> Result<Entry> {
         kib,
         changed,
         dir: dir == 1,
+        files: None,
+        allocated_bytes: None,
     })
 }
 
@@ -130,6 +144,8 @@ mod tests {
             kib: 5,
             changed: -3,
             dir: true,
+            files: None,
+            allocated_bytes: None,
         }];
         let header = Header::new(
             Path::new("/srv/storage"),

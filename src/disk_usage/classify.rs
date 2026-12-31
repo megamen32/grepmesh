@@ -184,6 +184,8 @@ mod tests {
             kib: 2048,
             changed: 0,
             dir,
+            files: None,
+            allocated_bytes: None,
         }
     }
 
