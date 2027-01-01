@@ -542,6 +542,7 @@ mod background_io;
 mod backlog_sample;
 #[cfg(target_os = "linux")]
 mod deleted_paths;
+mod document_count;
 mod event_queue;
 mod handover;
 mod ranked_plan;
@@ -1513,6 +1514,7 @@ impl PersistentIndex {
                  END;",
                 )
                 .map_err(|error| error.to_string())?;
+            document_count::schema(&connection).map_err(|error| error.to_string())?;
             handover::schema(&connection).map_err(|error| error.to_string())?;
             ensure_content_hash_column(&connection)?;
             scan_journal::ensure_body_stamp(&connection)?;
@@ -1752,11 +1754,7 @@ impl PersistentIndex {
             .read()
             .map_err(|error| error.to_string())?;
         let c = self.connection()?;
-        let data_version = || {
-            c.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
-                .map_err(|error| error.to_string())
-        };
-        let version = data_version()?;
+        let version = document_count::revision(&c).map_err(|error| error.to_string())?;
         let mut total = 0;
         for table in ["grepmesh_document_rows", "grepmesh_path_bodies"] {
             let mut page = c
@@ -1775,9 +1773,9 @@ impl PersistentIndex {
                     .query_row([after], |row| Ok((row.get(0)?, row.get(1)?)))
                     .map_err(|error| error.to_string())?;
                 after_page();
-                // This count is best-effort. Discard it on concurrent writes
-                // instead of pinning WAL history across paced page reads.
-                if data_version()? != version {
+                // Discard changed row sets, not unrelated cursor/journal
+                // commits. Each page releases its WAL read snapshot before pacing.
+                if document_count::revision(&c).map_err(|error| error.to_string())? != version {
                     return Err("index changed while counting document pages".into());
                 }
                 total += count;
