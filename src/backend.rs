@@ -33,6 +33,31 @@ use tokio::{
 
 const MAX_BOUNDED_TEXT_READ_BYTES: usize = 1024 * 1024;
 
+/// What the live scans of one search may read before they stop and the answer says truncated.
+const LIVE_READ_BUDGET: u64 = if cfg!(test) { 16 << 20 } else { 1 << 30 };
+/// How often a live scan looks at what its process has read.
+const LIVE_READ_LOOK: Duration = Duration::from_millis(50);
+
+/// Whether the live scans of a search may go on after reading `read` bytes.
+fn live_reads_within(read: u64) -> bool {
+    read < LIVE_READ_BUDGET
+}
+
+/// Bytes the process `pid` has read through syscalls, where the system counts them.
+#[cfg(target_os = "linux")]
+fn process_read_bytes(pid: u32) -> Option<u64> {
+    let counters = fs::read_to_string(format!("/proc/{pid}/io")).ok()?;
+    counters
+        .lines()
+        .find_map(|line| line.strip_prefix("rchar:")?.trim().parse().ok())
+}
+
+/// shortcut: the live read budget is measured on Linux only; elsewhere the scans keep their time bound.
+#[cfg(not(target_os = "linux"))]
+fn process_read_bytes(_pid: u32) -> Option<u64> {
+    None
+}
+
 // Ripgrep uses --one-file-system, so an ancestor covers a nested root only
 // when every component is on the same filesystem.
 #[cfg(unix)]
@@ -1253,6 +1278,9 @@ impl LocalBackend {
             .boxed()
             .shared()
         };
+        // The live scans of this search share one count of what they read.
+        let read_count = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let live_reads = &read_count;
         let mut pending_scans = Vec::new();
         #[cfg(unix)]
         if let (Some(socket), Some(question), Some(places_roots)) = (
@@ -1283,6 +1311,7 @@ impl LocalBackend {
                         path_globs,
                         live_excludes,
                         &*lookup.await.map_err(anyhow::Error::msg)?,
+                        live_reads,
                         lane_end(),
                         sender,
                     )
@@ -1307,6 +1336,7 @@ impl LocalBackend {
                         mode,
                         path_globs,
                         live_excludes,
+                        live_reads,
                         lane_end(),
                         sender,
                     )
@@ -1337,6 +1367,7 @@ impl LocalBackend {
                     self.limits.search_live_threads,
                     self.limits.max_file_bytes,
                     self.limits.search_live_output_bytes,
+                    live_reads,
                     deadline.min(
                         Instant::now()
                             + Duration::from_millis(self.limits.search_live_lane_timeout_ms),
@@ -1480,6 +1511,7 @@ impl LocalBackend {
     /// Search a selected regular file directly instead of using it as rg's
     /// working directory. The file selection was already authorized.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     async fn scan_selected_file(
         &self,
         file: &Path,
@@ -1488,6 +1520,7 @@ impl LocalBackend {
         mode: &SearchMode,
         path_globs: &[String],
         exclude_globs: &[String],
+        live_reads: &std::sync::Arc<std::sync::atomic::AtomicU64>,
         deadline: Instant,
         sender: tokio::sync::mpsc::Sender<SearchHit>,
     ) -> Result<SearchOutcome> {
@@ -1518,6 +1551,7 @@ impl LocalBackend {
             self.limits.search_live_threads,
             self.limits.max_file_bytes,
             self.limits.search_live_output_bytes,
+            live_reads,
             deadline,
             sender,
         )
@@ -1535,6 +1569,7 @@ impl LocalBackend {
         path_globs: &[String],
         exclude_globs: &[String],
         archived: &BTreeSet<PathBuf>,
+        live_reads: &std::sync::Arc<std::sync::atomic::AtomicU64>,
         deadline: Instant,
         sender: tokio::sync::mpsc::Sender<SearchHit>,
     ) -> Result<SearchOutcome> {
@@ -1567,6 +1602,7 @@ impl LocalBackend {
                     self.limits.search_live_threads,
                     self.limits.max_file_bytes,
                     self.limits.search_live_output_bytes,
+                    live_reads,
                     deadline,
                     sender.clone(),
                 )
@@ -2054,6 +2090,7 @@ async fn search_text_impl(
     threads: usize,
     max_file_bytes: u64,
     max_output_bytes: usize,
+    live_reads: &std::sync::Arc<std::sync::atomic::AtomicU64>,
     deadline: Instant,
     sender: tokio::sync::mpsc::Sender<SearchHit>,
 ) -> Result<SearchOutcome> {
@@ -2141,6 +2178,8 @@ async fn search_text_impl(
     let mut stopped_early = false;
     let mut sent_hits = false;
     let mut buffer = [0u8; 8192];
+    let mut read_seen = 0u64;
+    let mut next_look = Instant::now() + LIVE_READ_LOOK;
 
     while !stopped_early {
         let read_size = match byte_limit {
@@ -2154,20 +2193,31 @@ async fn search_text_impl(
             }
             None => buffer.len(),
         };
-        let read = match timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            stdout.read(&mut buffer[..read_size]),
-        )
-        .await
-        {
-            Ok(Ok(read)) => read,
-            Ok(Err(err)) => {
-                terminate_child(&mut child).await;
-                return Err(err).context("read rg search output");
-            }
-            Err(_) => {
+        let read = tokio::select! {
+            read = stdout.read(&mut buffer[..read_size]) => match read {
+                Ok(read) => read,
+                Err(err) => {
+                    terminate_child(&mut child).await;
+                    return Err(err).context("read rg search output");
+                }
+            },
+            _ = tokio::time::sleep_until(deadline) => {
                 terminate_child(&mut child).await;
                 return Err(anyhow!("rg search timed out"));
+            }
+            _ = tokio::time::sleep_until(next_look) => {
+                next_look = Instant::now() + LIVE_READ_LOOK;
+                let Some(now) = child.id().and_then(process_read_bytes) else {
+                    continue;
+                };
+                let own = now.saturating_sub(read_seen);
+                read_seen = now;
+                let read = live_reads.fetch_add(own, std::sync::atomic::Ordering::Relaxed) + own;
+                if !live_reads_within(read) {
+                    stopped_early = true;
+                    break;
+                }
+                continue;
             }
         };
         if read == 0 {
@@ -2793,6 +2843,62 @@ mod tests {
                 "--nocapture",
             ])
             .env("GREPMESH_TEST_RECENT", temp.path())
+            .env("GREPMESH_TEST_RG_PATH", rg)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Live scans that read and read stop at the read budget of the search, not at its deadline.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_scans_stop_at_the_read_budget_of_the_search() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command, time::Duration};
+        if let Some(dir) = std::env::var_os("GREPMESH_TEST_READ_BUDGET") {
+            let root = std::path::PathBuf::from(dir);
+            let mut backend = super::LocalBackend::new("test", &root, Default::default());
+            backend.index = crate::index::IndexManager::cached_test_index(
+                &root,
+                root.join("index.sqlite3"),
+                &[],
+            );
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let found = runtime
+                .block_on(backend.search_text_parallel(
+                    "marker",
+                    10,
+                    10,
+                    0,
+                    super::SearchMode::Literal,
+                    vec![],
+                    vec![],
+                    Duration::from_secs(30),
+                    None,
+                ))
+                .unwrap();
+            assert!(found.truncated, "{found:?}");
+            assert!(!found.partial, "{found:?}");
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let rg = temp.path().join("rg");
+        fs::write(
+            &rg,
+            "#!/bin/sh\nhead -c 200000000 /dev/zero >/dev/null\nexec /bin/sleep 30\n",
+        )
+        .unwrap();
+        fs::set_permissions(&rg, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "backend::tests::live_scans_stop_at_the_read_budget_of_the_search",
+                "--nocapture",
+            ])
+            .env("GREPMESH_TEST_READ_BUDGET", temp.path())
             .env("GREPMESH_TEST_RG_PATH", rg)
             .output()
             .unwrap();

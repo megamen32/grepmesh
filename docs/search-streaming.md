@@ -12,6 +12,12 @@ background ripgrep deadline is `limits.search_live_lane_timeout_ms`. A client
 that sends an MCP `progressToken` may also receive best-effort
 [progress notifications](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/progress).
 Polling works without notifications.
+## What one search may read
+One index page reads at most 64 MiB and stops earlier when, at the pace it
+has shown, the rest of that budget no longer fits before its deadline; the
+live scans of one search read at most 1 GiB. Both are counted on Linux.
+A page or a scan that meets its budget ends with what it has and says
+`truncated`, so a search answers without reading the whole index or tree.
 
 [MCP Tasks](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks)
 are a possible future transport. They are experimental and client/hub

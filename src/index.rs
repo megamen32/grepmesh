@@ -485,6 +485,22 @@ pub struct IndexedSearch {
 /// The largest indexed text one search reads.
 const BODY_BUDGET: usize = if cfg!(test) { 1 << 20 } else { 64 << 20 };
 
+/// What one page of a search may read from the index before it answers with what it has.
+const INDEX_READ_BUDGET: u64 = if cfg!(test) { 4 << 20 } else { 64 << 20 };
+
+/// Whether an index page keeps reading: it has budget left, and at the pace it has shown since
+/// its first read the rest of the budget fits before its deadline.
+fn keeps_reading(read: u64, since_first_read: Duration, left: Duration, budget: u64) -> bool {
+    let needed = budget.saturating_sub(read);
+    if needed == 0 {
+        return false;
+    }
+    if read == 0 {
+        return true;
+    }
+    needed as u128 * since_first_read.as_nanos() <= left.as_nanos() * read as u128
+}
+
 /// Shared bodies: one FTS row per content hash, referenced by path through
 /// grepmesh_path_bodies. Legacy rows (grepmesh_document_rows) stay as they are.
 fn path_body_hash(connection: &Connection, path: &str) -> Result<Option<String>, String> {
@@ -789,6 +805,74 @@ pub struct PersistentIndex {
     schema_initialized: Arc<Mutex<bool>>,
     source_policy: Option<Arc<SourcePolicy>>,
     archived_versions: Arc<AtomicBool>,
+}
+
+/// How often an index page looks at what it has read.
+const INDEX_READ_LOOK: Duration = Duration::from_millis(5);
+
+/// Bytes the calling thread has read through syscalls, where the system counts them.
+#[cfg(target_os = "linux")]
+fn thread_read_bytes() -> Option<u64> {
+    let counters = fs::read_to_string("/proc/thread-self/io").ok()?;
+    counters
+        .lines()
+        .find_map(|line| line.strip_prefix("rchar:")?.trim().parse().ok())
+}
+
+/// shortcut: the index read budget is measured on Linux only; elsewhere a page keeps its deadline.
+#[cfg(not(target_os = "linux"))]
+fn thread_read_bytes() -> Option<u64> {
+    None
+}
+
+/// The read budget of one index page, checked where SQLite can still stop a running statement.
+struct ReadBudget {
+    seen: Option<u64>,
+    first_read: Option<Instant>,
+    last_look: Option<Instant>,
+    reached: Arc<AtomicBool>,
+}
+
+impl ReadBudget {
+    fn start(reached: Arc<AtomicBool>) -> Self {
+        Self {
+            seen: thread_read_bytes(),
+            first_read: None,
+            last_look: None,
+            reached,
+        }
+    }
+
+    /// Whether the page must stop. `reached` then says that its read budget, not the deadline,
+    /// stopped it.
+    fn stop(&mut self, deadline: Instant) -> bool {
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        if self
+            .last_look
+            .is_some_and(|last| now - last < INDEX_READ_LOOK)
+        {
+            return false;
+        }
+        self.last_look = Some(now);
+        let Some(read) = thread_read_bytes()
+            .zip(self.seen)
+            .map(|(now, seen)| now.saturating_sub(seen))
+        else {
+            return false;
+        };
+        if read == 0 {
+            return false;
+        }
+        let first = *self.first_read.get_or_insert(now);
+        if keeps_reading(read, now - first, deadline - now, INDEX_READ_BUDGET) {
+            return false;
+        }
+        self.reached.store(true, Ordering::Relaxed);
+        true
+    }
 }
 
 struct ReadSnapshot<'a> {
@@ -2593,6 +2677,20 @@ impl PersistentIndex {
         })
     }
 
+    /// A read snapshot for one page of a search: it stops at the page's read budget, at the
+    /// deadline, or when `stop` says so. The flag tells whether the budget stopped it.
+    fn page_connection(
+        &self,
+        deadline: Instant,
+        reached: Arc<AtomicBool>,
+        stop: impl Fn() -> bool + Send + 'static,
+    ) -> Result<ReadSnapshot<'_>, String> {
+        let snapshot = self.read_connection(deadline)?;
+        let mut budget = ReadBudget::start(reached);
+        snapshot.progress_handler(256, Some(move || budget.stop(deadline) || stop()));
+        Ok(snapshot)
+    }
+
     #[cfg(test)]
     fn visit_matching_documents(
         &self,
@@ -4324,7 +4422,9 @@ impl IndexManager {
     /// Ranked retrieval is deliberately separate from the literal reader.
     /// Only authorized paths reach `visit`; bodies never determine admission.
     /// `visit` says whether the document answers the query; with `limit` of
-    /// them the weaker documents are left out.
+    /// them the weaker documents are left out. `reached` tells the caller that
+    /// the page's read budget, not the candidates, ended the reading.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn visit_ranked_documents(
         &self,
         terms: &[String],
@@ -4333,12 +4433,13 @@ impl IndexManager {
         exclude_globs: &[String],
         limit: usize,
         deadline: Instant,
+        reached: Arc<AtomicBool>,
         mut visit: impl FnMut(PathBuf, String) -> bool,
     ) -> Result<Option<bool>, String> {
         let Some(store) = self.persistent.as_ref() else {
             return Ok(None);
         };
-        let connection = store.read_connection(deadline)?;
+        let connection = store.page_connection(deadline, reached, || false)?;
         let ready = self.ready_roots.read().map_err(|e| e.to_string())?;
         if !roots
             .iter()
@@ -4514,7 +4615,17 @@ impl IndexManager {
         let Some(persistent) = self.persistent.as_ref() else {
             return Ok(None);
         };
-        let connection = persistent.read_connection(deadline)?;
+        // What programs write for themselves fills an answer only after a while: until then
+        // the reading goes on for something better.
+        let filled = Arc::new(AtomicBool::new(false));
+        let budget_reached = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let patience = filled.clone();
+        let connection =
+            persistent.page_connection(deadline, budget_reached.clone(), move || {
+                patience.load(Ordering::Relaxed)
+                    && crate::standing::is_patience_over(Instant::now() - started)
+            })?;
         let root_ready = self
             .ready_roots
             .read()
@@ -4557,28 +4668,12 @@ impl IndexManager {
         } else {
             query.to_lowercase()
         };
-        let started = Instant::now();
         let project = preference.and_then(|preference| preference.project.as_deref());
         let is_service = |path: &Path| {
             preference.is_some()
                 && crate::standing::standing(&path.to_string_lossy(), project)
                     == crate::standing::Standing::Service
         };
-        // What programs write for themselves fills an answer only after a while: until then
-        // the reading goes on for something better.
-        let filled = Arc::new(AtomicBool::new(false));
-        if preference.is_some() {
-            let filled = filled.clone();
-            connection.progress_handler(
-                256,
-                Some(move || {
-                    let now = Instant::now();
-                    now >= deadline
-                        || filled.load(Ordering::Relaxed)
-                            && crate::standing::is_patience_over(now - started)
-                }),
-            );
-        }
         let mut hits = Vec::new();
         let mut service = Vec::new();
         let service_full = std::cell::Cell::new(false);
@@ -4626,6 +4721,8 @@ impl IndexManager {
         );
         let visited = match visited {
             _ if parse_deadline => Err("indexed search deadline".to_owned()),
+            // The page's read budget ended the reading: what it read is the answer.
+            Err(_) if budget_reached.load(Ordering::Relaxed) => Ok(false),
             Err(_) if filled.load(Ordering::Relaxed) && Instant::now() < deadline => Ok(false),
             visited => visited,
         };
@@ -9045,6 +9142,91 @@ mod tests {
             search(&[small("a.txt"), big, small("z.txt")], None),
             (vec!["a.txt".into(), "z.txt".into()], true)
         );
+    }
+
+    /// A page that meets its read budget answers with what it read and says that more is there.
+    #[test]
+    fn an_index_page_stops_at_its_read_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let documents: Vec<_> = (0..200)
+            .map(|i| {
+                (
+                    root.join(format!("doc-{i:03}.txt")),
+                    format!("needle {i}\n{}", "x".repeat(32 * 1024)),
+                )
+            })
+            .collect();
+        let rows: Vec<_> = documents
+            .iter()
+            .map(|(path, body)| (path.as_path(), body.as_str()))
+            .collect();
+        let index = IndexManager::cached_test_index(root, root.join("index.sqlite"), &rows);
+        index
+            .persistent
+            .as_ref()
+            .unwrap()
+            .recent
+            .lock()
+            .unwrap()
+            .clear();
+        let page = index
+            .search_text_hits_filtered_until(
+                "needle",
+                root,
+                1000,
+                0,
+                true,
+                &[],
+                &[],
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.problem, None);
+        assert!(page.truncated);
+        assert!(page.hits.len() < 200, "{} places read", page.hits.len());
+    }
+
+    #[test]
+    fn an_index_page_reads_while_the_rest_of_its_budget_fits_before_the_deadline() {
+        let budget = 64 << 20;
+        for (read, since_first_read, left, keeps) in [
+            (0, Duration::ZERO, Duration::from_secs(40), true),
+            (1 << 20, Duration::ZERO, Duration::from_secs(1), true),
+            (
+                32 << 20,
+                Duration::from_millis(100),
+                Duration::from_secs(40),
+                true,
+            ),
+            (
+                64 << 20,
+                Duration::from_millis(100),
+                Duration::from_secs(40),
+                false,
+            ),
+            // A megabyte a second cannot become 64 MiB in the 39 s that are left.
+            (
+                1 << 20,
+                Duration::from_secs(1),
+                Duration::from_secs(39),
+                false,
+            ),
+            // The same pace is enough for a budget that is nearly read.
+            (
+                63 << 20,
+                Duration::from_secs(1),
+                Duration::from_secs(39),
+                true,
+            ),
+        ] {
+            assert_eq!(
+                keeps_reading(read, since_first_read, left, budget),
+                keeps,
+                "{read} bytes after {since_first_read:?} with {left:?} left"
+            );
+        }
     }
 
     #[test]
