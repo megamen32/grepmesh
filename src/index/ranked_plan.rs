@@ -70,8 +70,16 @@ pub(super) fn words(terms: &[String]) -> Vec<&str> {
 }
 
 fn all_of(words: &[&str]) -> String {
+    // A longer exact trigram phrase already implies its literal substrings.
+    // Avoid opening those additional postings streams (e.g. "write" for
+    // "paced_write") without changing which rows the conjunction can match.
     words
         .iter()
+        .filter(|word| {
+            !words
+                .iter()
+                .any(|other| other.len() > word.len() && other.contains(**word))
+        })
         .map(|word| fts_literal_query(word))
         .collect::<Vec<_>>()
         .join(" AND ")
@@ -264,6 +272,17 @@ mod tests {
             (Round::AnyWord, r#""alpha" OR "be""ta" OR "gamma""#),
         ] {
             assert_eq!(body_question(round, &words), asked);
+        }
+    }
+
+    #[test]
+    fn conjunction_does_not_open_postings_for_implied_terms() {
+        for (words, expected) in [
+            (&["paced", "paced_write", "write"][..], r#""paced_write""#),
+            (&["bar", "foobar", "other"][..], r#""foobar" AND "other""#),
+            (&["alpha", "beta"][..], r#""alpha" AND "beta""#),
+        ] {
+            assert_eq!(body_question(Round::AllWords, words), expected);
         }
     }
 

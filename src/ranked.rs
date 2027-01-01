@@ -260,13 +260,19 @@ impl LocalBackend {
                 },
             );
             match result {
-                Ok(Some(true)) => {}
-                Ok(Some(false)) => {
-                    outcome.partial = true;
+                Ok(Some(crate::index::RankedIndexVisit::Complete)) => {}
+                Ok(Some(crate::index::RankedIndexVisit::Limited { incomplete })) => {
+                    outcome.partial |= incomplete;
                     outcome.truncated = true;
                     outcome
                         .warnings
-                        .push("ranked candidate/body budget reached".into());
+                        .push("ranked index read budget reached".into());
+                }
+                Ok(Some(crate::index::RankedIndexVisit::Incomplete)) => {
+                    outcome.partial = true;
+                    outcome
+                        .warnings
+                        .push("some ranked indexed documents could not be verified".into());
                 }
                 Ok(None) => {
                     outcome.partial = true;
@@ -334,7 +340,7 @@ impl LocalBackend {
 /// Open an indexed path without following a last-moment symlink replacement or
 /// blocking forever if a regular file was replaced by a FIFO.
 #[cfg(unix)]
-fn open_regular_source(path: &std::path::Path) -> std::io::Result<fs::File> {
+pub(crate) fn open_regular_source(path: &std::path::Path) -> std::io::Result<fs::File> {
     use std::{
         ffi::CString,
         os::{
@@ -413,7 +419,7 @@ fn open_regular_source(path: &std::path::Path) -> std::io::Result<fs::File> {
 /// Windows filesystems do not expose POSIX nonblocking/no-follow flags; reject
 /// symlinks and non-regular paths before opening, then validate the descriptor.
 #[cfg(not(unix))]
-fn open_regular_source(path: &std::path::Path) -> std::io::Result<fs::File> {
+pub(crate) fn open_regular_source(path: &std::path::Path) -> std::io::Result<fs::File> {
     use std::fs::OpenOptions;
     let path_type = fs::symlink_metadata(path)?.file_type();
     if !path_type.is_file() {
