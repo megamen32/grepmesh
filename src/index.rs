@@ -148,6 +148,18 @@ fn merge_delay(elapsed: Duration) -> Duration {
         .clamp(Duration::from_millis(100), Duration::from_secs(5))
 }
 
+/// A WAL this long is truncated as soon as its readers allow.
+const WAL_LIMIT_BYTES: u64 = 512_000_000;
+
+/// Commits are already durable in the WAL. Waiting lets one checkpoint write a
+/// page once however often it changed; an oversized WAL is retried sooner.
+fn checkpoint_due(since_last: Duration, wal_bytes: u64, paused: bool, limit: u64) -> bool {
+    if wal_bytes >= limit {
+        return since_last >= Duration::from_secs(5);
+    }
+    !paused && since_last >= Duration::from_secs(60)
+}
+
 fn write_delay(before: u64, after: u64, elapsed: Duration) -> Duration {
     // One microsecond per byte = 1 MB/s, amortized after each commit.
     Duration::from_micros(after.saturating_sub(before)).saturating_sub(elapsed)
@@ -1169,15 +1181,14 @@ impl PersistentIndex {
                 if writer.strong_count() == 0 {
                     break;
                 }
-                if background_io.as_ref().is_some_and(|io| io.paused()) {
-                    continue;
-                }
-                // PASSIVE can sync the database while intake appends to the WAL.
-                if checkpoint.elapsed() >= Duration::from_secs(5) {
-                    let mut wal = path.as_os_str().to_owned();
-                    wal.push("-wal");
-                    let bytes = fs::metadata(wal).map_or(0, |m| m.len());
-                    match Self::checkpoint(&c, bytes, 512_000_000) {
+                let paused = background_io.as_ref().is_some_and(|io| io.paused());
+                let mut wal = path.as_os_str().to_owned();
+                wal.push("-wal");
+                let bytes = fs::metadata(wal).map_or(0, |m| m.len());
+                // Only an oversized WAL may checkpoint through the I/O pause;
+                // otherwise defer maintenance along with the background walk.
+                if checkpoint_due(checkpoint.elapsed(), bytes, paused, WAL_LIMIT_BYTES) {
+                    match Self::checkpoint(&c, bytes, WAL_LIMIT_BYTES) {
                         Ok((log, done)) if log - done >= 16384 => {
                             tracing::warn!(
                                 log,
@@ -1185,7 +1196,7 @@ impl PersistentIndex {
                                 bytes,
                                 "WAL checkpoint lag; check active readers"
                             );
-                            if bytes >= 512_000_000 {
+                            if bytes >= WAL_LIMIT_BYTES {
                                 delay = Duration::from_secs(5);
                                 continue;
                             }
@@ -1194,6 +1205,10 @@ impl PersistentIndex {
                         _ => {}
                     }
                     checkpoint = Instant::now();
+                }
+                if paused {
+                    delay = Duration::from_secs(1);
+                    continue;
                 }
                 let Some(writer) = writer.upgrade() else {
                     break;
@@ -7223,8 +7238,13 @@ mod tests {
         assert_eq!(count(), 1);
         c.execute_batch("INSERT INTO pressure VALUES(2)").unwrap();
         let wal = dir.path().join("wal.db-wal");
-        let checkpoint =
-            || PersistentIndex::checkpoint(&c, wal.metadata().unwrap().len(), 1).unwrap();
+        // Use a small fixture limit to exercise the production scheduling
+        // rule against real WAL frames without writing hundreds of MB.
+        let checkpoint = || {
+            let bytes = wal.metadata().unwrap().len();
+            assert!(super::checkpoint_due(Duration::from_secs(5), bytes, true, 1));
+            PersistentIndex::checkpoint(&c, bytes, 1).unwrap()
+        };
         checkpoint();
         assert_eq!(count(), 1);
         assert!(wal.metadata().unwrap().len() > 0);
@@ -7587,6 +7607,28 @@ mod tests {
         assert!(segments() < 32);
         assert_eq!(c.query_row("SELECT count(*) FROM grepmesh_documents WHERE grepmesh_documents MATCH 'searchablemarker'", [], |r|r.get::<_,usize>(0)).unwrap(),32);
         drop(index);
+    }
+
+    #[test]
+    fn checkpoints_wait_a_minute_unless_the_wal_is_oversized() {
+        let limit = super::WAL_LIMIT_BYTES;
+        for (secs, bytes, paused, due) in [
+            (5, 0, false, false),
+            (59, limit - 1, false, false),
+            (60, 0, false, true),
+            (4, limit, false, false),
+            (5, limit, false, true),
+            (60, limit - 1, true, false),
+            (4, limit, true, false),
+            (5, limit, true, true),
+            (5, limit + 1, true, true),
+        ] {
+            assert_eq!(
+                super::checkpoint_due(Duration::from_secs(secs), bytes, paused, limit),
+                due,
+                "{secs}s {bytes} paused={paused}"
+            );
+        }
     }
 
     #[test]
