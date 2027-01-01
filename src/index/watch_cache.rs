@@ -125,6 +125,91 @@ fn reusable(dir: &Path, stamp: &str, listing: &Listing) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn saving_in_the_watched_directory_does_not_invalidate_its_listing() {
+        use std::{
+            fs::FileTimes,
+            num::NonZeroU32,
+            time::{Duration, SystemTime},
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let index = root.join("index.sqlite");
+        let file = root.join("document.txt");
+        fs::write(&file, "content").unwrap();
+        let set_directory_time = |time| {
+            fs::File::open(&root)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(time))
+                .unwrap();
+        };
+        let io = BackgroundIo::new(NonZeroU32::new(u32::MAX).unwrap(), root.join("no-pressure"));
+        let entries = DirectoryEntries {
+            children: Vec::new(),
+            files: vec![file.clone()],
+        };
+        let mut cache = WatchCache::default();
+        set_directory_time(SystemTime::UNIX_EPOCH);
+        cache.record(
+            root.clone(),
+            &fs::symlink_metadata(&root).unwrap(),
+            entries.clone(),
+        );
+        cache.save(&index).unwrap();
+        let mut loaded = WatchCache::load(&index, &io);
+        assert!(loaded
+            .unchanged(&root, &fs::symlink_metadata(&root).unwrap())
+            .is_some());
+        assert!(!loaded.changed());
+
+        // A legitimate cache refresh must not cause another restart walk, either.
+        set_directory_time(SystemTime::UNIX_EPOCH);
+        loaded.record(
+            root.clone(),
+            &fs::symlink_metadata(&root).unwrap(),
+            entries.clone(),
+        );
+        loaded.save(&index).unwrap();
+        let mut loaded = WatchCache::load(&index, &io);
+        assert!(loaded
+            .unchanged(&root, &fs::symlink_metadata(&root).unwrap())
+            .is_some());
+        assert!(!loaded.changed());
+
+        // A real user change between discovery and the save must not receive the
+        // new stamp. A later successful enumeration can repair that stale entry.
+        let new_file = root.join("new.txt");
+        fs::write(&new_file, "more").unwrap();
+        set_directory_time(SystemTime::UNIX_EPOCH + Duration::from_secs(30));
+        loaded.save(&index).unwrap();
+        let mut loaded = WatchCache::load(&index, &io);
+        assert!(loaded
+            .unchanged(&root, &fs::symlink_metadata(&root).unwrap())
+            .is_none());
+
+        // An interrupted/corrupt cache is discarded, never trusted as coverage.
+        fs::write(path_for(&index), b"not JSON").unwrap();
+        let mut recovered = WatchCache::load(&index, &io);
+        assert!(recovered
+            .unchanged(&root, &fs::symlink_metadata(&root).unwrap())
+            .is_none());
+        recovered.record(
+            root.clone(),
+            &fs::symlink_metadata(&root).unwrap(),
+            DirectoryEntries {
+                children: Vec::new(),
+                files: vec![file, new_file],
+            },
+        );
+        recovered.save(&index).unwrap();
+        let mut recovered = WatchCache::load(&index, &io);
+        assert!(recovered
+            .unchanged(&root, &fs::symlink_metadata(&root).unwrap())
+            .is_some());
+    }
+
     #[test]
     fn only_matching_directory_listings_can_be_replayed() {
         let dir = Path::new("root/dir");
