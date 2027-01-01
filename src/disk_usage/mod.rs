@@ -7,14 +7,15 @@
 //! Nothing in this module deletes anything.
 pub mod classify;
 pub mod cloud;
+mod inventory;
+#[cfg(all(test, unix))]
+mod inventory_tests;
 pub mod pace;
 pub mod query;
 #[cfg(unix)]
 pub mod scan;
 pub mod snapshot;
 pub mod tool;
-#[cfg(unix)]
-pub mod walk;
 pub mod worktrees;
 
 use serde::{Deserialize, Serialize};
@@ -43,6 +44,8 @@ pub struct Totals {
 pub struct DiskUsageConfig {
     /// Filesystem roots to measure. No roots and no remotes: the tool and the scan are off.
     pub roots: Vec<PathBuf>,
+    /// Roots that must be mounted as separate filesystems before scanning.
+    pub mount_roots: Vec<PathBuf>,
     /// Cloud disks to list, by their rclone names: `yadisk:`, `gdrive:photos`.
     pub remotes: Vec<String>,
     pub rclone: PathBuf,
@@ -50,6 +53,8 @@ pub struct DiskUsageConfig {
     /// Never measured and never shown.
     pub exclude_globs: Vec<String>,
     pub min_kib: u64,
+    /// Per-root cap for one indexed snapshot, in MiB (old and staging can coexist).
+    pub snapshot_max_mib: u32,
     /// The scan pauses above this share of time stalled on IO, percent.
     pub pause_io_pressure: u32,
     /// The scan gives up above this share and keeps the previous snapshot.
@@ -68,11 +73,13 @@ impl Default for DiskUsageConfig {
     fn default() -> Self {
         Self {
             roots: Vec::new(),
+            mount_roots: Vec::new(),
             remotes: Vec::new(),
             rclone: PathBuf::from("rclone"),
             snapshot_dir: PathBuf::from("/var/lib/grepmesh-mcp/disk-usage"),
             exclude_globs: Vec::new(),
             min_kib: 1024,
+            snapshot_max_mib: 8192,
             pause_io_pressure: 25,
             stop_io_pressure: 50,
         }

@@ -1,9 +1,8 @@
 //! The scan itself: measure, ask git about worktrees, save. Reads only; writes one snapshot.
 use super::{
     classify::{self, Kind},
-    cloud, pace,
+    cloud, inventory, pace,
     snapshot::{self, Candidate, Header, WorktreeState},
-    walk,
     worktrees::{self, Verdict},
     DiskUsageConfig, Entry, Totals,
 };
@@ -28,6 +27,7 @@ pub fn run(config: &DiskUsageConfig) -> Result<()> {
         !config.roots.is_empty() || !config.remotes.is_empty(),
         "disk_usage.roots and disk_usage.remotes are empty"
     );
+    let _lock = inventory::lock(&config.snapshot_dir)?;
     let exclude = globs(&config.exclude_globs)?;
     let named = |(name, result): (String, Result<()>)| Some(format!("{name}: {:#}", result.err()?));
     // One disk that fails must not cost the others their fresh snapshot. The clouds have a
@@ -63,11 +63,11 @@ pub fn run(config: &DiskUsageConfig) -> Result<()> {
 fn scan_disk(config: &DiskUsageConfig, root: &Path, exclude: &GlobSet) -> Result<()> {
     let host = Path::new(pace::HOST_PRESSURE);
     let mut turn = || pace::wait_for_turn(host, config.pause_io_pressure, config.stop_io_pressure);
-    ensure!(turn(), "stopped: the host is busy");
-    let started = now();
-    let (entries, totals) = walk::walk(root, exclude, config.min_kib, &mut turn)?;
+    let done = inventory::build(config, root, exclude, now(), 128, &mut turn)?;
+    let (entries, totals) = done.legacy(config.min_kib)?;
     let candidates = find(&entries, &totals.git, &paths_in_use());
-    save(config, root, started, &entries, &totals, candidates)
+    save(config, root, done.started, &entries, &totals, candidates)?;
+    done.publish(now())
 }
 
 /// Small files are kept too: the list is the only way to find a cloud file by name.

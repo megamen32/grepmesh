@@ -51,5 +51,22 @@ do not add broad Mac roots before measuring a complete scan.
   preflight `cargo metadata --offline --locked --format-version 1` failed
   because Cargo.lock uses lockfile version 4. No build or test was run.
 
-This note contains no successful scan-time load measurement and no
-five-machine acceptance claim.
+## Fresh server-100 observation, 2027-01-01 17:54 UTC
+
+The existing live MCP returned the legacy `/` folder in **0.171 s** with a
+reported age of **15 hours**. `/srv/storage` was absent from that snapshot.
+`server-88`, `mac-mini` and `mac-m1` still returned `unknown host`; `server-44`
+was reachable through the mesh but had no configured disk-usage roots.
+This verifies neither an indexed page nor five-machine acceptance.
+
+A read-only baseline on 44 (`iostat -dx -y 1 3`) mapped the etcd-labelled mount
+(`/var/lib/rancher/k3s/server/db`) to `/dev/nvme0n1p2`. The parent device showed
+0 KiB/s reads, 232–340 KiB/s writes, 0.19–0.59 ms write await and 1.2–4.1%
+utilization. The root device (`sda`) showed 1508–1884 KiB/s reads, 2744–4116
+KiB/s writes and 40.1–46.1% utilization. **This was not scan-time load.**
+The new scanner was not run or deployed; the effective API on 100 and 88 is
+still above the documented memory envelope, and 100 is also above CPU quota.
+
+See [the scanner rollout and acceptance procedure](../deploy/disk-usage/README.md).
+A verified native artifact, approved runtime units, peer routes, first scan
+and scan-time load measurements are still needed.
