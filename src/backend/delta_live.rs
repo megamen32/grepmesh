@@ -251,7 +251,7 @@ mod tests {
         let created = root.join("fresh:name.txt");
         let indexed_hit = root.join("indexed.txt");
         let twin = root.join("twin.txt");
-        let name_hit = root.join("a-unique-token.log");
+        let name_hit = root.join("a-unique-token.txt");
         for (path, body) in [
             (&cold, "unrelated text"),
             (&edited, "old"),
