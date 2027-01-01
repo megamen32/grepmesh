@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{index::LiveIndexCoverage, live_args::inventory_args};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 
 pub(super) fn delta_live_eligible(query: &str, mode: &SearchMode, globs: &[String]) -> bool {
     cfg!(unix)
@@ -28,6 +28,17 @@ fn inventory_path(bytes: Vec<u8>) -> PathBuf {
 const BATCH_FILES: usize = 1024;
 const BATCH_BYTES: usize = 64 * 1024;
 
+fn inventory_batch_limit(index_finished: bool) -> usize {
+    if index_finished {
+        BATCH_FILES
+    } else {
+        // Recheck the channel before dispatching more bodies. In flight, a
+        // small batch keeps a late snapshot from sitting behind a large read.
+        // This is a batch size, not a cutoff on the number of paths searched.
+        32
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn scan_uncovered(
     host_id: &str,
@@ -43,10 +54,9 @@ pub(super) async fn scan_uncovered(
     max_output_bytes: usize,
     deadline: Instant,
     sender: tokio::sync::mpsc::Sender<SearchHit>,
-    mut coverage: LiveIndexCoverage,
+    mut coverage_receiver: tokio::sync::oneshot::Receiver<Option<LiveIndexCoverage>>,
 ) -> Result<SearchOutcome> {
     ensure_search_root_listable(root, "list live search files")?;
-    coverage.set_deadline(deadline.into_std());
     let mut command = rg_command().context("live rg unavailable: ripgrep missing")?;
     let archive_config = crate::live_args::archive_globs(root, archived, path_globs, exclude_globs)
         .map_err(anyhow::Error::msg)?;
@@ -83,13 +93,15 @@ pub(super) async fn scan_uncovered(
             .take()
             .context("live inventory has no stdout")?,
     );
+    let mut coverage = None;
     let mut remaining = max_output_bytes;
     let mut result = SearchOutcome::default();
     loop {
         let mut files = Vec::new();
         let mut bytes = 0;
         let mut eof = false;
-        while files.len() < BATCH_FILES && bytes < BATCH_BYTES {
+        let max_files = inventory_batch_limit(coverage_receiver.is_terminated());
+        while files.len() < max_files && bytes < BATCH_BYTES {
             let mut name = Vec::new();
             if tokio::time::timeout_at(deadline, names.read_until(0, &mut name))
                 .await
@@ -111,13 +123,30 @@ pub(super) async fn scan_uncovered(
                 "unexpected path in live file inventory"
             );
             files.push(root.join(path));
+            // Search the paths we have instead of waiting for the walker to
+            // find enough paths to fill a batch.
+            if !names.buffer().contains(&0) {
+                break;
+            }
         }
         if !files.is_empty() {
+            // Coverage is an optimization, not a prerequisite for live hits.
+            // If it arrives late, use it for the batches we haven't searched.
+            let ready = coverage_receiver.try_recv().ok().flatten();
             let root_owned = root.to_path_buf();
             let incomplete;
             (coverage, files, incomplete) = tokio::task::spawn_blocking(move || {
-                let (files, incomplete) =
-                    uncovered_files(&coverage, &root_owned, files, deadline, max_file_bytes);
+                if let Some(snapshot) = ready {
+                    snapshot.set_deadline(deadline.into_std());
+                    coverage = Some(snapshot);
+                }
+                let (files, incomplete) = uncovered_files(
+                    coverage.as_ref(),
+                    &root_owned,
+                    files,
+                    deadline,
+                    max_file_bytes,
+                );
                 (coverage, files, incomplete)
             })
             .await?;
@@ -172,43 +201,111 @@ pub(super) async fn scan_uncovered(
     Ok(result)
 }
 
+#[derive(Clone, Copy, Debug)]
+enum FileObservation {
+    Pending,
+    Metadata(Result<Option<u64>, ErrorKind>),
+    NegativeCoverage(bool),
+    CanonicalPath(Result<bool, ErrorKind>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FileDecision {
+    Stop,
+    Stat,
+    CheckCoverage,
+    Resolve,
+    Skip,
+    Search,
+    Incomplete,
+}
+
+fn select_file(
+    time_left: Duration,
+    max_file_bytes: u64,
+    observation: FileObservation,
+) -> FileDecision {
+    use FileDecision::*;
+    use FileObservation::*;
+
+    if time_left.is_zero() {
+        return Stop;
+    }
+    match observation {
+        Pending => Stat,
+        Metadata(Err(ErrorKind::NotFound)) | CanonicalPath(Err(ErrorKind::NotFound)) => Skip,
+        Metadata(Err(_)) | CanonicalPath(Err(_)) => Incomplete,
+        Metadata(Ok(Some(bytes))) if max_file_bytes == 0 || bytes <= max_file_bytes => {
+            CheckCoverage
+        }
+        Metadata(Ok(_)) | NegativeCoverage(true) | CanonicalPath(Ok(false)) => Skip,
+        NegativeCoverage(false) => Resolve,
+        CanonicalPath(Ok(true)) => Search,
+    }
+}
+
 fn uncovered_files(
-    coverage: &LiveIndexCoverage,
+    coverage: Option<&LiveIndexCoverage>,
     root: &Path,
     files: Vec<PathBuf>,
     deadline: Instant,
     max_file_bytes: u64,
 ) -> (Vec<PathBuf>, bool) {
+    let mut remaining = Vec::new();
     let mut incomplete = false;
-    let files = files
-        .into_iter()
-        .take_while(|_| Instant::now() < deadline)
-        .filter(|path| {
-            // Never turn a symlink listed by a racing tree walk into an explicitly
-            // named rg argument. Missing paths can be left to subsequent searches.
-            let metadata = match fs::symlink_metadata(path) {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    incomplete |= error.kind() != std::io::ErrorKind::NotFound;
-                    return false;
+    for path in files {
+        let mut observation = FileObservation::Pending;
+        let mut metadata = None;
+        loop {
+            match select_file(
+                deadline.saturating_duration_since(Instant::now()),
+                max_file_bytes,
+                observation,
+            ) {
+                FileDecision::Stop => return (remaining, true),
+                FileDecision::Skip => break,
+                FileDecision::Search => {
+                    remaining.push(path);
+                    break;
                 }
-            };
-            if !metadata.is_file()
-                || (max_file_bytes != 0 && metadata.len() > max_file_bytes)
-                || coverage.proves_no_match(root, path, &metadata)
-            {
-                return false;
-            }
-            match fs::canonicalize(path) {
-                Ok(resolved) => resolved == *path,
-                Err(error) => {
-                    incomplete |= error.kind() != std::io::ErrorKind::NotFound;
-                    false
+                FileDecision::Incomplete => {
+                    incomplete = true;
+                    break;
+                }
+                FileDecision::Stat => {
+                    // A final-component symlink is never a regular file here.
+                    observation = match fs::symlink_metadata(&path) {
+                        Ok(stat) => {
+                            let len = stat.is_file().then(|| stat.len());
+                            metadata = Some(stat);
+                            FileObservation::Metadata(Ok(len))
+                        }
+                        Err(error) => FileObservation::Metadata(Err(error.kind())),
+                    };
+                }
+                FileDecision::CheckCoverage => {
+                    observation =
+                        FileObservation::NegativeCoverage(coverage.is_some_and(|index| {
+                            index.proves_no_match(
+                                root,
+                                &path,
+                                metadata.as_ref().expect("after stat"),
+                            )
+                        }));
+                }
+                FileDecision::Resolve => {
+                    // Don't turn a path under a raced symlink directory into an
+                    // explicitly named rg argument.
+                    observation = FileObservation::CanonicalPath(
+                        fs::canonicalize(&path)
+                            .map(|resolved| resolved == path)
+                            .map_err(|error| error.kind()),
+                    );
                 }
             }
-        })
-        .collect();
-    (files, incomplete)
+        }
+    }
+    (remaining, incomplete)
 }
 
 #[cfg(test)]
@@ -239,6 +336,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn delta_search_keeps_batches_small_while_coverage_is_pending() {
+        for (index_finished, expected) in [(false, 32), (true, BATCH_FILES)] {
+            assert_eq!(inventory_batch_limit(index_finished), expected);
+        }
+    }
+
+    #[test]
+    fn delta_search_residual_file_decisions() {
+        use FileDecision::*;
+        use FileObservation::*;
+
+        let time_left = Duration::from_millis(1);
+        for (left, max_bytes, observation, expected) in [
+            (Duration::ZERO, 10, Pending, Stop),
+            (Duration::ZERO, 10, CanonicalPath(Ok(true)), Stop),
+            (time_left, 10, Pending, Stat),
+            (time_left, 10, Metadata(Err(ErrorKind::NotFound)), Skip),
+            (
+                time_left,
+                10,
+                Metadata(Err(ErrorKind::PermissionDenied)),
+                Incomplete,
+            ),
+            (time_left, 10, Metadata(Ok(None)), Skip),
+            (time_left, 10, Metadata(Ok(Some(11))), Skip),
+            (time_left, 10, Metadata(Ok(Some(10))), CheckCoverage),
+            (time_left, 0, Metadata(Ok(Some(11))), CheckCoverage),
+            (time_left, 10, NegativeCoverage(true), Skip),
+            (time_left, 10, NegativeCoverage(false), Resolve),
+            (time_left, 10, CanonicalPath(Err(ErrorKind::NotFound)), Skip),
+            (
+                time_left,
+                10,
+                CanonicalPath(Err(ErrorKind::PermissionDenied)),
+                Incomplete,
+            ),
+            (time_left, 10, CanonicalPath(Ok(false)), Skip),
+            (time_left, 10, CanonicalPath(Ok(true)), Search),
+        ] {
+            assert_eq!(
+                select_file(left, max_bytes, observation),
+                expected,
+                "{observation:?}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn delta_search_skips_only_proven_negatives_and_streams_live_gaps() {
@@ -261,7 +406,11 @@ mod tests {
         ] {
             fs::write(path, body).unwrap();
         }
-        let mut backend = LocalBackend::new("host", &root, Default::default());
+        let limits = crate::config::LimitsConfig {
+            search_budget_ms: 10_000,
+            ..Default::default()
+        };
+        let mut backend = LocalBackend::new("host", &root, limits);
         backend.index = crate::index::IndexManager::cached_test_index(
             &root,
             base.join("idx.sqlite"),
@@ -279,7 +428,7 @@ mod tests {
         fs::write(&edited, "unique-token, edited").unwrap();
         fs::write(&created, "unique-token, new").unwrap();
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut coverage = None;
         let page = backend
             .index
@@ -326,7 +475,7 @@ mod tests {
                 SearchMode::Literal,
                 vec![],
                 vec![],
-                Duration::from_secs(5),
+                Duration::from_secs(10),
                 None,
             )
             .await

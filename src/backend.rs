@@ -1325,69 +1325,7 @@ impl LocalBackend {
                 .boxed(),
             );
         }
-        // Wait for this root's exact index answer before opening its bodies.
-        // On an incomplete/indexless root there is no negative coverage to trust.
-        let (delta_roots, full_roots): (Vec<_>, Vec<_>) = scan_roots
-            .iter()
-            .copied()
-            .partition(|root| live_coverage.contains_key(*root));
-        for root in delta_roots {
-            let coverage = live_coverage
-                .remove(root)
-                .expect("coverage receiver for root");
-            let lookup = archived.clone();
-            let (mode, path_globs, live_excludes, sender) =
-                (&mode, &path_globs, &live_excludes, sender.clone());
-            pending_scans.push(
-                async move {
-                    let coverage = coverage.await.ok().flatten();
-                    let archived = lookup.await.map_err(anyhow::Error::msg)?;
-                    let end = lane_end();
-                    match coverage {
-                        Some(coverage) => {
-                            scan_uncovered(
-                                &self.host_id,
-                                root,
-                                query,
-                                context_lines,
-                                mode,
-                                path_globs,
-                                live_excludes,
-                                &archived,
-                                self.limits.search_live_threads,
-                                self.limits.max_file_bytes,
-                                self.limits.search_live_output_bytes,
-                                end,
-                                sender,
-                                coverage,
-                            )
-                            .await
-                        }
-                        None => {
-                            run_live_rg(
-                                &self.host_id,
-                                root,
-                                query,
-                                context_lines,
-                                mode,
-                                path_globs,
-                                live_excludes,
-                                Target::Tree,
-                                &archived,
-                                self.limits.search_live_threads,
-                                self.limits.max_file_bytes,
-                                self.limits.search_live_output_bytes,
-                                end,
-                                sender,
-                            )
-                            .await
-                        }
-                    }
-                }
-                .boxed(),
-            );
-        }
-        for (root, target) in scan_order(&full_roots) {
+        for (root, target) in scan_order(&scan_roots, &live_coverage) {
             // A slow root must not consume the whole mesh search budget while
             // other configured roots still have useful indexed/live results.
             let sender = sender.clone();
@@ -1395,7 +1333,31 @@ impl LocalBackend {
             let path_globs = &path_globs;
             let live_excludes = &live_excludes;
             let lookup = archived.clone();
+            let coverage = (target == Target::Tree)
+                .then(|| live_coverage.remove(root))
+                .flatten();
             let scan = async move {
+                let archived = lookup.await.map_err(anyhow::Error::msg)?;
+                let end = lane_end();
+                if let Some(coverage) = coverage {
+                    return scan_uncovered(
+                        &self.host_id,
+                        root,
+                        query,
+                        context_lines,
+                        mode,
+                        path_globs,
+                        live_excludes,
+                        &archived,
+                        self.limits.search_live_threads,
+                        self.limits.max_file_bytes,
+                        self.limits.search_live_output_bytes,
+                        end,
+                        sender,
+                        coverage,
+                    )
+                    .await;
+                }
                 run_live_rg(
                     &self.host_id,
                     root,
@@ -1405,14 +1367,11 @@ impl LocalBackend {
                     path_globs,
                     live_excludes,
                     target,
-                    &*lookup.await.map_err(anyhow::Error::msg)?,
+                    &archived,
                     self.limits.search_live_threads,
                     self.limits.max_file_bytes,
                     self.limits.search_live_output_bytes,
-                    deadline.min(
-                        Instant::now()
-                            + Duration::from_millis(self.limits.search_live_lane_timeout_ms),
-                    ),
+                    end,
                     sender,
                 )
                 .await
@@ -2105,14 +2064,24 @@ const NAMED_FILES: usize = 2_000;
 mod delta_live;
 use delta_live::{delta_live_eligible, scan_uncovered};
 
-fn scan_order<'a>(roots: &[&'a PathBuf]) -> Vec<(&'a PathBuf, Target)> {
+fn scan_order<'a, T>(
+    roots: &[&'a PathBuf],
+    coverage: &BTreeMap<PathBuf, T>,
+) -> Vec<(&'a PathBuf, Target)> {
     [
         Target::Settings(TOP_LEVELS),
         Target::Tops(TOP_LEVELS),
         Target::Tree,
     ]
     .into_iter()
-    .flat_map(|target| roots.iter().map(move |root| (*root, target.clone())))
+    .flat_map(|target| {
+        roots.iter().filter_map(move |root| {
+            // Inventory replaces the broad top scan as well as the recursive
+            // body scan. Keep the small settings probe even with inventory.
+            (!matches!(target, Target::Tops(_)) || !coverage.contains_key(*root))
+                .then(|| (*root, target.clone()))
+        })
+    })
     .collect()
 }
 
@@ -2660,11 +2629,21 @@ mod tests {
     fn settings_then_tops_of_all_roots_are_scanned_before_any_depth() {
         let (home, etc) = (PathBuf::from("/home"), PathBuf::from("/etc"));
         assert_eq!(
-            scan_order(&[&home, &etc]),
+            scan_order::<()>(&[&home, &etc], &BTreeMap::new()),
             [
                 (&home, Target::Settings(TOP_LEVELS)),
                 (&etc, Target::Settings(TOP_LEVELS)),
                 (&home, Target::Tops(TOP_LEVELS)),
+                (&etc, Target::Tops(TOP_LEVELS)),
+                (&home, Target::Tree),
+                (&etc, Target::Tree),
+            ]
+        );
+        assert_eq!(
+            scan_order(&[&home, &etc], &BTreeMap::from([(home.clone(), ())])),
+            [
+                (&home, Target::Settings(TOP_LEVELS)),
+                (&etc, Target::Settings(TOP_LEVELS)),
                 (&etc, Target::Tops(TOP_LEVELS)),
                 (&home, Target::Tree),
                 (&etc, Target::Tree),
@@ -2768,8 +2747,8 @@ mod tests {
     fn live_hit_is_published_while_index_lane_is_blocked() {
         use std::{fs, os::unix::fs::PermissionsExt, process::Command, sync::Arc, time::Duration};
         if let Some(dir) = std::env::var_os("GREPMESH_TEST_BLOCKED_INDEX") {
-            let root = std::path::PathBuf::from(dir);
-            let doc = root.join("doc");
+            let root = PathBuf::from(dir).canonicalize().unwrap();
+            let doc = root.join("deep/a/b/c/doc.txt");
             let db = root.join("index.sqlite");
             let mut backend = super::LocalBackend::new("test", &root, Default::default());
             backend.index = crate::index::IndexManager::cached_test_index(
@@ -2779,7 +2758,7 @@ mod tests {
             );
             let writer = rusqlite::Connection::open(db).unwrap();
             writer.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; SELECT count(*) FROM grepmesh_metadata;").unwrap();
-            let runtime = tokio::runtime::Builder::new_multi_thread()
+            let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
@@ -2802,29 +2781,36 @@ mod tests {
                             super::SearchMode::Literal,
                             vec![],
                             vec![],
-                            Duration::from_secs(5),
+                            Duration::from_secs(15),
                             None,
                             Some(callback),
                         )
                         .await
                 });
-                // Sooner than the scan ends (3 s), yet long enough for a busy CI machine.
-                let hit = tokio::time::timeout(Duration::from_millis(2500), rx.recv()).await;
+                // Both the SQLite lock and the walk remain blocked until the
+                // live callback. The timeout is only a failure watchdog.
+                let hit = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("a live hit was held behind the blocked index or unfinished inventory")
+                    .expect("search ended without publishing a live hit");
+                assert_eq!(Path::new(&hit.path), doc);
                 drop(writer);
                 task.abort();
-                assert!(
-                    hit.is_ok(),
-                    "a live hit was held behind the blocked index lane"
-                );
             });
             return;
         }
         let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join("doc"), "marker\n").unwrap();
+        fs::create_dir_all(temp.path().join("deep/a/b/c")).unwrap();
+        fs::write(temp.path().join("deep/a/b/c/doc.txt"), "marker\n").unwrap();
+        assert!(Command::new("mkfifo")
+            .arg(temp.path().join("blocked-tree"))
+            .status()
+            .unwrap()
+            .success());
         let rg = temp.path().join("rg");
         fs::write(
             &rg,
-            "#!/bin/sh\nprintf './doc\\0001:marker\\n'\nexec /bin/sleep 3\n",
+            "#!/bin/sh\nif [ \"$1\" = --files ]; then\n  printf './deep/a/b/c/doc.txt\\000'\n  exec cat blocked-tree\nfi\nexec rg \"$@\"\n",
         )
         .unwrap();
         fs::set_permissions(&rg, fs::Permissions::from_mode(0o700)).unwrap();
@@ -2851,8 +2837,11 @@ mod tests {
     fn recent_changes_and_settings_are_found_before_the_tree_is_read() {
         use std::{fs, os::unix::fs::PermissionsExt, process::Command, time::Duration};
         if let Some(dir) = std::env::var_os("GREPMESH_TEST_RECENT") {
-            let root = std::path::PathBuf::from(dir);
-            let limits = Default::default();
+            let root = PathBuf::from(dir).canonicalize().unwrap();
+            let limits = crate::config::LimitsConfig {
+                search_budget_ms: 5_000,
+                ..Default::default()
+            };
             let mut backend = super::LocalBackend::new("test", &root, limits);
             let database = root.join("index.sqlite3");
             backend.index = crate::index::IndexManager::cached_test_index(&root, database, &[]);
@@ -2860,17 +2849,20 @@ mod tests {
             backend
                 .index
                 .queue_change(&root.join("a/b/c/d/e/new.txt"), false);
-            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
             let found = runtime
                 .block_on(backend.search_text_parallel(
                     "marker",
                     10,
-                    10,
+                    4,
                     0,
                     super::SearchMode::Literal,
                     vec![],
                     vec![],
-                    Duration::from_secs(2),
+                    Duration::from_secs(5),
                     None,
                 ))
                 .unwrap();
@@ -2883,6 +2875,7 @@ mod tests {
             ]
             .map(|name| root.join(name).display().to_string());
             assert_eq!(paths, wanted, "{found:?}");
+            assert!(!found.partial, "{found:?}");
             return;
         }
         let temp = tempfile::tempdir().unwrap();
@@ -2898,10 +2891,15 @@ mod tests {
         ] {
             fs::write(temp.path().join("app").join(name), "marker\n").unwrap();
         }
+        assert!(Command::new("mkfifo")
+            .arg(temp.path().join("blocked-tree"))
+            .status()
+            .unwrap()
+            .success());
         let rg = temp.path().join("rg");
         fs::write(
             &rg,
-            "#!/bin/sh\ncase \"$*\" in *' --type settings '*) ;; *' -- .') exec /bin/sleep 5;; esac\nexec rg \"$@\"\n",
+            "#!/bin/sh\ncase \"$*\" in *' --type settings '*) ;; *' -- .') exec cat blocked-tree;; esac\nexec rg \"$@\"\n",
         )
         .unwrap();
         fs::set_permissions(&rg, fs::Permissions::from_mode(0o700)).unwrap();
