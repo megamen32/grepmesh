@@ -1,0 +1,54 @@
+name: Public machine benchmark
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: public-machine-benchmark
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned native binaries
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SPACEDRIVE_ARTIFACT_READ_TOKEN: ${{ secrets.SPACEDRIVE_ARTIFACT_READ_TOKEN }}
+        run: bash bench/fetch_machine.sh "$RUNNER_TEMP/bench-bins" "$RUNNER_TEMP/bench-report"
+      - name: Measure four search arms
+        env:
+          HOSTED: ${{ runner.environment }}
+        run: |
+          sudo -n systemd-run --wait --collect --pipe \
+            --unit="grepmesh-bench-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --uid="$(id -u)" --working-directory="$GITHUB_WORKSPACE" \
+            --setenv=RUNNER_ENVIRONMENT="$HOSTED" --setenv=GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+            --setenv=GITHUB_SHA="$GITHUB_SHA" --setenv=ImageVersion="${ImageVersion:-unknown}" \
+            -p MemoryHigh=4G -p MemoryMax=6G -p MemorySwapMax=1G -p CPUQuota=200% \
+            -p TasksMax=384 -p IOWeight=20 -p RuntimeMaxSec=40min \
+            -p IPAddressDeny=any -p IPAddressAllow=localhost \
+            /usr/bin/python3 bench/run_machine.py "$RUNNER_TEMP/bench-bins" \
+              "$RUNNER_TEMP/bench-work" "$RUNNER_TEMP/bench-report"
+      - name: Render available results after an interrupted measurement
+        if: failure()
+        run: |
+          report="$RUNNER_TEMP/bench-report"
+          if [[ ! -f "$report/table.md" ]]; then
+            python3 bench/render_machine.py "$report"
+          fi
+      - name: Upload table and raw observations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: machine-benchmark-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bench-report/
+          if-no-files-found: error
+          retention-days: 90
