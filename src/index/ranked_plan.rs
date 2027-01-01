@@ -4,7 +4,7 @@
 //! those are asked for first. No question sorts or merges its rows: the first document arrives
 //! at once, and what was found before the deadline stays found.
 
-use super::{exact_glob_basenames, fts_literal_query};
+use super::{exact_glob_basenames, fts_literal_query, INDEXED_BODY_QUESTION};
 use rusqlite::{types::Value, Connection};
 
 // Repeated basenames such as README.md can be dense. A bounded prefilter
@@ -155,20 +155,17 @@ pub(super) fn question(round: Round, words: &[&str], scope: &Scope) -> (String, 
         // SQLite wants every numbered parameter used, so ?1 stands in a test that is always true.
         return (
             format!(
-                "SELECT fts_rowid,path FROM grepmesh_document_paths \
-                 WHERE ?1 IS NOT NULL AND {IN_SCOPE} AND {}",
-                path_clauses(words, " AND ")
+                "SELECT d.fts_rowid,d.path FROM grepmesh_document_rows AS d
+                 WHERE ?1 IS NOT NULL AND {IN_SCOPE} AND {clause}
+                 UNION ALL SELECT b.fts_rowid,p.path FROM grepmesh_path_bodies AS p
+                 CROSS JOIN grepmesh_body_refs AS b ON b.content_hash=p.content_hash
+                 WHERE {IN_SCOPE} AND {clause}",
+                clause = path_clauses(words, " AND "),
             ),
             arguments,
         );
     }
-    (
-        "SELECT d.fts_rowid,d.path FROM grepmesh_documents f \
-         JOIN grepmesh_document_paths d ON d.fts_rowid=f.rowid \
-         WHERE f.body MATCH ?1 AND (d.path=?2 OR (d.path>=?3 AND d.path<?4))"
-            .to_owned(),
-        arguments,
-    )
+    (INDEXED_BODY_QUESTION.to_owned(), arguments)
 }
 
 /// A few files asked for by their exact name are looked up by that name, in one question.

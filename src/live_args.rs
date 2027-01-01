@@ -13,6 +13,8 @@ pub(crate) enum Target {
     Tops(usize),
     /// These files. ripgrep applies no path filter to named files.
     Files(Vec<String>),
+    /// A bounded batch from rg --files (may include non-UTF-8 names).
+    InventoryFiles(Vec<std::path::PathBuf>),
     /// One explicitly selected regular file; failure is not a missing recent-change hint.
     ExactFile(String),
 }
@@ -26,6 +28,38 @@ const COPIES: &str =
 const DOT_FILES: &str = "settings:.*";
 /// A few large files would take as long as all the small ones together; the next scans read them.
 const SETTINGS_MAX_BYTES: u64 = 1 << 20;
+
+/// Use the same walker and ordered globs as the full scan, but do not open file bodies.
+pub(crate) fn inventory_args(
+    path_globs: &[String],
+    exclude_globs: &[String],
+    threads: usize,
+    max_file_bytes: u64,
+) -> Vec<String> {
+    let mut args = vec![
+        "--files".to_owned(),
+        "--null".to_owned(),
+        "--hidden".to_owned(),
+        "--no-ignore".to_owned(),
+        "--one-file-system".to_owned(),
+        "--threads".to_owned(),
+        threads.to_string(),
+        "--max-filesize".to_owned(),
+        max_file_bytes.to_string(),
+    ];
+    args.extend(
+        path_globs
+            .iter()
+            .flat_map(|glob| ["--glob".to_owned(), glob.clone()]),
+    );
+    args.extend(
+        exclude_globs
+            .iter()
+            .flat_map(|glob| ["--glob".to_owned(), format!("!{glob}")]),
+    );
+    args.extend(["--".to_owned(), ".".to_owned()]);
+    args
+}
 
 pub(crate) fn live_args(
     mode: &SearchMode,
@@ -58,11 +92,16 @@ pub(crate) fn live_args(
         Target::Tops(depth) => (flag("--max-depth", depth.to_string()).into(), words(&["."])),
         // A changed file may be gone by now.
         Target::Files(files) => (words(&["--no-messages"]), files.clone()),
+        Target::InventoryFiles(_) => (vec![], vec![]),
         Target::ExactFile(file) => (vec![], vec![file.clone()]),
     };
     let max_file_bytes = match target {
         Target::Settings(_) => max_file_bytes.min(SETTINGS_MAX_BYTES),
-        Target::Tree | Target::Tops(_) | Target::Files(_) | Target::ExactFile(_) => max_file_bytes,
+        Target::Tree
+        | Target::Tops(_)
+        | Target::Files(_)
+        | Target::InventoryFiles(_)
+        | Target::ExactFile(_) => max_file_bytes,
     };
     [
         "-n",

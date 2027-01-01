@@ -733,6 +733,30 @@ fn mark_document_rows_ready(connection: &Connection) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// Keep FTS on the outside of each join. Joining its postings to the UNION
+/// view lets SQLite materialize the entire path map, even for an absent needle.
+const INDEXED_BODY_QUESTION: &str = "SELECT f.rowid,d.path FROM grepmesh_documents AS f
+     CROSS JOIN grepmesh_document_rows AS d ON d.fts_rowid=f.rowid
+     WHERE f.body MATCH ?1 AND (d.path=?2 OR (d.path>=?3 AND d.path<?4))
+     UNION ALL
+     SELECT f.rowid,p.path FROM grepmesh_documents AS f
+     CROSS JOIN grepmesh_body_refs AS b ON b.fts_rowid=f.rowid
+     CROSS JOIN grepmesh_path_bodies AS p ON p.content_hash=b.content_hash
+     WHERE f.body MATCH ?1 AND (p.path=?2 OR (p.path>=?3 AND p.path<?4))";
+
+/// Keep substring checks on the covering path indexes, before resolving a
+/// shared rowid. In particular a miss must not join every path to its body.
+const INDEXED_PATH_QUESTION: &str = "SELECT d.fts_rowid,d.path FROM grepmesh_document_rows AS d
+     WHERE d.path>=?3 AND d.path<?4 AND d.path LIKE ?1 ESCAPE '\\'
+     UNION ALL SELECT d.fts_rowid,d.path FROM grepmesh_document_rows AS d
+     WHERE d.path=?2 AND d.path LIKE ?1 ESCAPE '\\'
+     UNION ALL SELECT b.fts_rowid,p.path FROM grepmesh_path_bodies AS p
+     CROSS JOIN grepmesh_body_refs AS b ON b.content_hash=p.content_hash
+     WHERE p.path>=?3 AND p.path<?4 AND p.path LIKE ?1 ESCAPE '\\'
+     UNION ALL SELECT b.fts_rowid,p.path FROM grepmesh_path_bodies AS p
+     CROSS JOIN grepmesh_body_refs AS b ON b.content_hash=p.content_hash
+     WHERE p.path=?2 AND p.path LIKE ?1 ESCAPE '\\'";
+
 fn indexed_root_has_documents(connection: &Connection, root: &Path) -> Result<bool, String> {
     let root_text = root.to_string_lossy();
     let separator = std::path::MAIN_SEPARATOR;
@@ -791,20 +815,20 @@ pub struct PersistentIndex {
     archived_versions: Arc<AtomicBool>,
 }
 
-struct ReadSnapshot<'a> {
+struct ReadSnapshot {
     started: Instant,
-    pool: &'a Mutex<Vec<Connection>>,
+    pool: Arc<Mutex<Vec<Connection>>>,
     connection: Option<Connection>,
 }
 
-impl std::ops::Deref for ReadSnapshot<'_> {
+impl std::ops::Deref for ReadSnapshot {
     type Target = Connection;
     fn deref(&self) -> &Connection {
         self.connection.as_ref().unwrap()
     }
 }
 
-impl Drop for ReadSnapshot<'_> {
+impl Drop for ReadSnapshot {
     fn drop(&mut self) {
         let c = self.connection.take().unwrap();
         if self.started.elapsed() >= Duration::from_secs(5) {
@@ -818,6 +842,108 @@ impl Drop for ReadSnapshot<'_> {
                 }
             }
         }
+    }
+}
+
+/// A completed exact search and the SQLite snapshot that actually answered it.
+pub(crate) struct LiveIndexCoverage {
+    snapshot: ReadSnapshot,
+    candidates: BTreeSet<i64>,
+    excluded: GlobSet,
+}
+
+const LIVE_CANDIDATES: usize = 20_000;
+
+impl LiveIndexCoverage {
+    pub(crate) fn set_deadline(&self, deadline: Instant) {
+        self.snapshot
+            .progress_handler(256, Some(move || Instant::now() >= deadline));
+    }
+
+    pub(crate) fn proves_no_match(
+        &self,
+        root: &Path,
+        path: &Path,
+        metadata: &fs::Metadata,
+    ) -> bool {
+        if excluded(path, root, &self.excluded) || !can_use_raw_index_text(path) {
+            return false;
+        }
+        let Some(path) = path.to_str() else {
+            return false;
+        };
+        let row: rusqlite::Result<Option<i64>> = (|| {
+            self.snapshot
+                .prepare_cached(
+                    "SELECT COALESCE(
+                    (SELECT fts_rowid FROM grepmesh_document_rows WHERE path=v.path),
+                    (SELECT b.fts_rowid FROM grepmesh_path_bodies p
+                     JOIN grepmesh_body_refs b ON b.content_hash=p.content_hash WHERE p.path=v.path)
+                 ) FROM grepmesh_file_versions v WHERE v.path=?1 AND v.stamp=?2",
+                )?
+                .query_row(params![path, scan_journal::fingerprint(metadata)], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map(Option::flatten)
+        })();
+        row.ok()
+            .flatten()
+            .is_some_and(|id| !self.candidates.contains(&id))
+    }
+}
+
+/// For these common plain-text suffixes ingestion stores the UTF-8 bytes
+/// unchanged. Never use extracted text as proof about the underlying bytes.
+fn can_use_raw_index_text(path: &Path) -> bool {
+    anydoc::Format::from_path(path).is_none()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext,
+                    "txt"
+                        | "md"
+                        | "rs"
+                        | "py"
+                        | "go"
+                        | "c"
+                        | "h"
+                        | "cpp"
+                        | "hpp"
+                        | "js"
+                        | "ts"
+                        | "jsx"
+                        | "tsx"
+                        | "css"
+                        | "html"
+                        | "sh"
+                        | "json"
+                        | "jsonl"
+                        | "yaml"
+                        | "yml"
+                        | "toml"
+                        | "ini"
+                        | "conf"
+                        | "log"
+                        | "csv"
+                        | "sql"
+                )
+            })
+}
+
+#[cfg(test)]
+#[test]
+fn raw_index_text_never_claims_an_extracted_format() {
+    for (name, raw) in [
+        ("plain.txt", true),
+        ("readme.md", true),
+        ("paper.pdf", false),
+        ("image.png", false),
+        ("no-extension", false),
+    ] {
+        assert_eq!(can_use_raw_index_text(Path::new(name)), raw, "{name}");
     }
 }
 
@@ -1830,6 +1956,11 @@ impl PersistentIndex {
             }
             tx.commit().map_err(|e| e.to_string())
         };
+        if document.stamp.is_none() {
+            transaction
+                .execute("DELETE FROM grepmesh_file_versions WHERE path=?1", [&path])
+                .map_err(|error| error.to_string())?;
+        }
         // FTS5 cannot index an UNINDEXED path column. Looking up a path there
         // scans the complete content table and turns a rebuild into O(files^2).
         // Keep the FTS rowid in an ordinary keyed table and validate exactly
@@ -2564,7 +2695,7 @@ impl PersistentIndex {
             .collect()
     }
 
-    fn read_connection(&self, deadline: Instant) -> Result<ReadSnapshot<'_>, String> {
+    fn read_connection(&self, deadline: Instant) -> Result<ReadSnapshot, String> {
         if Instant::now() >= deadline {
             return Err("indexed search deadline".into());
         }
@@ -2588,7 +2719,7 @@ impl PersistentIndex {
             .map_err(|e| e.to_string())?;
         Ok(ReadSnapshot {
             started: Instant::now(),
-            pool: &self.readers,
+            pool: self.readers.clone(),
             connection: Some(connection),
         })
     }
@@ -2612,6 +2743,7 @@ impl PersistentIndex {
             deadline,
             allow,
             visit,
+            |_| {},
         )
     }
 
@@ -2625,6 +2757,7 @@ impl PersistentIndex {
         deadline: Instant,
         mut allow: impl FnMut(&Path) -> bool,
         mut visit: impl FnMut(PathBuf, String) -> bool,
+        mut candidate: impl FnMut(i64),
     ) -> Result<bool, String> {
         let root_text = root.to_string_lossy().into_owned();
         let separator = std::path::MAIN_SEPARATOR;
@@ -2661,19 +2794,8 @@ impl PersistentIndex {
                 .collect()
         } else {
             vec![
-                (
-                    "SELECT d.fts_rowid,d.path FROM grepmesh_documents f \
-             JOIN grepmesh_document_paths d ON d.fts_rowid=f.rowid \
-             WHERE f.body MATCH ?1 AND (d.path=?2 OR (d.path>=?3 AND d.path<?4))",
-                    fts_query,
-                ),
-                (
-                    "SELECT fts_rowid,path FROM grepmesh_document_paths \
-              WHERE path>=?3 AND path<?4 AND path LIKE ?1 ESCAPE '\\' \
-              UNION ALL SELECT fts_rowid,path FROM grepmesh_document_paths \
-              WHERE path=?2 AND path LIKE ?1 ESCAPE '\\'",
-                    pattern,
-                ),
+                (INDEXED_BODY_QUESTION, fts_query),
+                (INDEXED_PATH_QUESTION, pattern),
             ]
         };
         let normal_queries = queries.len();
@@ -2759,6 +2881,7 @@ impl PersistentIndex {
                 } else {
                     Turn::Usual
                 };
+                candidate(id);
                 if !read(id, path, turn)? {
                     return Ok(false);
                 }
@@ -3246,6 +3369,17 @@ impl IndexManager {
             .insert(root.to_path_buf());
         index.persistent = Some(persistent);
         index
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn stamp_test_index_file(&self, path: &Path) {
+        let connection = self.persistent.as_ref().unwrap().connection().unwrap();
+        scan_journal::remember(
+            &connection,
+            path,
+            &scan_journal::fingerprint(&fs::symlink_metadata(path).unwrap()),
+        )
+        .unwrap();
     }
 
     /// Digests recorded for these paths. Empty when the index is off or unreadable.
@@ -4508,6 +4642,34 @@ impl IndexManager {
         exclude_globs: &[String],
         deadline: Instant,
     ) -> Result<Option<IndexedSearch>, String> {
+        self.search_text_hits_and_coverage(
+            preference,
+            query,
+            root,
+            limit,
+            context_lines,
+            case_sensitive,
+            path_globs,
+            exclude_globs,
+            deadline,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn search_text_hits_and_coverage(
+        &self,
+        preference: Option<&Preference>,
+        query: &str,
+        root: &Path,
+        limit: usize,
+        context_lines: usize,
+        case_sensitive: bool,
+        path_globs: &[String],
+        exclude_globs: &[String],
+        deadline: Instant,
+        coverage: Option<&mut Option<LiveIndexCoverage>>,
+    ) -> Result<Option<IndexedSearch>, String> {
         if query.as_bytes().len() < 3 || limit == 0 {
             return Ok(None);
         }
@@ -4583,6 +4745,7 @@ impl IndexManager {
         let mut service = Vec::new();
         let service_full = std::cell::Cell::new(false);
         let mut parse_deadline = false;
+        let mut candidates = BTreeSet::new();
         let visited = persistent.visit_matching_documents_with_paths(
             &connection,
             query,
@@ -4623,6 +4786,11 @@ impl IndexManager {
                 filled.store(hits.len() + service.len() >= limit, Ordering::Relaxed);
                 !parse_deadline && hits.len() < limit
             },
+            |id| {
+                if coverage.is_some() && candidates.len() <= LIVE_CANDIDATES {
+                    candidates.insert(id);
+                }
+            },
         );
         let visited = match visited {
             _ if parse_deadline => Err("indexed search deadline".to_owned()),
@@ -4632,6 +4800,15 @@ impl IndexManager {
         let cut = hits.len() + service.len() > limit || service_full.get();
         hits.extend(service);
         hits.truncate(limit);
+        if let Some(coverage) = coverage {
+            if visited == Ok(true) && candidates.len() <= LIVE_CANDIDATES {
+                *coverage = Some(LiveIndexCoverage {
+                    snapshot: connection,
+                    candidates,
+                    excluded: excludes,
+                });
+            }
+        }
         match visited {
             Err(problem) if hits.is_empty() => Err(problem),
             visited => Ok(Some(IndexedSearch {
@@ -8881,6 +9058,7 @@ mod tests {
                         found.push((path, body));
                         true
                     },
+                    |_| {},
                 )
                 .unwrap();
             (found, steps.load(std::sync::atomic::Ordering::Relaxed))

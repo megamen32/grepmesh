@@ -1110,9 +1110,15 @@ impl LocalBackend {
         };
         let taste = crate::standing::Taste::of(query, &mode);
         let (preferred, project) = (taste.prefers(), taste.project);
+        let mut live_coverage = BTreeMap::new();
         let mut literal_pages = Vec::new();
         if self.index.has_search_index() && !matches!(mode, SearchMode::Regex) {
             for root in &roots {
+                let coverage_sender = delta_live_eligible(query, &mode, &path_globs).then(|| {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    live_coverage.insert(root.clone(), rx);
+                    tx
+                });
                 let backend = self.clone();
                 let root = root.clone();
                 let query = query.to_owned();
@@ -1133,20 +1139,24 @@ impl LocalBackend {
                             .await;
                         let preference = preferred.then_some(Preference { project, folders });
                         tokio::task::spawn_blocking(move || {
-                            let page = backend
-                                .index
-                                .search_text_hits_preferring(
-                                    preference.as_ref(),
-                                    &query,
-                                    &root,
-                                    limit,
-                                    context_lines,
-                                    case_sensitive,
-                                    &globs,
-                                    &backend.exclude_globs,
-                                    index_reading.into_std(),
-                                )
-                                .map_err(|e| anyhow!("indexed search unavailable: {e}"))?;
+                            let mut coverage = None;
+                            let page = backend.index.search_text_hits_and_coverage(
+                                preference.as_ref(),
+                                &query,
+                                &root,
+                                limit,
+                                context_lines,
+                                case_sensitive,
+                                &globs,
+                                &backend.exclude_globs,
+                                index_reading.into_std(),
+                                coverage_sender.as_ref().map(|_| &mut coverage),
+                            );
+                            if let Some(sender) = coverage_sender {
+                                let _ = sender.send(coverage);
+                            }
+                            let page =
+                                page.map_err(|e| anyhow!("indexed search unavailable: {e}"))?;
                             let Some(page) = page else {
                                 return Ok(SearchOutcome::default());
                             };
@@ -1315,7 +1325,68 @@ impl LocalBackend {
                 .boxed(),
             );
         }
-        for (root, target) in scan_order(&scan_roots) {
+        // Wait for this root's exact index answer before opening its bodies.
+        // On an incomplete/indexless root there is no negative coverage to trust.
+        let (delta_roots, full_roots): (Vec<_>, Vec<_>) = scan_roots
+            .into_iter()
+            .partition(|root| live_coverage.contains_key(*root));
+        for root in delta_roots {
+            let coverage = live_coverage
+                .remove(root)
+                .expect("coverage receiver for root");
+            let lookup = archived.clone();
+            let (mode, path_globs, live_excludes, sender) =
+                (&mode, &path_globs, &live_excludes, sender.clone());
+            pending_scans.push(
+                async move {
+                    let coverage = coverage.await.ok().flatten();
+                    let archived = lookup.await.map_err(anyhow::Error::msg)?;
+                    let end = lane_end();
+                    match coverage {
+                        Some(coverage) => {
+                            scan_uncovered(
+                                &self.host_id,
+                                root,
+                                query,
+                                context_lines,
+                                mode,
+                                path_globs,
+                                live_excludes,
+                                &archived,
+                                self.limits.search_live_threads,
+                                self.limits.max_file_bytes,
+                                self.limits.search_live_output_bytes,
+                                end,
+                                sender,
+                                coverage,
+                            )
+                            .await
+                        }
+                        None => {
+                            run_live_rg(
+                                &self.host_id,
+                                root,
+                                query,
+                                context_lines,
+                                mode,
+                                path_globs,
+                                live_excludes,
+                                Target::Tree,
+                                &archived,
+                                self.limits.search_live_threads,
+                                self.limits.max_file_bytes,
+                                self.limits.search_live_output_bytes,
+                                end,
+                                sender,
+                            )
+                            .await
+                        }
+                    }
+                }
+                .boxed(),
+            );
+        }
+        for (root, target) in scan_order(&full_roots) {
             // A slow root must not consume the whole mesh search budget while
             // other configured roots still have useful indexed/live results.
             let sender = sender.clone();
@@ -1324,7 +1395,7 @@ impl LocalBackend {
             let live_excludes = &live_excludes;
             let lookup = archived.clone();
             let scan = async move {
-                search_text_impl(
+                run_live_rg(
                     &self.host_id,
                     root,
                     query,
@@ -1505,7 +1576,7 @@ impl LocalBackend {
             "selected file exceeds the live search size limit"
         );
         let path = file.to_str().context("selected file path is not UTF-8")?;
-        search_text_impl(
+        run_live_rg(
             &self.host_id,
             parent,
             query,
@@ -1554,7 +1625,7 @@ impl LocalBackend {
                 .filter(|file| !archived.contains(Path::new(file)))
                 .collect();
             for files in files.chunks(NAMED_FILES) {
-                search_text_impl(
+                run_live_rg(
                     &self.host_id,
                     Path::new("/"),
                     query,
@@ -2029,6 +2100,10 @@ const PROJECT_LEVELS: usize = 3;
 /// How many files one ripgrep process gets by name: a command line has a size limit.
 const NAMED_FILES: usize = 2_000;
 
+#[path = "backend/delta_live.rs"]
+mod delta_live;
+use delta_live::{delta_live_eligible, scan_uncovered};
+
 fn scan_order<'a>(roots: &[&'a PathBuf]) -> Vec<(&'a PathBuf, Target)> {
     [
         Target::Settings(TOP_LEVELS),
@@ -2041,7 +2116,7 @@ fn scan_order<'a>(roots: &[&'a PathBuf]) -> Vec<(&'a PathBuf, Target)> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn search_text_impl(
+async fn run_live_rg(
     host_id: &str,
     root: &Path,
     query: &str,
@@ -2057,6 +2132,43 @@ async fn search_text_impl(
     deadline: Instant,
     sender: tokio::sync::mpsc::Sender<SearchHit>,
 ) -> Result<SearchOutcome> {
+    run_live_rg_counted(
+        host_id,
+        root,
+        query,
+        context_lines,
+        mode,
+        path_globs,
+        exclude_globs,
+        target,
+        archived,
+        threads,
+        max_file_bytes,
+        max_output_bytes,
+        deadline,
+        sender,
+    )
+    .await
+    .map(|(page, _)| page)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_live_rg_counted(
+    host_id: &str,
+    root: &Path,
+    query: &str,
+    context_lines: usize,
+    mode: &SearchMode,
+    path_globs: &[String],
+    exclude_globs: &[String],
+    target: Target,
+    archived: &BTreeSet<PathBuf>,
+    threads: usize,
+    max_file_bytes: u64,
+    max_output_bytes: usize,
+    deadline: Instant,
+    sender: tokio::sync::mpsc::Sender<SearchHit>,
+) -> Result<(SearchOutcome, usize)> {
     ensure_search_root_listable(root, "start rg search")?;
     let mut command = rg_command().context("live rg unavailable: ripgrep missing")?;
     let config = match &target {
@@ -2064,7 +2176,7 @@ async fn search_text_impl(
             crate::live_args::archive_globs(root, archived, path_globs, exclude_globs)
                 .map_err(anyhow::Error::msg)?
         }
-        Target::Files(_) | Target::ExactFile(_) => None,
+        Target::Files(_) | Target::InventoryFiles(_) | Target::ExactFile(_) => None,
     };
     let mut config_file = None;
     if let Some(config) = config {
@@ -2088,6 +2200,9 @@ async fn search_text_impl(
         threads,
         max_file_bytes,
     ));
+    if let Target::InventoryFiles(files) = &target {
+        command.args(files);
+    }
     let mut child = command
         .current_dir(root)
         .stdin(Stdio::piped())
@@ -2284,13 +2399,16 @@ async fn search_text_impl(
             ));
         }
     }
-    Ok(SearchOutcome {
-        hits: Vec::new(),
-        truncated: stopped_early,
-        partial,
-        partial_error,
-        failed: partial && !sent_hits,
-    })
+    Ok((
+        SearchOutcome {
+            hits: Vec::new(),
+            truncated: stopped_early,
+            partial,
+            partial_error,
+            failed: partial && !sent_hits,
+        },
+        stdout_bytes,
+    ))
 }
 
 fn non_readable_traversal_diagnostic(stderr: &[u8]) -> Option<String> {
