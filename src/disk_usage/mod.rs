@@ -5,6 +5,7 @@
 //! writes a small snapshot file, and the `disk_usage` tool only reads that file. Cloud disks
 //! are listed through rclone into the same kind of file.
 //! Nothing in this module deletes anything.
+pub mod catalog;
 pub mod classify;
 pub mod cloud;
 pub mod pace;
@@ -43,6 +44,8 @@ pub struct Totals {
 pub struct DiskUsageConfig {
     /// Filesystem roots to measure. No roots and no remotes: the tool and the scan are off.
     pub roots: Vec<PathBuf>,
+    /// Separate mounted filesystems sampled once a week by the nightly scanner.
+    pub weekly_mounts: Vec<PathBuf>,
     /// Cloud disks to list, by their rclone names: `yadisk:`, `gdrive:photos`.
     pub remotes: Vec<String>,
     pub rclone: PathBuf,
@@ -60,7 +63,11 @@ impl DiskUsageConfig {
     /// Everything that has a snapshot: filesystem roots, then cloud disks.
     pub fn all_roots(&self) -> Vec<PathBuf> {
         let clouds = self.remotes.iter().map(|remote| cloud::root(remote).into());
-        self.roots.iter().cloned().chain(clouds).collect()
+        self.local_roots().cloned().chain(clouds).collect()
+    }
+
+    pub(super) fn local_roots(&self) -> impl Iterator<Item = &PathBuf> {
+        self.weekly_mounts.iter().chain(&self.roots)
     }
 }
 
@@ -68,6 +75,7 @@ impl Default for DiskUsageConfig {
     fn default() -> Self {
         Self {
             roots: Vec::new(),
+            weekly_mounts: Vec::new(),
             remotes: Vec::new(),
             rclone: PathBuf::from("rclone"),
             snapshot_dir: PathBuf::from("/var/lib/grepmesh-mcp/disk-usage"),

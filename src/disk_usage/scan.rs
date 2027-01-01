@@ -1,5 +1,6 @@
-//! The scan itself: measure, ask git about worktrees, save. Reads only; writes one snapshot.
+//! Low-priority scan adapter: measure, ask git about worktrees, publish.
 use super::{
+    catalog,
     classify::{self, Kind},
     cloud, pace,
     snapshot::{self, Candidate, Header, WorktreeState},
@@ -12,6 +13,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -25,9 +27,10 @@ const UNIT_FOLDERS: &[&str] = &[
 
 pub fn run(config: &DiskUsageConfig) -> Result<()> {
     ensure!(
-        !config.roots.is_empty() || !config.remotes.is_empty(),
-        "disk_usage.roots and disk_usage.remotes are empty"
+        config.local_roots().next().is_some() || !config.remotes.is_empty(),
+        "disk_usage has no configured roots, mounts or remotes"
     );
+    let _lock = walk::lock(&config.snapshot_dir)?;
     let exclude = globs(&config.exclude_globs)?;
     let named = |(name, result): (String, Result<()>)| Some(format!("{name}: {:#}", result.err()?));
     // One disk that fails must not cost the others their fresh snapshot. The clouds have a
@@ -41,11 +44,11 @@ pub fn run(config: &DiskUsageConfig) -> Result<()> {
             scans.filter_map(named).collect::<Vec<_>>()
         });
         let disks: Vec<_> = config
-            .roots
-            .iter()
+            .local_roots()
             .map(|root| {
                 let name = root.display().to_string();
-                (name, scan_disk(config, root, &exclude))
+                let weekly = config.weekly_mounts.contains(root);
+                (name, scan_disk(config, root, weekly, &exclude))
             })
             .filter_map(named)
             .collect();
@@ -60,14 +63,46 @@ pub fn run(config: &DiskUsageConfig) -> Result<()> {
     Ok(())
 }
 
-fn scan_disk(config: &DiskUsageConfig, root: &Path, exclude: &GlobSet) -> Result<()> {
-    let host = Path::new(pace::HOST_PRESSURE);
-    let mut turn = || pace::wait_for_turn(host, config.pause_io_pressure, config.stop_io_pressure);
-    ensure!(turn(), "stopped: the host is busy");
-    let started = now();
-    let (entries, totals) = walk::walk(root, exclude, config.min_kib, &mut turn)?;
-    let candidates = find(&entries, &totals.git, &paths_in_use());
-    save(config, root, started, &entries, &totals, candidates)
+// A daily timer gets a day of slack for timer jitter and scan duration.
+const WEEKLY_REFRESH_SECONDS: i64 = 6 * 86_400;
+
+fn weekly_due(started: Option<i64>, now: i64) -> bool {
+    started.is_none_or(|started| now.saturating_sub(started) >= WEEKLY_REFRESH_SECONDS)
+}
+
+fn scan_disk(config: &DiskUsageConfig, root: &Path, weekly: bool, exclude: &GlobSet) -> Result<()> {
+    let text = catalog::root_text(root.to_str().context("non-UTF-8 scan root")?);
+    let at = now();
+    if weekly {
+        let path = Path::new(text);
+        // Never publish the empty underlying mount point after a removable disk goes away.
+        let parent = path
+            .parent()
+            .context("weekly_mounts requires a separate filesystem")?;
+        ensure!(
+            fs::symlink_metadata(path)?.dev() != fs::metadata(parent)?.dev(),
+            "{text} is not mounted on a separate filesystem; keeping its previous snapshot"
+        );
+        let last = catalog::View::open(&config.snapshot_dir, text)?.map(|view| view.scan.started);
+        if !weekly_due(last, at) {
+            return Ok(());
+        }
+    }
+    let pressure = Path::new(pace::HOST_PRESSURE);
+    let mut turn =
+        || pace::wait_for_turn(pressure, config.pause_io_pressure, config.stop_io_pressure);
+    let mut walker = walk::Walker::open(config, text, exclude, at)?;
+    while !walker.advance(&mut turn)? {}
+    let candidates = find(&walker, &paths_in_use())?;
+    let scan = walker.publish(now(), &candidates)?;
+    eprintln!(
+        "disk usage of {text}: {} entries, {} s since scan started, {} candidates, {} unreadable",
+        scan.seen,
+        scan.finished.saturating_sub(scan.started),
+        candidates.len(),
+        scan.missing.unreadable
+    );
+    Ok(())
 }
 
 /// Small files are kept too: the list is the only way to find a cloud file by name.
@@ -120,13 +155,14 @@ fn globs(patterns: &[String]) -> Result<GlobSet> {
 
 /// Effects only: list, inspect. What to ask and what the answers mean is decided in
 /// `worktrees::plan`, `settle` and `combine`.
-fn find(entries: &[Entry], git: &[PathBuf], in_use: &BTreeSet<String>) -> Vec<Candidate> {
-    let by_name = classify::candidates(entries);
+fn find(walker: &walk::Walker<'_>, in_use: &BTreeSet<String>) -> Result<Vec<Candidate>> {
+    let (mut entries, git) = walker.candidate_inputs()?;
+    let by_name = classify::candidates(&entries);
     let names: Vec<&str> = by_name
         .iter()
         .map(|(entry, _)| entry.path.as_str())
         .collect();
-    let plan = worktrees::plan(&listings(git), &names);
+    let plan = worktrees::plan(&listings(&git), &names);
     let mut states: BTreeMap<String, WorktreeState> = plan
         .inspect
         .into_iter()
@@ -148,7 +184,12 @@ fn find(entries: &[Entry], git: &[PathBuf], in_use: &BTreeSet<String>) -> Vec<Ca
         };
         (path, state)
     }));
-    combine(entries, by_name, &settle(states), in_use)
+    let names: BTreeSet<_> = entries.iter().map(|one| one.path.clone()).collect();
+    for path in states.keys().filter(|path| !names.contains(*path)) {
+        entries.extend(walker.directory(path)?);
+    }
+    let by_name = classify::candidates(&entries);
+    Ok(combine(&entries, by_name, &settle(states), in_use))
 }
 
 /// Asks git once per repository, not once per worktree of it.
@@ -435,10 +476,11 @@ mod tests {
             ..Default::default()
         };
         run(&config).unwrap();
-        let header =
-            snapshot::read_header(&snapshot::file_for(&config.snapshot_dir, &root)).unwrap();
-        let verdicts: Vec<_> = header
-            .candidates
+        let view = catalog::View::open(&config.snapshot_dir, root.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+        let candidates = view.candidates().unwrap();
+        let verdicts: Vec<_> = candidates
             .iter()
             .map(|c| (c.kind, c.worktree.as_ref().map(|state| state.verdict)))
             .collect();
@@ -488,7 +530,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\nfor i in 1 2 3 4 5 6 7 8 9 10; do\n\
              [ -e '{}' ] && echo '[]' && exit 0\nsleep 1\ndone\nexit 3\n",
-            snapshot::file_for(&snapshot_dir, &root).display()
+            catalog::path_for(&snapshot_dir, root.to_str().unwrap()).display()
         );
         fs::write(&rclone, script).unwrap();
         fs::set_permissions(&rclone, fs::Permissions::from_mode(0o755)).unwrap();
@@ -513,22 +555,94 @@ mod tests {
     }
 
     #[test]
-    fn a_scan_publishes_a_snapshot_that_the_reader_understands() {
+    fn weekly_mounts_are_due_by_the_seventh_nightly_slot() {
+        let now = 10 * 86_400;
+        for (started, expected) in [
+            (None, true),
+            (Some(now), false),
+            (Some(now - WEEKLY_REFRESH_SECONDS + 1), false),
+            (Some(now - WEEKLY_REFRESH_SECONDS), true),
+        ] {
+            assert_eq!(weekly_due(started, now), expected);
+        }
+    }
+
+    #[test]
+    fn local_scan_answers_a_stable_page_with_allocated_bytes_counts_and_coverage() {
+        use std::{io::Write, os::unix::fs::MetadataExt};
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("disk");
+        let upload = root.join("upload");
         fs::create_dir_all(root.join("app/node_modules")).unwrap();
+        fs::create_dir_all(&upload).unwrap();
+        fs::create_dir_all(root.join("private")).unwrap();
+        let sparse = upload.join("sparse");
+        let mut file = fs::File::create(&sparse).unwrap();
+        file.set_len(1 << 30).unwrap();
+        file.write_all(&[1; 16_384]).unwrap();
+        drop(file);
+        fs::write(upload.join("small"), b"s").unwrap();
         fs::write(root.join("app/node_modules/x"), vec![1u8; 2 << 20]).unwrap();
         let config = DiskUsageConfig {
             roots: vec![root.clone()],
             snapshot_dir: temp.path().join("out"),
+            exclude_globs: vec!["**/private".into()],
+            min_kib: 8,
             pause_io_pressure: 101,
             stop_io_pressure: 102,
             ..Default::default()
         };
+        for i in 0..100 {
+            fs::create_dir(root.join(format!("app/d{i}"))).unwrap();
+        }
+        let exclude = globs(&config.exclude_globs).unwrap();
+        let old_start = now() - 180;
+        {
+            let _lock = walk::lock(&config.snapshot_dir).unwrap();
+            let mut walk =
+                walk::Walker::open(&config, root.to_str().unwrap(), &exclude, old_start).unwrap();
+            assert!(!walk.advance(&mut || true).unwrap());
+            assert!(walk.advance(&mut || false).is_err());
+            assert!(
+                catalog::View::open(&config.snapshot_dir, root.to_str().unwrap())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        // Root listing was committed before the cut. Reopening must continue down
+        // the frontier rather than restat the root and pick up a newly added child.
+        fs::write(root.join("after-cut"), vec![1u8; 3 << 20]).unwrap();
         run(&config).unwrap();
-        let header =
-            snapshot::read_header(&snapshot::file_for(&config.snapshot_dir, &root)).unwrap();
-        assert_eq!(header.candidates.len(), 1);
-        assert_eq!(header.candidates[0].kind, Kind::Dependencies);
+        let ask = |question: serde_json::Value| {
+            let question = serde_json::from_value(question).unwrap();
+            super::super::tool::answer(&config, &question, now()).unwrap()
+        };
+        let page1 = ask(serde_json::json!({"path": root, "limit": 1}));
+        assert_eq!(
+            page1["folder"]["children"][0]["path"],
+            root.join("app").to_str().unwrap()
+        );
+        assert_eq!(page1["measured"]["missing"]["excluded"], 1);
+        assert_eq!(page1["measured"]["started_unix"], old_start);
+        assert!(page1["measured"]["age_seconds"].as_i64().unwrap() >= 180);
+        assert!(page1["folder"]["next_cursor"].is_object());
+        let page2 = ask(serde_json::json!({"path": root, "limit": 1,
+            "cursor": page1["folder"]["next_cursor"]}));
+        let child = &page2["folder"]["children"][0];
+        let meta = fs::metadata(&sparse).unwrap();
+        let expected = 512
+            * (meta.blocks()
+                + fs::metadata(&upload).unwrap().blocks()
+                + fs::metadata(upload.join("small")).unwrap().blocks());
+        assert_eq!(child["allocated_bytes"], expected);
+        assert_eq!(child["file_count"], 2);
+        assert!(child["last_change_unix"].as_i64().unwrap() >= meta.mtime());
+        assert_eq!(child["kind"], "directory");
+        assert!(page2["folder"]["next_cursor"].is_null());
+        let rubbish = ask(serde_json::json!({"idle_days": 0}));
+        assert_eq!(
+            rubbish["disks"][0]["rubbish"]["groups"][0]["kind"],
+            "dependencies"
+        );
     }
 }
