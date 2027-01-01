@@ -39,8 +39,10 @@ are not treated as indexed text, and keep their live-only redaction rules.
 An unavailable or incomplete index cannot prove a negative; that root
 still gets a live tree scan. Short literals, regular expressions,
 case-insensitive literals, and searches with path globs keep their existing
-live path. The file inventory and the residual scan are subject to the live
-deadline. If they cannot finish, the host reports incomplete coverage;
+live path. If Linux cannot use `openat2` to pin an otherwise eligible root,
+the search falls back to its ordinary live tree scan for that root on
+capability errors. Both paths use the same live deadline. If the live work
+cannot finish, the host reports incomplete coverage;
 there is no fixed byte cap that silently omits the rest of the tree.
 
 ## One live index and the archive
