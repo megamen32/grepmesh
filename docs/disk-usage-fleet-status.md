@@ -53,3 +53,30 @@ do not add broad Mac roots before measuring a complete scan.
 
 This note contains no successful scan-time load measurement and no
 five-machine acceptance claim.
+
+## Scanner update: 2027-01-01, 17:44 UTC
+
+The proposed scanner uses a checkpointed local catalog and indexed folder
+pages. The Linux timer and separate low-priority macOS LaunchAgent are in
+[the rollout guide](../deploy/disk-usage/README.md). Nothing was installed or
+restarted during this update.
+
+Read-only host checks found that server-100 still has a separate mounted
+/srv/storage and only the old daily root configured. Server-44 and server-88
+had no scanner roots; the Mac Mini and Mac M1 MCP LaunchAgents were present,
+but neither config had a disk_usage section. Server-100's live MCP budget
+was still CPU 1600%, memory high/max 8/10 GiB; server-88's active MCP unit
+was CPU 200%, memory high/max 8/10 GiB. Bring those into the reviewed
+envelope as part of the integrated rollout before adding scanner load.
+
+**Server-44 baseline only:** one one-second device sample with no disk-usage
+scan running showed about 2.5/7.3 MiB/s reads/writes on its root partition,
+9.36/22.73 ms read/write await and 69.2% utilization. Host I/O PSI full was
+1.27% avg10 and 3.62% avg60. This sample did not identify or measure etcd's
+backing device separately; confirm its placement and its own baseline before
+starting the canary.
+
+**Still open:** a measured paged large-folder call and scan-time disk load
+(including the etcd device on 44), plus fresh ages returned by the real
+consumer for the five active hosts. The 0.232 s legacy call above is not
+paged acceptance. No new scan was started. Mac Intel is not a blocker.
