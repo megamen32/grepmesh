@@ -320,6 +320,14 @@ fn build_with_owner(state: AppState, owner: Option<AppState>) -> Router {
                         {
                             return StatusCode::FORBIDDEN.into_response();
                         }
+                        if body.as_ref().is_ok_and(|json| {
+                            !crate::access::folder_cursor_allowed(
+                                &json.0,
+                                matches!(profile, crate::access::Profile::Owner),
+                            )
+                        }) {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
                         let mut selected = match profile {
                             crate::access::Profile::Reader => base,
                             crate::access::Profile::Owner | crate::access::Profile::Searcher => {
@@ -333,6 +341,14 @@ fn build_with_owner(state: AppState, owner: Option<AppState>) -> Router {
                         return StatusCode::UNAUTHORIZED.into_response();
                     }
                 }
+            }
+            let trusted_peer =
+                validate_peer_auth(&headers, base.peer_auth_token.as_deref()).is_ok();
+            if body
+                .as_ref()
+                .is_ok_and(|json| !crate::access::folder_cursor_allowed(&json.0, trusted_peer))
+            {
+                return StatusCode::FORBIDDEN.into_response();
             }
             handle_rpc(State(base), headers, body).await
         }

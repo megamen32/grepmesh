@@ -3,6 +3,14 @@
 Status at 2027-01-01 14:30 UTC: **not complete**. These are observations,
 not a scanner rollout or a substitute for the acceptance test.
 
+A subsequent code candidate adds generation-bound indexed folder pages and
+local file counts; it does not add interrupted-walk recovery or deploy the
+candidate. None of the five-machine acceptance or scan-load results below
+should be inferred from that code change. Existing first-page access by
+non-owner credentials still needs a caller-scoped private-path review; the new
+cursor requires owner or trusted-peer credentials. Do not treat this partial change as a
+fleet-ready authorization or rollout.
+
 | Target | Observed `disk_usage` result from server-100 |
 | --- | --- |
 | server-100 | `/` answered from the existing snapshot. |
@@ -26,7 +34,10 @@ walks one filesystem: `/srv/storage` is a separate mount, is not a configured
 root, and has no separate snapshot. Weekly coverage is therefore not verified.
 
 **Disk load during a scan: not measured.** No scan was started for this
-handoff, including on server-44, whose disk also serves etcd. A later
+handoff, including on server-44, whose disk also serves etcd. At 2027-01-01
+16:31 UTC a read-only server-44 baseline showed host IO PSI `full avg10=5.41%`
+and `avg60=4.07%`; this is not scan-time or etcd-device load and does not
+establish capacity for a new scan. A later
 acceptance run must record scan duration, per-device read/write throughput,
 latency and utilization during the scan, and the etcd device baseline; do not
 substitute idle figures for scan-time measurements. It must also measure a
@@ -47,9 +58,29 @@ do not add broad Mac roots before measuring a complete scan.
   budget-compliant rollout before adding scanner load. No unit was changed.
 - Configure and verify the missing peer routes, scanners and snapshot roots,
   including the separate `/srv/storage` filesystem, before claiming coverage.
-- On this machine the ordinary `cargo` from `PATH` is 1.75.0. The read-only
-  preflight `cargo metadata --offline --locked --format-version 1` failed
-  because Cargo.lock uses lockfile version 4. No build or test was run.
+- During the 14:30 handoff the ordinary `cargo` from its restricted `PATH`
+  was 1.75.0; offline metadata rejected lockfile version 4, so that handoff ran
+  no build or test. For the later code candidate, prepending the installed
+  build-lease and Rust toolchain directories to `PATH` selected Cargo 1.96.1.
 
-This note contains no successful scan-time load measurement and no
-five-machine acceptance claim.
+## Candidate check on server-100
+
+The narrow no-default-features tests ran in a transient systemd user unit
+(CPUQuota 200%, MemoryHigh 4 GiB, MemoryMax 6 GiB, swap max 1 GiB,
+TasksMax 512, Cargo jobs 2). The build-lease wrapper's nested scope was
+disabled inside that unit, keeping Cargo and its children inside the declared
+budget. The test target was on `/srv/storage`; its build directory was about
+1.5 GiB during the run.
+
+- `cargo test --locked --no-default-features --test disk_usage_paging`: one
+  real-fixture test passed, including multiple pages, file counts, allocation,
+  a rejected stale cursor, and preserving the previous snapshot on index failure.
+- `cargo test --locked --no-default-features --lib disk_usage::snapshot`:
+  four snapshot/index tests passed.
+- `cargo test --locked --no-default-features --lib access::tests`: three tests
+  passed; `--lib disk_usage::walk::tests::reports_filesystem_kind_from_observed_type`:
+  one test passed.
+
+These are not a macOS build, full-feature package, deployment, big-folder
+latency measurement, or scan-time disk-load measurement. This note contains no
+successful scan-time load measurement and no five-machine acceptance claim.
