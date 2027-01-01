@@ -1,0 +1,5670 @@
+[
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "exact-01",
+      "query_ms"
+    ],
+    "first": 149.50870299999508,
+    "second": 127.17786100000694,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "exact-02",
+      "query_ms"
+    ],
+    "first": 148.18806700000664,
+    "second": 130.82874500003072,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "exact-03",
+      "query_ms"
+    ],
+    "first": 148.34949499999084,
+    "second": 129.7159160000092,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "exact-04",
+      "query_ms"
+    ],
+    "first": 148.72465999999918,
+    "second": 124.38909400003695,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "exact-05",
+      "query_ms"
+    ],
+    "first": 148.20499300000733,
+    "second": 126.67014199999471,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "exact-06",
+      "query_ms"
+    ],
+    "first": 138.41909400002805,
+    "second": 127.81393800003116,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "exact-07",
+      "query_ms"
+    ],
+    "first": 140.5136109999887,
+    "second": 126.85018700000228,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "exact-08",
+      "query_ms"
+    ],
+    "first": 138.80431999999132,
+    "second": 124.84768199999507,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "join-01",
+      "query_ms"
+    ],
+    "first": 139.7103309999892,
+    "second": 126.05450899999937,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "join-02",
+      "query_ms"
+    ],
+    "first": 142.48316799995564,
+    "second": 129.03812100000778,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "join-03",
+      "query_ms"
+    ],
+    "first": 141.13635400002522,
+    "second": 127.04439899999898,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "join-04",
+      "query_ms"
+    ],
+    "first": 146.8366910000043,
+    "second": 124.98135999999249,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "meaning-01",
+      "query_ms"
+    ],
+    "first": 147.6019070000234,
+    "second": 127.74424399998452,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "meaning-02",
+      "query_ms"
+    ],
+    "first": 143.98607200000413,
+    "second": 127.6589020000074,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "meaning-03",
+      "query_ms"
+    ],
+    "first": 148.41405300001043,
+    "second": 125.25147000002335,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "meaning-04",
+      "query_ms"
+    ],
+    "first": 142.9203849999965,
+    "second": 129.88551300000495,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "meaning-05",
+      "query_ms"
+    ],
+    "first": 144.43290100001605,
+    "second": 127.82510299999217,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "meaning-06",
+      "query_ms"
+    ],
+    "first": 140.2426349999928,
+    "second": 127.14560599999913,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "media-01",
+      "query_ms"
+    ],
+    "first": 142.7653809999896,
+    "second": 128.12124599997787,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "media-02",
+      "query_ms"
+    ],
+    "first": 145.86562599998842,
+    "second": 128.2283279999774,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "media-03",
+      "query_ms"
+    ],
+    "first": 145.1125149999939,
+    "second": 126.29358399999546,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "media-04",
+      "query_ms"
+    ],
+    "first": 141.13232899998707,
+    "second": 127.02853000001824,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "mixed-01",
+      "query_ms"
+    ],
+    "first": 144.2471439999622,
+    "second": 127.28524499999594,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "mixed-02",
+      "query_ms"
+    ],
+    "first": 141.05667800001243,
+    "second": 128.28808299997263,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "mixed-03",
+      "query_ms"
+    ],
+    "first": 149.77077200001077,
+    "second": 126.86034399996515,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "mixed-04",
+      "query_ms"
+    ],
+    "first": 139.2816430000039,
+    "second": 127.4547599999778,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "source-01",
+      "query_ms"
+    ],
+    "first": 138.35665700000277,
+    "second": 128.59768100003066,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "source-02",
+      "query_ms"
+    ],
+    "first": 150.1168409999991,
+    "second": 129.80710900001213,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "source-03",
+      "query_ms"
+    ],
+    "first": 147.61962400001494,
+    "second": 126.74309599998423,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "source-04",
+      "query_ms"
+    ],
+    "first": 144.76685800002542,
+    "second": 127.8805860000034,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "source-05",
+      "query_ms"
+    ],
+    "first": 146.35936499999502,
+    "second": 126.66664799996852,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "source-06",
+      "query_ms"
+    ],
+    "first": 147.07199800000126,
+    "second": 128.5754470000029,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "source-07",
+      "query_ms"
+    ],
+    "first": 139.52021299996886,
+    "second": 129.86964999998918,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "cold",
+      "source-08",
+      "query_ms"
+    ],
+    "first": 137.07722200001626,
+    "second": 125.96607400001858,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "resource",
+      "",
+      "idle_cpu_s"
+    ],
+    "first": 0.06999999999999995,
+    "second": 0.040000000000000036,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "resource",
+      "",
+      "idle_ms"
+    ],
+    "first": 10000.785400000012,
+    "second": 10000.903083999958,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "resource",
+      "",
+      "idle_peak_mib"
+    ],
+    "first": 169.29296875,
+    "second": 169.5390625,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "resource",
+      "",
+      "index_bytes"
+    ],
+    "first": 7987496,
+    "second": 7987489,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "resource",
+      "",
+      "index_cpu_s"
+    ],
+    "first": 0.63,
+    "second": 0.52,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "resource",
+      "",
+      "index_ms"
+    ],
+    "first": 5583.299503999996,
+    "second": 5595.6390960000135,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "resource",
+      "",
+      "index_peak_mib"
+    ],
+    "first": 168.5,
+    "second": 168.72265625,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "exact-01",
+      "query_ms"
+    ],
+    "first": 108.87485000000652,
+    "second": 96.63027300001659,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "exact-02",
+      "query_ms"
+    ],
+    "first": 107.20035099998881,
+    "second": 96.10897099997828,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "exact-03",
+      "query_ms"
+    ],
+    "first": 103.12137299999335,
+    "second": 94.63564099996802,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "exact-04",
+      "query_ms"
+    ],
+    "first": 110.2080370000067,
+    "second": 97.32367899999872,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "exact-05",
+      "query_ms"
+    ],
+    "first": 110.88244799999813,
+    "second": 96.01216900000509,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "exact-06",
+      "query_ms"
+    ],
+    "first": 104.16294899999912,
+    "second": 96.871904000011,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "exact-07",
+      "query_ms"
+    ],
+    "first": 110.5750270000101,
+    "second": 97.3375259999898,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "exact-08",
+      "query_ms"
+    ],
+    "first": 104.3539560000113,
+    "second": 95.31182099999569,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "join-01",
+      "query_ms"
+    ],
+    "first": 106.68797900000015,
+    "second": 98.33937999999876,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "join-02",
+      "query_ms"
+    ],
+    "first": 112.48353799999222,
+    "second": 95.41261499998654,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "join-03",
+      "query_ms"
+    ],
+    "first": 108.35814500001106,
+    "second": 95.8585970000172,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "join-04",
+      "query_ms"
+    ],
+    "first": 106.02656300000035,
+    "second": 94.48629600001368,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "meaning-01",
+      "query_ms"
+    ],
+    "first": 107.43322100000796,
+    "second": 96.95337499999823,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "meaning-02",
+      "query_ms"
+    ],
+    "first": 104.33657599998014,
+    "second": 94.50208800001292,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "meaning-03",
+      "query_ms"
+    ],
+    "first": 107.7127879999864,
+    "second": 97.52274800001715,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "meaning-04",
+      "query_ms"
+    ],
+    "first": 109.80798800000002,
+    "second": 97.06220999999005,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "meaning-05",
+      "query_ms"
+    ],
+    "first": 104.65336599997954,
+    "second": 94.310384000039,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "meaning-06",
+      "query_ms"
+    ],
+    "first": 107.58223099999498,
+    "second": 95.53814000000216,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "media-01",
+      "query_ms"
+    ],
+    "first": 108.01536099999964,
+    "second": 96.56061100000102,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "media-02",
+      "query_ms"
+    ],
+    "first": 107.8009409999936,
+    "second": 96.96298599999409,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "media-03",
+      "query_ms"
+    ],
+    "first": 107.89502600000844,
+    "second": 96.59660400001258,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "media-04",
+      "query_ms"
+    ],
+    "first": 109.21647899999698,
+    "second": 97.1737269999835,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "mixed-01",
+      "query_ms"
+    ],
+    "first": 104.12288300000228,
+    "second": 94.88403800003198,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "mixed-02",
+      "query_ms"
+    ],
+    "first": 105.21464100000344,
+    "second": 94.55302399999255,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "mixed-03",
+      "query_ms"
+    ],
+    "first": 109.1762249999988,
+    "second": 96.26549199998635,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "mixed-04",
+      "query_ms"
+    ],
+    "first": 109.24991199999567,
+    "second": 97.26458199997978,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "source-01",
+      "query_ms"
+    ],
+    "first": 110.32815500000481,
+    "second": 95.98031799998807,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "source-02",
+      "query_ms"
+    ],
+    "first": 105.30514500000265,
+    "second": 95.13724400000001,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "source-03",
+      "query_ms"
+    ],
+    "first": 103.71506199999203,
+    "second": 92.7342479999993,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "source-04",
+      "query_ms"
+    ],
+    "first": 106.40149200000337,
+    "second": 94.05069899997898,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "source-05",
+      "query_ms"
+    ],
+    "first": 106.51396999998042,
+    "second": 96.38288100001091,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "source-06",
+      "query_ms"
+    ],
+    "first": 106.04578400000264,
+    "second": 95.94874699999423,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "source-07",
+      "query_ms"
+    ],
+    "first": 107.59305300001643,
+    "second": 95.60445200003187,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "combined",
+      "warm",
+      "source-08",
+      "query_ms"
+    ],
+    "first": 108.23043499999585,
+    "second": 97.51737599998478,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "exact-01",
+      "query_ms"
+    ],
+    "first": 111.5198460000002,
+    "second": 103.48337899995386,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "exact-02",
+      "query_ms"
+    ],
+    "first": 104.21982100000093,
+    "second": 102.34959199999594,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "exact-03",
+      "query_ms"
+    ],
+    "first": 108.9020000000005,
+    "second": 102.23652800002014,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "exact-04",
+      "query_ms"
+    ],
+    "first": 113.76337199999398,
+    "second": 107.7177260000326,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "exact-05",
+      "query_ms"
+    ],
+    "first": 104.14303499999278,
+    "second": 95.41338700000779,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "exact-06",
+      "query_ms"
+    ],
+    "first": 104.04380599999996,
+    "second": 98.76813800002537,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "exact-07",
+      "query_ms"
+    ],
+    "first": 112.01268700000355,
+    "second": 103.71011199998748,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "exact-08",
+      "query_ms"
+    ],
+    "first": 105.02251899998782,
+    "second": 98.52367499996717,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "join-01",
+      "query_ms"
+    ],
+    "first": 111.60974700000281,
+    "second": 103.38800300002049,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "join-02",
+      "query_ms"
+    ],
+    "first": 103.12131299997418,
+    "second": 97.66371899999626,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "join-03",
+      "query_ms"
+    ],
+    "first": 110.89284999997062,
+    "second": 103.18103899999187,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "join-04",
+      "query_ms"
+    ],
+    "first": 111.18793699999685,
+    "second": 100.14542800001891,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "meaning-01",
+      "query_ms"
+    ],
+    "first": 118.08356400001685,
+    "second": 104.91857299999197,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "meaning-02",
+      "query_ms"
+    ],
+    "first": 102.27478100000553,
+    "second": 96.38151499999026,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "meaning-03",
+      "query_ms"
+    ],
+    "first": 106.31914599997572,
+    "second": 99.51329199998327,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "meaning-04",
+      "query_ms"
+    ],
+    "first": 112.49324499999602,
+    "second": 106.40122199998814,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "meaning-05",
+      "query_ms"
+    ],
+    "first": 106.19608600001129,
+    "second": 94.23542700000098,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "meaning-06",
+      "query_ms"
+    ],
+    "first": 107.15846400000117,
+    "second": 104.85947600000145,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "media-01",
+      "query_ms"
+    ],
+    "first": 110.46348400000028,
+    "second": 105.10791500001915,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "media-02",
+      "query_ms"
+    ],
+    "first": 106.56024800000097,
+    "second": 100.02344899999116,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "media-03",
+      "query_ms"
+    ],
+    "first": 112.22483000000238,
+    "second": 101.8309370000452,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "media-04",
+      "query_ms"
+    ],
+    "first": 112.73959599999728,
+    "second": 106.83639699999503,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "mixed-01",
+      "query_ms"
+    ],
+    "first": 112.03928899999482,
+    "second": 98.68619000002354,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "mixed-02",
+      "query_ms"
+    ],
+    "first": 107.51631799999473,
+    "second": 104.33720599996832,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "mixed-03",
+      "query_ms"
+    ],
+    "first": 112.20031700000277,
+    "second": 103.68539099999907,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "mixed-04",
+      "query_ms"
+    ],
+    "first": 116.51595999998676,
+    "second": 106.05126799998743,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "source-01",
+      "query_ms"
+    ],
+    "first": 116.9076380000007,
+    "second": 107.28469100001803,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "source-02",
+      "query_ms"
+    ],
+    "first": 106.0426860000021,
+    "second": 100.79554699998994,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "source-03",
+      "query_ms"
+    ],
+    "first": 103.58048500000905,
+    "second": 95.34837399999674,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "source-04",
+      "query_ms"
+    ],
+    "first": 107.95225200001823,
+    "second": 99.42351000000826,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "source-05",
+      "query_ms"
+    ],
+    "first": 112.68046000003551,
+    "second": 99.75553599997511,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "source-06",
+      "query_ms"
+    ],
+    "first": 108.32244299999161,
+    "second": 100.91104100001758,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "source-07",
+      "query_ms"
+    ],
+    "first": 105.13744399997904,
+    "second": 106.90165599999091,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "cold",
+      "source-08",
+      "query_ms"
+    ],
+    "first": 116.92066799999878,
+    "second": 108.34449700001869,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "resource",
+      "",
+      "idle_cpu_s"
+    ],
+    "first": 0.020000000000000004,
+    "second": 0.010000000000000009,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "resource",
+      "",
+      "idle_ms"
+    ],
+    "first": 10000.752217000012,
+    "second": 10000.656958000007,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "resource",
+      "",
+      "idle_peak_mib"
+    ],
+    "first": 80.15625,
+    "second": 80.5703125,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "resource",
+      "",
+      "index_bytes"
+    ],
+    "first": 3246346,
+    "second": 3246346,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "resource",
+      "",
+      "index_cpu_s"
+    ],
+    "first": 0.11,
+    "second": 0.09,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "resource",
+      "",
+      "index_ms"
+    ],
+    "first": 2652.6485290000037,
+    "second": 2675.8261909999987,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "resource",
+      "",
+      "index_peak_mib"
+    ],
+    "first": 79.7578125,
+    "second": 80.12109375,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "exact-01",
+      "query_ms"
+    ],
+    "first": 100.24636100001771,
+    "second": 91.06073100002732,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "exact-02",
+      "query_ms"
+    ],
+    "first": 100.23741200001268,
+    "second": 91.33321999996724,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "exact-03",
+      "query_ms"
+    ],
+    "first": 101.14181299999814,
+    "second": 91.87403200002109,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "exact-04",
+      "query_ms"
+    ],
+    "first": 100.76120699999791,
+    "second": 91.9367959999704,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "exact-05",
+      "query_ms"
+    ],
+    "first": 101.49241899998174,
+    "second": 90.9457480000242,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "exact-06",
+      "query_ms"
+    ],
+    "first": 101.61416200000417,
+    "second": 95.1735070000268,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "exact-07",
+      "query_ms"
+    ],
+    "first": 100.24500000000103,
+    "second": 92.25153299999533,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "exact-08",
+      "query_ms"
+    ],
+    "first": 99.65201500000376,
+    "second": 91.54348200002005,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "join-01",
+      "query_ms"
+    ],
+    "first": 102.92845100000392,
+    "second": 92.83378499998207,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "join-02",
+      "query_ms"
+    ],
+    "first": 100.30133699999055,
+    "second": 92.6174010000409,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "join-03",
+      "query_ms"
+    ],
+    "first": 101.62248800003226,
+    "second": 91.44492199999377,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "join-04",
+      "query_ms"
+    ],
+    "first": 99.98414200001093,
+    "second": 93.02860899998677,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "meaning-01",
+      "query_ms"
+    ],
+    "first": 101.62361799999786,
+    "second": 90.87913100000833,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "meaning-02",
+      "query_ms"
+    ],
+    "first": 100.14219699996829,
+    "second": 95.76789500002292,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "meaning-03",
+      "query_ms"
+    ],
+    "first": 100.78071000003774,
+    "second": 91.7422800000054,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "meaning-04",
+      "query_ms"
+    ],
+    "first": 99.19025199999965,
+    "second": 91.75875799999744,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "meaning-05",
+      "query_ms"
+    ],
+    "first": 101.88710099998843,
+    "second": 89.58461299999954,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "meaning-06",
+      "query_ms"
+    ],
+    "first": 101.5828750000054,
+    "second": 91.55762000000323,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "media-01",
+      "query_ms"
+    ],
+    "first": 100.80565699999511,
+    "second": 92.3676740000019,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "media-02",
+      "query_ms"
+    ],
+    "first": 101.07850699998266,
+    "second": 92.75024799998732,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "media-03",
+      "query_ms"
+    ],
+    "first": 100.99984200000023,
+    "second": 93.3839679999835,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "media-04",
+      "query_ms"
+    ],
+    "first": 101.97972599999616,
+    "second": 92.46841899999936,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "mixed-01",
+      "query_ms"
+    ],
+    "first": 100.48586000002047,
+    "second": 90.50232800001368,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "mixed-02",
+      "query_ms"
+    ],
+    "first": 100.39901099997905,
+    "second": 92.27561500000547,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "mixed-03",
+      "query_ms"
+    ],
+    "first": 100.4530220000106,
+    "second": 92.96627300000182,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "mixed-04",
+      "query_ms"
+    ],
+    "first": 102.0839800000033,
+    "second": 93.44849600000771,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "source-01",
+      "query_ms"
+    ],
+    "first": 102.7545920000037,
+    "second": 94.505206000008,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "source-02",
+      "query_ms"
+    ],
+    "first": 100.63635399998816,
+    "second": 93.83202800000845,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "source-03",
+      "query_ms"
+    ],
+    "first": 100.7735979999893,
+    "second": 91.20097300001362,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "source-04",
+      "query_ms"
+    ],
+    "first": 102.42113099999983,
+    "second": 92.65824499999553,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "source-05",
+      "query_ms"
+    ],
+    "first": 101.62752600001568,
+    "second": 91.22822099999439,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "source-06",
+      "query_ms"
+    ],
+    "first": 101.17365499999664,
+    "second": 91.32357000004276,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "source-07",
+      "query_ms"
+    ],
+    "first": 98.71077299999342,
+    "second": 90.79393499996513,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files",
+      "warm",
+      "source-08",
+      "query_ms"
+    ],
+    "first": 101.09552099999064,
+    "second": 93.31212199998618,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "exact-01",
+      "query_ms"
+    ],
+    "first": 119.87566999999899,
+    "second": 111.55216199998108,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "exact-02",
+      "query_ms"
+    ],
+    "first": 114.72943899998711,
+    "second": 106.45211900001073,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "exact-03",
+      "query_ms"
+    ],
+    "first": 125.95960800001649,
+    "second": 97.6391120000244,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "exact-04",
+      "query_ms"
+    ],
+    "first": 126.90770999999756,
+    "second": 122.3581370000204,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "exact-05",
+      "query_ms"
+    ],
+    "first": 111.68320900000595,
+    "second": 105.46935100001065,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "exact-06",
+      "query_ms"
+    ],
+    "first": 113.25879199999633,
+    "second": 146.25773000000208,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "exact-07",
+      "query_ms"
+    ],
+    "first": 118.93630099999086,
+    "second": 114.30128599999989,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "exact-08",
+      "query_ms"
+    ],
+    "first": 111.35722000000214,
+    "second": 103.63539600001559,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "join-01",
+      "query_ms"
+    ],
+    "first": 121.16729299999918,
+    "second": 114.62043000000222,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "join-02",
+      "query_ms"
+    ],
+    "first": 106.10766600001398,
+    "second": 100.16472199998816,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "join-03",
+      "query_ms"
+    ],
+    "first": 119.0781969999648,
+    "second": 112.12604600001441,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "join-04",
+      "query_ms"
+    ],
+    "first": 118.31924099999469,
+    "second": 109.16781299999911,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "meaning-01",
+      "query_ms"
+    ],
+    "first": 122.14023899998949,
+    "second": 118.00750100002233,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "meaning-02",
+      "query_ms"
+    ],
+    "first": 110.74697499998365,
+    "second": 101.68110200004321,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "meaning-03",
+      "query_ms"
+    ],
+    "first": 119.89054200000737,
+    "second": 111.16221999998288,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "meaning-04",
+      "query_ms"
+    ],
+    "first": 129.42206600001782,
+    "second": 118.91565000001947,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "meaning-05",
+      "query_ms"
+    ],
+    "first": 103.75783400002092,
+    "second": 96.70432400002937,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "meaning-06",
+      "query_ms"
+    ],
+    "first": 117.52766899999756,
+    "second": 110.57842799999662,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "media-01",
+      "query_ms"
+    ],
+    "first": 129.6003949999971,
+    "second": 112.3808939999833,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "media-02",
+      "query_ms"
+    ],
+    "first": 117.31880799999317,
+    "second": 108.96219599999313,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "media-03",
+      "query_ms"
+    ],
+    "first": 120.79289899998003,
+    "second": 111.2842199999875,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "media-04",
+      "query_ms"
+    ],
+    "first": 124.73675199998979,
+    "second": 118.05503699997644,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "mixed-01",
+      "query_ms"
+    ],
+    "first": 109.88171700000748,
+    "second": 104.49437900001612,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "mixed-02",
+      "query_ms"
+    ],
+    "first": 112.52067399999532,
+    "second": 104.15215300002956,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "mixed-03",
+      "query_ms"
+    ],
+    "first": 117.40182400001231,
+    "second": 110.69810399999369,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "mixed-04",
+      "query_ms"
+    ],
+    "first": 120.77715500001318,
+    "second": 115.79752000000099,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "source-01",
+      "query_ms"
+    ],
+    "first": 132.68868500000508,
+    "second": 123.26652800004467,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "source-02",
+      "query_ms"
+    ],
+    "first": 115.1990870000077,
+    "second": 103.51520300000061,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "source-03",
+      "query_ms"
+    ],
+    "first": 111.06066600001441,
+    "second": 104.45244100003492,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "source-04",
+      "query_ms"
+    ],
+    "first": 113.1717760000015,
+    "second": 107.52140099998542,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "source-05",
+      "query_ms"
+    ],
+    "first": 119.52338300000065,
+    "second": 110.17855000000054,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "source-06",
+      "query_ms"
+    ],
+    "first": 116.30332100000373,
+    "second": 108.99144000001115,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "source-07",
+      "query_ms"
+    ],
+    "first": 116.92985900000963,
+    "second": 104.68786399997043,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "cold",
+      "source-08",
+      "query_ms"
+    ],
+    "first": 126.997216999996,
+    "second": 123.88583999998559,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "exact-01",
+      "query_ms"
+    ],
+    "first": 106.21044599999152,
+    "second": 91.70385299995587,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "exact-02",
+      "query_ms"
+    ],
+    "first": 102.85158799999294,
+    "second": 91.60730199999989,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "exact-03",
+      "query_ms"
+    ],
+    "first": 100.34250900000075,
+    "second": 94.1043450000052,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "exact-04",
+      "query_ms"
+    ],
+    "first": 105.69828199999165,
+    "second": 95.54025700001034,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "exact-05",
+      "query_ms"
+    ],
+    "first": 101.44792599999164,
+    "second": 92.55715300002976,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "exact-06",
+      "query_ms"
+    ],
+    "first": 100.56148500000006,
+    "second": 92.74081800001,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "exact-07",
+      "query_ms"
+    ],
+    "first": 103.0021139999917,
+    "second": 94.84011299997519,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "exact-08",
+      "query_ms"
+    ],
+    "first": 102.15328399999635,
+    "second": 93.19505799999206,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "join-01",
+      "query_ms"
+    ],
+    "first": 103.07122899999399,
+    "second": 93.90001700000994,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "join-02",
+      "query_ms"
+    ],
+    "first": 101.29557199999795,
+    "second": 92.58930100003226,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "join-03",
+      "query_ms"
+    ],
+    "first": 103.55378799999926,
+    "second": 94.113746000005,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "join-04",
+      "query_ms"
+    ],
+    "first": 102.97626199999854,
+    "second": 95.04826099998809,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "meaning-01",
+      "query_ms"
+    ],
+    "first": 104.63678100001061,
+    "second": 94.42932499996459,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "meaning-02",
+      "query_ms"
+    ],
+    "first": 104.8521570000105,
+    "second": 93.87296799997102,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "meaning-03",
+      "query_ms"
+    ],
+    "first": 104.34071599999584,
+    "second": 93.21711699999469,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "meaning-04",
+      "query_ms"
+    ],
+    "first": 105.28946700003416,
+    "second": 93.72932999997374,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "meaning-05",
+      "query_ms"
+    ],
+    "first": 100.86694999998258,
+    "second": 90.31466800001908,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "meaning-06",
+      "query_ms"
+    ],
+    "first": 103.90414600000497,
+    "second": 92.99050900000339,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "media-01",
+      "query_ms"
+    ],
+    "first": 102.89192400000502,
+    "second": 93.01576799998656,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "media-02",
+      "query_ms"
+    ],
+    "first": 103.97519700001112,
+    "second": 93.05792099999621,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "media-03",
+      "query_ms"
+    ],
+    "first": 103.80559600000083,
+    "second": 95.03793999999743,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "media-04",
+      "query_ms"
+    ],
+    "first": 105.47429999999736,
+    "second": 95.40952899999411,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "mixed-01",
+      "query_ms"
+    ],
+    "first": 103.47914400000491,
+    "second": 93.14768100000492,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "mixed-02",
+      "query_ms"
+    ],
+    "first": 101.46487599999432,
+    "second": 92.2379509999871,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "mixed-03",
+      "query_ms"
+    ],
+    "first": 103.490426999997,
+    "second": 94.3511969999804,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "mixed-04",
+      "query_ms"
+    ],
+    "first": 104.98693799999614,
+    "second": 94.96976999997742,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "source-01",
+      "query_ms"
+    ],
+    "first": 106.16177099996094,
+    "second": 94.45261500002289,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "source-02",
+      "query_ms"
+    ],
+    "first": 103.41922000000636,
+    "second": 95.09963099998231,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "source-03",
+      "query_ms"
+    ],
+    "first": 100.7483289999982,
+    "second": 91.08792500001073,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "source-04",
+      "query_ms"
+    ],
+    "first": 102.70669799999155,
+    "second": 95.34405999994533,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "source-05",
+      "query_ms"
+    ],
+    "first": 102.0362739999996,
+    "second": 94.84706999995751,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "source-06",
+      "query_ms"
+    ],
+    "first": 101.62589199995864,
+    "second": 94.66890499999181,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "source-07",
+      "query_ms"
+    ],
+    "first": 102.75147599998036,
+    "second": 95.8494890000452,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "files-control",
+      "warm",
+      "source-08",
+      "query_ms"
+    ],
+    "first": 104.64462800000263,
+    "second": 95.91074099998309,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "exact-01",
+      "query_ms"
+    ],
+    "first": 42.84108199999537,
+    "second": 40.648759999953654,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "exact-02",
+      "query_ms"
+    ],
+    "first": 44.385226999992256,
+    "second": 41.22295299998768,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "exact-03",
+      "query_ms"
+    ],
+    "first": 41.90160299998524,
+    "second": 40.70135799997843,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "exact-04",
+      "query_ms"
+    ],
+    "first": 40.78312699999742,
+    "second": 40.541988000029505,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "exact-05",
+      "query_ms"
+    ],
+    "first": 44.04912900000113,
+    "second": 42.742490999984284,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "exact-06",
+      "query_ms"
+    ],
+    "first": 41.60252200000514,
+    "second": 40.67098000001579,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "exact-07",
+      "query_ms"
+    ],
+    "first": 41.86711999999915,
+    "second": 40.698440999960894,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "exact-08",
+      "query_ms"
+    ],
+    "first": 44.474924000013516,
+    "second": 41.1872640000297,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "join-01",
+      "query_ms"
+    ],
+    "first": 40.350719000002755,
+    "second": 40.4472860000169,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "join-02",
+      "query_ms"
+    ],
+    "first": 43.34294499999913,
+    "second": 41.04488900003389,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "join-03",
+      "query_ms"
+    ],
+    "first": 39.049879000003784,
+    "second": 40.59787800002823,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "join-04",
+      "query_ms"
+    ],
+    "first": 47.66427399999884,
+    "second": 42.14345799999819,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "meaning-01",
+      "query_ms"
+    ],
+    "first": 46.31686299998705,
+    "second": 44.24118699995461,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "meaning-02",
+      "query_ms"
+    ],
+    "first": 43.81942000000549,
+    "second": 41.96006900002658,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "meaning-03",
+      "query_ms"
+    ],
+    "first": 44.55899800001362,
+    "second": 43.21208200002502,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "meaning-04",
+      "query_ms"
+    ],
+    "first": 48.26340299999998,
+    "second": 41.89758399999732,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "meaning-05",
+      "query_ms"
+    ],
+    "first": 42.8100029999996,
+    "second": 44.31093100004091,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "meaning-06",
+      "query_ms"
+    ],
+    "first": 43.91239199998154,
+    "second": 42.57746100000759,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "media-01",
+      "query_ms"
+    ],
+    "first": 44.22565100000497,
+    "second": 41.88253500001338,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "media-02",
+      "query_ms"
+    ],
+    "first": 43.36379100001864,
+    "second": 42.69610900001908,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "media-03",
+      "query_ms"
+    ],
+    "first": 41.045083000000204,
+    "second": 40.86756399999558,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "media-04",
+      "query_ms"
+    ],
+    "first": 43.67667899998651,
+    "second": 41.72009399997023,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "mixed-01",
+      "query_ms"
+    ],
+    "first": 39.68477399999415,
+    "second": 42.12714000001938,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "mixed-02",
+      "query_ms"
+    ],
+    "first": 40.810929000002716,
+    "second": 40.949096000019836,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "mixed-03",
+      "query_ms"
+    ],
+    "first": 41.4810110000019,
+    "second": 40.966773999997486,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "mixed-04",
+      "query_ms"
+    ],
+    "first": 46.781514999999274,
+    "second": 41.72957499997665,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "source-01",
+      "query_ms"
+    ],
+    "first": 39.79831699999181,
+    "second": 41.51571999997827,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "source-02",
+      "query_ms"
+    ],
+    "first": 40.20534400001452,
+    "second": 42.200306999973236,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "source-03",
+      "query_ms"
+    ],
+    "first": 39.48568500000249,
+    "second": 41.02071699998078,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "source-04",
+      "query_ms"
+    ],
+    "first": 43.27386000002775,
+    "second": 42.21976799999538,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "source-05",
+      "query_ms"
+    ],
+    "first": 42.23913799999934,
+    "second": 40.921428999979526,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "source-06",
+      "query_ms"
+    ],
+    "first": 38.7985879999988,
+    "second": 41.0920209999972,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "source-07",
+      "query_ms"
+    ],
+    "first": 40.12435900000355,
+    "second": 40.39412299999867,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "cold",
+      "source-08",
+      "query_ms"
+    ],
+    "first": 40.64729899999975,
+    "second": 41.86468199998217,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "resource",
+      "",
+      "idle_cpu_s"
+    ],
+    "first": 0.0,
+    "second": 0.0,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "resource",
+      "",
+      "idle_ms"
+    ],
+    "first": 10000.556191999998,
+    "second": 10000.568236999981,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "resource",
+      "",
+      "idle_peak_mib"
+    ],
+    "first": 0.0,
+    "second": 0.0,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "resource",
+      "",
+      "index_bytes"
+    ],
+    "first": 0,
+    "second": 0,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "resource",
+      "",
+      "index_cpu_s"
+    ],
+    "first": 0.0,
+    "second": 0.0,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "resource",
+      "",
+      "index_ms"
+    ],
+    "first": 0,
+    "second": 0,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "resource",
+      "",
+      "index_peak_mib"
+    ],
+    "first": 0.0,
+    "second": 0.0,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "exact-01",
+      "query_ms"
+    ],
+    "first": 8.327618000009807,
+    "second": 6.000129999961246,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "exact-02",
+      "query_ms"
+    ],
+    "first": 8.957876000010856,
+    "second": 6.666985000038039,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "exact-03",
+      "query_ms"
+    ],
+    "first": 8.295588999999381,
+    "second": 5.981602000019848,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "exact-04",
+      "query_ms"
+    ],
+    "first": 8.379848999993555,
+    "second": 5.952746999980718,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "exact-05",
+      "query_ms"
+    ],
+    "first": 9.303645999978016,
+    "second": 6.618643000024349,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "exact-06",
+      "query_ms"
+    ],
+    "first": 8.477100999982667,
+    "second": 6.103463999977521,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "exact-07",
+      "query_ms"
+    ],
+    "first": 9.361098999988826,
+    "second": 6.62028200002851,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "exact-08",
+      "query_ms"
+    ],
+    "first": 9.052041000018107,
+    "second": 6.285730000001877,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "join-01",
+      "query_ms"
+    ],
+    "first": 8.438105000038831,
+    "second": 6.228921999991144,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "join-02",
+      "query_ms"
+    ],
+    "first": 9.11262900001475,
+    "second": 6.332455000006121,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "join-03",
+      "query_ms"
+    ],
+    "first": 8.466427999998416,
+    "second": 6.031377999988763,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "join-04",
+      "query_ms"
+    ],
+    "first": 9.113366999997652,
+    "second": 6.330375999993976,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "meaning-01",
+      "query_ms"
+    ],
+    "first": 11.274652000004437,
+    "second": 8.405325000012454,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "meaning-02",
+      "query_ms"
+    ],
+    "first": 10.30501500000014,
+    "second": 8.108886999991682,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "meaning-03",
+      "query_ms"
+    ],
+    "first": 10.625812000000678,
+    "second": 7.979542000015272,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "meaning-04",
+      "query_ms"
+    ],
+    "first": 10.734594999995295,
+    "second": 7.785248000004685,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "meaning-05",
+      "query_ms"
+    ],
+    "first": 10.726339999997947,
+    "second": 8.059223999993037,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "meaning-06",
+      "query_ms"
+    ],
+    "first": 10.638194999998518,
+    "second": 7.912500000031741,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "media-01",
+      "query_ms"
+    ],
+    "first": 9.386059000007663,
+    "second": 6.882436000012149,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "media-02",
+      "query_ms"
+    ],
+    "first": 10.03582999999253,
+    "second": 7.339659999985315,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "media-03",
+      "query_ms"
+    ],
+    "first": 9.517171000027247,
+    "second": 6.909054999994169,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "media-04",
+      "query_ms"
+    ],
+    "first": 9.236753999999792,
+    "second": 6.603261999998722,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "mixed-01",
+      "query_ms"
+    ],
+    "first": 8.436331999995161,
+    "second": 6.163974999992661,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "mixed-02",
+      "query_ms"
+    ],
+    "first": 8.827381999992667,
+    "second": 6.726931000002878,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "mixed-03",
+      "query_ms"
+    ],
+    "first": 9.201518000004683,
+    "second": 6.522692000032748,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "mixed-04",
+      "query_ms"
+    ],
+    "first": 9.143640000004893,
+    "second": 6.538228000010804,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "source-01",
+      "query_ms"
+    ],
+    "first": 8.775814999999909,
+    "second": 6.360669000002872,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "source-02",
+      "query_ms"
+    ],
+    "first": 8.505964999983462,
+    "second": 6.106063000004269,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "source-03",
+      "query_ms"
+    ],
+    "first": 8.533282000001918,
+    "second": 6.153480000023137,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "source-04",
+      "query_ms"
+    ],
+    "first": 9.0386199999557,
+    "second": 6.677833999987115,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "source-05",
+      "query_ms"
+    ],
+    "first": 8.59521800003904,
+    "second": 6.982354000001578,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "source-06",
+      "query_ms"
+    ],
+    "first": 8.560694000003366,
+    "second": 6.2602069999968535,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "source-07",
+      "query_ms"
+    ],
+    "first": 8.714480000001856,
+    "second": 6.055213999957232,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "rg",
+      "warm",
+      "source-08",
+      "query_ms"
+    ],
+    "first": 8.56640499999628,
+    "second": 6.423914999970748,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "exact-01",
+      "query_ms"
+    ],
+    "first": 105.673620999994,
+    "second": 95.03975399996989,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "exact-02",
+      "query_ms"
+    ],
+    "first": 98.13659499999972,
+    "second": 94.4338389999757,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "exact-03",
+      "query_ms"
+    ],
+    "first": 98.58105000000705,
+    "second": 95.71720299999242,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "exact-04",
+      "query_ms"
+    ],
+    "first": 90.07049900003494,
+    "second": 96.82749500001364,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "exact-05",
+      "query_ms"
+    ],
+    "first": 98.26048400000786,
+    "second": 98.1538750000368,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "exact-06",
+      "query_ms"
+    ],
+    "first": 94.58523600000035,
+    "second": 97.13000200002853,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "exact-07",
+      "query_ms"
+    ],
+    "first": 97.05565199999455,
+    "second": 97.02237099998001,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "exact-08",
+      "query_ms"
+    ],
+    "first": 89.58076099999346,
+    "second": 92.62544699998898,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "join-01",
+      "query_ms"
+    ],
+    "first": 92.27684299999339,
+    "second": 94.0109800000073,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "join-02",
+      "query_ms"
+    ],
+    "first": 90.66260100001955,
+    "second": 95.13122499998872,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "join-03",
+      "query_ms"
+    ],
+    "first": 101.12077300000522,
+    "second": 96.55956599999627,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "join-04",
+      "query_ms"
+    ],
+    "first": 96.05720499999393,
+    "second": 95.35718099999713,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "meaning-01",
+      "query_ms"
+    ],
+    "first": 93.884595999981,
+    "second": 95.08886999998367,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "meaning-02",
+      "query_ms"
+    ],
+    "first": 100.06167599999571,
+    "second": 97.21050900003547,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "meaning-03",
+      "query_ms"
+    ],
+    "first": 99.97050699999477,
+    "second": 95.87362700000313,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "meaning-04",
+      "query_ms"
+    ],
+    "first": 97.99840699999152,
+    "second": 96.95374900002207,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "meaning-05",
+      "query_ms"
+    ],
+    "first": 102.40784100000155,
+    "second": 96.82227199999716,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "meaning-06",
+      "query_ms"
+    ],
+    "first": 95.17456700001503,
+    "second": 98.78357700000606,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "media-01",
+      "query_ms"
+    ],
+    "first": 95.97387399999491,
+    "second": 94.84036800000695,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "media-02",
+      "query_ms"
+    ],
+    "first": 97.51348400001802,
+    "second": 97.21669100002828,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "media-03",
+      "query_ms"
+    ],
+    "first": 94.62608399999795,
+    "second": 94.33616399996936,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "media-04",
+      "query_ms"
+    ],
+    "first": 103.73904900001207,
+    "second": 95.34039900000835,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "mixed-01",
+      "query_ms"
+    ],
+    "first": 104.12452200000644,
+    "second": 96.30690500000583,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "mixed-02",
+      "query_ms"
+    ],
+    "first": 98.01381299999434,
+    "second": 98.05032499997424,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "mixed-03",
+      "query_ms"
+    ],
+    "first": 95.65308599999867,
+    "second": 97.01914300001135,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "mixed-04",
+      "query_ms"
+    ],
+    "first": 96.76761299999725,
+    "second": 92.41950000000543,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "source-01",
+      "query_ms"
+    ],
+    "first": 106.68333600000324,
+    "second": 95.13370199999827,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "source-02",
+      "query_ms"
+    ],
+    "first": 101.8401340000139,
+    "second": 98.1625140000233,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "source-03",
+      "query_ms"
+    ],
+    "first": 95.71900899999264,
+    "second": 97.00736199999938,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "source-04",
+      "query_ms"
+    ],
+    "first": 97.8946459999861,
+    "second": 97.86007400003882,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "source-05",
+      "query_ms"
+    ],
+    "first": 103.30308600001104,
+    "second": 98.65106400002333,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "source-06",
+      "query_ms"
+    ],
+    "first": 104.59087999998928,
+    "second": 97.99308999998857,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "source-07",
+      "query_ms"
+    ],
+    "first": 96.17466199998148,
+    "second": 97.89198699999702,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "cold",
+      "source-08",
+      "query_ms"
+    ],
+    "first": 92.55752400002848,
+    "second": 98.39180500000566,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "exact-01",
+      "query_ms"
+    ],
+    "first": 24.222315000002936,
+    "second": 21.150294999984,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "exact-02",
+      "query_ms"
+    ],
+    "first": 24.250404999975217,
+    "second": 20.709997000039948,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "exact-03",
+      "query_ms"
+    ],
+    "first": 24.82427799998277,
+    "second": 20.80307400001402,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "exact-04",
+      "query_ms"
+    ],
+    "first": 24.446855000007872,
+    "second": 20.8408400000053,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "exact-05",
+      "query_ms"
+    ],
+    "first": 24.565444000003822,
+    "second": 21.03281600000173,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "exact-06",
+      "query_ms"
+    ],
+    "first": 24.980010999996693,
+    "second": 21.179787999983546,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "exact-07",
+      "query_ms"
+    ],
+    "first": 24.054448000001116,
+    "second": 20.83795799998711,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "exact-08",
+      "query_ms"
+    ],
+    "first": 24.288227999988976,
+    "second": 21.3443059999463,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "join-01",
+      "query_ms"
+    ],
+    "first": 24.18647100000726,
+    "second": 21.639835000001995,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "join-02",
+      "query_ms"
+    ],
+    "first": 24.580763000003003,
+    "second": 21.155813999996553,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "join-03",
+      "query_ms"
+    ],
+    "first": 25.42606299999761,
+    "second": 22.09946199997148,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "join-04",
+      "query_ms"
+    ],
+    "first": 25.828285999978107,
+    "second": 22.188462000030995,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "meaning-01",
+      "query_ms"
+    ],
+    "first": 24.305625000010878,
+    "second": 20.84977500001628,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "meaning-02",
+      "query_ms"
+    ],
+    "first": 24.505030999989685,
+    "second": 20.890790999999354,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "meaning-03",
+      "query_ms"
+    ],
+    "first": 24.900901999998837,
+    "second": 21.29384699998127,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "meaning-04",
+      "query_ms"
+    ],
+    "first": 24.797919999997475,
+    "second": 21.130049999953826,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "meaning-05",
+      "query_ms"
+    ],
+    "first": 24.547670999993443,
+    "second": 21.023026000023037,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "meaning-06",
+      "query_ms"
+    ],
+    "first": 24.174903999949038,
+    "second": 21.420394000017495,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "media-01",
+      "query_ms"
+    ],
+    "first": 24.532011000019338,
+    "second": 20.859182999998893,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "media-02",
+      "query_ms"
+    ],
+    "first": 25.179782000009254,
+    "second": 21.158526000021993,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "media-03",
+      "query_ms"
+    ],
+    "first": 24.31223800002158,
+    "second": 20.864742000014758,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "media-04",
+      "query_ms"
+    ],
+    "first": 24.853564000011374,
+    "second": 20.767373000012412,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "mixed-01",
+      "query_ms"
+    ],
+    "first": 27.12933000003659,
+    "second": 21.919424000003573,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "mixed-02",
+      "query_ms"
+    ],
+    "first": 25.306478000004518,
+    "second": 21.720671999958086,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "mixed-03",
+      "query_ms"
+    ],
+    "first": 25.448132999997597,
+    "second": 22.179860999983703,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "mixed-04",
+      "query_ms"
+    ],
+    "first": 24.78991600000313,
+    "second": 21.608366999998907,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "source-01",
+      "query_ms"
+    ],
+    "first": 26.634790000002795,
+    "second": 21.943183000018962,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "source-02",
+      "query_ms"
+    ],
+    "first": 26.075105000003873,
+    "second": 21.43990899998016,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "source-03",
+      "query_ms"
+    ],
+    "first": 25.381548999973802,
+    "second": 21.16494199998442,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "source-04",
+      "query_ms"
+    ],
+    "first": 25.666080000007696,
+    "second": 21.606875000031778,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "source-05",
+      "query_ms"
+    ],
+    "first": 24.44323499997836,
+    "second": 21.553509000000304,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "source-06",
+      "query_ms"
+    ],
+    "first": 25.48725399998375,
+    "second": 21.378991000005954,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "source-07",
+      "query_ms"
+    ],
+    "first": 24.54443699997455,
+    "second": 21.398181999984445,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "sd-oracle",
+      "warm",
+      "source-08",
+      "query_ms"
+    ],
+    "first": 25.38258700002416,
+    "second": 21.746335000017325,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "exact-01",
+      "query_ms"
+    ],
+    "first": 30.626821999987897,
+    "second": 30.16238399999338,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "exact-02",
+      "query_ms"
+    ],
+    "first": 30.782128000026887,
+    "second": 29.847182999958477,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "exact-03",
+      "query_ms"
+    ],
+    "first": 29.716379999996434,
+    "second": 30.390474999990147,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "exact-04",
+      "query_ms"
+    ],
+    "first": 30.269954999994297,
+    "second": 30.308950999994977,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "exact-05",
+      "query_ms"
+    ],
+    "first": 32.162658000004285,
+    "second": 30.518940000035855,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "exact-06",
+      "query_ms"
+    ],
+    "first": 29.97063099999764,
+    "second": 30.152016999977604,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "exact-07",
+      "query_ms"
+    ],
+    "first": 30.119874000007485,
+    "second": 30.500164999978097,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "exact-08",
+      "query_ms"
+    ],
+    "first": 29.938550999986546,
+    "second": 30.400036000003183,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "join-01",
+      "query_ms"
+    ],
+    "first": 29.71451300001604,
+    "second": 30.15749600001527,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "join-02",
+      "query_ms"
+    ],
+    "first": 31.970502999996597,
+    "second": 29.658281000024544,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "join-03",
+      "query_ms"
+    ],
+    "first": 36.18184199999064,
+    "second": 36.00771400002145,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "join-04",
+      "query_ms"
+    ],
+    "first": 36.696915999996804,
+    "second": 37.07814099999496,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "meaning-01",
+      "query_ms"
+    ],
+    "first": 29.063046000004533,
+    "second": 31.45227900000691,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "meaning-02",
+      "query_ms"
+    ],
+    "first": 31.7143700000031,
+    "second": 30.12835399999858,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "meaning-03",
+      "query_ms"
+    ],
+    "first": 33.205248999991,
+    "second": 29.95890199997575,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "meaning-04",
+      "query_ms"
+    ],
+    "first": 30.675051000002895,
+    "second": 30.2085579999698,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "meaning-05",
+      "query_ms"
+    ],
+    "first": 31.329236999994237,
+    "second": 29.95519400002422,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "meaning-06",
+      "query_ms"
+    ],
+    "first": 30.144120000002772,
+    "second": 30.29812900001616,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "media-01",
+      "query_ms"
+    ],
+    "first": 26.799740000001293,
+    "second": 30.208354000023974,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "media-02",
+      "query_ms"
+    ],
+    "first": 35.010115000005726,
+    "second": 30.007010000019818,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "media-03",
+      "query_ms"
+    ],
+    "first": 27.95085799999697,
+    "second": 30.147554999985005,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "media-04",
+      "query_ms"
+    ],
+    "first": 30.262041000014506,
+    "second": 30.659517999993113,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "mixed-01",
+      "query_ms"
+    ],
+    "first": 34.798569000003,
+    "second": 37.82637599999816,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "mixed-02",
+      "query_ms"
+    ],
+    "first": 34.432163999994714,
+    "second": 36.06777799998895,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "mixed-03",
+      "query_ms"
+    ],
+    "first": 35.40193000000613,
+    "second": 36.69533499999034,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "mixed-04",
+      "query_ms"
+    ],
+    "first": 35.01137899999662,
+    "second": 36.91192400000887,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "source-01",
+      "query_ms"
+    ],
+    "first": 32.894297000012784,
+    "second": 37.41663300002074,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "source-02",
+      "query_ms"
+    ],
+    "first": 37.31680500000323,
+    "second": 36.32382399996459,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "source-03",
+      "query_ms"
+    ],
+    "first": 35.897495999989815,
+    "second": 36.536966999960896,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "source-04",
+      "query_ms"
+    ],
+    "first": 34.24223900000811,
+    "second": 37.14141099999324,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "source-05",
+      "query_ms"
+    ],
+    "first": 36.25766000001818,
+    "second": 37.04358000001662,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "source-06",
+      "query_ms"
+    ],
+    "first": 35.55984499999454,
+    "second": 36.583933000002844,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "source-07",
+      "query_ms"
+    ],
+    "first": 34.205189999994445,
+    "second": 36.10198500001616,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "cold",
+      "source-08",
+      "query_ms"
+    ],
+    "first": 36.15761900000791,
+    "second": 35.75484199996026,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "resource",
+      "",
+      "idle_cpu_s"
+    ],
+    "first": 0.039999999999999925,
+    "second": 0.030000000000000027,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "resource",
+      "",
+      "idle_ms"
+    ],
+    "first": 10000.629388000007,
+    "second": 10000.809335000014,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "resource",
+      "",
+      "idle_peak_mib"
+    ],
+    "first": 87.59375,
+    "second": 89.1484375,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "resource",
+      "",
+      "index_bytes"
+    ],
+    "first": 4749347,
+    "second": 4749337,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "resource",
+      "",
+      "index_cpu_s"
+    ],
+    "first": 0.54,
+    "second": 0.44,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "resource",
+      "",
+      "index_ms"
+    ],
+    "first": 2933.817557999987,
+    "second": 2970.96724000005,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "resource",
+      "",
+      "index_peak_mib"
+    ],
+    "first": 87.21875,
+    "second": 88.78515625,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "exact-01",
+      "query_ms"
+    ],
+    "first": 6.013460000005466,
+    "second": 5.660943999998835,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "exact-02",
+      "query_ms"
+    ],
+    "first": 6.00200799999584,
+    "second": 5.380782000003137,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "exact-03",
+      "query_ms"
+    ],
+    "first": 5.916928000004873,
+    "second": 5.70979100001523,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "exact-04",
+      "query_ms"
+    ],
+    "first": 6.233350000002247,
+    "second": 5.6912670000031085,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "exact-05",
+      "query_ms"
+    ],
+    "first": 6.25358799999276,
+    "second": 5.962865999975975,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "exact-06",
+      "query_ms"
+    ],
+    "first": 6.341581000000929,
+    "second": 5.484855000020161,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "exact-07",
+      "query_ms"
+    ],
+    "first": 6.147751000014523,
+    "second": 5.4814969999483765,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "exact-08",
+      "query_ms"
+    ],
+    "first": 6.18506000000707,
+    "second": 5.79667699997799,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "join-01",
+      "query_ms"
+    ],
+    "first": 6.299359999985654,
+    "second": 5.40115399996921,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "join-02",
+      "query_ms"
+    ],
+    "first": 5.9883229999968535,
+    "second": 5.654423000009956,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "join-03",
+      "query_ms"
+    ],
+    "first": 6.946432999995977,
+    "second": 6.634028999997099,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "join-04",
+      "query_ms"
+    ],
+    "first": 6.838867999988452,
+    "second": 6.79055599999856,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "meaning-01",
+      "query_ms"
+    ],
+    "first": 5.938475999982984,
+    "second": 5.474069999991116,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "meaning-02",
+      "query_ms"
+    ],
+    "first": 5.991297999997869,
+    "second": 5.419372000005751,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "meaning-03",
+      "query_ms"
+    ],
+    "first": 6.030520999985356,
+    "second": 5.533227000000807,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "meaning-04",
+      "query_ms"
+    ],
+    "first": 5.969489000023032,
+    "second": 5.529160999998339,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "meaning-05",
+      "query_ms"
+    ],
+    "first": 6.454770999994253,
+    "second": 5.558230000019648,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "meaning-06",
+      "query_ms"
+    ],
+    "first": 6.1467419999985395,
+    "second": 5.7432759999755945,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "media-01",
+      "query_ms"
+    ],
+    "first": 6.533031000003575,
+    "second": 5.6959660000188705,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "media-02",
+      "query_ms"
+    ],
+    "first": 6.0818639999808966,
+    "second": 5.5205419999992955,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "media-03",
+      "query_ms"
+    ],
+    "first": 6.059274999998365,
+    "second": 5.604085000015857,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "media-04",
+      "query_ms"
+    ],
+    "first": 6.192674000004672,
+    "second": 5.656063999992966,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "mixed-01",
+      "query_ms"
+    ],
+    "first": 6.482112000014695,
+    "second": 6.796567999998615,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "mixed-02",
+      "query_ms"
+    ],
+    "first": 6.811723999987862,
+    "second": 6.298646999994162,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "mixed-03",
+      "query_ms"
+    ],
+    "first": 6.989801000003126,
+    "second": 6.6788739999879,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "mixed-04",
+      "query_ms"
+    ],
+    "first": 6.763090000006855,
+    "second": 6.306224000013572,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "source-01",
+      "query_ms"
+    ],
+    "first": 6.737975999982382,
+    "second": 6.267568999987816,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "source-02",
+      "query_ms"
+    ],
+    "first": 6.637124999997468,
+    "second": 6.482023999978992,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "source-03",
+      "query_ms"
+    ],
+    "first": 6.678049000015562,
+    "second": 6.380328999966878,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "source-04",
+      "query_ms"
+    ],
+    "first": 7.038973999996756,
+    "second": 6.496469000012439,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "source-05",
+      "query_ms"
+    ],
+    "first": 6.743076999995878,
+    "second": 6.2167160000399235,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "source-06",
+      "query_ms"
+    ],
+    "first": 6.699315000005868,
+    "second": 6.2810489999947094,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "source-07",
+      "query_ms"
+    ],
+    "first": 6.970097000007058,
+    "second": 6.455340000002252,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  },
+  {
+    "measurement": [
+      "spacedrive",
+      "warm",
+      "source-08",
+      "query_ms"
+    ],
+    "first": 6.68845100000226,
+    "second": 6.231081999999333,
+    "first_flagged": 0,
+    "second_flagged": 0,
+    "order": "same"
+  }
+]

@@ -88,34 +88,37 @@ GrepMesh or Spacedrive.
 
 ## Public four-column machine benchmark
 
+See the [published reference run and its same-commit rerun](results/53071833167/README.md)
+for complete tables, raw observations, and the comparison.
+
 Run [Public machine benchmark](../.github/workflows/bench-machine.yml) via
-\`workflow_dispatch\` **after the workflow is on the default branch**:
+`workflow_dispatch` **after the workflow is on the default branch**:
 
-\`\`\`sh
+```sh
 gh workflow run bench-machine.yml
-# After attempt 1 completes, rerun the same dispatch at the same commit:
-gh run rerun RUN_ID
-# After attempt 2 completes, download each attempt separately:
+# Save attempt 1's artifact when it completes, before requesting a rerun:
 gh run download RUN_ID -n machine-benchmark-RUN_ID-1 -D /tmp/bench-run-1
+gh run rerun RUN_ID
+# Download attempt 2's artifact when it completes:
 gh run download RUN_ID -n machine-benchmark-RUN_ID-2 -D /tmp/bench-run-2
-\`\`\`
+```
 
-Open \`table.md\` in the artifact. Use the artifact directory containing that
-file for comparison (when \`gh run download\` creates a subdirectory, use the
+Open `table.md` in the artifact. Use the artifact directory containing that
+file for comparison (when `gh run download` creates a subdirectory, use the
 subdirectory):
 
-\`\`\`sh
+```sh
 python3 bench/render_machine.py FIRST_ARTIFACT --compare SECOND_ARTIFACT > comparison.json
-\`\`\`
+```
 
 Compare per-question latency medians from successful, complete replies (cold
 and warm separately) and resource medians. Failed or incomplete replies are
 counted separately. A ratio of 10× or more is a different order; zero baselines
 and unavailable measurements are explicit. Also inspect the raw ranks and
 diagnostics: timings alone are not evidence of equivalent retrieval. Commit
-the two runs' \`runner.json\`, \`versions.txt\`, digest lists, \`queries.jsonl\`,
-\`resources.jsonl\`, \`federation.jsonl\`, \`errors.jsonl\`, and \`table.md\`, plus
-the comparison, under \`bench/results/\`. Do not commit logs or binary
+the two runs' `runner.json`, `versions.txt`, digest lists, `queries.jsonl`,
+`resources.jsonl`, `federation.jsonl`, `errors.jsonl`, and `table.md`, plus
+the comparison, under `bench/results/`. Do not commit logs or binary
 archives. Do not copy the files from failed runs as if they were successful.
 
 ### Setup and comparability
@@ -127,15 +130,15 @@ archives. Do not copy the files from failed runs as if they were successful.
   finishes initial indexing before the next starts. All state is fresh and
   private to the run; no Spacedrive project writes.
 - All arms use the unchanged data and questions from answer-key commit
-  \`f796b6c\`, pass the same literal query and return at most 100 results.
+  `f796b6c`, pass the same literal query and return at most 100 results.
   The corpus is identical; source access intentionally differs as specified
   above. Ripgrep scans all three roots. GrepMesh's files source sees **only**
-  \`alder\` and \`birch\` via two loopback instances with separate indexes.
-  Spacedrive sees **only** \`cove\`. Neither single-source arm gets the other
+  `alder` and `birch` via two loopback instances with separate indexes.
+  Spacedrive sees **only** `cove`. Neither single-source arm gets the other
   arm's root as a fallback.
 - Ripgrep uses fixed-string, case-insensitive path and content matching.
-  It uses \`rg --files\` and \`rg --null-data\` for relative path matches, then
-  \`rg --files-with-matches\` for content. Both lists are path-sorted, with
+  It uses `rg --files` and `rg --null-data` for relative path matches, then
+  `rg --files-with-matches` for content. Both lists are path-sorted, with
   unique name matches before unique content-only matches, not a relevance
   model. It has no persistent index or idle process.
 - Spacedrive alone uses the newest Linux nightly identified by the upstream
@@ -146,19 +149,19 @@ archives. Do not copy the files from failed runs as if they were successful.
   The combined arm uses the earlier Linux beta verified against the adapter
   in [#216](https://github.com/megamen32/grepmesh/pull/216). Both use the
   [upstream native CLI instructions](https://github.com/spacedriveapp/spacedrive/blob/628114d17c1789bdcccabf1991c5f14793d921a4/docs/cli/linux-deployment.mdx#native-binary-deployment):
-  install as adjacent \`sd-cli\` and \`sd-daemon\`, private \`--data-dir\`, \`start --foreground
-  --no-default-sources\`, a selected library named \`Benchmark\`, and
-  \`sources track --in-library\` for just \`cove\`. The artifact records saved
-  source settings and the index job result. Standalone uses \`sd search
-  files --mode normal\` with relevance descending; combined uses the
-  unchanged GrepMesh STDIO \`search.files\` adapter. This is a fixed file
+  install as adjacent `sd-cli` and `sd-daemon`, private `--data-dir`, `start --foreground
+  --no-default-sources`, a selected library named `Benchmark`, and
+  `sources track --in-library` for just `cove`. The artifact records saved
+  source settings and the index job result. Standalone uses `sd search
+  files --mode normal` with relevance descending; combined uses the
+  unchanged GrepMesh STDIO `search.files` adapter. This is a fixed file
   retrieval comparison, not a sweep of each product's optional content,
   OCR, semantic, visual, or query-rewriting features. OCR and STT are
   disabled in GrepMesh, and no models are downloaded.
-- Versions and SHA-256 digests are recorded in \`bench/fetch_machine.sh\`.
+- Versions and SHA-256 digests are recorded in `bench/fetch_machine.sh`.
   The upstream Actions archives are public but download may require a token
   with Actions read access to that repository. The workflow tries its
-  GitHub token (or an optional \`SPACEDRIVE_ARTIFACT_READ_TOKEN\`) first, then
+  GitHub token (or an optional `SPACEDRIVE_ARTIFACT_READ_TOKEN`) first, then
   uses the public nightly.link redirect to the same pinned run archive. Both
   paths require the GitHub-published ZIP digest before extraction. These
   archives expire upstream in March 2027; preserve the verified archives before expiration to replay
