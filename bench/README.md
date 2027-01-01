@@ -140,9 +140,9 @@ archives. Do not copy the files from failed runs as if they were successful.
   model. It has no persistent index or idle process.
 - Spacedrive alone uses the newest Linux nightly identified by the upstream
   [nightly release](https://github.com/spacedriveapp/spacedrive/releases/tag/nightly)
-  when this setup was frozen (2026-12-31). The rolling release was missing the
-  Linux executables at inspection; the runner uses the Linux CI archive for
-  that exact commit, not the stable 0.4.3 desktop release or a moving tag.
+  when this setup was frozen (2027-01-01 UTC, commit `c73c4d4f4308`). The
+  runner uses the checksummed Linux CI archive from that same successful
+  nightly run, not the stable 0.4.3 desktop release or a moving tag.
   The combined arm uses the earlier Linux beta verified against the adapter
   in [#216](https://github.com/megamen32/grepmesh/pull/216). Both use the
   [upstream native CLI instructions](https://github.com/spacedriveapp/spacedrive/blob/628114d17c1789bdcccabf1991c5f14793d921a4/docs/cli/linux-deployment.mdx#native-binary-deployment):
