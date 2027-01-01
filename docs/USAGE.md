@@ -142,6 +142,26 @@ A worktree is offered only when its branch is merged (squash merges count) or fu
 "disk_usage": {"roots": ["/"], "exclude_globs": ["/var/lib/docker"], "pause_io_pressure": 25, "stop_io_pressure": 50}
 ```
 
+### Equal files and folders
+
+Use \`disk_usage {"host":"local","copies":true}\` for this machine or
+\`disk_usage {"host":"*","copies":true}\` to compare connected machines.
+Set \`disk_usage.copy_roots\` on each participating machine to the specific
+directories whose names disk-usage callers are allowed to see. These must be
+under \`disk_usage.roots\`; \`exclude_globs\` still apply. Copy scans are off by
+default. They do not change source files or return file contents.
+
+Files and whole folders over 10 MB by default (\`disk_usage.copy_min_bytes\`)
+are compared by size, end samples, then full contents. Folder comparison
+also checks relative names, small files, and empty subfolders. Hashes are
+cached against size and modification time. Check \`partial\` and \`host_status\`
+before treating an empty result as proof that no copies exist.
+
+Each group's \`reclaimable_bytes\` is a lower bound for keeping its first
+member. Hard links and shared extents do not add reclaimable space; where
+private extents cannot be verified, they are not credited. File and folder
+groups can overlap, so don't add their byte counts together.
+
 ### Cloud disks
 
 Any cloud that [rclone](https://rclone.org/overview/) can reach is added by its rclone name:

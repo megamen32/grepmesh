@@ -49,6 +49,7 @@ async fn copies_across_hosts_with_real_folders() {
         .with_disk_usage(DiskUsageConfig {
             roots: vec![root.to_owned()],
             copy_roots: vec![root.to_owned()],
+            exclude_globs: vec![root.join("excluded").to_str().unwrap().into()],
             snapshot_dir: fixture.path().join(format!("{id}-cache")),
             ..Default::default()
         })
@@ -96,6 +97,17 @@ async fn copies_across_hosts_with_real_folders() {
     let found = ask("initial-copies").await;
     edit_middle(&right_copy.join("data"), data.len(), b'!');
     let after = ask("after-middle-edit").await;
+
+    // An identical folder outside the caller-visible view must not appear
+    // even when a peer returns a partial answer.
+    std::fs::create_dir_all(right.join("excluded")).unwrap();
+    std::fs::rename(&right_copy, right.join("excluded/private-copy")).unwrap();
+    edit_middle(
+        &right.join("excluded/private-copy/data"),
+        data.len(),
+        data[data.len() / 2],
+    );
+    let excluded = ask("after-excluding-private-copy").await;
     shutdown.send(()).unwrap();
     peer_task.await.unwrap().unwrap();
 
@@ -114,15 +126,15 @@ async fn copies_across_hosts_with_real_folders() {
             .zip([("left", &left_copy), ("right", &right_copy)])
         {
             assert_eq!(member["host"], host);
-            assert_eq!(
-                member["path"],
-                format!("{}{suffix}", copy.canonicalize().unwrap().display())
-            );
+            assert_eq!(member["path"], format!("{}{suffix}", copy.display()));
         }
         assert_eq!(group["reclaimable_bytes"], bytes, "{group:?}");
     }
     assert!(!after.partial, "{:?}", after.data);
     assert_eq!(after.data["copies"]["groups"], json!([]));
+    assert!(excluded.partial, "{:?}", excluded.data);
+    assert_eq!(excluded.data["copies"]["groups"], json!([]));
+    assert!(!excluded.data.to_string().contains("private-copy"));
 }
 
 fn edit_middle(path: &Path, size: usize, byte: u8) {

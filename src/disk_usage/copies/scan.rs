@@ -24,7 +24,6 @@ struct FileNode {
     relative: Vec<u8>,
     size: u64,
     changed: u128,
-    private_bytes: u64,
     identity: String,
 }
 
@@ -42,7 +41,6 @@ struct Candidate {
     path: PathBuf,
     logical_bytes: u64,
     revision: String,
-    private_bytes: u64,
     shape: String,
     files: Vec<FileNode>,
     directories: Vec<Vec<u8>>,
@@ -123,7 +121,6 @@ pub(crate) fn probe(config: &DiskUsageConfig, stage: &Stage, deadline: Instant) 
                     path: file.path.clone(),
                     logical_bytes: file.size,
                     revision: file.changed.to_string(),
-                    private_bytes: file.private_bytes,
                     shape: format!("file:{}", file.size),
                     files: vec![file.clone()],
                     directories: Vec::new(),
@@ -205,7 +202,7 @@ pub(crate) fn probe(config: &DiskUsageConfig, stage: &Stage, deadline: Instant) 
                     logical_bytes: candidate.logical_bytes,
                     hash,
                     path: candidate.path.to_string_lossy().into_owned(),
-                    private_bytes: Some(candidate.private_bytes),
+                    private_bytes: private_total(candidate.files.iter().map(observe_private_bytes)),
                 });
             }
             Probe {
@@ -256,15 +253,11 @@ fn folder_candidate(
         update_name(&mut revision, name);
         revision.update(changed.to_le_bytes());
     }
-    let private_bytes = member_files
-        .iter()
-        .fold(0u64, |sum, file| sum.saturating_add(file.private_bytes));
     Some(Candidate {
         kind: Kind::Folder,
         path: directory.path.clone(),
         logical_bytes,
         revision: format!("{:x}", revision.finalize()),
-        private_bytes,
         shape: format!("folder:{logical_bytes}:{}", member_files.len()),
         files: member_files,
         directories: child_dirs.into_iter().map(|(name, _)| name).collect(),
@@ -295,7 +288,6 @@ fn collect(
             relative: Vec::new(),
             size: metadata.len(),
             changed: changed(&metadata),
-            private_bytes: allocated(&metadata, path),
             identity: identity(&metadata, path),
         });
         return Ok(());
@@ -365,29 +357,41 @@ fn changed(meta: &fs::Metadata) -> u128 {
     }
 }
 
-fn allocated(meta: &fs::Metadata, _path: &Path) -> u64 {
-    #[cfg(unix)]
+fn private_total(observations: impl Iterator<Item = Option<u64>>) -> Option<u64> {
+    observations.flatten().reduce(u64::saturating_add)
+}
+
+// Observe allocation only after a candidate reaches full verification. The
+// size and end-sample passes need no extent queries.
+#[cfg(target_os = "linux")]
+fn observe_private_bytes(node: &FileNode) -> Option<u64> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&node.path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file()
+        || identity(&metadata, &node.path) != node.identity
+        || metadata.len() != node.size
+        || changed(&metadata) != node.changed
     {
-        use std::os::unix::fs::MetadataExt;
-        // An entry with other links cannot independently release blocks.
-        if meta.nlink() > 1 {
-            return 0;
-        }
+        return None;
     }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::MetadataExt;
-        return shared_extent_free_bytes(_path)
-            .unwrap_or(0)
-            .min(meta.blocks().saturating_mul(512));
+    // Entries with other hard links cannot independently release blocks.
+    if metadata.nlink() > 1 || metadata.blocks() == 0 {
+        return Some(0);
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = meta;
-        // Without extent-sharing information, do not claim that deleting
-        // a possible clone would free any space.
-        0
-    }
+    Some(shared_extent_free_bytes(&file)?.min(metadata.blocks().saturating_mul(512)))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn observe_private_bytes(_node: &FileNode) -> Option<u64> {
+    // Without extent-sharing information, do not claim that deleting
+    // a possible clone would free any space.
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -417,12 +421,11 @@ struct Fiemap {
 /// Return the known private subset of the first batch of extents. Unsupported
 /// filesystems return `None`; an allocation without evidence is not credited.
 #[cfg(target_os = "linux")]
-fn shared_extent_free_bytes(path: &Path) -> Option<u64> {
-    use std::{fs::File, os::fd::AsRawFd};
+fn shared_extent_free_bytes(file: &fs::File) -> Option<u64> {
+    use std::os::fd::AsRawFd;
     const FS_IOC_FIEMAP: libc::c_ulong = 0xc020_660b;
     // Skip extents that are unknown, delayed, encoded, or shared.
     const NOT_KNOWN_PRIVATE: u32 = 0x0000_0002 | 0x0000_0004 | 0x0000_0008 | 0x0000_2000;
-    let file = File::open(path).ok()?;
     let mut map = Fiemap {
         start: 0,
         length: u64::MAX,
@@ -658,6 +661,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn copies_private_total_credits_only_observed_private_bytes() {
+        for (observations, total) in [
+            ([None, None, None], None),
+            ([None, Some(0), None], Some(0)),
+            ([Some(1024), None, Some(512)], Some(1536)),
+        ] {
+            assert_eq!(private_total(observations.into_iter()), total);
+        }
+    }
+
+    #[test]
     fn copies_roots_respect_visible_disks_and_exclusions() {
         let roots = [PathBuf::from("/volume")];
         let excludes = GlobSetBuilder::new()
@@ -690,7 +704,6 @@ mod tests {
             relative: Vec::new(),
             size: 20,
             changed: 10,
-            private_bytes: 0,
             identity: "test".into(),
         };
         let old = folder_candidate(&directory, std::slice::from_ref(&file), &[], 19).unwrap();
