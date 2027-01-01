@@ -637,6 +637,7 @@ mod tests {
                     ready_roots: &ready,
                     persistent: Some(&index),
                     serving_existing,
+                    background_io: index.background_io.as_deref(),
                 },
                 None,
                 &mut 0,
