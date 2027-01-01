@@ -1,7 +1,7 @@
 //! The scan itself: measure, ask git about worktrees, save. Reads only; writes one snapshot.
 use super::{
     classify::{self, Kind},
-    cloud, pace,
+    cloud, indexed, pace,
     snapshot::{self, Candidate, Header, WorktreeState},
     walk,
     worktrees::{self, Verdict},
@@ -12,8 +12,10 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::{BufWriter, Write},
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const UNIT_FOLDERS: &[&str] = &[
@@ -29,6 +31,8 @@ pub fn run(config: &DiskUsageConfig) -> Result<()> {
         "disk_usage.roots and disk_usage.remotes are empty"
     );
     let exclude = globs(&config.exclude_globs)?;
+    fs::create_dir_all(&config.snapshot_dir)?;
+    let _lock = scan_lock(&config.snapshot_dir)?;
     let named = |(name, result): (String, Result<()>)| Some(format!("{name}: {:#}", result.err()?));
     // One disk that fails must not cost the others their fresh snapshot. The clouds have a
     // thread of their own: they wait for answers and don't touch the disks.
@@ -64,10 +68,88 @@ fn scan_disk(config: &DiskUsageConfig, root: &Path, exclude: &GlobSet) -> Result
     let host = Path::new(pace::HOST_PRESSURE);
     let mut turn = || pace::wait_for_turn(host, config.pause_io_pressure, config.stop_io_pressure);
     ensure!(turn(), "stopped: the host is busy");
-    let started = now();
-    let (entries, totals) = walk::walk(root, exclude, config.min_kib, &mut turn)?;
-    let candidates = find(&entries, &totals.git, &paths_in_use());
-    save(config, root, started, &entries, &totals, candidates)
+    scan_local(config, root, exclude, now(), &mut turn, 500)
+}
+
+fn scan_lock(dir: &Path) -> Result<fs::File> {
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("scan.lock"))?;
+    // The fd stays open for the entire run, including publication. The kernel releases it on kill.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(lock)
+}
+
+const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(30);
+
+fn checkpoint_due(first: bool, elapsed: Duration) -> bool {
+    first || elapsed >= CHECKPOINT_INTERVAL
+}
+
+fn write_checkpoint(path: &Path, state: &walk::Walk) -> Result<()> {
+    let temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    {
+        let mut out = BufWriter::new(temp.as_file());
+        serde_json::to_writer(&mut out, state)?;
+        out.flush()?;
+    }
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+fn scan_local(
+    config: &DiskUsageConfig,
+    root: &Path,
+    exclude: &GlobSet,
+    started: i64,
+    mut turn: impl FnMut() -> bool,
+    steps: usize,
+) -> Result<()> {
+    let dir = fs::canonicalize(&config.snapshot_dir)?;
+    let file = snapshot::file_for(&dir, root);
+    let checkpoint = file.with_extension("walk-v1");
+    let mut state = walk::Walk::open(
+        root,
+        config.min_kib,
+        &config.exclude_globs,
+        started,
+        &checkpoint,
+    )?;
+    let mut last = None::<Instant>;
+    loop {
+        let done = state.advance(exclude, &dir, steps);
+        if done || checkpoint_due(last.is_none(), last.map_or(Duration::ZERO, |t| t.elapsed())) {
+            write_checkpoint(&checkpoint, &state)?;
+            last = Some(Instant::now());
+        }
+        if done {
+            break;
+        }
+        if !turn() {
+            write_checkpoint(&checkpoint, &state)?;
+            bail!("stopped: the host is busy; scan checkpoint kept");
+        }
+    }
+    let candidates = find(&state.entries, &state.totals.git, &paths_in_use());
+    let mut header = Header::new(root, state.started, now(), &state.totals, candidates);
+    header.unreadable_entries = Some(state.totals.unreadable_entries);
+    header.excluded = Some(state.totals.excluded);
+    header.other_filesystems = Some(state.totals.other_filesystems);
+    header.min_kib = Some(config.min_kib);
+    indexed::write(&indexed::file_for(&file), &header, &state.entries)?;
+    fs::remove_file(checkpoint)?;
+    eprintln!(
+        "disk usage of {}: {} entries, {} unreadable folders, {} unreadable entries, started {}, finished {}",
+        root.display(), header.seen, header.unreadable, state.totals.unreadable_entries,
+        header.started, header.finished,
+    );
+    Ok(())
 }
 
 /// Small files are kept too: the list is the only way to find a cloud file by name.
@@ -323,6 +405,8 @@ mod tests {
             kib: 2048,
             changed: 0,
             dir: true,
+            files: None,
+            allocated_bytes: None,
         }
     }
 
@@ -435,8 +519,11 @@ mod tests {
             ..Default::default()
         };
         run(&config).unwrap();
-        let header =
-            snapshot::read_header(&snapshot::file_for(&config.snapshot_dir, &root)).unwrap();
+        let header = indexed::Reader::open(&snapshot::file_for(&config.snapshot_dir, &root))
+            .unwrap()
+            .unwrap()
+            .header_with_candidates()
+            .unwrap();
         let verdicts: Vec<_> = header
             .candidates
             .iter()
@@ -488,7 +575,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\nfor i in 1 2 3 4 5 6 7 8 9 10; do\n\
              [ -e '{}' ] && echo '[]' && exit 0\nsleep 1\ndone\nexit 3\n",
-            snapshot::file_for(&snapshot_dir, &root).display()
+            indexed::file_for(&snapshot::file_for(&snapshot_dir, &root)).display()
         );
         fs::write(&rclone, script).unwrap();
         fs::set_permissions(&rclone, fs::Permissions::from_mode(0o755)).unwrap();
@@ -513,6 +600,69 @@ mod tests {
     }
 
     #[test]
+    fn checkpoints_at_start_and_at_the_interval() {
+        for (first, elapsed, expected) in [
+            (true, 0, true),
+            (false, 0, false),
+            (false, 29, false),
+            (false, 30, true),
+        ] {
+            assert_eq!(
+                checkpoint_due(first, Duration::from_secs(elapsed)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_walk_resumes_and_publishes_indexed_folder_pages() {
+        use super::super::tool::{answer, Question};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("disk");
+        fs::create_dir_all(root.join("logs")).unwrap();
+        fs::write(root.join("logs/old.log"), vec![1u8; 64 << 10]).unwrap();
+        fs::write(root.join("notes"), vec![1u8; 128 << 10]).unwrap();
+        let config = DiskUsageConfig {
+            roots: vec![root.clone()],
+            snapshot_dir: temp.path().join("out"),
+            min_kib: 0,
+            ..Default::default()
+        };
+        fs::create_dir_all(&config.snapshot_dir).unwrap();
+        let input = globs(&[]).unwrap();
+        let path = root.to_str().unwrap();
+        let page = |offset| Question {
+            path: Some(path.into()),
+            limit: Some(1),
+            offset,
+            ..Default::default()
+        };
+        assert!(scan_local(&config, &root, &input, 100, || false, 1).is_err());
+        assert!(answer(&config, &page(0), 110).unwrap()["measured"]["age_seconds"].is_null());
+        scan_local(&config, &root, &input, 120, || true, 1).unwrap();
+        let first = answer(&config, &page(0), i64::MAX).unwrap();
+        assert_eq!(first["measured"]["started_at"], 100);
+        assert!(first["measured"]["age_seconds"].is_number());
+        assert_eq!(first["folder"]["file_count"], 2);
+        assert_eq!(first["folder"]["next_offset"], 1);
+        assert_eq!(
+            first["folder"]["children"][0]["path"],
+            format!("{path}/notes")
+        );
+        let second = answer(&config, &page(1), i64::MAX).unwrap();
+        assert_eq!(second["folder"]["children"][0]["kind"], "log");
+        assert_eq!(second["folder"]["children"][0]["file_count"], 1);
+        assert!(second["folder"]["children"][0]["changed_at"].is_number());
+        assert!(
+            second["folder"]["children"][0]["allocated_bytes"]
+                .as_u64()
+                .unwrap()
+                >= 64 << 10
+        );
+        assert!(second["folder"]["next_offset"].is_null());
+    }
+
+    #[test]
     fn a_scan_publishes_a_snapshot_that_the_reader_understands() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("disk");
@@ -526,8 +676,11 @@ mod tests {
             ..Default::default()
         };
         run(&config).unwrap();
-        let header =
-            snapshot::read_header(&snapshot::file_for(&config.snapshot_dir, &root)).unwrap();
+        let header = indexed::Reader::open(&snapshot::file_for(&config.snapshot_dir, &root))
+            .unwrap()
+            .unwrap()
+            .header_with_candidates()
+            .unwrap();
         assert_eq!(header.candidates.len(), 1);
         assert_eq!(header.candidates[0].kind, Kind::Dependencies);
     }

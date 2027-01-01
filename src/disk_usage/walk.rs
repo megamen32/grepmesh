@@ -1,86 +1,182 @@
-//! Measures one filesystem: allocated size and newest change of every big folder and file.
+//! Resumable, single-filesystem metadata walk. A checkpoint includes the DFS frontier,
+//! completed entries and hard-link accounting; all are committed together.
 use super::{Entry, Totals};
-use anyhow::{bail, Context, Result};
+use anyhow::{ensure, Context, Result};
 use globset::GlobSet;
-use std::{collections::HashSet, fs, os::unix::fs::MetadataExt, path::Path};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
 
-struct Walk<'a> {
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct Size {
+    blocks: u64,
+    changed: i64,
+    files: u64,
+}
+
+impl Size {
+    fn add(&mut self, other: Self) {
+        self.blocks = self.blocks.saturating_add(other.blocks);
+        self.changed = self.changed.max(other.changed);
+        self.files = self.files.saturating_add(other.files);
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Frame {
+    path: PathBuf,
+    size: Size,
+    pending: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Walk {
+    pub started: i64,
     device: u64,
-    exclude: &'a GlobSet,
+    inode: u64,
     min_kib: u64,
+    patterns: Vec<String>,
     hard_links: HashSet<u64>,
-    totals: Totals,
-    entries: Vec<Entry>,
-    may_continue: &'a mut dyn FnMut() -> bool,
+    pub totals: Totals,
+    pub entries: Vec<Entry>,
+    stack: Vec<Frame>,
 }
 
-/// Every `CHECK_EVERY` files the walk asks `may_continue`; false ends it with an error,
-/// so a half-measured disk is never published.
-const CHECK_EVERY: u64 = 5_000;
-
-pub fn walk(
-    root: &Path,
-    exclude: &GlobSet,
-    min_kib: u64,
-    may_continue: &mut dyn FnMut() -> bool,
-) -> Result<(Vec<Entry>, Totals)> {
-    let meta = fs::symlink_metadata(root).with_context(|| root.display().to_string())?;
-    let mut walk = Walk {
-        device: meta.dev(),
-        exclude,
-        min_kib,
-        hard_links: HashSet::new(),
-        totals: Totals::default(),
-        entries: Vec::new(),
-        may_continue,
-    };
-    walk.visit(root, &meta)?;
-    Ok((walk.entries, walk.totals))
-}
-
-impl Walk<'_> {
-    /// Returns 512-byte blocks and the newest change.
-    fn visit(&mut self, path: &Path, meta: &fs::Metadata) -> Result<(u64, i64)> {
-        self.totals.seen += 1;
-        if self.totals.seen.is_multiple_of(CHECK_EVERY) && !(self.may_continue)() {
-            bail!("stopped: the host is busy");
-        }
-        if is_git(path, meta.is_dir()) {
-            self.totals.git.push(path.to_owned());
-        }
-        let shared = !meta.is_dir() && meta.nlink() > 1;
-        let counted = !shared || self.hard_links.insert(meta.ino());
-        let mut blocks = if counted { meta.blocks() } else { 0 };
-        let mut changed = meta.mtime();
-        if meta.is_dir() {
-            match fs::read_dir(path) {
-                Ok(children) => {
-                    for child in children.flatten() {
-                        let child = child.path();
-                        // A file may vanish between listing and reading.
-                        let Ok(meta) = fs::symlink_metadata(&child) else {
-                            continue;
-                        };
-                        if meta.dev() != self.device || self.exclude.is_match(&child) {
-                            continue;
-                        }
-                        let (inside, newest) = self.visit(&child, &meta)?;
-                        blocks += inside;
-                        changed = changed.max(newest);
-                    }
+impl Walk {
+    pub fn open(
+        root: &Path,
+        min_kib: u64,
+        patterns: &[String],
+        started: i64,
+        checkpoint: &Path,
+    ) -> Result<Self> {
+        let meta = fs::symlink_metadata(root).with_context(|| root.display().to_string())?;
+        ensure!(
+            root.is_absolute() && root.to_str().is_some() && meta.is_dir(),
+            "scan root must be an absolute UTF-8 directory, not a symlink"
+        );
+        match fs::File::open(checkpoint) {
+            Ok(file) => {
+                let state: Self = serde_json::from_reader(std::io::BufReader::new(file))?;
+                if state.matches(meta.dev(), meta.ino(), min_kib, patterns) {
+                    return Ok(state);
                 }
-                Err(_) => self.totals.unreadable += 1,
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let mut state = Self {
+            started,
+            device: meta.dev(),
+            inode: meta.ino(),
+            min_kib,
+            patterns: patterns.into(),
+            hard_links: HashSet::new(),
+            totals: Totals::default(),
+            entries: Vec::new(),
+            stack: Vec::new(),
+        };
+        state.visit(root.to_owned(), &meta);
+        Ok(state)
+    }
+
+    fn matches(&self, device: u64, inode: u64, min_kib: u64, patterns: &[String]) -> bool {
+        (
+            self.device,
+            self.inode,
+            self.min_kib,
+            self.patterns.as_slice(),
+        ) == (device, inode, min_kib, patterns)
+    }
+
+    pub fn advance(&mut self, exclude: &GlobSet, state_dir: &Path, steps: usize) -> bool {
+        for _ in 0..steps {
+            let Some(frame) = self.stack.last_mut() else {
+                return true;
+            };
+            let Some(name) = frame.pending.pop() else {
+                let frame = self.stack.pop().unwrap();
+                self.finish(frame.path, frame.size, true);
+                continue;
+            };
+            let path = frame.path.join(name);
+            if path.starts_with(state_dir) || exclude.is_match(&path) {
+                self.totals.excluded += 1;
+                continue;
+            }
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.dev() == self.device => self.visit(path, &meta),
+                Ok(_) => self.totals.other_filesystems += 1,
+                Err(_) => self.totals.unreadable_entries += 1,
             }
         }
-        if blocks / 2 >= self.min_kib {
+        self.stack.is_empty()
+    }
+
+    fn visit(&mut self, path: PathBuf, meta: &fs::Metadata) {
+        self.totals.seen += 1;
+        if is_git(&path, meta.is_dir()) {
+            self.totals.git.push(path.clone());
+        }
+        let shared = !meta.is_dir() && meta.nlink() > 1;
+        let blocks = if !shared || self.hard_links.insert(meta.ino()) {
+            meta.blocks()
+        } else {
+            0
+        };
+        let size = Size {
+            blocks,
+            changed: meta.mtime(),
+            files: u64::from(meta.is_file()),
+        };
+        if !meta.is_dir() {
+            self.finish(path, size, false);
+            return;
+        }
+        let mut pending = Vec::new();
+        match fs::read_dir(&path) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry
+                        .ok()
+                        .and_then(|entry| entry.file_name().into_string().ok())
+                    {
+                        Some(name) => pending.push(name),
+                        None => self.totals.unreadable_entries += 1,
+                    }
+                }
+            }
+            Err(_) => self.totals.unreadable += 1,
+        }
+        self.stack.push(Frame {
+            path,
+            size,
+            pending,
+        });
+    }
+
+    fn finish(&mut self, path: PathBuf, size: Size, dir: bool) {
+        let root = self.stack.is_empty();
+        if let Some(parent) = self.stack.last_mut() {
+            parent.size.add(size);
+        }
+        if root || size.blocks / 2 >= self.min_kib {
             self.entries.push(Entry {
-                path: path.to_string_lossy().into_owned(),
-                kib: blocks / 2,
-                changed,
-                dir: meta.is_dir(),
+                path: path
+                    .into_os_string()
+                    .into_string()
+                    .expect("checked UTF-8 path"),
+                kib: size.blocks / 2,
+                changed: size.changed,
+                dir,
+                files: Some(size.files),
+                allocated_bytes: Some(size.blocks.saturating_mul(512)),
             });
         }
-        Ok((blocks, changed))
     }
 }
 
@@ -92,35 +188,48 @@ fn is_git(path: &Path, dir: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use globset::{Glob, GlobSetBuilder};
 
     #[test]
-    fn sums_folders_counts_hard_links_once_and_skips_excluded_names() {
-        let temp = tempfile::tempdir().unwrap();
-        let project = temp.path().join("project/node_modules");
-        fs::create_dir_all(&project).unwrap();
-        fs::create_dir_all(temp.path().join("private")).unwrap();
-        fs::write(project.join("big"), vec![7u8; 2 << 20]).unwrap();
-        fs::hard_link(project.join("big"), temp.path().join("same")).unwrap();
-        fs::write(temp.path().join("private/big"), vec![7u8; 2 << 20]).unwrap();
-        fs::write(temp.path().join("small"), b"x").unwrap();
-        let exclude = GlobSetBuilder::new()
-            .add(Glob::new("**/private").unwrap())
-            .build()
-            .unwrap();
-        let (entries, totals) = walk(temp.path(), &exclude, 1024, &mut || true).unwrap();
-        let kib = |suffix: &str| {
-            entries
-                .iter()
-                .find(|entry| entry.path.ends_with(suffix))
-                .map(|entry| entry.kib)
+    fn sums_subtree_size_and_uses_newest_change() {
+        for (changes, newest) in [([-4, -7, -5], -4), ([4, 9, 0], 9)] {
+            let mut size = Size {
+                blocks: 1,
+                changed: changes[0],
+                files: 0,
+            };
+            for changed in &changes[1..] {
+                size.add(Size {
+                    blocks: 2,
+                    changed: *changed,
+                    files: 1,
+                });
+            }
+            assert_eq!((size.blocks, size.changed, size.files), (5, newest, 2));
+        }
+    }
+
+    #[test]
+    fn checkpoint_identity_includes_mount_and_settings() {
+        let state = Walk {
+            started: 0,
+            device: 1,
+            inode: 2,
+            min_kib: 3,
+            patterns: vec!["a".into()],
+            hard_links: Default::default(),
+            totals: Default::default(),
+            entries: vec![],
+            stack: vec![],
         };
-        let root = entries.last().unwrap();
-        assert_eq!(root.path, temp.path().to_string_lossy());
-        assert!((2048..3000).contains(&root.kib), "{}", root.kib);
-        assert_eq!(kib("private"), None);
-        assert_eq!(kib("small"), None);
-        assert_eq!(totals.unreadable, 0);
+        for (device, inode, min, patterns, yes) in [
+            (1, 2, 3, vec!["a".into()], true),
+            (2, 2, 3, vec!["a".into()], false),
+            (1, 4, 3, vec!["a".into()], false),
+            (1, 2, 7, vec!["a".into()], false),
+            (1, 2, 3, vec![], false),
+        ] {
+            assert_eq!(state.matches(device, inode, min, &patterns), yes);
+        }
     }
 
     #[test]
@@ -134,15 +243,5 @@ mod tests {
         ] {
             assert_eq!(is_git(Path::new(path), dir), expected, "{path} {dir}");
         }
-    }
-
-    #[test]
-    fn a_refused_turn_is_an_error_not_a_short_list() {
-        let temp = tempfile::tempdir().unwrap();
-        for index in 0..CHECK_EVERY {
-            fs::write(temp.path().join(index.to_string()), b"").unwrap();
-        }
-        let none = GlobSet::empty();
-        assert!(walk(temp.path(), &none, 1024, &mut || false).is_err());
     }
 }

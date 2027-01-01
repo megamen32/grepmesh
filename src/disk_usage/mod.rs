@@ -7,6 +7,7 @@
 //! Nothing in this module deletes anything.
 pub mod classify;
 pub mod cloud;
+mod indexed;
 pub mod pace;
 pub mod query;
 #[cfg(unix)]
@@ -28,12 +29,19 @@ pub struct Entry {
     /// Newest change anywhere inside, unix seconds.
     pub changed: i64,
     pub dir: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocated_bytes: Option<u64>,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Totals {
     pub seen: u64,
     pub unreadable: u64,
+    pub unreadable_entries: u64,
+    pub excluded: u64,
+    pub other_filesystems: u64,
     /// Every `.git` (folder or file) and bare repository, however small.
     pub git: Vec<PathBuf>,
 }
