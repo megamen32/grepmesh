@@ -8,6 +8,10 @@ use std::{
     fs,
     io::Read,
     path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -202,6 +206,7 @@ impl LocalBackend {
                 );
             }
             let max_file_bytes = backend.limits.max_file_bytes.min(1024 * 1024);
+            let budget_reached = Arc::new(AtomicBool::new(false));
             let result = backend.index.visit_ranked_documents(
                 &terms,
                 &roots,
@@ -209,6 +214,7 @@ impl LocalBackend {
                 &backend.exclude_globs,
                 backend.limits.result_limit(Some(request.limit)),
                 deadline,
+                budget_reached.clone(),
                 |path, indexed_body| {
                     if Instant::now() >= deadline {
                         outcome.partial = true;
@@ -260,6 +266,8 @@ impl LocalBackend {
                 },
             );
             match result {
+                // The page's read budget ended the reading: what it read is the answer.
+                _ if budget_reached.load(Ordering::Relaxed) => outcome.truncated = true,
                 Ok(Some(true)) => {}
                 Ok(Some(false)) => {
                     outcome.partial = true;
@@ -1283,6 +1291,39 @@ mod tests {
             context_lines: 1,
             overall_timeout: Duration::from_secs(5),
         }
+    }
+
+    #[tokio::test]
+    async fn a_ranked_page_stops_at_its_read_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("local");
+        fs::create_dir(&root).unwrap();
+        let documents: Vec<_> = (0..200)
+            .map(|i| {
+                (
+                    root.join(format!("doc-{i:03}.rs")),
+                    format!("pub fn needle_{i}() {{}}\n{}", "// x".repeat(8192)),
+                )
+            })
+            .collect();
+        for (path, body) in &documents {
+            fs::write(path, body).unwrap();
+        }
+        let rows: Vec<_> = documents
+            .iter()
+            .map(|(path, body)| (path.as_path(), body.as_str()))
+            .collect();
+        let backend = fixture_backend(&root, &rows);
+        let mut request = request(&root, "needle");
+        request.limit = 1000;
+        let outcome = backend.ranked_search_bounded(request).await.unwrap();
+        assert!(!outcome.partial, "{:?}", outcome.warnings);
+        assert!(outcome.truncated);
+        assert!(
+            outcome.hits.len() < 200,
+            "{} documents read",
+            outcome.hits.len()
+        );
     }
 
     #[tokio::test]
