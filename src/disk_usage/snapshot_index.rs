@@ -21,6 +21,17 @@ struct Cursor {
     path: String,
 }
 
+// Pure pagination decisions; database adapters only gather observed rows.
+fn smaller_query_limit(limit: usize, tied_rows: usize) -> usize {
+    limit.saturating_add(1).saturating_sub(tied_rows)
+}
+
+fn finish_page(mut children: Vec<Entry>, limit: usize) -> (Vec<Entry>, bool) {
+    let more = children.len() > limit;
+    children.truncate(limit);
+    (children, more)
+}
+
 fn decode_cursor(raw: Option<&str>, generation: &str, folder: &str) -> Result<Option<Cursor>> {
     let Some(raw) = raw else { return Ok(None) };
     ensure!(
@@ -161,7 +172,7 @@ pub fn page(
         for row in rows {
             children.push(row?);
         }
-        let remaining = (limit + 1).saturating_sub(children.len());
+        let remaining = smaller_query_limit(limit, children.len());
         if remaining > 0 {
             let mut smaller = db.prepare(&format!(
                 "SELECT {columns} FROM entries WHERE parent=?1 AND kib<?2
@@ -182,16 +193,15 @@ pub fn page(
             children.push(row?);
         }
     }
-    let more = children.len() > limit;
-    children.truncate(limit);
-    let next_cursor = if more {
-        children
-            .last()
-            .map(|last| next_cursor(generation, folder, last))
-            .transpose()?
-    } else {
-        None
-    };
+    let (children, more) = finish_page(children, limit);
+    let next_cursor = more
+        .then(|| {
+            children
+                .last()
+                .map(|last| next_cursor(generation, folder, last))
+        })
+        .flatten()
+        .transpose()?;
     Ok(Page {
         own,
         children,
@@ -202,6 +212,28 @@ pub fn page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pagination_decisions_cover_ties_boundaries_and_cursor_emission() {
+        assert_eq!(smaller_query_limit(4, 0), 5);
+        assert_eq!(smaller_query_limit(4, 3), 2);
+        assert_eq!(smaller_query_limit(4, 5), 0);
+        let rows = |n: usize| {
+            (0..n)
+                .map(|i| Entry {
+                    path: format!("/a/{i}"),
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let (page, more) = finish_page(rows(4), 4);
+        assert_eq!(page.len(), 4);
+        assert!(!more);
+        let (page, more) = finish_page(rows(5), 4);
+        assert_eq!(page.len(), 4);
+        assert!(more);
+        assert_eq!(page.last().unwrap().path, "/a/3");
+    }
 
     #[test]
     fn generation_cannot_escape_the_snapshot_directory() {
