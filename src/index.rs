@@ -1648,6 +1648,37 @@ impl PersistentIndex {
         event_queue::request_recovery(&self.connection()?).map_err(|e| e.to_string())
     }
 
+    /// Latch an unfinished restart audit before touching the source tree.
+    /// An existing latch means the preceding attempt did not finish.
+    fn begin_startup_watch_audit(&self) -> Result<bool, String> {
+        let _writer = self.write_lease()?;
+        self.connection()?
+            .execute(
+                "INSERT OR IGNORE INTO grepmesh_metadata(key,value) VALUES('startup_watch_audit',1)",
+                [],
+            )
+            .map(|inserted| inserted == 0)
+            .map_err(|error| error.to_string())
+    }
+
+    fn finish_startup_watch_audit(&self, needs_recovery: bool) -> Result<(), String> {
+        let _writer = self.write_lease()?;
+        let mut connection = self.connection()?;
+        let tx = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        if needs_recovery {
+            event_queue::request_recovery(&tx).map_err(|error| error.to_string())?;
+        }
+        // Never drop the latch unless any required recovery is durable.
+        tx.execute(
+            "DELETE FROM grepmesh_metadata WHERE key='startup_watch_audit'",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     fn watch_recovery(&self) -> Result<Option<i64>, String> {
         self.connection()?
             .query_row(
@@ -3157,7 +3188,7 @@ pub struct IndexDirectoryActivity {
     pub last_event_ms: u64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct DirectoryActivityState {
     window_started_ms: u64,
     events: u64,
@@ -3357,7 +3388,18 @@ fn save_activity_guard(
     window_ms: u64,
     isolated_roots: &[PathBuf],
 ) -> Result<(), String> {
-    let now = unix_time_ms();
+    write_activity_guard(
+        path,
+        &activity_guard_snapshot(activity, window_ms, isolated_roots, unix_time_ms()),
+    )
+}
+
+fn activity_guard_snapshot(
+    activity: &BTreeMap<PathBuf, DirectoryActivityState>,
+    window_ms: u64,
+    isolated_roots: &[PathBuf],
+    now: u64,
+) -> ActivityGuardFile {
     let buckets = activity
         .iter()
         .filter(|(bucket, stats)| {
@@ -3367,12 +3409,43 @@ fn save_activity_guard(
         })
         .map(|(path, stats)| (path.clone(), stats.clone()))
         .collect();
-    let file = ActivityGuardFile {
+    ActivityGuardFile {
         version: 1,
         captured_at_ms: now,
         buckets,
         isolated_roots: isolated_roots.iter().cloned().collect(),
-    };
+    }
+}
+
+fn activity_guard_changed(previous: Option<&ActivityGuardFile>, next: &ActivityGuardFile) -> bool {
+    previous.is_none_or(|file| {
+        file.version != next.version
+            || file.buckets != next.buckets
+            || file.isolated_roots != next.isolated_roots
+    })
+}
+
+fn save_initial_activity_guard(
+    path: &Path,
+    activity: &BTreeMap<PathBuf, DirectoryActivityState>,
+    config: &IndexActivityConfig,
+) -> Result<(), String> {
+    let previous = fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let next = activity_guard_snapshot(
+        activity,
+        config.window_ms,
+        &config.activity_bucket_roots,
+        unix_time_ms(),
+    );
+    if activity_guard_changed(previous.as_ref(), &next) {
+        write_activity_guard(path, &next)?;
+    }
+    Ok(())
+}
+
+fn write_activity_guard(path: &Path, file: &ActivityGuardFile) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
@@ -3381,7 +3454,7 @@ fn save_activity_guard(
         .prefix(".grepmesh-activity-guard-")
         .tempfile_in(parent)
         .map_err(|error| error.to_string())?;
-    serde_json::to_writer(&mut temporary, &file).map_err(|error| error.to_string())?;
+    serde_json::to_writer(&mut temporary, file).map_err(|error| error.to_string())?;
     temporary
         .as_file()
         .sync_all()
@@ -3667,16 +3740,6 @@ impl IndexManager {
                     )
                 })
                 .unwrap_or_default();
-            if let Some(index) = persistent_state.as_ref() {
-                if let Err(error) = save_activity_guard(
-                    &index.activity_guard_path(),
-                    &directory_activity,
-                    activity_config.window_ms,
-                    &activity_config.activity_bucket_roots,
-                ) {
-                    tracing::error!(error = %error, "persist initial index activity guard failed");
-                }
-            }
             if let Ok(mut current) = state.write() {
                 current.directory_activity = directory_activity_snapshot(&directory_activity);
             }
@@ -3709,6 +3772,43 @@ impl IndexManager {
             let audit_since = had_persistent_index.then_some(startup_began);
             let (watch_initialized, watch_initialization) = mpsc::channel();
             thread::spawn(move || {
+                let interrupted_audit = if let Some(index) =
+                    recovery_index.as_ref().filter(|_| audit_since.is_some())
+                {
+                    loop {
+                        match retry_sqlite_write(|| index.begin_startup_watch_audit()) {
+                            Ok(interrupted) => break interrupted,
+                            Err(error) => {
+                                tracing::error!(%error, "cannot arm startup watch audit; retrying");
+                                thread::sleep(RECONCILE_TICK);
+                            }
+                        }
+                    }
+                } else {
+                    false
+                };
+                let finish_startup = |needs_recovery: bool,
+                                      startup: Option<StartupWatch<'_>>,
+                                      refresh_cache| {
+                    let needs_recovery = needs_recovery || interrupted_audit;
+                    if let Some(index) = recovery_index
+                        .as_ref()
+                        .filter(|_| needs_recovery || audit_since.is_some())
+                    {
+                        if let Err(error) =
+                            retry_sqlite_write(|| index.finish_startup_watch_audit(needs_recovery))
+                        {
+                            tracing::error!(%error, "persist startup watch recovery failed");
+                        }
+                    }
+                    if let Some(startup) = startup.filter(|s| refresh_cache || s.previous.changed())
+                    {
+                        if let Err(error) = startup.discovered.save(startup.index) {
+                            tracing::warn!(%error, "could not save index watch directory cache");
+                        }
+                    }
+                    let _ = watch_initialized.send(needs_recovery);
+                };
                 let gap = || {
                     if let Ok(mut snapshot) = watch_state.write() {
                         snapshot.maintenance.watch_coverage = Some("partial".into());
@@ -3818,9 +3918,7 @@ impl IndexManager {
                     Err(error) => {
                         tracing::error!(error = %error, "create GrepMesh watcher failed");
                         gap();
-                        if let Some(index) = &recovery_index {
-                            let _ = index.request_watch_recovery();
-                        }
+                        finish_startup(true, None, false);
                         return;
                     }
                 };
@@ -3831,27 +3929,6 @@ impl IndexManager {
                     audit_since,
                     dirty: false,
                 });
-                let finish_startup = |needs_recovery,
-                                      startup: Option<StartupWatch<'_>>,
-                                      refresh_cache| {
-                    if needs_recovery {
-                        if let Some(index) = &recovery_index {
-                            if let Err(error) =
-                                retry_sqlite_write(|| index.request_watch_recovery())
-                            {
-                                tracing::error!(%error, "persist startup watch recovery failed");
-                            }
-                        }
-                    }
-                    if let Some(startup) = startup.filter(|s| refresh_cache || s.previous.changed())
-                    {
-                        if let Err(error) = startup.discovered.save(startup.index) {
-                            tracing::warn!(%error, "could not save index watch directory cache");
-                        }
-                    }
-                    let _ = watch_initialized.send(needs_recovery);
-                };
-
                 #[cfg(target_os = "linux")]
                 watch_budget::run(
                     watcher,
@@ -4033,10 +4110,18 @@ impl IndexManager {
                 }
             });
             // Count outside the event thread; reconciliation repairs missing fingerprints.
-            if indexed_at_start.is_some() {
+            if let Some(index) = persistent_state
+                .clone()
+                .filter(|_| indexed_at_start.is_some())
+            {
                 let state = Arc::clone(&state);
-                let index = persistent_state.clone();
-                thread::spawn(move || publish_indexed_files(&state, index.as_ref()));
+                thread::spawn(move || {
+                    publish_indexed_files(
+                        &state,
+                        || index.sample_document_count(),
+                        || thread::sleep(Duration::from_secs(1)),
+                    )
+                });
             }
             // OCR owns its queue and its threads; it never holds up reconciliation.
             if let (Some(ocr), Some(index)) = (ocr.clone(), persistent_state.clone()) {
@@ -4147,6 +4232,19 @@ impl IndexManager {
                     }
                 });
             }
+            // Wait before writing the activity guard: its atomic replacement can
+            // change an indexed directory's timestamp and fool the startup audit.
+            // Watcher intake already runs and can stage events during the audit.
+            let startup_recovery = watch_initialization.recv().unwrap_or(true);
+            if let Some(index) = persistent_state.as_ref() {
+                if let Err(error) = save_initial_activity_guard(
+                    &index.activity_guard_path(),
+                    &directory_activity,
+                    &activity_config,
+                ) {
+                    tracing::error!(%error, "persist initial index activity guard failed");
+                }
+            }
             // Reconciliation checks the roots slowly on its own worker and never
             // withdraws readiness while it runs.
             if let Some(index) = persistent_state.clone() {
@@ -4211,7 +4309,7 @@ impl IndexManager {
                 thread::spawn(move || {
                     reconcile_loop(
                         job,
-                        watch_initialization,
+                        startup_recovery,
                         index,
                         walk_stt.as_ref(),
                         ocr.as_deref(),
@@ -4220,8 +4318,6 @@ impl IndexManager {
                         &ready_roots,
                     );
                 });
-            } else {
-                let _ = watch_initialization.recv();
             }
             let mut pending = persistent_state.is_none();
             let mut draining = false;
@@ -5762,11 +5858,25 @@ fn row_evidence(path: &Path) -> RowEvidence {
 #[cfg(test)]
 static DOCUMENT_COUNT_GATE: RwLock<()> = RwLock::new(());
 
-/// Record the number of indexed files once a (possibly slow) count finishes.
-fn publish_indexed_files(state: &Arc<RwLock<IndexSnapshot>>, index: Option<&PersistentIndex>) {
-    if let Some(count) = index.and_then(|index| index.sample_document_count().ok()) {
-        if let Ok(mut current) = state.write() {
-            current.indexed_files = count;
+/// Publish only a consistent count. Retry invalidated samples away from the
+/// event worker; do not hold the status lock while sampling or pausing.
+fn publish_indexed_files(
+    state: &RwLock<IndexSnapshot>,
+    mut sample: impl FnMut() -> Result<usize, String>,
+    mut pause: impl FnMut(),
+) {
+    loop {
+        match sample() {
+            Ok(count) => {
+                if let Ok(mut current) = state.write() {
+                    current.indexed_files = count;
+                }
+                return;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "retrying paced index document count");
+                pause();
+            }
         }
     }
 }
@@ -5795,7 +5905,7 @@ fn serve_existing_roots(
 /// from the durable completion marker. It never changes search readiness.
 fn reconcile_loop(
     job: ReconcileJob,
-    watch_initialization: mpsc::Receiver<bool>,
+    mut startup_recovery: bool,
     index: PersistentIndex,
     stt: Option<&SttEngine>,
     ocr: Option<&OcrEngine>,
@@ -5829,9 +5939,6 @@ fn reconcile_loop(
     let configured = ordered_roots(&job.roots)
         .into_iter()
         .collect::<BTreeSet<_>>();
-    // A write after scanning a file but before attaching its watch could
-    // otherwise escape both the initial build and watcher intake.
-    let mut startup_recovery = watch_initialization.recv().unwrap_or(true);
     thread::sleep(job.initial_delay);
     loop {
         let watch_recovery = index.watch_recovery();
@@ -7900,6 +8007,74 @@ mod tests {
         )]);
         assert!(activity_quiet_delay(&activity, 0) <= RECONCILE_TICK);
         assert_eq!(activity_quiet_delay(&activity, 21_600_000), Duration::ZERO);
+    }
+
+    #[test]
+    fn startup_guard_compares_contents_not_capture_time() {
+        let root = PathBuf::from("root");
+        let empty = BTreeMap::new();
+        let hot = BTreeMap::from([(
+            root.clone(),
+            DirectoryActivityState {
+                hot_until_ms: 10,
+                ..Default::default()
+            },
+        )]);
+        let previous = activity_guard_snapshot(&empty, 10, &[], 1);
+        for (existing, next, expected) in [
+            (None, activity_guard_snapshot(&empty, 10, &[], 2), true),
+            (
+                Some(&previous),
+                activity_guard_snapshot(&empty, 10, &[], 2),
+                false,
+            ),
+            (
+                Some(&previous),
+                activity_guard_snapshot(&hot, 10, &[], 2),
+                true,
+            ),
+            (
+                Some(&previous),
+                activity_guard_snapshot(&empty, 10, &[root], 2),
+                true,
+            ),
+        ] {
+            assert_eq!(activity_guard_changed(existing, &next), expected);
+        }
+    }
+
+    #[test]
+    fn startup_audit_survives_a_failed_recovery_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("index.sqlite");
+        let index = PersistentIndex::open(db.clone()).unwrap();
+        assert!(!index.begin_startup_watch_audit().unwrap());
+        index
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_watch_recovery BEFORE INSERT ON grepmesh_metadata
+                 WHEN NEW.key = 'watch_recovery'
+                 BEGIN SELECT RAISE(ABORT, 'recovery write failed'); END;",
+            )
+            .unwrap();
+        assert!(index.finish_startup_watch_audit(true).is_err());
+        assert_eq!(index.watch_recovery().unwrap(), None);
+        drop(index);
+
+        let reopened = PersistentIndex::open(db).unwrap();
+        reopened
+            .connection()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_watch_recovery;")
+            .unwrap();
+        let interrupted = reopened.begin_startup_watch_audit().unwrap();
+        assert!(interrupted);
+        reopened.finish_startup_watch_audit(interrupted).unwrap();
+        assert_eq!(reopened.watch_recovery().unwrap(), Some(1));
+        assert!(!reopened.begin_startup_watch_audit().unwrap());
+        reopened.finish_startup_watch_audit(false).unwrap();
+        assert_eq!(reopened.watch_recovery().unwrap(), Some(1));
     }
 
     #[test]
@@ -10471,6 +10646,27 @@ mod tests {
         assert!(index
             .search_text_hits("immediatesearchtoken", &root, 10, 0, true)
             .is_some_and(|hits| hits.iter().any(|hit| hit.path == path)));
+    }
+
+    #[test]
+    fn paced_count_retries_before_publishing() {
+        let state = RwLock::new(IndexSnapshot::default());
+        let mut results = [
+            Err("sample invalidated by a concurrent write".into()),
+            Ok(42),
+        ]
+        .into_iter();
+        let mut pauses = 0;
+        publish_indexed_files(
+            &state,
+            || results.next().unwrap(),
+            || {
+                assert_eq!(state.try_read().unwrap().indexed_files, 0);
+                pauses += 1;
+            },
+        );
+        assert_eq!(pauses, 1);
+        assert_eq!(state.read().unwrap().indexed_files, 42);
     }
 
     #[test]
