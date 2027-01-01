@@ -273,7 +273,8 @@ fn relocate_page(
             params![old, new, id],
         )?;
         tx.execute(
-            "UPDATE grepmesh_file_versions SET path=?2,stamp=?3 WHERE path=?1",
+            "UPDATE grepmesh_file_versions SET path=?2,stamp=?3,
+                body_stamp=CASE WHEN body_stamp=stamp THEN ?3 ELSE NULL END WHERE path=?1",
             params![old, new, current],
         )?;
         moved += 1;
@@ -408,6 +409,34 @@ mod tests {
         fs::remove_dir_all(&gone).unwrap();
         assert!(retire_page(&index, &mut c, &gone).unwrap());
         assert_eq!(index.candidates("directory_token").unwrap(), vec![keep]);
+    }
+
+    #[test]
+    fn rename_does_not_make_unproven_body_coverage_current() {
+        for body_stamp in [None, Some("stale")] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("old.txt");
+            let dst = dir.path().join("new.txt");
+            let index = PersistentIndex::open(dir.path().join("db")).unwrap();
+            let mut c = index.connection().unwrap();
+            fs::write(&src, "rename_token").unwrap();
+            index.replace_document(&src, "rename_token").unwrap();
+            scan_journal::remember(
+                &c,
+                &src,
+                &scan_journal::fingerprint(&fs::metadata(&src).unwrap()),
+                false,
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE grepmesh_file_versions SET body_stamp=?2 WHERE path=?1",
+                params![src.to_str(), body_stamp],
+            )
+            .unwrap();
+            fs::rename(&src, &dst).unwrap();
+            assert_eq!(relocate(&index, &mut c, &src, &dst, |_| true).unwrap(), 1);
+            assert!(!scan_journal::unchanged(&c, &dst, &fs::metadata(&dst).unwrap()).unwrap());
+        }
     }
 
     #[test]
