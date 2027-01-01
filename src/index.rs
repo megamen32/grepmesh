@@ -148,6 +148,16 @@ fn merge_delay(elapsed: Duration) -> Duration {
         .clamp(Duration::from_millis(100), Duration::from_secs(5))
 }
 
+/// A WAL this long is truncated as soon as its readers allow.
+const WAL_LIMIT_BYTES: u64 = 512_000_000;
+
+/// Commits are already durable in the WAL. Waiting lets one checkpoint write a
+/// page once however often it changed; an oversized WAL is retried sooner.
+fn checkpoint_due(since_last: Duration, wal_bytes: u64) -> bool {
+    let pause = if wal_bytes >= WAL_LIMIT_BYTES { 5 } else { 60 };
+    since_last >= Duration::from_secs(pause)
+}
+
 fn write_delay(before: u64, after: u64, elapsed: Duration) -> Duration {
     // One microsecond per byte = 1 MB/s, amortized after each commit.
     Duration::from_micros(after.saturating_sub(before)).saturating_sub(elapsed)
@@ -1133,15 +1143,15 @@ impl PersistentIndex {
             let mut checkpoint = Instant::now();
             loop {
                 thread::sleep(delay);
+                if writer.strong_count() == 0 {
+                    break;
+                }
+                let mut wal = path.as_os_str().to_owned();
+                wal.push("-wal");
+                let bytes = fs::metadata(wal).map_or(0, |m| m.len());
                 // PASSIVE can sync the database while intake appends to the WAL.
-                if checkpoint.elapsed() >= Duration::from_secs(5) {
-                    if writer.strong_count() == 0 {
-                        break;
-                    }
-                    let mut wal = path.as_os_str().to_owned();
-                    wal.push("-wal");
-                    let bytes = fs::metadata(wal).map_or(0, |m| m.len());
-                    match Self::checkpoint(&c, bytes, 512_000_000) {
+                if checkpoint_due(checkpoint.elapsed(), bytes) {
+                    match Self::checkpoint(&c, bytes, WAL_LIMIT_BYTES) {
                         Ok((log, done)) if log - done >= 16384 => {
                             tracing::warn!(
                                 log,
@@ -1149,7 +1159,7 @@ impl PersistentIndex {
                                 bytes,
                                 "WAL checkpoint lag; check active readers"
                             );
-                            if bytes >= 512_000_000 {
+                            if bytes >= WAL_LIMIT_BYTES {
                                 delay = Duration::from_secs(5);
                                 continue;
                             }
@@ -7273,6 +7283,24 @@ mod tests {
         assert!(segments() < 32);
         assert_eq!(c.query_row("SELECT count(*) FROM grepmesh_documents WHERE grepmesh_documents MATCH 'searchablemarker'", [], |r|r.get::<_,usize>(0)).unwrap(),32);
         drop(index);
+    }
+
+    #[test]
+    fn checkpoints_wait_a_minute_unless_the_wal_is_oversized() {
+        let limit = super::WAL_LIMIT_BYTES;
+        for (secs, bytes, due) in [
+            (5, 0, false),
+            (59, limit - 1, false),
+            (60, 0, true),
+            (4, limit, false),
+            (5, limit, true),
+        ] {
+            assert_eq!(
+                super::checkpoint_due(Duration::from_secs(secs), bytes),
+                due,
+                "{secs}s {bytes}"
+            );
+        }
     }
 
     #[test]
