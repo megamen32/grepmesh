@@ -743,6 +743,30 @@ fn mark_document_rows_ready(connection: &Connection) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// Stream one postings cursor. Each FTS row belongs either to the legacy
+/// row map or to the shared-body map; neither join walks the paths for a
+/// missing term, and the shared map no longer needs a second postings scan.
+const INDEXED_BODY_QUESTION: &str = "SELECT f.rowid,COALESCE(d.path,p.path)
+     FROM grepmesh_documents AS f
+     LEFT JOIN grepmesh_document_rows AS d
+       ON d.fts_rowid=f.rowid AND (d.path=?2 OR (d.path>=?3 AND d.path<?4))
+     LEFT JOIN grepmesh_body_refs AS b ON b.fts_rowid=f.rowid
+     LEFT JOIN grepmesh_path_bodies AS p
+       ON p.content_hash=b.content_hash AND (p.path=?2 OR (p.path>=?3 AND p.path<?4))
+     WHERE f.body MATCH ?1 AND (d.path IS NOT NULL OR p.path IS NOT NULL)";
+
+/// Filename misses read only the covering path indexes. The scalar lookups
+/// in SELECT run only for names that survive the substring filter.
+const INDEXED_PATH_QUESTION: &str = "SELECT
+       (SELECT d.fts_rowid FROM grepmesh_document_rows AS d WHERE d.path=n.path),n.path
+     FROM grepmesh_document_rows AS n
+     WHERE (n.path=?2 OR (n.path>=?3 AND n.path<?4)) AND n.path LIKE ?1 ESCAPE '\\'
+     UNION ALL SELECT
+       (SELECT b.fts_rowid FROM grepmesh_path_bodies AS p
+        JOIN grepmesh_body_refs AS b ON b.content_hash=p.content_hash WHERE p.path=n.path),n.path
+     FROM grepmesh_path_bodies AS n
+     WHERE (n.path=?2 OR (n.path>=?3 AND n.path<?4)) AND n.path LIKE ?1 ESCAPE '\\'";
+
 fn indexed_root_has_documents(connection: &Connection, root: &Path) -> Result<bool, String> {
     let root_text = root.to_string_lossy();
     let separator = std::path::MAIN_SEPARATOR;
@@ -801,20 +825,20 @@ pub struct PersistentIndex {
     archived_versions: Arc<AtomicBool>,
 }
 
-struct ReadSnapshot<'a> {
+struct ReadSnapshot {
     started: Instant,
-    pool: &'a Mutex<Vec<Connection>>,
+    pool: Arc<Mutex<Vec<Connection>>>,
     connection: Option<Connection>,
 }
 
-impl std::ops::Deref for ReadSnapshot<'_> {
+impl std::ops::Deref for ReadSnapshot {
     type Target = Connection;
     fn deref(&self) -> &Connection {
         self.connection.as_ref().unwrap()
     }
 }
 
-impl Drop for ReadSnapshot<'_> {
+impl Drop for ReadSnapshot {
     fn drop(&mut self) {
         let c = self.connection.take().unwrap();
         if self.started.elapsed() >= Duration::from_secs(5) {
@@ -828,6 +852,108 @@ impl Drop for ReadSnapshot<'_> {
                 }
             }
         }
+    }
+}
+
+/// A completed exact search and the SQLite snapshot that actually answered it.
+pub(crate) struct LiveIndexCoverage {
+    snapshot: ReadSnapshot,
+    candidates: BTreeSet<i64>,
+    excluded: GlobSet,
+}
+
+const LIVE_CANDIDATES: usize = 20_000;
+
+impl LiveIndexCoverage {
+    pub(crate) fn set_deadline(&self, deadline: Instant) {
+        self.snapshot
+            .progress_handler(256, Some(move || Instant::now() >= deadline));
+    }
+
+    pub(crate) fn proves_no_match(
+        &self,
+        root: &Path,
+        path: &Path,
+        metadata: &fs::Metadata,
+    ) -> bool {
+        if excluded(path, root, &self.excluded) || !can_use_raw_index_text(path) {
+            return false;
+        }
+        let Some(path) = path.to_str() else {
+            return false;
+        };
+        let row: rusqlite::Result<Option<i64>> = (|| {
+            self.snapshot
+                .prepare_cached(
+                    "SELECT COALESCE(
+                    (SELECT fts_rowid FROM grepmesh_document_rows WHERE path=v.path),
+                    (SELECT b.fts_rowid FROM grepmesh_path_bodies p
+                     JOIN grepmesh_body_refs b ON b.content_hash=p.content_hash WHERE p.path=v.path)
+                 ) FROM grepmesh_file_versions v
+                   WHERE v.path=?1 AND v.stamp=?2 AND v.body_stamp=?2",
+                )?
+                .query_row(params![path, scan_journal::fingerprint(metadata)], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map(Option::flatten)
+        })();
+        row.ok()
+            .flatten()
+            .is_some_and(|id| !self.candidates.contains(&id))
+    }
+}
+
+/// For these common plain-text suffixes ingestion stores the UTF-8 bytes
+/// unchanged. Never use extracted text as proof about the underlying bytes.
+fn can_use_raw_index_text(path: &Path) -> bool {
+    anydoc::Format::from_path(path).is_none()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext,
+                    "txt"
+                        | "md"
+                        | "rs"
+                        | "py"
+                        | "go"
+                        | "c"
+                        | "h"
+                        | "cpp"
+                        | "hpp"
+                        | "js"
+                        | "ts"
+                        | "jsx"
+                        | "tsx"
+                        | "css"
+                        | "html"
+                        | "sh"
+                        | "json"
+                        | "jsonl"
+                        | "yaml"
+                        | "yml"
+                        | "toml"
+                        | "ini"
+                        | "conf"
+                        | "log"
+                        | "sql"
+                )
+            })
+}
+
+#[cfg(test)]
+#[test]
+fn delta_search_does_not_trust_extracted_formats() {
+    for (name, raw) in [
+        ("plain.txt", true),
+        ("readme.md", true),
+        ("paper.pdf", false),
+        ("image.png", false),
+        ("no-extension", false),
+    ] {
+        assert_eq!(can_use_raw_index_text(Path::new(name)), raw, "{name}");
     }
 }
 
@@ -1220,6 +1346,7 @@ impl PersistentIndex {
                 .map_err(|error| error.to_string())?;
             handover::schema(&connection).map_err(|error| error.to_string())?;
             ensure_content_hash_column(&connection)?;
+            scan_journal::ensure_body_stamp(&connection)?;
             *schema_initialized = true;
         }
         Self::configure_writer_wal(&connection)?;
@@ -1832,7 +1959,8 @@ impl PersistentIndex {
                 if !current.is_file() || scan_journal::fingerprint(&current) != *stamp {
                     return Err("file changed during extraction".into());
                 }
-                scan_journal::remember(&tx, &document.path, stamp).map_err(|e| e.to_string())?;
+                scan_journal::remember(&tx, &document.path, stamp, !preserve_existing_body)
+                    .map_err(|e| e.to_string())?;
                 if let Some(version) = version {
                     event_queue::finish(&tx, &document.path, version, true, 0)
                         .map_err(|e| e.to_string())?;
@@ -1840,6 +1968,11 @@ impl PersistentIndex {
             }
             tx.commit().map_err(|e| e.to_string())
         };
+        if document.stamp.is_none() {
+            transaction
+                .execute("DELETE FROM grepmesh_file_versions WHERE path=?1", [&path])
+                .map_err(|error| error.to_string())?;
+        }
         // FTS5 cannot index an UNINDEXED path column. Looking up a path there
         // scans the complete content table and turns a rebuild into O(files^2).
         // Keep the FTS rowid in an ordinary keyed table and validate exactly
@@ -2072,6 +2205,7 @@ impl PersistentIndex {
         self.replace_indexed_document(&document)
     }
 
+    #[cfg(test)]
     fn cached_body(
         &self,
         path: &Path,
@@ -2079,16 +2213,6 @@ impl PersistentIndex {
         mtime_ns: u128,
     ) -> Result<Option<String>, String> {
         let connection = self.connection()?;
-        self.cached_body_with_connection(&connection, path, size, mtime_ns)
-    }
-
-    fn cached_body_with_connection(
-        &self,
-        connection: &Connection,
-        path: &Path,
-        size: u64,
-        mtime_ns: u128,
-    ) -> Result<Option<String>, String> {
         let prior: Option<String> = connection
             .query_row(
                 "SELECT stamp FROM grepmesh_file_versions WHERE path=?1",
@@ -2103,6 +2227,40 @@ impl PersistentIndex {
                 return Ok(None);
             }
         }
+        self.cached_body_with_connection(&connection, path, size, mtime_ns, None)
+    }
+
+    fn cached_body_for_scan(
+        &self,
+        reader: Option<&Connection>,
+        path: &Path,
+        metadata: &fs::Metadata,
+    ) -> Result<Option<String>, String> {
+        let own;
+        let reader = match reader {
+            Some(reader) => reader,
+            None => {
+                own = self.connection()?;
+                &own
+            }
+        };
+        self.cached_body_with_connection(
+            reader,
+            path,
+            metadata.len(),
+            metadata_mtime_ns(metadata),
+            Some(&scan_journal::fingerprint(metadata)),
+        )
+    }
+
+    fn cached_body_with_connection(
+        &self,
+        connection: &Connection,
+        path: &Path,
+        size: u64,
+        mtime_ns: u128,
+        required_body_stamp: Option<&str>,
+    ) -> Result<Option<String>, String> {
         let mut statement = connection
             .prepare(
                 // Point lookups only. LEFT JOIN on the grepmesh_document_paths
@@ -2117,14 +2275,19 @@ impl PersistentIndex {
                                WHERE pb.path=cache.path)) \
                       ) END \
                       FROM grepmesh_extraction_cache AS cache \
-                      WHERE cache.path=?1 AND cache.size=?2 AND cache.mtime_ns=?3",
+                      WHERE cache.path=?1 AND cache.size=?2 AND cache.mtime_ns=?3
+                        AND (?4 IS NULL OR EXISTS (
+                          SELECT 1 FROM grepmesh_file_versions v
+                          WHERE v.path=cache.path AND v.stamp=?4 AND v.body_stamp=?4
+                        ))",
             )
             .map_err(|error| error.to_string())?;
         let mut rows = statement
             .query(params![
                 path.display().to_string(),
                 size as i64,
-                mtime_ns.to_string()
+                mtime_ns.to_string(),
+                required_body_stamp,
             ])
             .map_err(|error| error.to_string())?;
         match rows.next().map_err(|error| error.to_string())? {
@@ -2574,7 +2737,7 @@ impl PersistentIndex {
             .collect()
     }
 
-    fn read_connection(&self, deadline: Instant) -> Result<ReadSnapshot<'_>, String> {
+    fn read_connection(&self, deadline: Instant) -> Result<ReadSnapshot, String> {
         if Instant::now() >= deadline {
             return Err("indexed search deadline".into());
         }
@@ -2598,7 +2761,7 @@ impl PersistentIndex {
             .map_err(|e| e.to_string())?;
         Ok(ReadSnapshot {
             started: Instant::now(),
-            pool: &self.readers,
+            pool: self.readers.clone(),
             connection: Some(connection),
         })
     }
@@ -2622,6 +2785,7 @@ impl PersistentIndex {
             deadline,
             allow,
             visit,
+            |_| {},
         )
     }
 
@@ -2635,6 +2799,7 @@ impl PersistentIndex {
         deadline: Instant,
         mut allow: impl FnMut(&Path) -> bool,
         mut visit: impl FnMut(PathBuf, String) -> bool,
+        mut candidate: impl FnMut(i64),
     ) -> Result<bool, String> {
         let root_text = root.to_string_lossy().into_owned();
         let separator = std::path::MAIN_SEPARATOR;
@@ -2671,19 +2836,8 @@ impl PersistentIndex {
                 .collect()
         } else {
             vec![
-                (
-                    "SELECT d.fts_rowid,d.path FROM grepmesh_documents f \
-             JOIN grepmesh_document_paths d ON d.fts_rowid=f.rowid \
-             WHERE f.body MATCH ?1 AND (d.path=?2 OR (d.path>=?3 AND d.path<?4))",
-                    fts_query,
-                ),
-                (
-                    "SELECT fts_rowid,path FROM grepmesh_document_paths \
-              WHERE path>=?3 AND path<?4 AND path LIKE ?1 ESCAPE '\\' \
-              UNION ALL SELECT fts_rowid,path FROM grepmesh_document_paths \
-              WHERE path=?2 AND path LIKE ?1 ESCAPE '\\'",
-                    pattern,
-                ),
+                (INDEXED_BODY_QUESTION, fts_query),
+                (INDEXED_PATH_QUESTION, pattern),
             ]
         };
         let normal_queries = queries.len();
@@ -2769,6 +2923,11 @@ impl PersistentIndex {
                 } else {
                     Turn::Usual
                 };
+                // Recent probes include unrelated text. A completed usual
+                // pass has the real body/path candidates for the query.
+                if turn == Turn::Usual {
+                    candidate(id);
+                }
                 if !read(id, path, turn)? {
                     return Ok(false);
                 }
@@ -3256,6 +3415,18 @@ impl IndexManager {
             .insert(root.to_path_buf());
         index.persistent = Some(persistent);
         index
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn stamp_test_index_file(&self, path: &Path) {
+        let connection = self.persistent.as_ref().unwrap().connection().unwrap();
+        scan_journal::remember(
+            &connection,
+            path,
+            &scan_journal::fingerprint(&fs::symlink_metadata(path).unwrap()),
+            true,
+        )
+        .unwrap();
     }
 
     /// Digests recorded for these paths. Empty when the index is off or unreadable.
@@ -4518,6 +4689,34 @@ impl IndexManager {
         exclude_globs: &[String],
         deadline: Instant,
     ) -> Result<Option<IndexedSearch>, String> {
+        self.search_text_hits_and_coverage(
+            preference,
+            query,
+            root,
+            limit,
+            context_lines,
+            case_sensitive,
+            path_globs,
+            exclude_globs,
+            deadline,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn search_text_hits_and_coverage(
+        &self,
+        preference: Option<&Preference>,
+        query: &str,
+        root: &Path,
+        limit: usize,
+        context_lines: usize,
+        case_sensitive: bool,
+        path_globs: &[String],
+        exclude_globs: &[String],
+        deadline: Instant,
+        coverage: Option<&mut Option<LiveIndexCoverage>>,
+    ) -> Result<Option<IndexedSearch>, String> {
         if query.as_bytes().len() < 3 || limit == 0 {
             return Ok(None);
         }
@@ -4593,6 +4792,7 @@ impl IndexManager {
         let mut service = Vec::new();
         let service_full = std::cell::Cell::new(false);
         let mut parse_deadline = false;
+        let mut candidates = BTreeSet::new();
         let visited = persistent.visit_matching_documents_with_paths(
             &connection,
             query,
@@ -4633,6 +4833,11 @@ impl IndexManager {
                 filled.store(hits.len() + service.len() >= limit, Ordering::Relaxed);
                 !parse_deadline && hits.len() < limit
             },
+            |id| {
+                if coverage.is_some() && candidates.len() <= LIVE_CANDIDATES {
+                    candidates.insert(id);
+                }
+            },
         );
         let visited = match visited {
             _ if parse_deadline => Err("indexed search deadline".to_owned()),
@@ -4642,6 +4847,15 @@ impl IndexManager {
         let cut = hits.len() + service.len() > limit || service_full.get();
         hits.extend(service);
         hits.truncate(limit);
+        if let Some(coverage) = coverage {
+            if visited == Ok(true) && candidates.len() <= LIVE_CANDIDATES {
+                *coverage = Some(LiveIndexCoverage {
+                    snapshot: connection,
+                    candidates,
+                    excluded: excludes,
+                });
+            }
+        }
         match visited {
             Err(problem) if hits.is_empty() => Err(problem),
             visited => Ok(Some(IndexedSearch {
@@ -6365,12 +6579,8 @@ fn walk(
             .persistent
             .filter(|_| context.ocr.is_none_or(|ocr| !ocr.is_deferred(path)))
         {
-            let cached = match context.persistent_reader {
-                Some(connection) => {
-                    persistent.cached_body_with_connection(connection, path, size, mtime_ns)
-                }
-                None => persistent.cached_body(path, size, mtime_ns),
-            };
+            let cached =
+                persistent.cached_body_for_scan(context.persistent_reader, path, &metadata);
             if let Ok(Some(body)) = cached {
                 if context.build_candidates {
                     for gram in trigrams(&body.to_ascii_lowercase()) {
@@ -7252,7 +7462,13 @@ mod tests {
         assert!(store.candidates("staleidentitytoken").unwrap().is_empty());
         assert_eq!(
             store
-                .cached_body_with_connection(&connection, &path, document.size, document.mtime_ns,)
+                .cached_body_with_connection(
+                    &connection,
+                    &path,
+                    document.size,
+                    document.mtime_ns,
+                    None,
+                )
                 .unwrap(),
             Some(document.body.clone())
         );
@@ -8755,6 +8971,78 @@ mod tests {
     }
 
     #[test]
+    fn lifting_metadata_only_reindexes_an_unchanged_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let path = root.join("document.txt");
+        let text = "body-only-needle";
+        fs::write(&path, text).unwrap();
+        let before = fs::symlink_metadata(&path).unwrap();
+        let db = root.join("index.sqlite");
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE grepmesh_file_versions(path TEXT PRIMARY KEY,stamp TEXT NOT NULL);",
+            )
+            .unwrap();
+        let index = PersistentIndex::open(db).unwrap();
+        let excludes = compile_excludes(&[]).unwrap();
+        let metadata_only = compile_excludes(&["**/*.txt".into()]).unwrap();
+        let scan = |policy| {
+            let (_, _, mut documents, _) = scan_directory_unit(
+                &path,
+                &root,
+                &excludes,
+                1024,
+                false,
+                None,
+                None,
+                Some(&index),
+                policy,
+                false,
+                None,
+            )
+            .unwrap();
+            assert_eq!(documents.len(), 1);
+            let document = documents.pop().unwrap();
+            index
+                .replace_scanned_document(&document, &root, policy)
+                .unwrap();
+            document
+        };
+
+        assert!(!scan(Some(&metadata_only)).body.contains(text));
+        // Old rows could have received a current version without reading the body.
+        let writer = index.connection().unwrap();
+        writer
+            .execute(
+                "INSERT INTO grepmesh_file_versions(path,stamp) VALUES(?1,?2)",
+                params![path.to_str().unwrap(), scan_journal::fingerprint(&before)],
+            )
+            .unwrap();
+        assert!(!scan_journal::unchanged(&writer, &path, &before).unwrap());
+        {
+            let coverage = LiveIndexCoverage {
+                snapshot: index
+                    .read_connection(Instant::now() + Duration::from_secs(5))
+                    .unwrap(),
+                candidates: BTreeSet::new(),
+                excluded: excludes.clone(),
+            };
+            assert!(!coverage.proves_no_match(&root, &path, &before));
+        }
+
+        let promoted = scan(None);
+        assert_eq!(
+            scan_journal::fingerprint(&before),
+            scan_journal::fingerprint(&fs::symlink_metadata(&path).unwrap())
+        );
+        assert_eq!(promoted.body, text, "the metadata stub must not be reused");
+        assert!(scan_journal::unchanged(&writer, &path, &before).unwrap());
+        assert_eq!(index.candidates(text).unwrap(), vec![path]);
+    }
+
+    #[test]
     fn metadata_only_activity_refresh_preserves_existing_full_text() {
         let dir = tempfile::tempdir().unwrap();
         let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
@@ -8817,6 +9105,50 @@ mod tests {
     }
 
     #[test]
+    fn delta_search_uses_one_postings_cursor_for_legacy_and_shared_hits() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE VIRTUAL TABLE grepmesh_documents USING fts5(body, tokenize='trigram');
+             CREATE TABLE grepmesh_document_rows(path TEXT PRIMARY KEY, fts_rowid INTEGER UNIQUE);
+             CREATE TABLE grepmesh_body_refs(content_hash TEXT PRIMARY KEY, fts_rowid INTEGER);
+             CREATE INDEX body_rowid ON grepmesh_body_refs(fts_rowid);
+             CREATE TABLE grepmesh_path_bodies(path TEXT PRIMARY KEY, content_hash TEXT);
+             CREATE INDEX path_hash ON grepmesh_path_bodies(content_hash);
+             INSERT INTO grepmesh_documents(rowid,body) VALUES(1,'needle'),(2,'needle');
+             INSERT INTO grepmesh_document_rows VALUES('/docs/legacy',1);
+             INSERT INTO grepmesh_body_refs VALUES('shared',2);
+             INSERT INTO grepmesh_path_bodies VALUES
+                ('/docs/shared','shared'),('/docs/twin','shared'),('/docside/no','shared');",
+        )
+        .unwrap();
+        let args = ["needle", "/docs", "/docs/", "/docs0"];
+        let mut plan = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {INDEXED_BODY_QUESTION}"))
+            .unwrap();
+        let scans = plan
+            .query_map(args, |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|line| line.contains("VIRTUAL TABLE INDEX"))
+            .count();
+        assert_eq!(scans, 1);
+        let mut query = c.prepare(INDEXED_BODY_QUESTION).unwrap();
+        let matches: BTreeSet<String> = query
+            .query_map(args, |r| r.get(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            matches,
+            BTreeSet::from([
+                "/docs/legacy".into(),
+                "/docs/shared".into(),
+                "/docs/twin".into()
+            ])
+        );
+    }
+
+    #[test]
     fn cached_body_lookup_does_not_scan_the_whole_index() {
         // Real SQLite. Counts VM steps, so machine speed does not matter:
         // reading one file's body must cost the same in a small and a large index.
@@ -8855,6 +9187,7 @@ mod tests {
                         path,
                         metadata.len(),
                         metadata_mtime_ns(&metadata),
+                        None,
                     )
                     .unwrap();
                 assert_eq!(body.as_deref(), Some("needle body"));
@@ -8909,6 +9242,7 @@ mod tests {
                         found.push((path, body));
                         true
                     },
+                    |_| {},
                 )
                 .unwrap();
             (found, steps.load(std::sync::atomic::Ordering::Relaxed))

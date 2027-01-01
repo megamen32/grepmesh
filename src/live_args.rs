@@ -13,6 +13,8 @@ pub(crate) enum Target {
     Tops(usize),
     /// These files. ripgrep applies no path filter to named files.
     Files(Vec<String>),
+    /// An already opened batch from rg --files. The caller supplies fd arguments.
+    InventoryFiles,
     /// One explicitly selected regular file; failure is not a missing recent-change hint.
     ExactFile(String),
 }
@@ -26,6 +28,38 @@ const COPIES: &str =
 const DOT_FILES: &str = "settings:.*";
 /// A few large files would take as long as all the small ones together; the next scans read them.
 const SETTINGS_MAX_BYTES: u64 = 1 << 20;
+
+/// Use the same walker and ordered globs as the full scan, but do not open file bodies.
+pub(crate) fn inventory_args(
+    path_globs: &[String],
+    exclude_globs: &[String],
+    threads: usize,
+    max_file_bytes: u64,
+) -> Vec<String> {
+    let mut args = vec![
+        "--files".to_owned(),
+        "--null".to_owned(),
+        "--hidden".to_owned(),
+        "--no-ignore".to_owned(),
+        "--one-file-system".to_owned(),
+        "--threads".to_owned(),
+        threads.to_string(),
+        "--max-filesize".to_owned(),
+        max_file_bytes.to_string(),
+    ];
+    args.extend(
+        path_globs
+            .iter()
+            .flat_map(|glob| ["--glob".to_owned(), glob.clone()]),
+    );
+    args.extend(
+        exclude_globs
+            .iter()
+            .flat_map(|glob| ["--glob".to_owned(), format!("!{glob}")]),
+    );
+    args.extend(["--".to_owned(), ".".to_owned()]);
+    args
+}
 
 pub(crate) fn live_args(
     mode: &SearchMode,
@@ -58,11 +92,16 @@ pub(crate) fn live_args(
         Target::Tops(depth) => (flag("--max-depth", depth.to_string()).into(), words(&["."])),
         // A changed file may be gone by now.
         Target::Files(files) => (words(&["--no-messages"]), files.clone()),
+        Target::InventoryFiles => (vec![], vec![]),
         Target::ExactFile(file) => (vec![], vec![file.clone()]),
     };
     let max_file_bytes = match target {
         Target::Settings(_) => max_file_bytes.min(SETTINGS_MAX_BYTES),
-        Target::Tree | Target::Tops(_) | Target::Files(_) | Target::ExactFile(_) => max_file_bytes,
+        Target::Tree
+        | Target::Tops(_)
+        | Target::Files(_)
+        | Target::InventoryFiles
+        | Target::ExactFile(_) => max_file_bytes,
     };
     [
         "-n",
@@ -99,6 +138,49 @@ pub(crate) fn live_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delta_search_inventory_arguments() {
+        let base = [
+            "--files",
+            "--null",
+            "--hidden",
+            "--no-ignore",
+            "--one-file-system",
+        ];
+        for (includes, excludes, threads, cap, tail) in [
+            (
+                vec![],
+                vec![],
+                1,
+                0,
+                &["--threads", "1", "--max-filesize", "0", "--", "."][..],
+            ),
+            (
+                vec!["*.md".into(), "name with spaces".into()],
+                vec!["tmp/**".into()],
+                2,
+                8192,
+                &[
+                    "--threads",
+                    "2",
+                    "--max-filesize",
+                    "8192",
+                    "--glob",
+                    "*.md",
+                    "--glob",
+                    "name with spaces",
+                    "--glob",
+                    "!tmp/**",
+                    "--",
+                    ".",
+                ][..],
+            ),
+        ] {
+            let expected: Vec<_> = base.into_iter().chain(tail.iter().copied()).collect();
+            assert_eq!(inventory_args(&includes, &excludes, threads, cap), expected);
+        }
+    }
 
     #[test]
     fn the_configured_number_of_threads_walks_the_disk() {

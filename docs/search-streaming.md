@@ -17,6 +17,32 @@ Polling works without notifications.
 are a possible future transport. They are experimental and client/hub
 forwarding has not been established, so GrepMesh does not depend on them.
 
+## Avoid reading already answered files
+
+On Linux, an ordinary unscoped-by-glob ASCII literal search (including the
+exact-text lane of ranked search) first asks FTS for its body matches. The
+database walks the FTS postings once for the legacy and shared-body maps.
+Name-only misses read the covering path indexes without opening bodies. Path-only hits still have their
+own lookup; ranked search uses the same postings-first plan.
+
+The live lane searches recently changed files independently. Ripgrep starts
+listing eligible paths without waiting for the index or reading file contents.
+Once a local root's exact index query completes, a matching fingerprint for
+an extracted plain-text body **in the same read snapshot** plus no FTS
+candidate proves that a body need not be opened again. Metadata-only and
+older rows without extraction provenance cannot prove a negative. New,
+changed, non-plain-text and possible matching files go to ripgrep in
+bounded batches of file descriptors opened beneath the authorized root. Hits
+are available through the existing job cursor. Secret files
+are not treated as indexed text, and keep their live-only redaction rules.
+
+An unavailable or incomplete index cannot prove a negative; that root
+still gets a live tree scan. Short literals, regular expressions,
+case-insensitive literals, and searches with path globs keep their existing
+live path. The file inventory and the residual scan are subject to the live
+deadline. If they cannot finish, the host reports incomplete coverage;
+there is no fixed byte cap that silently omits the rest of the tree.
+
 ## One live index and the archive
 
 \`limits.live_or_cloud\` replaces the second index settings. Set \`archive\`
