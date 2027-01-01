@@ -1,7 +1,7 @@
 //! The scan itself: measure, ask git about worktrees, save. Reads only; writes one snapshot.
 use super::{
     classify::{self, Kind},
-    cloud, pace,
+    cloud, index, pace,
     snapshot::{self, Candidate, Header, WorktreeState},
     walk,
     worktrees::{self, Verdict},
@@ -28,6 +28,9 @@ pub fn run(config: &DiskUsageConfig) -> Result<()> {
         !config.roots.is_empty() || !config.remotes.is_empty(),
         "disk_usage.roots and disk_usage.remotes are empty"
     );
+    pace::lower_macos_io_priority()?;
+    fs::create_dir_all(&config.snapshot_dir)?;
+    let _runner = walk::lock(&config.snapshot_dir.join(".scanner.lock"))?;
     let exclude = globs(&config.exclude_globs)?;
     let named = |(name, result): (String, Result<()>)| Some(format!("{name}: {:#}", result.err()?));
     // One disk that fails must not cost the others their fresh snapshot. The clouds have a
@@ -63,11 +66,84 @@ pub fn run(config: &DiskUsageConfig) -> Result<()> {
 fn scan_disk(config: &DiskUsageConfig, root: &Path, exclude: &GlobSet) -> Result<()> {
     let host = Path::new(pace::HOST_PRESSURE);
     let mut turn = || pace::wait_for_turn(host, config.pause_io_pressure, config.stop_io_pressure);
+    scan_local(config, root, exclude, now(), 5_000, &mut turn)
+}
+
+fn due(last_started: Option<i64>, now: i64, hours: u32) -> bool {
+    last_started.is_none_or(|last| now.saturating_sub(last) >= i64::from(hours) * 3600)
+}
+
+fn scan_local(
+    config: &DiskUsageConfig,
+    root: &Path,
+    exclude: &GlobSet,
+    started: i64,
+    batch: usize,
+    turn: &mut dyn FnMut() -> bool,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    ensure!(root.is_absolute(), "disk_usage root must be absolute");
+    let file = index::file_for(&config.snapshot_dir, root);
+    fs::create_dir_all(&config.snapshot_dir)?;
+    let _lock = walk::lock(&file.with_extension("lock"))?;
+    let hours = config.rescan_after_hours.get(root).copied().unwrap_or(0);
+    if hours != 0 {
+        let last = index::open(&file)?
+            .map(|db| index::header(&db))
+            .transpose()?;
+        if !due(last.map(|h| h.started), started, hours) {
+            return Ok(());
+        }
+    }
+    if config.mount_roots.iter().any(|path| path == root) {
+        let parent = root
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("no mount parent"))?;
+        ensure!(
+            fs::metadata(parent)?.dev() != fs::symlink_metadata(root)?.dev(),
+            "{} is not mounted; retaining the previous snapshot",
+            root.display()
+        );
+    }
     ensure!(turn(), "stopped: the host is busy");
-    let started = now();
-    let (entries, totals) = walk::walk(root, exclude, config.min_kib, &mut turn)?;
-    let candidates = find(&entries, &totals.git, &paths_in_use());
-    save(config, root, started, &entries, &totals, candidates)
+    let stage = file.with_extension("staging");
+    let mut db = walk::stage(&stage)?;
+    let settings = serde_json::to_string(&(root, config.min_kib, &config.exclude_globs))?;
+    let progress = walk::measure(
+        &mut db,
+        root,
+        exclude,
+        config.min_kib,
+        settings,
+        started,
+        (batch, turn),
+    )?;
+    ensure!(turn(), "stopped: the host is busy; progress saved");
+    let entries = index::read_entries(&db, |entry| entry.kib >= config.min_kib)?;
+    let candidates = find(&entries, &progress.totals.git, &paths_in_use());
+    progress.check_root(root)?;
+    let mut header = Header::new(root, progress.started, now(), &progress.totals, candidates);
+    header.local_coverage = Some(snapshot::Coverage {
+        excluded: progress.totals.excluded,
+        other_filesystems: progress.totals.other_filesystems,
+        non_utf8: progress.totals.non_utf8,
+        min_file_kib: config.min_kib,
+    });
+    let tx = db.transaction()?;
+    walk::put(&tx, "rubbish", &std::mem::take(&mut header.candidates))?;
+    walk::put(&tx, "header", &header)?;
+    tx.commit()?;
+    drop(db);
+    fs::rename(&stage, &file)?;
+    eprintln!(
+        "disk usage of {}: {} entries, started {}, finished {}, {} unreadable",
+        root.display(),
+        header.seen,
+        header.started,
+        header.finished,
+        header.unreadable
+    );
+    Ok(())
 }
 
 /// Small files are kept too: the list is the only way to find a cloud file by name.
@@ -323,6 +399,7 @@ mod tests {
             kib: 2048,
             changed: 0,
             dir: true,
+            files: None,
         }
     }
 
@@ -435,10 +512,11 @@ mod tests {
             ..Default::default()
         };
         run(&config).unwrap();
-        let header =
-            snapshot::read_header(&snapshot::file_for(&config.snapshot_dir, &root)).unwrap();
-        let verdicts: Vec<_> = header
-            .candidates
+        let db = index::open(&index::file_for(&config.snapshot_dir, &root))
+            .unwrap()
+            .unwrap();
+        let candidates: Vec<Candidate> = index::get(&db, "rubbish").unwrap().unwrap();
+        let verdicts: Vec<_> = candidates
             .iter()
             .map(|c| (c.kind, c.worktree.as_ref().map(|state| state.verdict)))
             .collect();
@@ -488,7 +566,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\nfor i in 1 2 3 4 5 6 7 8 9 10; do\n\
              [ -e '{}' ] && echo '[]' && exit 0\nsleep 1\ndone\nexit 3\n",
-            snapshot::file_for(&snapshot_dir, &root).display()
+            index::file_for(&snapshot_dir, &root).display()
         );
         fs::write(&rclone, script).unwrap();
         fs::set_permissions(&rclone, fs::Permissions::from_mode(0o755)).unwrap();
@@ -526,9 +604,98 @@ mod tests {
             ..Default::default()
         };
         run(&config).unwrap();
-        let header =
-            snapshot::read_header(&snapshot::file_for(&config.snapshot_dir, &root)).unwrap();
-        assert_eq!(header.candidates.len(), 1);
-        assert_eq!(header.candidates[0].kind, Kind::Dependencies);
+        let db = index::open(&index::file_for(&config.snapshot_dir, &root))
+            .unwrap()
+            .unwrap();
+        let candidates: Vec<Candidate> = index::get(&db, "rubbish").unwrap().unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].kind, Kind::Dependencies);
+    }
+}
+
+#[cfg(test)]
+mod local_acceptance {
+    use super::*;
+    use crate::disk_usage::{
+        index,
+        tool::{answer, Question},
+    };
+
+    #[test]
+    fn scan_cadence_uses_the_oldest_observation_not_completion() {
+        for (start, elapsed, expected) in [
+            (None, 0, true),
+            (Some(0), 143 * 3600, false),
+            (Some(0), 144 * 3600, true),
+        ] {
+            assert_eq!(due(start, elapsed, 144), expected);
+        }
+    }
+
+    #[test]
+    fn interrupted_local_scan_reopens_and_serves_pages_with_coverage() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("disk");
+        let snapshots = temp.path().join("snapshots");
+        fs::create_dir(&root).unwrap();
+        let folder = root.join(".cache");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a"), vec![1; 16 * 1024]).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let blocks = fs::metadata(&folder).unwrap().blocks()
+            + fs::metadata(folder.join("a")).unwrap().blocks();
+        fs::hard_link(folder.join("a"), folder.join("b")).unwrap();
+        fs::write(root.join("z"), vec![2; 8 * 1024]).unwrap();
+        fs::write(root.join("excluded"), "not measured").unwrap();
+        let config = DiskUsageConfig {
+            roots: vec![root.clone()],
+            snapshot_dir: snapshots,
+            min_kib: 0,
+            exclude_globs: vec![root.join("excluded").to_str().unwrap().into()],
+            ..Default::default()
+        };
+        let exclude = globs(&config.exclude_globs).unwrap();
+        let file = index::file_for(&config.snapshot_dir, &root);
+        let mut turns = 0;
+        assert!(scan_local(&config, &root, &exclude, 100, 1, &mut || {
+            turns += 1;
+            turns < 4
+        })
+        .is_err());
+        assert!(!file.exists());
+        // Remove an already counted name. A restarted walk would count only two files.
+        fs::remove_file(folder.join("a")).unwrap();
+        scan_local(&config, &root, &exclude, 200, 1, &mut || true).unwrap();
+        let page = |offset, now| {
+            answer(
+                &config,
+                &Question {
+                    path: root.to_str().map(str::to_owned),
+                    limit: Some(1),
+                    offset: Some(offset),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap()
+        };
+        let first = page(0, now() + 10);
+        assert_eq!(first["measured"]["started_at_unix_s"], 100);
+        assert!(first["measured"]["age_seconds"].as_i64().unwrap() >= 10);
+        assert_eq!(first["measured"]["missing"]["excluded"], 1);
+        assert_eq!(first["folder"]["files"], 3);
+        assert_eq!(first["folder"]["children"][0]["kind"], "cache");
+        assert_eq!(first["folder"]["children"][0]["files"], 2);
+        assert_eq!(
+            first["folder"]["children"][0]["allocated_kib"],
+            blocks.div_ceil(2)
+        );
+        assert_eq!(first["folder"]["next_offset"], 1);
+        let second = page(1, now());
+        assert_eq!(
+            second["folder"]["children"][0]["path"],
+            root.join("z").to_str().unwrap()
+        );
+        assert!(second["folder"]["next_offset"].is_null());
     }
 }
