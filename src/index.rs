@@ -2890,7 +2890,11 @@ impl PersistentIndex {
                 } else {
                     Turn::Usual
                 };
-                candidate(id);
+                // Recent probes include unrelated text. A completed usual
+                // pass has the real body/path candidates for the query.
+                if turn == Turn::Usual {
+                    candidate(id);
+                }
                 if !read(id, path, turn)? {
                     return Ok(false);
                 }
