@@ -29,6 +29,26 @@ fn disk_usage_route<'a>(local: &str, target: &'a str, now: i64) -> DiskUsageRout
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DiskUsagePlan {
+    Wildcard(Vec<String>),
+    Named {
+        known_hosts: Vec<String>,
+        target: String,
+    },
+}
+
+fn disk_usage_plan(host: &str, live_hosts: Vec<String>, known_hosts: Vec<String>) -> DiskUsagePlan {
+    if host == "*" {
+        DiskUsagePlan::Wildcard(live_hosts)
+    } else {
+        DiskUsagePlan::Named {
+            known_hosts,
+            target: host.to_owned(),
+        }
+    }
+}
+
 impl MeshService {
     pub fn with_disk_usage(mut self, config: crate::disk_usage::DiskUsageConfig) -> Self {
         self.disk_usage = Arc::new(config);
@@ -72,13 +92,14 @@ impl MeshService {
         args: DiskUsageArgs,
         original: Value,
     ) -> Result<ToolResult> {
+        let plan = disk_usage_plan(&args.host, self.live_host_ids(), self.known_host_ids());
+        let observed_hosts = match &plan {
+            DiskUsagePlan::Wildcard(hosts) => hosts.clone(),
+            DiskUsagePlan::Named { known_hosts, .. } => known_hosts.clone(),
+        };
         let normalized = normalize_request(
             &self.local.host_id,
-            if args.host == "*" {
-                self.live_host_ids()
-            } else {
-                self.known_host_ids()
-            },
+            observed_hosts,
             Some(HostsInput::One(args.host.clone())),
             args.request_id,
             args.origin_host,
@@ -86,7 +107,7 @@ impl MeshService {
         )?;
         self.claim_request(&normalized.request_id)?;
 
-        if args.host == "*" {
+        if matches!(plan, DiskUsagePlan::Wildcard(_)) {
             let question = &args.question;
             let original = &original;
             let request_id = &normalized.request_id;
@@ -185,6 +206,30 @@ fn aggregate_answers(results: Vec<(String, Result<Value>)>) -> (Value, Vec<PerHo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plans_wildcard_and_named_requests_from_host_observations() {
+        let cases = [
+            (
+                "*",
+                vec!["live".to_owned()],
+                vec!["live".to_owned(), "offline".to_owned()],
+                DiskUsagePlan::Wildcard(vec!["live".to_owned()]),
+            ),
+            (
+                "offline",
+                vec!["live".to_owned()],
+                vec!["live".to_owned(), "offline".to_owned()],
+                DiskUsagePlan::Named {
+                    known_hosts: vec!["live".to_owned(), "offline".to_owned()],
+                    target: "offline".to_owned(),
+                },
+            ),
+        ];
+        for (host, live, known, expected) in cases {
+            assert_eq!(disk_usage_plan(host, live, known), expected);
+        }
+    }
 
     #[test]
     fn disk_usage_routes_without_effects() {
