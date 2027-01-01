@@ -3977,16 +3977,6 @@ impl IndexManager {
                                       startup: Option<StartupWatch<'_>>,
                                       refresh_cache| {
                     let needs_recovery = needs_recovery || interrupted_audit;
-                    if let Some(index) = recovery_index
-                        .as_ref()
-                        .filter(|_| needs_recovery || audit_since.is_some())
-                    {
-                        if let Err(error) =
-                            retry_sqlite_write(|| index.finish_startup_watch_audit(needs_recovery))
-                        {
-                            tracing::error!(%error, "persist startup watch recovery failed");
-                        }
-                    }
                     if let Some(startup) = startup.filter(|s| refresh_cache || s.previous.changed())
                     {
                         if let Err(error) = startup.discovered.save(startup.index) {
@@ -4418,19 +4408,7 @@ impl IndexManager {
                     }
                 });
             }
-            // Wait before writing the activity guard: its atomic replacement can
-            // change an indexed directory's timestamp and fool the startup audit.
-            // Watcher intake already runs and can stage events during the audit.
-            let startup_recovery = watch_initialization.recv().unwrap_or(true);
-            if let Some(index) = persistent_state.as_ref() {
-                if let Err(error) = save_initial_activity_guard(
-                    &index.activity_guard_path(),
-                    &directory_activity,
-                    &activity_config,
-                ) {
-                    tracing::error!(%error, "persist initial index activity guard failed");
-                }
-            }
+            let audit_finished = Arc::new(AtomicBool::new(false));
             // Reconciliation checks the roots slowly on its own worker and never
             // withdraws readiness while it runs.
             if let Some(index) = persistent_state.clone() {
@@ -4492,10 +4470,22 @@ impl IndexManager {
                     Arc::clone(&ready_root_state),
                 );
                 let ocr = ocr.clone();
+                let audit_finished = Arc::clone(&audit_finished);
                 thread::spawn(move || {
+                    let needs_recovery = watch_initialization.recv().unwrap_or(true);
+                    audit_finished.store(true, Ordering::Release);
+                    if needs_recovery || had_persistent_index {
+                        // Hand off the latch to the scan journal before it can
+                        // resume an older generation that missed the startup edit.
+                        while let Err(error) =
+                            retry_sqlite_write(|| index.finish_startup_watch_audit(needs_recovery))
+                        {
+                            tracing::error!(%error, "persist startup watch recovery failed; retrying");
+                            thread::sleep(RECONCILE_TICK);
+                        }
+                    }
                     reconcile_loop(
                         job,
-                        startup_recovery,
                         index,
                         walk_stt.as_ref(),
                         ocr.as_deref(),
@@ -4504,7 +4494,11 @@ impl IndexManager {
                         &ready_roots,
                     );
                 });
+            } else {
+                // A first in-memory build still needs the watches in place.
+                let _ = watch_initialization.recv();
             }
+            let mut activity_guard_path = None;
             let mut pending = persistent_state.is_none();
             let mut draining = false;
             let mut sweep_cursor = 0;
@@ -4519,6 +4513,22 @@ impl IndexManager {
             let memory_scan_interval =
                 Duration::from_millis(full_rebuild_min_interval_ms.clamp(1_000, 604_800_000));
             loop {
+                // Drain durable events during the audit, but do not replace the
+                // activity guard yet: that would change the audited directory's
+                // timestamp. Persist the latest activity on this worker afterward.
+                if activity_guard_path.is_none() && audit_finished.load(Ordering::Acquire) {
+                    if let Some(index) = &persistent_state {
+                        let path = index.activity_guard_path();
+                        if let Err(error) = save_initial_activity_guard(
+                            &path,
+                            &directory_activity,
+                            &activity_config,
+                        ) {
+                            tracing::error!(%error, "persist initial index activity guard failed");
+                        }
+                        activity_guard_path = Some(path);
+                    }
+                }
                 // Without a durable index the in-memory candidates are the index.
                 if persistent_state.is_none()
                     && (pending || next_memory_scan.is_some_and(|due| Instant::now() >= due))
@@ -4700,7 +4710,6 @@ impl IndexManager {
                         .collect::<BTreeMap<_, _>>();
                     let changed_paths = event_counts.keys().cloned().collect::<BTreeSet<_>>();
                     if let Some(index) = persistent_state.as_ref() {
-                        let guard_path = index.activity_guard_path();
                         let completed = reconcile_event_paths(
                             &changed_paths,
                             &event_counts,
@@ -4713,7 +4722,7 @@ impl IndexManager {
                             stt.as_ref(),
                             ocr.as_deref(),
                             index,
-                            Some(&guard_path),
+                            activity_guard_path.as_deref(),
                             Some(EventSchedule {
                                 batches: &mut hot_batches,
                                 started: batch_start,
@@ -6134,7 +6143,6 @@ fn serve_existing_roots(
 /// from the durable completion marker. It never changes search readiness.
 fn reconcile_loop(
     job: ReconcileJob,
-    mut startup_recovery: bool,
     index: PersistentIndex,
     stt: Option<&SttEngine>,
     ocr: Option<&OcrEngine>,
@@ -6171,8 +6179,7 @@ fn reconcile_loop(
     thread::sleep(job.initial_delay);
     loop {
         let watch_recovery = index.watch_recovery();
-        let recovery_required = startup_recovery
-            || interrupted
+        let recovery_required = interrupted
             || scope_changed
             || !matches!(watch_recovery, Ok(None))
             || index.ocr_recovery_full_scan_required().unwrap_or(false);
@@ -6237,7 +6244,6 @@ fn reconcile_loop(
             }
             last = Some(completed_ms);
             interrupted = false;
-            startup_recovery = false;
             scope_changed = false;
             cycle_start = Some(if serving_existing {
                 generation
@@ -7452,7 +7458,12 @@ mod tests {
         // rule against real WAL frames without writing hundreds of MB.
         let checkpoint = || {
             let bytes = wal.metadata().unwrap().len();
-            assert!(super::checkpoint_due(Duration::from_secs(5), bytes, true, 1));
+            assert!(super::checkpoint_due(
+                Duration::from_secs(5),
+                bytes,
+                true,
+                1
+            ));
             PersistentIndex::checkpoint(&c, bytes, 1).unwrap()
         };
         checkpoint();
@@ -8303,36 +8314,52 @@ mod tests {
 
     #[test]
     fn startup_audit_survives_a_failed_recovery_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("index.sqlite");
-        let index = PersistentIndex::open(db.clone()).unwrap();
-        assert!(!index.begin_startup_watch_audit().unwrap());
-        index
-            .connection()
-            .unwrap()
-            .execute_batch(
-                "CREATE TRIGGER fail_watch_recovery BEFORE INSERT ON grepmesh_metadata
-                 WHEN NEW.key = 'watch_recovery'
-                 BEGIN SELECT RAISE(ABORT, 'recovery write failed'); END;",
-            )
-            .unwrap();
-        assert!(index.finish_startup_watch_audit(true).is_err());
-        assert_eq!(index.watch_recovery().unwrap(), None);
-        drop(index);
+        for restart in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("index.sqlite");
+            let index = PersistentIndex::open(db.clone()).unwrap();
+            let mut connection = index.connection().unwrap();
+            assert_eq!(scan_journal::begin(&mut connection, "docs", 1).unwrap(), 1);
+            drop(connection);
+            assert!(!index.begin_startup_watch_audit().unwrap());
+            index
+                .connection()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER fail_watch_recovery BEFORE INSERT ON grepmesh_metadata
+                     WHEN NEW.key = 'watch_recovery'
+                     BEGIN SELECT RAISE(ABORT, 'recovery write failed'); END;",
+                )
+                .unwrap();
+            assert!(index.finish_startup_watch_audit(true).is_err());
+            assert_eq!(index.watch_recovery().unwrap(), None);
 
-        let reopened = PersistentIndex::open(db).unwrap();
-        reopened
-            .connection()
-            .unwrap()
-            .execute_batch("DROP TRIGGER fail_watch_recovery;")
-            .unwrap();
-        let interrupted = reopened.begin_startup_watch_audit().unwrap();
-        assert!(interrupted);
-        reopened.finish_startup_watch_audit(interrupted).unwrap();
-        assert_eq!(reopened.watch_recovery().unwrap(), Some(1));
-        assert!(!reopened.begin_startup_watch_audit().unwrap());
-        reopened.finish_startup_watch_audit(false).unwrap();
-        assert_eq!(reopened.watch_recovery().unwrap(), Some(1));
+            let index = if restart {
+                drop(index);
+                let reopened = PersistentIndex::open(db).unwrap();
+                assert!(reopened.begin_startup_watch_audit().unwrap());
+                reopened
+            } else {
+                index
+            };
+            let mut connection = index.connection().unwrap();
+            connection
+                .execute_batch("DROP TRIGGER fail_watch_recovery;")
+                .unwrap();
+            index.finish_startup_watch_audit(true).unwrap();
+            assert_eq!(index.watch_recovery().unwrap(), Some(1));
+            assert!(!index.begin_startup_watch_audit().unwrap());
+            index.finish_startup_watch_audit(false).unwrap();
+            assert_eq!(index.watch_recovery().unwrap(), Some(1));
+
+            // The interrupted pass was started before the recovery request.
+            assert_eq!(scan_journal::begin(&mut connection, "docs", 2).unwrap(), 1);
+            index.mark_full_rebuild_ms(3, "docs").unwrap();
+            assert_eq!(index.watch_recovery().unwrap(), Some(1));
+            assert_eq!(scan_journal::begin(&mut connection, "docs", 4).unwrap(), 4);
+            index.mark_full_rebuild_ms(5, "docs").unwrap();
+            assert_eq!(index.watch_recovery().unwrap(), None);
+        }
     }
 
     #[test]
