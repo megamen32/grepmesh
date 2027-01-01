@@ -889,7 +889,8 @@ impl LiveIndexCoverage {
                     (SELECT fts_rowid FROM grepmesh_document_rows WHERE path=v.path),
                     (SELECT b.fts_rowid FROM grepmesh_path_bodies p
                      JOIN grepmesh_body_refs b ON b.content_hash=p.content_hash WHERE p.path=v.path)
-                 ) FROM grepmesh_file_versions v WHERE v.path=?1 AND v.stamp=?2",
+                 ) FROM grepmesh_file_versions v
+                   WHERE v.path=?1 AND v.stamp=?2 AND v.body_stamp=?2",
                 )?
                 .query_row(params![path, scan_journal::fingerprint(metadata)], |r| {
                     r.get(0)
@@ -1345,6 +1346,7 @@ impl PersistentIndex {
                 .map_err(|error| error.to_string())?;
             handover::schema(&connection).map_err(|error| error.to_string())?;
             ensure_content_hash_column(&connection)?;
+            scan_journal::ensure_body_stamp(&connection)?;
             *schema_initialized = true;
         }
         Self::configure_writer_wal(&connection)?;
@@ -1957,7 +1959,8 @@ impl PersistentIndex {
                 if !current.is_file() || scan_journal::fingerprint(&current) != *stamp {
                     return Err("file changed during extraction".into());
                 }
-                scan_journal::remember(&tx, &document.path, stamp).map_err(|e| e.to_string())?;
+                scan_journal::remember(&tx, &document.path, stamp, !preserve_existing_body)
+                    .map_err(|e| e.to_string())?;
                 if let Some(version) = version {
                     event_queue::finish(&tx, &document.path, version, true, 0)
                         .map_err(|e| e.to_string())?;
@@ -2202,6 +2205,7 @@ impl PersistentIndex {
         self.replace_indexed_document(&document)
     }
 
+    #[cfg(test)]
     fn cached_body(
         &self,
         path: &Path,
@@ -2209,16 +2213,6 @@ impl PersistentIndex {
         mtime_ns: u128,
     ) -> Result<Option<String>, String> {
         let connection = self.connection()?;
-        self.cached_body_with_connection(&connection, path, size, mtime_ns)
-    }
-
-    fn cached_body_with_connection(
-        &self,
-        connection: &Connection,
-        path: &Path,
-        size: u64,
-        mtime_ns: u128,
-    ) -> Result<Option<String>, String> {
         let prior: Option<String> = connection
             .query_row(
                 "SELECT stamp FROM grepmesh_file_versions WHERE path=?1",
@@ -2233,6 +2227,40 @@ impl PersistentIndex {
                 return Ok(None);
             }
         }
+        self.cached_body_with_connection(&connection, path, size, mtime_ns, None)
+    }
+
+    fn cached_body_for_scan(
+        &self,
+        reader: Option<&Connection>,
+        path: &Path,
+        metadata: &fs::Metadata,
+    ) -> Result<Option<String>, String> {
+        let own;
+        let reader = match reader {
+            Some(reader) => reader,
+            None => {
+                own = self.connection()?;
+                &own
+            }
+        };
+        self.cached_body_with_connection(
+            reader,
+            path,
+            metadata.len(),
+            metadata_mtime_ns(metadata),
+            Some(&scan_journal::fingerprint(metadata)),
+        )
+    }
+
+    fn cached_body_with_connection(
+        &self,
+        connection: &Connection,
+        path: &Path,
+        size: u64,
+        mtime_ns: u128,
+        required_body_stamp: Option<&str>,
+    ) -> Result<Option<String>, String> {
         let mut statement = connection
             .prepare(
                 // Point lookups only. LEFT JOIN on the grepmesh_document_paths
@@ -2247,14 +2275,19 @@ impl PersistentIndex {
                                WHERE pb.path=cache.path)) \
                       ) END \
                       FROM grepmesh_extraction_cache AS cache \
-                      WHERE cache.path=?1 AND cache.size=?2 AND cache.mtime_ns=?3",
+                      WHERE cache.path=?1 AND cache.size=?2 AND cache.mtime_ns=?3
+                        AND (?4 IS NULL OR EXISTS (
+                          SELECT 1 FROM grepmesh_file_versions v
+                          WHERE v.path=cache.path AND v.stamp=?4 AND v.body_stamp=?4
+                        ))",
             )
             .map_err(|error| error.to_string())?;
         let mut rows = statement
             .query(params![
                 path.display().to_string(),
                 size as i64,
-                mtime_ns.to_string()
+                mtime_ns.to_string(),
+                required_body_stamp,
             ])
             .map_err(|error| error.to_string())?;
         match rows.next().map_err(|error| error.to_string())? {
@@ -3384,13 +3417,14 @@ impl IndexManager {
         index
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn stamp_test_index_file(&self, path: &Path) {
         let connection = self.persistent.as_ref().unwrap().connection().unwrap();
         scan_journal::remember(
             &connection,
             path,
             &scan_journal::fingerprint(&fs::symlink_metadata(path).unwrap()),
+            true,
         )
         .unwrap();
     }
@@ -6545,12 +6579,8 @@ fn walk(
             .persistent
             .filter(|_| context.ocr.is_none_or(|ocr| !ocr.is_deferred(path)))
         {
-            let cached = match context.persistent_reader {
-                Some(connection) => {
-                    persistent.cached_body_with_connection(connection, path, size, mtime_ns)
-                }
-                None => persistent.cached_body(path, size, mtime_ns),
-            };
+            let cached =
+                persistent.cached_body_for_scan(context.persistent_reader, path, &metadata);
             if let Ok(Some(body)) = cached {
                 if context.build_candidates {
                     for gram in trigrams(&body.to_ascii_lowercase()) {
@@ -7432,7 +7462,13 @@ mod tests {
         assert!(store.candidates("staleidentitytoken").unwrap().is_empty());
         assert_eq!(
             store
-                .cached_body_with_connection(&connection, &path, document.size, document.mtime_ns,)
+                .cached_body_with_connection(
+                    &connection,
+                    &path,
+                    document.size,
+                    document.mtime_ns,
+                    None,
+                )
                 .unwrap(),
             Some(document.body.clone())
         );
@@ -8942,28 +8978,67 @@ mod tests {
         let text = "body-only-needle";
         fs::write(&path, text).unwrap();
         let before = fs::symlink_metadata(&path).unwrap();
-        let index = PersistentIndex::open(root.join("index.sqlite")).unwrap();
+        let db = root.join("index.sqlite");
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE grepmesh_file_versions(path TEXT PRIMARY KEY,stamp TEXT NOT NULL);",
+            )
+            .unwrap();
+        let index = PersistentIndex::open(db).unwrap();
         let excludes = compile_excludes(&[]).unwrap();
         let metadata_only = compile_excludes(&["**/*.txt".into()]).unwrap();
         let scan = |policy| {
             let (_, _, mut documents, _) = scan_directory_unit(
-                &path, &root, &excludes, 1024, false, None, None, Some(&index), policy, false,
+                &path,
+                &root,
+                &excludes,
+                1024,
+                false,
+                None,
+                None,
+                Some(&index),
+                policy,
+                false,
                 None,
             )
             .unwrap();
             assert_eq!(documents.len(), 1);
             let document = documents.pop().unwrap();
-            index.replace_scanned_document(&document, &root, policy).unwrap();
+            index
+                .replace_scanned_document(&document, &root, policy)
+                .unwrap();
             document
         };
 
         assert!(!scan(Some(&metadata_only)).body.contains(text));
+        // Old rows could have received a current version without reading the body.
+        let writer = index.connection().unwrap();
+        writer
+            .execute(
+                "INSERT INTO grepmesh_file_versions(path,stamp) VALUES(?1,?2)",
+                params![path.to_str().unwrap(), scan_journal::fingerprint(&before)],
+            )
+            .unwrap();
+        assert!(!scan_journal::unchanged(&writer, &path, &before).unwrap());
+        {
+            let coverage = LiveIndexCoverage {
+                snapshot: index
+                    .read_connection(Instant::now() + Duration::from_secs(5))
+                    .unwrap(),
+                candidates: BTreeSet::new(),
+                excluded: excludes.clone(),
+            };
+            assert!(!coverage.proves_no_match(&root, &path, &before));
+        }
+
         let promoted = scan(None);
         assert_eq!(
             scan_journal::fingerprint(&before),
             scan_journal::fingerprint(&fs::symlink_metadata(&path).unwrap())
         );
         assert_eq!(promoted.body, text, "the metadata stub must not be reused");
+        assert!(scan_journal::unchanged(&writer, &path, &before).unwrap());
         assert_eq!(index.candidates(text).unwrap(), vec![path]);
     }
 
@@ -9112,6 +9187,7 @@ mod tests {
                         path,
                         metadata.len(),
                         metadata_mtime_ns(&metadata),
+                        None,
                     )
                     .unwrap();
                 assert_eq!(body.as_deref(), Some("needle body"));

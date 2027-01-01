@@ -13,8 +13,8 @@ pub(crate) enum Target {
     Tops(usize),
     /// These files. ripgrep applies no path filter to named files.
     Files(Vec<String>),
-    /// A bounded batch from rg --files (may include non-UTF-8 names).
-    InventoryFiles(Vec<std::path::PathBuf>),
+    /// An already opened batch from rg --files. The caller supplies fd arguments.
+    InventoryFiles,
     /// One explicitly selected regular file; failure is not a missing recent-change hint.
     ExactFile(String),
 }
@@ -92,7 +92,7 @@ pub(crate) fn live_args(
         Target::Tops(depth) => (flag("--max-depth", depth.to_string()).into(), words(&["."])),
         // A changed file may be gone by now.
         Target::Files(files) => (words(&["--no-messages"]), files.clone()),
-        Target::InventoryFiles(_) => (vec![], vec![]),
+        Target::InventoryFiles => (vec![], vec![]),
         Target::ExactFile(file) => (vec![], vec![file.clone()]),
     };
     let max_file_bytes = match target {
@@ -100,7 +100,7 @@ pub(crate) fn live_args(
         Target::Tree
         | Target::Tops(_)
         | Target::Files(_)
-        | Target::InventoryFiles(_)
+        | Target::InventoryFiles
         | Target::ExactFile(_) => max_file_bytes,
     };
     [
@@ -138,6 +138,49 @@ pub(crate) fn live_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delta_search_inventory_arguments() {
+        let base = [
+            "--files",
+            "--null",
+            "--hidden",
+            "--no-ignore",
+            "--one-file-system",
+        ];
+        for (includes, excludes, threads, cap, tail) in [
+            (
+                vec![],
+                vec![],
+                1,
+                0,
+                &["--threads", "1", "--max-filesize", "0", "--", "."][..],
+            ),
+            (
+                vec!["*.md".into(), "name with spaces".into()],
+                vec!["tmp/**".into()],
+                2,
+                8192,
+                &[
+                    "--threads",
+                    "2",
+                    "--max-filesize",
+                    "8192",
+                    "--glob",
+                    "*.md",
+                    "--glob",
+                    "name with spaces",
+                    "--glob",
+                    "!tmp/**",
+                    "--",
+                    ".",
+                ][..],
+            ),
+        ] {
+            let expected: Vec<_> = base.into_iter().chain(tail.iter().copied()).collect();
+            assert_eq!(inventory_args(&includes, &excludes, threads, cap), expected);
+        }
+    }
 
     #[test]
     fn the_configured_number_of_threads_walks_the_disk() {

@@ -311,6 +311,7 @@ mod tests {
                 &c,
                 &path,
                 &scan_journal::fingerprint(&fs::metadata(&path).unwrap()),
+                true,
             )
             .unwrap();
         }
@@ -379,7 +380,7 @@ mod tests {
         fs::write(&src, "old").unwrap();
         let m = fs::metadata(&src).unwrap();
         index.replace_document(&src, "old").unwrap();
-        scan_journal::remember(&c, &src, &scan_journal::fingerprint(&m)).unwrap();
+        scan_journal::remember(&c, &src, &scan_journal::fingerprint(&m), true).unwrap();
         fs::rename(&src, &dst).unwrap();
         fs::write(&dst, "new").unwrap();
         fs::File::open(&dst)
@@ -427,6 +428,7 @@ mod tests {
                 &c,
                 &path,
                 &scan_journal::fingerprint(&fs::metadata(&path).unwrap()),
+                true,
             )
             .unwrap();
         }

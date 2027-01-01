@@ -19,19 +19,21 @@ forwarding has not been established, so GrepMesh does not depend on them.
 
 ## Avoid reading already answered files
 
-On Unix, an ordinary unscoped-by-glob ASCII literal search (including the
+On Linux, an ordinary unscoped-by-glob ASCII literal search (including the
 exact-text lane of ranked search) first asks FTS for its body matches. The
 database walks the FTS postings once for the legacy and shared-body maps.
 Name-only misses read the covering path indexes without opening bodies. Path-only hits still have their
 own lookup; ranked search uses the same postings-first plan.
 
-The live lane searches recently changed files independently. Once a local
-root's exact index query completes, ripgrep lists that root's eligible
-paths without opening their contents. For common plain-text files, a
-matching filesystem fingerprint **in the same read snapshot** plus no FTS
-candidate proves that a body need not be opened again. New, changed, unstamped,
-non-plain-text and possible matching files still go to ripgrep in bounded
-batches, with hits available through the existing job cursor. Secret files
+The live lane searches recently changed files independently. Ripgrep starts
+listing eligible paths without waiting for the index or reading file contents.
+Once a local root's exact index query completes, a matching fingerprint for
+an extracted plain-text body **in the same read snapshot** plus no FTS
+candidate proves that a body need not be opened again. Metadata-only and
+older rows without extraction provenance cannot prove a negative. New,
+changed, non-plain-text and possible matching files go to ripgrep in
+bounded batches of file descriptors opened beneath the authorized root. Hits
+are available through the existing job cursor. Secret files
 are not treated as indexed text, and keep their live-only redaction rules.
 
 An unavailable or incomplete index cannot prove a negative; that root

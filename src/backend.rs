@@ -2117,6 +2117,7 @@ async fn run_live_rg(
         max_output_bytes,
         deadline,
         sender,
+        &[],
     )
     .await
     .map(|(page, _)| page)
@@ -2138,15 +2139,21 @@ async fn run_live_rg_counted(
     max_output_bytes: usize,
     deadline: Instant,
     sender: tokio::sync::mpsc::Sender<SearchHit>,
+    pinned: &[delta_live::PinnedFile],
 ) -> Result<(SearchOutcome, usize)> {
-    ensure_search_root_listable(root, "start rg search")?;
     let mut command = rg_command().context("live rg unavailable: ripgrep missing")?;
+    if matches!(target, Target::InventoryFiles) {
+        anyhow::ensure!(!pinned.is_empty(), "empty pinned live search");
+    } else {
+        ensure_search_root_listable(root, "start rg search")?;
+        command.current_dir(root);
+    }
     let config = match &target {
         Target::Tree | Target::Settings(_) | Target::Tops(_) => {
             crate::live_args::archive_globs(root, archived, path_globs, exclude_globs)
                 .map_err(anyhow::Error::msg)?
         }
-        Target::Files(_) | Target::InventoryFiles(_) | Target::ExactFile(_) => None,
+        Target::Files(_) | Target::InventoryFiles | Target::ExactFile(_) => None,
     };
     let mut config_file = None;
     if let Some(config) = config {
@@ -2170,11 +2177,10 @@ async fn run_live_rg_counted(
         threads,
         max_file_bytes,
     ));
-    if let Target::InventoryFiles(files) = &target {
-        command.args(files);
+    if matches!(target, Target::InventoryFiles) {
+        delta_live::pass_pinned_files(&mut command, pinned);
     }
     let mut child = command
-        .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2278,6 +2284,7 @@ async fn run_live_rg_counted(
                 mode,
                 &line,
                 deadline,
+                pinned,
             )
             .await
             {
@@ -2303,6 +2310,7 @@ async fn run_live_rg_counted(
             mode,
             &pending,
             deadline,
+            pinned,
         )
         .await
         {
@@ -2435,6 +2443,7 @@ async fn terminate_child(child: &mut tokio::process::Child) {
     let _ = child.wait().await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn search_hit_from_rg_line(
     host_id: &str,
     root: &Path,
@@ -2443,6 +2452,7 @@ async fn search_hit_from_rg_line(
     mode: &SearchMode,
     raw_line: &[u8],
     deadline: Instant,
+    pinned: &[delta_live::PinnedFile],
 ) -> Result<Option<SearchHit>> {
     let line = String::from_utf8_lossy(raw_line);
     let line = line.strip_suffix('\n').unwrap_or(&line);
@@ -2450,7 +2460,15 @@ async fn search_hit_from_rg_line(
     let Some((rel_path, line_no, text)) = parse_rg_line(line) else {
         return Ok(None);
     };
-    let abs = root.join(strip_current_dir_prefix(rel_path));
+    let file = pinned.iter().find(|file| file.arg == rel_path);
+    let Some(abs) = rg_result_path(
+        root,
+        rel_path,
+        file.map(|file| file.path.as_path()),
+        !pinned.is_empty(),
+    ) else {
+        return Ok(None);
+    };
     let remaining = deadline.saturating_duration_since(Instant::now());
     let own_line = || {
         vec![MatchLine {
@@ -2463,7 +2481,7 @@ async fn search_hit_from_rg_line(
             own_line()
         } else {
             // A file that is not UTF-8 or has just gone must not end the search of the rest.
-            timeout(remaining, read_context(&abs, line_no, context_lines))
+            timeout(remaining, read_context(&abs, line_no, context_lines, file))
                 .await
                 .map_err(|_| anyhow!("rg search timed out"))?
                 .unwrap_or_else(|_| own_line())
@@ -2492,14 +2510,31 @@ fn strip_current_dir_prefix(path: &str) -> &str {
     path.strip_prefix("./").unwrap_or(path)
 }
 
+fn rg_result_path(
+    root: &Path,
+    label: &str,
+    inventory_path: Option<&Path>,
+    inventory_only: bool,
+) -> Option<PathBuf> {
+    if inventory_only {
+        return inventory_path.map(Path::to_path_buf);
+    }
+    Some(root.join(strip_current_dir_prefix(label)))
+}
+
 async fn read_context(
     path: &Path,
     line_number: usize,
     context_lines: usize,
+    pinned: Option<&delta_live::PinnedFile>,
 ) -> Result<Vec<MatchLine>> {
-    let text = tokio::fs::read_to_string(path)
-        .await
-        .with_context(|| format!("read {}", path.display()))?;
+    // Use the display path for redaction and attribution, never to reopen a
+    // pinned result. Other search modes keep their existing context reader.
+    let text = match pinned {
+        Some(file) => file.read_text().await,
+        None => tokio::fs::read_to_string(path).await.map_err(Into::into),
+    }
+    .with_context(|| format!("read {}", path.display()))?;
     let lines: Vec<_> = text.lines().collect();
     let start = line_number.saturating_sub(context_lines).max(1);
     let end = std::cmp::min(lines.len(), line_number + context_lines);
@@ -2742,7 +2777,28 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn delta_search_resolves_only_known_descriptor_labels() {
+        let root = Path::new("root");
+        let member = root.join("member");
+        for (label, inventoried, pinned_only, expected) in [
+            ("./member", None, false, Some(member.clone())),
+            (
+                "/proc/self/fd/7",
+                Some(member.as_path()),
+                true,
+                Some(member.clone()),
+            ),
+            ("/proc/self/fd/8", None, true, None),
+        ] {
+            assert_eq!(
+                super::rg_result_path(root, label, inventoried, pinned_only),
+                expected
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn live_hit_is_published_while_index_lane_is_blocked() {
         use std::{fs, os::unix::fs::PermissionsExt, process::Command, sync::Arc, time::Duration};
