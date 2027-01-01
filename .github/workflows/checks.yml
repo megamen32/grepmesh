@@ -49,7 +49,9 @@ jobs:
         run: cargo clippy --locked --no-default-features --lib --bins --tests
       - name: Test public benchmark data and scoring
         if: matrix.check == 'unit'
-        run: python3 -m unittest discover -s bench -p test_bench_data.py
+        run: |
+          python3 -m unittest discover -s bench -p test_bench_data.py
+          python3 -m unittest discover -s bench -p test_bench_luna.py
       - name: Install unit test prerequisites
         if: matrix.check == 'unit'
         run: |
