@@ -1743,6 +1743,10 @@ impl PersistentIndex {
     }
 
     fn sample_document_count(&self) -> Result<usize, String> {
+        self.sample_document_count_with(|| {})
+    }
+
+    fn sample_document_count_with(&self, mut after_page: impl FnMut()) -> Result<usize, String> {
         #[cfg(test)]
         let _gate = DOCUMENT_COUNT_GATE
             .read()
@@ -1770,6 +1774,7 @@ impl PersistentIndex {
                 let (next, count): (i64, usize) = page
                     .query_row([after], |row| Ok((row.get(0)?, row.get(1)?)))
                     .map_err(|error| error.to_string())?;
+                after_page();
                 // This count is best-effort. Discard it on concurrent writes
                 // instead of pinning WAL history across paced page reads.
                 if data_version()? != version {
@@ -11050,6 +11055,67 @@ mod tests {
         assert!(index
             .search_text_hits("immediatesearchtoken", &root, 10, 0, true)
             .is_some_and(|hits| hits.iter().any(|hit| hit.path == path)));
+    }
+
+    #[test]
+    fn paced_count_advances_during_unrelated_metadata_commits() {
+        let temp = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(temp.path().join("index.sqlite")).unwrap();
+        let writer = index.connection().unwrap();
+        writer
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<260) \
+                 INSERT INTO grepmesh_document_rows(path,fts_rowid) SELECT '/docs/'||i,i FROM n; \
+                 WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<129) \
+                 INSERT INTO grepmesh_path_bodies(path,content_hash) SELECT '/shared/'||i,'body' FROM n;",
+            )
+            .unwrap();
+        let mut pages = 0;
+        let sampled = index.sample_document_count_with(|| {
+            pages += 1;
+            writer
+                .execute(
+                    "INSERT OR REPLACE INTO grepmesh_metadata(key,value) VALUES('deleted_path_cursor_v1',?1)",
+                    [pages],
+                )
+                .unwrap();
+        });
+        assert_eq!(sampled.unwrap(), 389);
+        assert_eq!(pages, 5, "advance through each bounded page once");
+    }
+
+    #[test]
+    fn paced_count_rejects_changes_to_either_counted_row_map() {
+        let temp = tempfile::tempdir().unwrap();
+        let index = PersistentIndex::open(temp.path().join("index.sqlite")).unwrap();
+        let writer = index.connection().unwrap();
+        writer
+            .execute_batch(
+                "INSERT INTO grepmesh_document_rows(path,fts_rowid) VALUES('/docs/a',1); \
+                 INSERT INTO grepmesh_path_bodies(path,content_hash) VALUES('/shared/a','body');",
+            )
+            .unwrap();
+        for change in [
+            "INSERT INTO grepmesh_document_rows(path,fts_rowid) VALUES('/docs/b',2)",
+            "DELETE FROM grepmesh_document_rows WHERE path='/docs/b'",
+            "INSERT INTO grepmesh_path_bodies(path,content_hash) VALUES('/shared/b','body')",
+            "DELETE FROM grepmesh_path_bodies WHERE path='/shared/b'",
+            "UPDATE grepmesh_document_rows SET rowid=99 WHERE path='/docs/a'",
+            "UPDATE grepmesh_path_bodies SET rowid=99 WHERE path='/shared/a'",
+            "INSERT OR REPLACE INTO grepmesh_document_rows(path,fts_rowid) VALUES('/docs/b',1)",
+        ] {
+            let mut change = Some(change);
+            let sampled = index.sample_document_count_with(|| {
+                if let Some(sql) = change.take() {
+                    writer.execute_batch(sql).unwrap();
+                }
+            });
+            assert!(sampled.is_err(), "accepted an invalidated sample");
+            assert_eq!(
+                index.sample_document_count().unwrap(),
+                index.document_count().unwrap(),
+            );
+        }
     }
 
     #[test]
