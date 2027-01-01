@@ -1,0 +1,72 @@
+name: Public Luna benchmark
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: public-luna-benchmark
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify the Luna proxy before fetching benchmark tools
+        timeout-minutes: 1
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          LUNA_RESPONSES_URL: ${{ secrets.LUNA_RESPONSES_URL }}
+          LUNA_API_KEY: ${{ secrets.LUNA_API_KEY }}
+        run: python3 -B bench/luna_proxy.py --probe
+      - name: Fetch pinned native binaries
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SPACEDRIVE_ARTIFACT_READ_TOKEN: ${{ secrets.SPACEDRIVE_ARTIFACT_READ_TOKEN }}
+        run: bash bench/fetch_machine.sh "$RUNNER_TEMP/luna-bins" "$RUNNER_TEMP/luna-report"
+      - name: Run four separate benchmark setups
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          LUNA_RESPONSES_URL: ${{ secrets.LUNA_RESPONSES_URL }}
+          LUNA_API_KEY: ${{ secrets.LUNA_API_KEY }}
+        run: |
+          python3 -B bench/luna_proxy.py -- \
+            sudo -n systemd-run --wait --collect --pipe \
+            --unit="grepmesh-bench-luna-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --uid="$(id -u)" --working-directory="$GITHUB_WORKSPACE" \
+            --setenv=RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" --setenv=GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+            --setenv=GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" --setenv=GITHUB_SHA="$GITHUB_SHA" \
+            --setenv=ImageVersion="${ImageVersion:-unknown}" \
+            -p MemoryHigh=4G -p MemoryMax=6G -p MemorySwapMax=1G -p CPUQuota=200% \
+            -p TasksMax=384 -p IOWeight=20 -p RuntimeMaxSec=310min \
+            -p IPAddressDeny=any -p IPAddressAllow=localhost \
+            /usr/bin/python3 -B bench/run_luna.py "$RUNNER_TEMP/luna-report" \
+              --work "$RUNNER_TEMP/luna-work" --bins "$RUNNER_TEMP/luna-bins"
+      - name: Render any complete public receipts
+        if: ${{ !cancelled() }}
+        run: |
+          report="$RUNNER_TEMP/luna-report"
+          if [[ -f "$report/plan.json" && ! -f "$report/table.md" ]]; then
+            python3 -B bench/run_luna.py "$report"
+          fi
+      - name: Upload public results only
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: luna-benchmark-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/luna-report/table.md
+            ${{ runner.temp }}/luna-report/trials.jsonl
+            ${{ runner.temp }}/luna-report/plan.json
+            ${{ runner.temp }}/luna-report/settings.json
+            ${{ runner.temp }}/luna-report/versions.txt
+            ${{ runner.temp }}/luna-report/fixture-sha256.txt
+            ${{ runner.temp }}/luna-report/binary-sha256.txt
+          if-no-files-found: ignore
+          retention-days: 90
