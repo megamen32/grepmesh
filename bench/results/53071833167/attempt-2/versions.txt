@@ -1,0 +1,4 @@
+GrepMesh: v0.2.38 be45fcab388592b7ed061b03e56b590fff1e6f0a, native release archive (includes the same rg used in column 1).
+Spacedrive standalone: Linux nightly c73c4d4f43082f60abc30dd35fa23521d6fe9a1a, run 53045644176, artifact 18363922950 (latest published 2027-01-01 at setup freeze).
+Spacedrive adapter + direct MCP oracle: Linux nightly 628114d17c1789bdcccabf1991c5f14793d921a4, run 52424640159, artifact 18103349381 (2.0.0-beta.1).
+Fixture: f796b6c (also see fixture-sha256.txt).

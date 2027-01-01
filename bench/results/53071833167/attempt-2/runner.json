@@ -1,0 +1,27 @@
+{
+  "kernel": "7.0.0-1020-azure",
+  "os": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+  "cpu": "Intel(R) Xeon(R) 6973P-C",
+  "vcpus": 4,
+  "cgroup": {
+    "cpu.max": "200000 100000",
+    "memory.high": "4294967296",
+    "memory.max": "6442450944",
+    "memory.swap.max": "1073741824",
+    "pids.max": "384",
+    "io.weight": "default 20"
+  },
+  "run_id": "53071833167",
+  "sha": "287c51e7d640c4d242200c0be249a4f3229e3157",
+  "image": "20261129.29.1",
+  "repeats": 3,
+  "idle_seconds": 10,
+  "limit": 100,
+  "documents": 52,
+  "corpus_bytes": 53342,
+  "versions": {
+    "ripgrep": "ripgrep 16.0.0\n\nfeatures:-pcre2\nsimd(compile):+SSE2,-SSSE3,-AVX2\nsimd(runtime):+SSE2,+SSSE3,+AVX2\n\nPCRE2 is not available in this build of ripgrep.",
+    "spacedrive_latest": "spacedrive 2.0.0-beta.1 (c73c4d4f43082f60abc30dd35fa23521d6fe9a1a)",
+    "spacedrive_compatible": "spacedrive 2.0.0-beta.1 (628114d17c1789bdcccabf1991c5f14793d921a4)"
+  }
+}

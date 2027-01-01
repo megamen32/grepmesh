@@ -1,5 +1,5 @@
 //! Linux inotify admission. Nonrecursive registrations cost at most one mark.
-use super::{visit_watch_pages, IndexSnapshot, SourcePolicy};
+use super::{visit_watch_pages, BackgroundIo, IndexSnapshot, SourcePolicy, StartupWatch};
 use globset::GlobSet;
 use notify::{ErrorKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
@@ -200,6 +200,8 @@ fn inventory(
     excludes: &GlobSet,
     source: Option<&SourcePolicy>,
     limit: usize,
+    io: Option<&BackgroundIo>,
+    mut startup: Option<&mut StartupWatch<'_>>,
 ) -> (Ranked, usize, usize) {
     let mut ranked = Ranked::new();
     let mut total = 0;
@@ -224,6 +226,8 @@ fn inventory(
                 Ok(true)
             },
             256,
+            io,
+            startup.as_deref_mut(),
         );
         gaps += failures.len();
     }
@@ -273,16 +277,36 @@ fn publish(
     }
 }
 
-pub(super) fn run(
+pub(super) struct Settings<'a> {
+    pub(super) roots: Vec<PathBuf>,
+    pub(super) excludes: GlobSet,
+    pub(super) source: Option<&'a SourcePolicy>,
+    pub(super) state: &'a RwLock<IndexSnapshot>,
+    pub(super) percent: u8,
+    pub(super) scan_interval_ms: u64,
+    pub(super) io: &'a BackgroundIo,
+}
+
+pub(super) fn run<'a>(
     mut watcher: RecommendedWatcher,
-    roots: Vec<PathBuf>,
-    excludes: GlobSet,
-    source: Option<&SourcePolicy>,
     events: mpsc::Receiver<PathBuf>,
-    state: &RwLock<IndexSnapshot>,
-    percent: u8,
-    scan_interval_ms: u64,
+    settings: Settings<'_>,
+    mut startup: Option<StartupWatch<'a>>,
+    finish_startup: impl FnOnce(bool, Option<StartupWatch<'a>>, bool),
 ) {
+    let Settings {
+        roots,
+        excludes,
+        source,
+        state,
+        percent,
+        scan_interval_ms,
+        io,
+    } = settings;
+    let mut finish_startup = Some(finish_startup);
+    // Inventory and watch attachment must not race the first full scan.
+    // Wait for PSI before touching the source tree or taking a watch census.
+    io.wait_for_pressure();
     let roots: BTreeSet<_> = roots.into_iter().collect();
     let mut active = Active::new();
     let (mut budget, mut total, mut gaps) = (0, 0, 0);
@@ -310,7 +334,18 @@ pub(super) fn run(
         }
 
         if Instant::now() >= next_inventory {
-            let (ranked, count, inaccessible) = inventory(&roots, &excludes, source, budget);
+            // Reuse cached directory listings for the startup inventory.
+            // Audit only after the marks are installed: a write during
+            // ranking cannot be observed by inotify yet.
+            let audit_since = startup.as_mut().and_then(|s| s.audit_since.take());
+            let (ranked, count, inaccessible) = inventory(
+                &roots,
+                &excludes,
+                source,
+                budget,
+                Some(io),
+                startup.as_mut(),
+            );
             (total, gaps) = (count, inaccessible);
             // Inventory can take a while; re-sample before making new allocations.
             budget = observed_allowance(percent).unwrap_or(0).min(budget);
@@ -332,11 +367,39 @@ pub(super) fn run(
             for (rank, path, id) in ranked.into_iter().rev().take(budget) {
                 if active.contains_key(&path) {
                     active.insert(path, (rank, id));
-                } else if !register(&mut watcher, &mut active, path, (rank, id)) {
-                    // Another process may have acquired watches since the census.
-                    saturated = true;
-                    break;
+                } else {
+                    io.metadata();
+                    if !register(&mut watcher, &mut active, path, (rank, id)) {
+                        // Another process may have acquired watches since the census.
+                        saturated = true;
+                        break;
+                    }
                 }
+            }
+            if let Some(finish) = finish_startup.take() {
+                let mut refresh_cache = false;
+                if let (Some(s), Some(since)) = (startup.as_mut(), audit_since) {
+                    refresh_cache = s.previous.changed();
+                    s.previous = std::mem::take(&mut s.discovered);
+                    s.audit_since = Some(since);
+                    for root in &roots {
+                        let failures = visit_watch_pages(
+                            root,
+                            root,
+                            &excludes,
+                            &mut |path, _| Ok(should_visit(path, root, &roots, source)),
+                            256,
+                            Some(io),
+                            Some(s),
+                        );
+                        s.dirty |= !failures.is_empty();
+                    }
+                }
+                finish(
+                    gaps > 0 || startup.as_ref().is_some_and(|s| s.dirty),
+                    startup.take(),
+                    refresh_cache,
+                );
             }
             publish(state, budget, active.len(), total, gaps);
             next_inventory = Instant::now() + inventory_interval;
@@ -381,6 +444,8 @@ pub(super) fn run(
                     Ok(!saturated)
                 },
                 256,
+                Some(io),
+                None,
             );
             if lost_watcher {
                 drop(watcher);
@@ -515,8 +580,14 @@ mod tests {
 
         let roots = BTreeMap::from([("local".into(), vec![root.clone()])]);
         let budget = allowance(6, 2, 50);
-        let (ranked, total, gaps) =
-            inventory(&BTreeSet::from([root]), &GlobSet::default(), None, budget);
+        let (ranked, total, gaps) = inventory(
+            &BTreeSet::from([root]),
+            &GlobSet::default(),
+            None,
+            budget,
+            None,
+            None,
+        );
         let (send, receive) = mpsc::channel();
         let mut watcher =
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -566,6 +637,7 @@ mod tests {
                     ready_roots: &ready,
                     persistent: Some(&index),
                     serving_existing,
+                    background_io: index.background_io.as_deref(),
                 },
                 None,
                 &mut 0,

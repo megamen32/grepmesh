@@ -193,12 +193,12 @@ pub(super) struct Job {
     pub event: PendingIndexEvent,
 }
 
-pub(super) fn stage<'a>(
-    index: &'a PersistentIndex,
+pub(super) fn stage(
+    index: &PersistentIndex,
     queue: &Mutex<Option<Connection>>,
     events: &mut BTreeMap<PathBuf, PendingIndexEvent>,
     now: u64,
-) -> Result<ReadSnapshot<'a>, String> {
+) -> Result<ReadSnapshot, String> {
     {
         let mut slot = queue.lock().unwrap_or_else(|e| e.into_inner());
         persist(index, &mut slot, events, now)?;
