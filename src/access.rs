@@ -53,6 +53,15 @@ pub fn resolve(headers: &axum::http::HeaderMap) -> Option<Profile> {
         .map(|c| c.profile)
 }
 
+/// Folder cursors enumerate names omitted by the old first-page API. Only a
+/// trusted owner or peer can use them until caller-scoped paths are available.
+pub fn folder_cursor_allowed(payload: &Value, trusted: bool) -> bool {
+    trusted
+        || payload["method"] != "tools/call"
+        || payload["params"]["name"] != "disk_usage"
+        || payload["params"]["arguments"]["cursor"].is_null()
+}
+
 /// Whether a searcher may issue this JSON-RPC request. Pure: decides from the payload only.
 pub fn searcher_allows(payload: &Value) -> bool {
     const TOOLS: [&str; 6] = [
@@ -69,7 +78,7 @@ pub fn searcher_allows(payload: &Value) -> bool {
         m if m.starts_with("notifications/") => true,
         "tools/call" => payload["params"]["name"]
             .as_str()
-            .is_some_and(|name| TOOLS.contains(&name)),
+            .is_some_and(|name| TOOLS.contains(&name) && folder_cursor_allowed(payload, false)),
         _ => false,
     }
 }
@@ -150,9 +159,28 @@ mod tests {
         ] {
             assert!(!searcher_allows(&call(tool)), "{tool}");
         }
+        assert!(searcher_allows(&json!({
+            "method": "tools/call", "params": {"name": "disk_usage", "arguments": {"path": "/"}}
+        })));
+        assert!(!searcher_allows(&json!({
+            "method": "tools/call", "params": {"name": "disk_usage",
+                "arguments": {"path": "/", "cursor": "next"}}
+        })));
         assert!(!searcher_allows(&json!({"method": "tools/call"})));
         assert!(searcher_allows(&json!({"method": "tasks/get"})));
         assert!(!searcher_allows(&json!({"method": "resources/read"})));
+    }
+
+    #[test]
+    fn folder_cursors_need_a_trusted_owner_or_peer() {
+        let page = json!({
+            "method": "tools/call", "params": {"name": "disk_usage",
+                "arguments": {"path": "/", "cursor": "next"}}
+        });
+        assert!(!folder_cursor_allowed(&page, false));
+        assert!(folder_cursor_allowed(&page, true));
+        assert!(folder_cursor_allowed(&call("disk_usage"), false));
+        assert!(folder_cursor_allowed(&call("search"), false));
     }
 
     #[test]
