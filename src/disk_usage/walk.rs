@@ -353,6 +353,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resumed_directory_counts_missing_names_only_once() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        fs::write(root.join(OsString::from_vec(vec![0xff])), "unreadable name").unwrap();
+        let path = temp.path().join("checkpoint.sqlite");
+        let exclude = globset::GlobSetBuilder::new().build().unwrap();
+        for started in 100..103 {
+            let mut db = stage(&path).unwrap();
+            let mut turns = 0;
+            assert!(measure(
+                &mut db,
+                &root,
+                &exclude,
+                0,
+                "fixture".into(),
+                started,
+                (1, &mut || {
+                    turns += 1;
+                    turns == 1
+                })
+            )
+            .is_err());
+        }
+        let mut db = stage(&path).unwrap();
+        let progress = measure(
+            &mut db,
+            &root,
+            &exclude,
+            0,
+            "fixture".into(),
+            200,
+            (1, &mut || true),
+        )
+        .unwrap();
+        assert_eq!(progress.started, 100);
+        assert_eq!(progress.totals.seen, 4);
+        assert_eq!(
+            progress.totals.non_utf8, 1,
+            "one missing name, even after multiple resumed listings"
+        );
+    }
+
+    #[test]
     fn cursor_is_exclusive_and_ordered() {
         for (after, expected) in [
             (None, vec!["a", "b", "c"]),
