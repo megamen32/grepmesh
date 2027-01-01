@@ -130,10 +130,12 @@ The beginning that all keys of one kind share (`gptk_`, `ghp_`, `sk-ant-`, `AKIA
 
 ## Finding what fills a disk
 
-The search index skips `node_modules`, build output and caches, and those are often the biggest folders. So disk usage has its own small snapshot: `grepmesh-mcp --config … --disk-usage-scan` measures each filesystem in `disk_usage.roots` and saves every folder and file from 1 MiB up. The `disk_usage` tool only reads that file.
+The search index skips `node_modules`, build output and caches, and those are often the biggest folders. Disk usage uses its own snapshot: `grepmesh-mcp --config … --disk-usage-scan` measures each filesystem in `disk_usage.roots`. The local scanner saves every directory and files with at least `min_kib` (1 MiB by default) of allocated space. Smaller files still contribute to a directory's file count and space; `measured.missing` records how many entries were omitted and how many mount boundaries, exclusions, or read errors limited coverage. A separately mounted filesystem needs its own root.
 
 - `disk_usage {host}`: rubbish candidates grouped by kind (build output, installed packages, caches, old copies, archives, logs, git worktrees), unchanged for `idle_days` (7).
-- `disk_usage {host, path}`: the biggest children of a folder, like GDU.
+- `disk_usage {host, path, limit}`: the biggest children of a folder, like GDU. Pass `folder.next_cursor` unchanged as `cursor` with the same host and path. A null cursor ends the listing; restart from the first page if a new scan replaces the snapshot. Pages are limited to 500 children.
+- Local folder rows give `allocated_bytes`, `file_count` (regular file paths), `last_change_unix` (the newest mtime under a directory), `node_type`, and `kind`. Space comes from the filesystem's allocated blocks, not apparent file length; a hard-linked inode is charged once per scanned root. This is not a prediction of uniquely reclaimable bytes on copy-on-write filesystems.
+- `measured` gives start, finish, and age (`age_seconds` since finish and `oldest_age_seconds` since start for a local scan). A resumed scan observes a live filesystem over time, not an instantaneous volume snapshot. A missing snapshot returns no age, rather than zero. Legacy snapshots and cloud listings do not have the new indexed folder pages.
 - `disk_usage {host, name}`: files and folders with this text in their name, biggest first; add `path` to look inside one folder.
 
 A worktree is offered only when its branch is merged (squash merges count) or fully pushed, and nothing is uncommitted. Worktrees with unsaved work are listed apart and never enter the total; the same goes for a `trash` folder that contains one. Folders used by a running program, a mount or a unit file are left out. Nothing is ever deleted.
@@ -152,7 +154,7 @@ Any cloud that [rclone](https://rclone.org/overview/) can reach is added by its 
 
 The scan lists names, sizes and dates and downloads no content. A big cloud takes hours, so the clouds are listed beside the disks, not before them. Every file is kept, so `name` finds small ones too. Paths look like `yadisk:/photos/2026`. If a listing fails, the previous snapshot stays and the other disks are still measured. rclone runs as the scan's user and needs its config (`rclone config`). Some clouds renew their token during a run, so the unit must be able to write there: add a drop-in with `ReadWritePaths=/home/<user>/.config/rclone`.
 
-Run the scan from `deploy/disk-usage/` (idle IO priority, one disk after another). It pauses while the host is busy, gives up when it is overloaded, and then the previous snapshot stays.
+Run the scan at low I/O priority using [the deployment instructions](../deploy/disk-usage/README.md). Local disks run one after another. Linux pauses or yields when the host is busy; the next run resumes the private checkpoint and the last complete snapshot remains available.
 
 ## Search inside the files of a cloud disk
 

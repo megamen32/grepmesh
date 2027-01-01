@@ -1,4 +1,11 @@
 {
+  "disk_usage": {
+    "roots": ["/"],
+    "exclude_globs": ["/var/lib/etcd"],
+    "pause_io_pressure": 2,
+    "stop_io_pressure": 5,
+    "scan_slice_seconds": 3600
+  },
   "host_id": "server-44",
   "bind": "192.168.2.5:9419",
   "local_bind": "127.0.0.1:9419",

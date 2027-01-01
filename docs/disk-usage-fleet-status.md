@@ -53,3 +53,16 @@ do not add broad Mac roots before measuring a complete scan.
 
 This note contains no successful scan-time load measurement and no
 five-machine acceptance claim.
+
+## Follow-up from the scanner implementation (2027-01-01)
+
+The repository now has resumable local catalogs and systemd/LaunchAgent rollout
+instructions at [`deploy/disk-usage`](../deploy/disk-usage/README.md). This is
+not deployed evidence. A read-only preflight reached server-44, server-88, the
+Intel Mac Mini (`mac-mini-2012.lan`), and the arm64 Mac M1. Server-44 reported
+host I/O PSI `full avg10=14.67`, `full avg60=9.69`; this was **before any new
+scan**, not an etcd-device measurement or admission to start a scan.
+Server-100's `/srv/storage` was mounted on `/dev/sda1` (ext4), but mounting it
+is not evidence of weekly coverage. No live service or peer registration was
+changed. The five-host paged latency and scan-time device/etcd measurements
+remain rollout acceptance work.

@@ -1,4 +1,9 @@
 {
+  "disk_usage": {
+    "roots": ["/Users/user/Downloads", "/Users/user/Desktop"],
+    "snapshot_dir": "/Users/user/.cache/grepmesh/disk-usage",
+    "scan_slice_seconds": 1800
+  },
   "host_id": "mac-m1",
   "bind": "127.0.0.1:9419",
   "local_bind": null,
