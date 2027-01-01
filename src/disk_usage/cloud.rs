@@ -149,6 +149,7 @@ fn entry(path: String, bytes: u64, changed: i64, dir: bool) -> Entry {
         kib: bytes.div_ceil(1024),
         changed,
         dir,
+        files: None,
     }
 }
 

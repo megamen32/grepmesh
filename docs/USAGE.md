@@ -130,10 +130,10 @@ The beginning that all keys of one kind share (`gptk_`, `ghp_`, `sk-ant-`, `AKIA
 
 ## Finding what fills a disk
 
-The search index skips `node_modules`, build output and caches, and those are often the biggest folders. So disk usage has its own small snapshot: `grepmesh-mcp --config … --disk-usage-scan` measures each filesystem in `disk_usage.roots` and saves every folder and file from 1 MiB up. The `disk_usage` tool only reads that file.
+The search index skips `node_modules`, build output and caches, and those are often the biggest folders. So disk usage has its own small snapshot: `grepmesh-mcp --config … --disk-usage-scan` measures one filesystem per configured root and saves an indexed local snapshot of folders and files (files default to a 1 MiB display threshold). The tool reads the last completed snapshot; it never walks the live filesystem.
 
 - `disk_usage {host}`: rubbish candidates grouped by kind (build output, installed packages, caches, old copies, archives, logs, git worktrees), unchanged for `idle_days` (7).
-- `disk_usage {host, path}`: the biggest children of a folder, like GDU.
+- `disk_usage {host, path, limit, offset}`: the biggest children of a folder, in stable size/path order for that snapshot. Pass `folder.next_offset` back for the next page, or stop when it is null. A new snapshot can change page boundaries; compare `measured.finished_at_unix_s`.
 - `disk_usage {host, name}`: files and folders with this text in their name, biggest first; add `path` to look inside one folder.
 
 A worktree is offered only when its branch is merged (squash merges count) or fully pushed, and nothing is uncommitted. Worktrees with unsaved work are listed apart and never enter the total; the same goes for a `trash` folder that contains one. Folders used by a running program, a mount or a unit file are left out. Nothing is ever deleted.
@@ -141,6 +141,20 @@ A worktree is offered only when its branch is merged (squash merges count) or fu
 ```json
 "disk_usage": {"roots": ["/"], "exclude_globs": ["/var/lib/docker"], "pause_io_pressure": 25, "stop_io_pressure": 50}
 ```
+
+For local snapshots, each folder and child has allocated KiB (from filesystem
+blocks), regular-file name count (including small files), latest observed
+modification time in Unix seconds, and a kind. Hard-linked file names all
+count as names, but their allocated blocks are charged once within a root.
+The number is not a prediction of reclaimable bytes (for example it cannot
+deduplicate APFS clones or account for snapshots retaining blocks).
+`measured` describes age, scan start/end and counts for unreadable, excluded,
+cross-filesystem and unrepresentable names, plus the small-file display
+threshold. Legacy snapshots cannot provide all these fields. A staged local
+scan resumes from its last committed batch; it never replaces the visible
+snapshot with a partial one.
+
+For weekly mounts and macOS scheduling, see the [rollout note](../deploy/disk-usage/README.md).
 
 ### Cloud disks
 
@@ -152,7 +166,7 @@ Any cloud that [rclone](https://rclone.org/overview/) can reach is added by its 
 
 The scan lists names, sizes and dates and downloads no content. A big cloud takes hours, so the clouds are listed beside the disks, not before them. Every file is kept, so `name` finds small ones too. Paths look like `yadisk:/photos/2026`. If a listing fails, the previous snapshot stays and the other disks are still measured. rclone runs as the scan's user and needs its config (`rclone config`). Some clouds renew their token during a run, so the unit must be able to write there: add a drop-in with `ReadWritePaths=/home/<user>/.config/rclone`.
 
-Run the scan from `deploy/disk-usage/` (idle IO priority, one disk after another). It pauses while the host is busy, gives up when it is overloaded, and then the previous snapshot stays.
+Run the scan from `deploy/disk-usage/` (idle IO priority, one disk after another). It pauses while the host is busy, stops and leaves its checkpoint when it is overloaded; the previous snapshot stays visible.
 
 ## Search inside the files of a cloud disk
 

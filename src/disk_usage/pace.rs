@@ -63,3 +63,23 @@ mod tests {
         assert_eq!(decide(None, 25, 50), Pace::Go);
     }
 }
+
+#[cfg(target_os = "macos")]
+pub fn lower_macos_io_priority() -> std::io::Result<()> {
+    use std::ffi::c_int;
+    extern "C" {
+        fn setiopolicy_np(kind: c_int, scope: c_int, policy: c_int) -> c_int;
+    }
+    // Darwin sys/resource.h: IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_THROTTLE.
+    // SAFETY: this changes only the calling process and passes Darwin's documented enum values.
+    if unsafe { setiopolicy_np(0, 0, 3) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn lower_macos_io_priority() -> std::io::Result<()> {
+    Ok(())
+}

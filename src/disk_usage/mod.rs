@@ -7,6 +7,7 @@
 //! Nothing in this module deletes anything.
 pub mod classify;
 pub mod cloud;
+pub mod index;
 pub mod pace;
 pub mod query;
 #[cfg(unix)]
@@ -28,12 +29,18 @@ pub struct Entry {
     /// Newest change anywhere inside, unix seconds.
     pub changed: i64,
     pub dir: bool,
+    /// Number of regular file names, including those below the display threshold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<u64>,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Totals {
     pub seen: u64,
     pub unreadable: u64,
+    pub excluded: u64,
+    pub other_filesystems: u64,
+    pub non_utf8: u64,
     /// Every `.git` (folder or file) and bare repository, however small.
     pub git: Vec<PathBuf>,
 }
@@ -50,6 +57,10 @@ pub struct DiskUsageConfig {
     /// Never measured and never shown.
     pub exclude_globs: Vec<String>,
     pub min_kib: u64,
+    /// Do not measure the underlying mountpoint directory if a disk is absent.
+    pub mount_roots: Vec<PathBuf>,
+    /// Minimum hours between scans of selected roots; unchecked roots run every timer tick.
+    pub rescan_after_hours: std::collections::BTreeMap<PathBuf, u32>,
     /// The scan pauses above this share of time stalled on IO, percent.
     pub pause_io_pressure: u32,
     /// The scan gives up above this share and keeps the previous snapshot.
@@ -73,6 +84,8 @@ impl Default for DiskUsageConfig {
             snapshot_dir: PathBuf::from("/var/lib/grepmesh-mcp/disk-usage"),
             exclude_globs: Vec::new(),
             min_kib: 1024,
+            mount_roots: Vec::new(),
+            rescan_after_hours: Default::default(),
             pause_io_pressure: 25,
             stop_io_pressure: 50,
         }

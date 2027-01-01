@@ -17,6 +17,10 @@ pub struct Filter {
 pub struct Item {
     pub path: String,
     pub gib: f64,
+    pub allocated_kib: u64,
+    pub files: Option<u64>,
+    pub changed_at_unix_s: i64,
+    pub kind: String,
     pub idle_days: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<serde_json::Value>,
@@ -46,15 +50,13 @@ pub fn gib(kib: u64) -> f64 {
 }
 
 fn item(candidate: &Candidate, now: i64) -> Item {
-    Item {
-        path: candidate.entry.path.clone(),
-        gib: gib(candidate.entry.kib),
-        idle_days: idle(&candidate.entry, now),
-        worktree: candidate
-            .worktree
-            .as_ref()
-            .and_then(|state| serde_json::to_value(state).ok()),
-    }
+    let mut row = plain(&candidate.entry, now);
+    row.kind = kind_name(Some(candidate.kind), candidate.entry.dir);
+    row.worktree = candidate
+        .worktree
+        .as_ref()
+        .and_then(|state| serde_json::to_value(state).ok());
+    row
 }
 
 /// Biggest first: files and folders whose own name contains the text, any letter case.
@@ -69,10 +71,25 @@ pub fn has_name(path: &str, lowercase_text: &str) -> bool {
     name.to_lowercase().contains(lowercase_text)
 }
 
+fn kind_name(kind: Option<Kind>, dir: bool) -> String {
+    match kind {
+        Some(kind) => serde_json::to_value(kind)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_default(),
+        None if dir => "folder".into(),
+        None => "file".into(),
+    }
+}
+
 fn plain(entry: &Entry, now: i64) -> Item {
     Item {
         path: entry.path.clone(),
         gib: gib(entry.kib),
+        allocated_kib: entry.kib,
+        files: entry.files,
+        changed_at_unix_s: entry.changed,
+        kind: kind_name(super::classify::kind(&entry.path, entry.dir), entry.dir),
         idle_days: idle(entry, now),
         worktree: None,
     }
@@ -146,8 +163,13 @@ pub fn rubbish(candidates: &[Candidate], filter: &Filter, now: i64) -> Rubbish {
 pub struct Folder {
     pub path: String,
     pub gib: f64,
+    pub allocated_kib: u64,
+    pub files: Option<u64>,
+    pub changed_at_unix_s: i64,
+    pub kind: String,
     pub idle_days: i64,
     pub children: Vec<Item>,
+    pub next_offset: Option<i64>,
     /// Small files and children below the limit.
     pub other_gib: f64,
 }
@@ -167,21 +189,44 @@ fn parent(path: &str) -> Option<&str> {
 
 /// `entries` holds the folder and its direct children, as `is_level` selects them.
 pub fn folder(entries: &[Entry], path: &str, limit: usize, now: i64) -> Option<Folder> {
+    legacy_folder(entries, path, 0, limit, now)
+}
+
+pub fn legacy_folder(
+    entries: &[Entry],
+    path: &str,
+    offset: i64,
+    limit: usize,
+    now: i64,
+) -> Option<Folder> {
     let own = entries.iter().find(|entry| entry.path == path)?;
     let mut children: Vec<&Entry> = entries.iter().filter(|entry| entry.path != path).collect();
-    children.sort_by_key(|entry| std::cmp::Reverse(entry.kib));
-    children.truncate(limit);
-    let shown: u64 = children.iter().map(|entry| entry.kib).sum();
-    Some(Folder {
-        path: path.to_owned(),
-        gib: gib(own.kib),
-        idle_days: idle(own, now),
-        other_gib: gib(own.kib.saturating_sub(shown)),
-        children: children
-            .into_iter()
-            .map(|entry| plain(entry, now))
-            .collect(),
-    })
+    children.sort_unstable_by(|a, b| b.kib.cmp(&a.kib).then(a.path.cmp(&b.path)));
+    let page: Vec<Entry> = children
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit + 1)
+        .cloned()
+        .collect();
+    Some(folder_page(own, &page, offset, limit, now))
+}
+
+pub fn folder_page(own: &Entry, children: &[Entry], offset: i64, limit: usize, now: i64) -> Folder {
+    let page = &children[..children.len().min(limit)];
+    let shown: u64 = page.iter().map(|entry| entry.kib).sum();
+    let own = plain(own, now);
+    Folder {
+        path: own.path,
+        gib: own.gib,
+        allocated_kib: own.allocated_kib,
+        files: own.files,
+        changed_at_unix_s: own.changed_at_unix_s,
+        kind: own.kind,
+        idle_days: own.idle_days,
+        other_gib: gib(own.allocated_kib.saturating_sub(shown)),
+        children: page.iter().map(|entry| plain(entry, now)).collect(),
+        next_offset: (children.len() > limit).then(|| offset.saturating_add(limit as i64)),
+    }
 }
 
 #[cfg(test)]
@@ -198,6 +243,7 @@ mod tests {
                 kib,
                 changed: 0,
                 dir: true,
+                files: None,
             },
             kind,
             in_use: path.contains("live"),
@@ -247,6 +293,7 @@ mod tests {
             kib,
             changed: 0,
             dir: true,
+            files: None,
         };
         let all = [
             entry("/", 10 * G),
@@ -288,6 +335,7 @@ mod tests {
             kib,
             changed: 0,
             dir: false,
+            files: None,
         };
         let entries = vec![one("/b", 5), one("/small", 1), one("/a", 5), one("/big", 9)];
         let found = named(entries, 3, 2 * DAY);

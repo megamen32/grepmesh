@@ -1,7 +1,7 @@
 //! The `disk_usage` tool: answers from this host's snapshot. Peers answer for themselves.
 use super::{
     classify::{self, Kind},
-    cloud, query, snapshot, DiskUsageConfig,
+    cloud, index, query, snapshot, DiskUsageConfig,
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Deserialize;
@@ -22,6 +22,8 @@ pub struct Question {
     pub idle_days: Option<i64>,
     #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<i64>,
 }
 
 const DEFAULT_IDLE_DAYS: i64 = 7;
@@ -38,6 +40,7 @@ pub fn schema() -> Value {
             "name": {"type": "string", "description": "Part of a file or folder name, any letter case: list the matches, biggest first. Cloud disks know every file; local disks only big ones."},
             "kind": {"type": "string", "enum": ["build_output", "dependencies", "cache", "old_copy", "archive", "log", "worktree"]},
             "idle_days": {"type": "integer", "minimum": 0, "default": DEFAULT_IDLE_DAYS, "description": "Only candidates unchanged for this many days."},
+            "offset": {"type": "integer", "minimum": 0, "default": 0, "description": "Folder page offset returned as next_offset."},
             "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT, "description": "Items per group."}
         }
     })
@@ -65,16 +68,18 @@ pub fn answer(config: &DiskUsageConfig, question: &Question, now: i64) -> Result
     if let Some(path) = path.as_deref() {
         let root =
             root_of(&roots, path).ok_or_else(|| anyhow!("{path} is outside the measured roots"))?;
-        let file = snapshot::file_for(&config.snapshot_dir, root);
-        let header = read_header(&file, root)?;
-        let level = snapshot::read_entries(&file, |entry| query::is_level(&entry.path, path))?;
-        let folder = query::folder(&level, path, limit, now).ok_or_else(|| {
-            anyhow!(
-                "{path} is not in the snapshot: smaller than {} KiB, excluded, or newer",
-                config.min_kib
-            )
-        })?;
-        return Ok(json!({"measured": measured(&header, now), "folder": folder}));
+        let offset = question.offset.unwrap_or(0).max(0);
+        let source = Source::open(config, root)?;
+        let header = match source.header() {
+            Ok(header) => header,
+            Err(error) => return Ok(missing_snapshot(root, &error)),
+        };
+        let folder = source.folder(path, offset, limit, now)?;
+        return Ok(match folder {
+            Some(folder) => json!({"measured": measured(&header, now), "folder": folder}),
+            None => json!({"measured": measured(&header, now), "folder": null,
+                "missing_path": path, "error": "path excluded, unreadable, not yet scanned, or below the file size threshold"}),
+        });
     }
     let filter = query::Filter {
         kind: question.kind,
@@ -84,15 +89,20 @@ pub fn answer(config: &DiskUsageConfig, question: &Question, now: i64) -> Result
     // One root without a snapshot must not hide the others.
     let disks: Vec<Value> = roots
         .iter()
-        .map(
-            |root| match read_header(&snapshot::file_for(&config.snapshot_dir, root), root) {
-                Ok(header) => json!({
+        .map(|root| {
+            let one = || -> Result<Value> {
+                let source = Source::open(config, root)?;
+                let mut header = source.header()?;
+                if let Source::Local(db) = source {
+                    header.candidates = index::get(&db, "rubbish")?.unwrap_or_default();
+                }
+                Ok(json!({
                     "measured": measured(&header, now),
                     "rubbish": query::rubbish(&header.candidates, &filter, now),
-                }),
-                Err(error) => json!({"root": root, "error": error.to_string()}),
-            },
-        )
+                }))
+            };
+            one().unwrap_or_else(|error| missing_snapshot(root, &error))
+        })
         .collect();
     Ok(json!({
         "note": "Candidates only, nothing is deleted. in_use is what this service could see; ask the owner before deleting.",
@@ -124,12 +134,16 @@ fn find(
     });
     let one = one.transpose()?;
     let search = |root: &PathBuf| -> Result<Value> {
-        let file = snapshot::file_for(&config.snapshot_dir, root);
-        let header = read_header(&file, root)?;
-        let entries = snapshot::read_entries(&file, |entry| {
+        let source = Source::open(config, root)?;
+        let header = source.header()?;
+        let keep = |entry: &super::Entry| {
             query::has_name(&entry.path, &name)
                 && inside.is_none_or(|folder| classify::is_inside(&entry.path, folder))
-        })?;
+        };
+        let entries = match source {
+            Source::Local(db) => index::read_entries(&db, keep)?,
+            Source::Legacy(file) => snapshot::read_entries(&file, keep)?,
+        };
         Ok(json!({
             "measured": measured(&header, now),
             "count": entries.len(),
@@ -139,27 +153,78 @@ fn find(
     let disks: Vec<Value> = roots
         .iter()
         .filter(|root| one.is_none_or(|only| only == *root))
-        .map(|root| {
-            search(root).unwrap_or_else(|error| json!({"root": root, "error": error.to_string()}))
-        })
+        .map(|root| search(root).unwrap_or_else(|error| missing_snapshot(root, &error)))
         .collect();
     Ok(json!({"disks": disks}))
 }
 
-fn read_header(file: &Path, root: &Path) -> Result<snapshot::Header> {
-    snapshot::read_header(file).with_context(|| {
-        format!(
-            "no snapshot of {} yet, run --disk-usage-scan",
-            root.display()
+enum Source {
+    Local(rusqlite::Connection),
+    Legacy(PathBuf),
+}
+
+impl Source {
+    fn open(config: &DiskUsageConfig, root: &Path) -> Result<Self> {
+        Ok(
+            match index::open(&index::file_for(&config.snapshot_dir, root))? {
+                Some(db) => Self::Local(db),
+                None => Self::Legacy(snapshot::file_for(&config.snapshot_dir, root)),
+            },
         )
+    }
+
+    fn header(&self) -> Result<snapshot::Header> {
+        match self {
+            Self::Local(db) => index::header(db),
+            Self::Legacy(file) => snapshot::read_header(file)
+                .context("no readable snapshot yet; run --disk-usage-scan"),
+        }
+    }
+
+    fn folder(
+        &self,
+        path: &str,
+        offset: i64,
+        limit: usize,
+        now: i64,
+    ) -> Result<Option<query::Folder>> {
+        match self {
+            Self::Local(db) => index::folder(db, path, offset, limit, now),
+            Self::Legacy(file) => {
+                let entries =
+                    snapshot::read_entries(file, |entry| query::is_level(&entry.path, path))?;
+                Ok(query::legacy_folder(&entries, path, offset, limit, now))
+            }
+        }
+    }
+}
+
+fn missing_snapshot(root: &Path, error: &anyhow::Error) -> Value {
+    json!({
+        "root": root,
+        "error": format!("{}: {error}", root.display()),
+        "measured": {"root": root, "age_seconds": null, "missing": {"snapshot": true}},
     })
 }
 
 fn measured(header: &snapshot::Header, now: i64) -> Value {
+    let age = now.saturating_sub(header.finished).max(0);
+    let oldest_age = now.saturating_sub(header.started).max(0);
     json!({
         "root": header.root,
-        "hours_ago": (now - header.finished).max(0) / 3600,
+        "hours_ago": age / 3600,
+        "age_seconds": age,
+        "oldest_observation_age_seconds": oldest_age,
+        "started_at_unix_s": header.started,
+        "finished_at_unix_s": header.finished,
         "unreadable_folders": header.unreadable,
+        "missing": {
+            "unreadable_entries": header.unreadable,
+            "excluded": header.local_coverage.as_ref().map(|coverage| coverage.excluded),
+            "other_filesystems": header.local_coverage.as_ref().map(|coverage| coverage.other_filesystems),
+            "non_utf8": header.local_coverage.as_ref().map(|coverage| coverage.non_utf8),
+            "files_below_kib": header.local_coverage.as_ref().map(|coverage| coverage.min_file_kib),
+        }
     })
 }
 
@@ -185,6 +250,7 @@ mod tests {
             kib,
             changed: 0,
             dir: true,
+            files: None,
         };
         let entries = [
             entry("/", 4 << 20),
@@ -228,7 +294,10 @@ mod tests {
             )
         };
         assert_eq!(inside("/a/").unwrap()["folder"]["children"][0]["gib"], 3.0);
-        assert!(inside("/srv/storage/x").is_err());
+        assert_eq!(
+            inside("/srv/storage/x").unwrap()["measured"]["missing"]["snapshot"],
+            true
+        );
         assert!(answer(&DiskUsageConfig::default(), &Question::default(), now).is_err());
     }
 }

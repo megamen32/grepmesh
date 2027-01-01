@@ -3,11 +3,9 @@ Description=Measure folder sizes for the GrepMesh disk_usage tool
 
 [Service]
 Type=oneshot
-# Same user and config as grepmesh-mcp.service. The capability lets it read folder
-# sizes everywhere without running as root.
+# Same user and config as the local GrepMesh MCP. Unreadable paths are coverage gaps.
 User=roomhacker
-AmbientCapabilities=CAP_DAC_READ_SEARCH
-CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/grepmesh-mcp
