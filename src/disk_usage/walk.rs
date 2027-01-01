@@ -44,16 +44,44 @@ impl Rollup {
     }
 }
 
+/// Directory listings are repeated after a restart. Count a conservative
+/// lower bound on omitted entries, not the number of times we listed them.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ListingGaps {
+    non_utf8: u64,
+    unreadable: u64,
+}
+
+impl ListingGaps {
+    fn include(&mut self, observed: Self) -> Self {
+        let added = Self {
+            non_utf8: observed.non_utf8.saturating_sub(self.non_utf8),
+            unreadable: observed.unreadable.saturating_sub(self.unreadable),
+        };
+        self.non_utf8 = self.non_utf8.max(observed.non_utf8);
+        self.unreadable = self.unreadable.max(observed.unreadable);
+        added
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Frame {
     path: String,
     id: Identity,
     after: Option<String>,
     sum: Rollup,
+    #[serde(default)]
+    listing_gaps: ListingGaps,
 }
+
+// Earlier staging snapshots lack per-frame coverage and cannot be resumed
+// without potentially counting the same omitted entries twice.
+const PROGRESS_VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
 pub struct Progress {
+    #[serde(default)]
+    version: u32,
     pub started: i64,
     pub totals: Totals,
     root_id: Identity,
@@ -106,7 +134,7 @@ impl Observation {
 }
 
 fn may_resume(progress: &Progress, id: Identity, settings: &str) -> bool {
-    progress.root_id == id && progress.settings == settings
+    progress.version == PROGRESS_VERSION && progress.root_id == id && progress.settings == settings
 }
 
 fn next_names(mut names: Vec<String>, after: Option<&str>) -> VecDeque<String> {
@@ -191,6 +219,7 @@ pub fn measure(
                 "DELETE FROM entries; DELETE FROM links; DELETE FROM git; DELETE FROM meta;",
             )?;
             let progress = Progress {
+                version: PROGRESS_VERSION,
                 started,
                 totals: Totals {
                     seen: 1,
@@ -203,6 +232,7 @@ pub fn measure(
                     id: root_id,
                     after: None,
                     sum: Observation::from(&meta).rollup(true),
+                    listing_gaps: ListingGaps::default(),
                 }],
             };
             put(&tx, "progress", &progress)?;
@@ -240,7 +270,13 @@ fn step(
     let frame = progress.stack.last_mut().expect("nonempty walk stack");
     let list = lists
         .entry(frame.path.clone())
-        .or_insert_with(|| children(frame, &mut progress.totals));
+        .or_insert_with(|| {
+            let (names, observed) = children(frame);
+            let added = frame.listing_gaps.include(observed);
+            progress.totals.non_utf8 += added.non_utf8;
+            progress.totals.unreadable += added.unreadable;
+            names
+        });
     let Some(name) = list.pop_front() else {
         let done = progress.stack.pop().expect("nonempty walk stack");
         lists.remove(&done.path);
@@ -280,6 +316,7 @@ fn step(
             id: meta.id,
             after: None,
             sum: meta.rollup(true),
+            listing_gaps: ListingGaps::default(),
         });
     } else {
         // Keep one allocated-block charge per hard-linked inode across checkpoints.
@@ -322,7 +359,8 @@ fn record(
     Ok(())
 }
 
-fn children(frame: &Frame, totals: &mut Totals) -> VecDeque<String> {
+fn children(frame: &Frame) -> (VecDeque<String>, ListingGaps) {
+    let mut gaps = ListingGaps::default();
     let path = Path::new(&frame.path);
     let same_dir = fs::symlink_metadata(path)
         .is_ok_and(|meta| meta.is_dir() && Identity::from(&meta) == frame.id);
@@ -332,15 +370,15 @@ fn children(frame: &Frame, totals: &mut Totals) -> VecDeque<String> {
             for result in entries {
                 match result.map(|entry| entry.file_name().into_string()) {
                     Ok(Ok(name)) => names.push(name),
-                    Ok(Err(_)) => totals.non_utf8 += 1,
-                    Err(_) => totals.unreadable += 1,
+                    Ok(Err(_)) => gaps.non_utf8 += 1,
+                    Err(_) => gaps.unreadable += 1,
                 }
             }
-            return next_names(names, frame.after.as_deref());
+            return (next_names(names, frame.after.as_deref()), gaps);
         }
     }
-    totals.unreadable += 1;
-    names.into()
+    gaps.unreadable += 1;
+    (names.into(), gaps)
 }
 
 fn is_git(path: &str, dir: bool) -> bool {
@@ -401,6 +439,74 @@ mod tests {
     }
 
     #[test]
+    fn legacy_checkpoint_restarts_instead_of_recounting_unknown_coverage() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a"), "file").unwrap();
+        let path = temp.path().join("checkpoint.sqlite");
+        let exclude = globset::GlobSetBuilder::new().build().unwrap();
+        let mut db = stage(&path).unwrap();
+        let mut turns = 0;
+        assert!(measure(
+            &mut db,
+            &root,
+            &exclude,
+            0,
+            "fixture".into(),
+            100,
+            (1, &mut || {
+                turns += 1;
+                turns == 1
+            })
+        )
+        .is_err());
+        let mut legacy: serde_json::Value = index::get(&db, "progress").unwrap().unwrap();
+        legacy.as_object_mut().unwrap().remove("version");
+        legacy["stack"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("listing_gaps");
+        legacy["totals"]["non_utf8"] = 4.into();
+        put(&db, "progress", &legacy).unwrap();
+        drop(db);
+
+        let mut db = stage(&path).unwrap();
+        let progress = measure(
+            &mut db,
+            &root,
+            &exclude,
+            0,
+            "fixture".into(),
+            200,
+            (1, &mut || true),
+        )
+        .unwrap();
+        assert_eq!(progress.started, 200);
+        assert_eq!(progress.totals.seen, 2);
+        assert_eq!(progress.totals.non_utf8, 0);
+    }
+
+    #[test]
+    fn listing_gap_counts_do_not_repeat_or_erase_previous_missing_coverage() {
+        let mut counted = ListingGaps::default();
+        for (observed, added) in [
+            ((1, 2), (1, 2)),
+            ((1, 2), (0, 0)),
+            ((0, 0), (0, 0)),
+            ((3, 1), (2, 0)),
+            ((2, 4), (0, 2)),
+        ] {
+            let added_now = counted.include(ListingGaps {
+                non_utf8: observed.0,
+                unreadable: observed.1,
+            });
+            assert_eq!((added_now.non_utf8, added_now.unreadable), added);
+        }
+        assert_eq!((counted.non_utf8, counted.unreadable), (3, 4));
+    }
+
+    #[test]
     fn cursor_is_exclusive_and_ordered() {
         for (after, expected) in [
             (None, vec!["a", "b", "c"]),
@@ -449,7 +555,8 @@ mod tests {
             materialize("/x".into(), true, &sum, 3).unwrap().files,
             Some(2)
         );
-        let p = Progress {
+        let mut p = Progress {
+            version: PROGRESS_VERSION,
             started: 0,
             totals: Totals::default(),
             root_id: id,
@@ -466,6 +573,8 @@ mod tests {
                 expected
             );
         }
+        p.version = 0;
+        assert!(!may_resume(&p, id, "match"));
         for (path, dir, expected) in [
             ("/a/.git", false, true),
             ("/a/foo.git", true, true),
