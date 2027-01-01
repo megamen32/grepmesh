@@ -8935,6 +8935,39 @@ mod tests {
     }
 
     #[test]
+    fn lifting_metadata_only_reindexes_an_unchanged_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let path = root.join("document.txt");
+        let text = "body-only-needle";
+        fs::write(&path, text).unwrap();
+        let before = fs::symlink_metadata(&path).unwrap();
+        let index = PersistentIndex::open(root.join("index.sqlite")).unwrap();
+        let excludes = compile_excludes(&[]).unwrap();
+        let metadata_only = compile_excludes(&["**/*.txt".into()]).unwrap();
+        let scan = |policy| {
+            let (_, _, mut documents, _) = scan_directory_unit(
+                &path, &root, &excludes, 1024, false, None, None, Some(&index), policy, false,
+                None,
+            )
+            .unwrap();
+            assert_eq!(documents.len(), 1);
+            let document = documents.pop().unwrap();
+            index.replace_scanned_document(&document, &root, policy).unwrap();
+            document
+        };
+
+        assert!(!scan(Some(&metadata_only)).body.contains(text));
+        let promoted = scan(None);
+        assert_eq!(
+            scan_journal::fingerprint(&before),
+            scan_journal::fingerprint(&fs::symlink_metadata(&path).unwrap())
+        );
+        assert_eq!(promoted.body, text, "the metadata stub must not be reused");
+        assert_eq!(index.candidates(text).unwrap(), vec![path]);
+    }
+
+    #[test]
     fn metadata_only_activity_refresh_preserves_existing_full_text() {
         let dir = tempfile::tempdir().unwrap();
         let index = PersistentIndex::open(dir.path().join("index.sqlite")).unwrap();
