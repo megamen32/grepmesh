@@ -11,7 +11,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 
 cat > "$logs/versions.txt" <<'VERSIONS'
 GrepMesh: v0.2.38 be45fcab388592b7ed061b03e56b590fff1e6f0a, native release archive (includes the same rg used in column 1).
-Spacedrive standalone: Linux nightly f5f70d7a6a8bc5f4f1bbcece17990d7a39b9256b, run 52904260427, artifact 18308253058.
+Spacedrive standalone: Linux nightly c73c4d4f43082f60abc30dd35fa23521d6fe9a1a, run 53045644176, artifact 18363922950 (latest published 2027-01-01 at setup freeze).
 Spacedrive adapter + direct MCP oracle: Linux nightly 628114d17c1789bdcccabf1991c5f14793d921a4, run 52424640159, artifact 18103349381 (2.0.0-beta.1).
 Fixture: f796b6c (also see fixture-sha256.txt).
 VERSIONS
@@ -39,7 +39,7 @@ spacedrive() {
   mv "$bins/$name/sd-daemon-linux-x86_64" "$bins/$name/sd-daemon"
   chmod 0700 "$bins/$name/"{sd-linux-x86_64,sd-daemon}
 }
-spacedrive latest 18308253058 52904260427 79b494ef1d4c3c30d17011ecb9a4d96c5a2df5a6c1ff8a23391a44944895f660
+spacedrive latest 18363922950 53045644176 f5215b61a6944004c53c919b20867ca5c9b984442a174e97775881b5a504ec92
 spacedrive compatible 18103349381 52424640159 37f05b148e9218a8db83126389173cbfcd04bf242b32a8b4a51f52370fbe9e18
 sha256sum bench/corpus.jsonl bench/questions.jsonl > "$logs/fixture-sha256.txt"
 sha256sum "$bins"/grepmesh/{grepmesh-mcp,rg} "$bins"/{latest,compatible}/{sd-linux-x86_64,sd-daemon} \
