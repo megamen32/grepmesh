@@ -246,6 +246,32 @@ fn next_job(tx: &Transaction<'_>) -> rusqlite::Result<Option<Job>> {
     .optional()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ListingObservation {
+    Entry,
+    ReadError,
+    Exhausted,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TraversalAction {
+    ObserveEntry,
+    RecordUnreadable,
+    FinishListing,
+    FinishDirectory,
+    OpenDirectory,
+    Complete,
+}
+fn transition(listed: Option<bool>, observation: Option<ListingObservation>) -> TraversalAction {
+    match (listed, observation) {
+        (None, _) => TraversalAction::Complete,
+        (Some(true), _) => TraversalAction::FinishDirectory,
+        (Some(false), None) => TraversalAction::OpenDirectory,
+        (Some(false), Some(ListingObservation::Entry)) => TraversalAction::ObserveEntry,
+        (Some(false), Some(ListingObservation::ReadError)) => TraversalAction::RecordUnreadable,
+        (Some(false), Some(ListingObservation::Exhausted)) => TraversalAction::FinishListing,
+    }
+}
+
 fn step(
     tx: &Transaction<'_>,
     directory: &mut Option<(Job, ReadDir)>,
@@ -254,8 +280,16 @@ fn step(
     min_kib: u64,
 ) -> Result<bool> {
     if let Some((job, listing)) = directory {
-        match listing.next() {
-            Some(Ok(child)) => {
+        let observed = match listing.next() {
+            Some(Ok(child)) => Some((ListingObservation::Entry, Some(child))),
+            Some(Err(_)) => Some((ListingObservation::ReadError, None)),
+            None => Some((ListingObservation::Exhausted, None)),
+        };
+        match transition(Some(false), observed.as_ref().map(|(event, _)| *event)) {
+            TraversalAction::ObserveEntry => {
+                let child = observed
+                    .and_then(|(_, child)| child)
+                    .expect("entry observation");
                 if sql(
                     tx,
                     "INSERT OR IGNORE INTO names VALUES (?1)",
@@ -265,30 +299,39 @@ fn step(
                     observe_child(tx, job, &child.path(), device, exclude, min_kib)?;
                 }
             }
-            Some(Err(_)) => {
+            TraversalAction::RecordUnreadable => {
                 sql(tx, "UPDATE progress SET unreadable=unreadable+1", [])?;
             }
-            None => {
+            TraversalAction::FinishListing => {
                 finish_listing(tx, job.id)?;
                 *directory = None;
             }
+            _ => unreachable!("listing observation has invalid action"),
         }
         return Ok(true);
     }
-    let Some(job) = next_job(tx)? else {
+    let next = next_job(tx)?;
+    let action = transition(next.as_ref().map(|job| job.listed), None);
+    let Some(job) = next else {
         return Ok(false);
     };
-    if job.listed {
-        finish_dir(tx, &job)?;
-    } else {
-        sql(tx, "UPDATE progress SET active=?1", [job.id])?;
-        match open_directory(&job, device) {
-            Ok(listing) => *directory = Some((job, listing)),
-            Err(_) => {
-                sql(tx, "UPDATE progress SET unreadable=unreadable+1", [])?;
-                finish_listing(tx, job.id)?;
+    match action {
+        TraversalAction::FinishDirectory => finish_dir(tx, &job)?,
+        TraversalAction::OpenDirectory => {
+            sql(tx, "UPDATE progress SET active=?1", [job.id])?;
+            match open_directory(&job, device) {
+                Ok(listing) => *directory = Some((job, listing)),
+                Err(_) => {
+                    if transition(Some(false), Some(ListingObservation::ReadError))
+                        == TraversalAction::RecordUnreadable
+                    {
+                        sql(tx, "UPDATE progress SET unreadable=unreadable+1", [])?;
+                        finish_listing(tx, job.id)?;
+                    }
+                }
             }
         }
+        _ => unreachable!("job state has invalid action"),
     }
     Ok(true)
 }
@@ -465,6 +508,32 @@ fn is_git(path: &Path, dir: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn traversal_transition_covers_resume_listing_and_open_results() {
+        for (listed, observed, expected) in [
+            (None, None, TraversalAction::Complete),
+            (Some(true), None, TraversalAction::FinishDirectory),
+            (Some(false), None, TraversalAction::OpenDirectory),
+            (
+                Some(false),
+                Some(ListingObservation::Entry),
+                TraversalAction::ObserveEntry,
+            ),
+            (
+                Some(false),
+                Some(ListingObservation::ReadError),
+                TraversalAction::RecordUnreadable,
+            ),
+            (
+                Some(false),
+                Some(ListingObservation::Exhausted),
+                TraversalAction::FinishListing,
+            ),
+        ] {
+            assert_eq!(transition(listed, observed), expected);
+        }
+    }
 
     #[test]
     fn coverage_does_not_follow_mounts_or_report_unrepresentable_names() {
