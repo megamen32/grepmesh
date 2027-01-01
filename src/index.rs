@@ -9612,6 +9612,7 @@ mod tests {
                 policy,
                 false,
                 None,
+                None,
             )
             .unwrap();
             assert_eq!(documents.len(), 1);
