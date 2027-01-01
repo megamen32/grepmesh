@@ -3982,7 +3982,7 @@ impl IndexManager {
                     let needs_recovery = needs_recovery || interrupted_audit;
                     if let Some(startup) = startup.filter(|s| refresh_cache || s.previous.changed())
                     {
-                        if let Err(error) = startup.discovered.save(startup.index) {
+                        if let Err(error) = startup.discovered.save(startup.index, &watch_io) {
                             tracing::warn!(%error, "could not save index watch directory cache");
                         }
                     }

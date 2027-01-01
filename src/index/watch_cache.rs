@@ -4,9 +4,9 @@
 use super::{background_io::BackgroundIo, scan_journal};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -93,22 +93,107 @@ impl WatchCache {
         }
     }
 
-    pub(super) fn save(&self, index: &Path) -> io::Result<()> {
+    pub(super) fn save(mut self, index: &Path, io: &BackgroundIo) -> io::Result<()> {
         let path = path_for(index);
         let parent = index
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        // If the cache lives inside a watched directory, creating the temporary
+        // file and persisting it changes that directory's stamp. Only a listing
+        // still current before this write can be considered for restamping.
+        io.metadata();
+        let mut parents = BTreeSet::from([parent.to_path_buf()]);
+        parents.extend(fs::canonicalize(parent).ok());
+        parents.retain(|dir| {
+            self.listings.get(dir).is_some_and(|listing| {
+                io.metadata();
+                fs::symlink_metadata(dir).is_ok_and(|meta| {
+                    meta.is_dir() && scan_journal::fingerprint(&meta) == listing.stamp
+                })
+            })
+        });
         let mut temp = tempfile::Builder::new()
             .prefix(".grepmesh-watch-dirs-")
             .tempfile_in(parent)?;
         let mut writer = BufWriter::new(temp.as_file_mut());
-        serde_json::to_writer(&mut writer, self)?;
+        serde_json::to_writer(&mut writer, &self)?;
         writer.flush()?;
         drop(writer);
-        temp.persist(path)?;
+        let mut saved = temp.persist(&path)?;
+
+        let mut restamped = false;
+        if let Some(name) = path.file_name() {
+            for dir in parents {
+                let Some(listing) = self.listings.get_mut(&dir) else {
+                    continue;
+                };
+                if let Some(stamp) = matching_directory_stamp(&dir, &dir.join(name), listing, io) {
+                    restamped |= listing.stamp != stamp;
+                    listing.stamp = stamp;
+                }
+            }
+        }
+        if restamped {
+            // Do not replace the directory entry a second time. Write through
+            // our retained inode, never reopen an existing untrusted sidecar.
+            // An interrupted write leaves invalid JSON, which load discards.
+            saved.set_len(0)?;
+            saved.rewind()?;
+            let mut writer = BufWriter::new(saved);
+            serde_json::to_writer(&mut writer, &self)?;
+            writer.flush()?;
+        }
         Ok(())
     }
+}
+
+fn matching_directory_stamp(
+    dir: &Path,
+    cache_path: &Path,
+    listing: &Listing,
+    io: &BackgroundIo,
+) -> Option<String> {
+    io.metadata();
+    let before = fs::symlink_metadata(dir).ok()?;
+    if !before.is_dir() {
+        return None;
+    }
+    let mut entries = DirectoryEntries::default();
+    for entry in fs::read_dir(dir).ok()? {
+        io.metadata();
+        let entry = entry.ok()?;
+        let kind = entry.file_type().ok()?;
+        if kind.is_dir() {
+            entries.children.push(entry.path());
+        } else if kind.is_file() {
+            entries.files.push(entry.path());
+        }
+    }
+    io.metadata();
+    let after = fs::symlink_metadata(dir).ok()?;
+    let stamp = scan_journal::fingerprint(&after);
+    // A user addition/deletion/type change must stay invalidated, and a
+    // listing that moved while we read it is not evidence of anything.
+    (after.is_dir()
+        && scan_journal::fingerprint(&before) == stamp
+        && same_entries(&listing.entries, &entries, cache_path))
+    .then_some(stamp)
+}
+
+fn same_entries(expected: &DirectoryEntries, actual: &DirectoryEntries, cache_path: &Path) -> bool {
+    expected.children.iter().collect::<BTreeSet<_>>()
+        == actual.children.iter().collect::<BTreeSet<_>>()
+        && expected
+            .files
+            .iter()
+            .filter(|path| path.as_path() != cache_path)
+            .collect::<BTreeSet<_>>()
+            == actual
+                .files
+                .iter()
+                .filter(|path| path.as_path() != cache_path)
+                .collect::<BTreeSet<_>>()
 }
 
 fn reusable(dir: &Path, stamp: &str, listing: &Listing) -> bool {
@@ -157,7 +242,7 @@ mod tests {
             &fs::symlink_metadata(&root).unwrap(),
             entries.clone(),
         );
-        cache.save(&index).unwrap();
+        cache.save(&index, &io).unwrap();
         let mut loaded = WatchCache::load(&index, &io);
         assert!(loaded
             .unchanged(&root, &fs::symlink_metadata(&root).unwrap())
@@ -171,7 +256,7 @@ mod tests {
             &fs::symlink_metadata(&root).unwrap(),
             entries.clone(),
         );
-        loaded.save(&index).unwrap();
+        loaded.save(&index, &io).unwrap();
         let mut loaded = WatchCache::load(&index, &io);
         assert!(loaded
             .unchanged(&root, &fs::symlink_metadata(&root).unwrap())
@@ -183,7 +268,7 @@ mod tests {
         let new_file = root.join("new.txt");
         fs::write(&new_file, "more").unwrap();
         set_directory_time(SystemTime::UNIX_EPOCH + Duration::from_secs(30));
-        loaded.save(&index).unwrap();
+        loaded.save(&index, &io).unwrap();
         let mut loaded = WatchCache::load(&index, &io);
         assert!(loaded
             .unchanged(&root, &fs::symlink_metadata(&root).unwrap())
@@ -203,11 +288,44 @@ mod tests {
                 files: vec![file, new_file],
             },
         );
-        recovered.save(&index).unwrap();
+        recovered.save(&index, &io).unwrap();
         let mut recovered = WatchCache::load(&index, &io);
         assert!(recovered
             .unchanged(&root, &fs::symlink_metadata(&root).unwrap())
             .is_some());
+    }
+
+    #[test]
+    fn restamping_ignores_only_its_own_sidecar_file() {
+        let dir = Path::new("root");
+        let own = dir.join("index.watch-dirs.json");
+        let listed = |children: &[&str], files: &[&str]| DirectoryEntries {
+            children: children.iter().map(|name| dir.join(name)).collect(),
+            files: files.iter().map(|name| dir.join(name)).collect(),
+        };
+        let expected = listed(&["a", "b"], &["file", "other"]);
+        for (actual, equal) in [
+            (
+                listed(&["b", "a"], &["other", "index.watch-dirs.json", "file"]),
+                true,
+            ),
+            (listed(&["a", "b"], &["file"]), false),
+            (listed(&["a", "b"], &["file", "other", "new"]), false),
+            (
+                listed(
+                    &["a", "b"],
+                    &["file", "other", "index.watch-dirs.json.copy"],
+                ),
+                false,
+            ),
+            (
+                listed(&["a", "b", "index.watch-dirs.json"], &["file", "other"]),
+                false,
+            ),
+            (listed(&["a", "b", "file"], &["other"]), false),
+        ] {
+            assert_eq!(same_entries(&expected, &actual, &own), equal);
+        }
     }
 
     #[test]
