@@ -203,9 +203,8 @@ async fn dispatch(
             limits.overall_timeout_ms = time_to_look(limits.overall_timeout_ms);
             crate::server::call_tool(&hurried, jobs, body.clone()).await
         }
-        "search_text" | "search_status" | "read_text" | "list_locations" | "list_directory" => {
-            crate::server::call_tool(local, jobs, body.clone()).await
-        }
+        "search_text" | "search_status" | "read_text" | "list_locations" | "list_directory"
+        | "disk_usage" => crate::server::call_tool(local, jobs, body.clone()).await,
         _ => anyhow::bail!("not a peer read operation"),
     }
 }
@@ -370,6 +369,23 @@ pub(crate) mod tests {
     fn service(host: &str, root: &Path, peers: Vec<PeerConfig>) -> MeshService {
         let local = LocalBackend::new(host, root, Default::default());
         MeshService::new(local, Topology::new(host, peers))
+    }
+
+    #[tokio::test]
+    async fn dispatches_disk_usage_for_a_granted_mesh_peer() {
+        let root = tempfile::tempdir().unwrap();
+        let local = service("A", root.path(), vec![]);
+        let jobs = SearchJobs::default();
+        let grants = BTreeMap::from([("id-b".to_owned(), "B".to_owned())]);
+        let request = json!({
+            "peer": "id-b",
+            "body": {"name": "disk_usage", "arguments": {}}
+        });
+
+        let error = dispatch(&local, &jobs, &grants, request)
+            .await
+            .expect_err("empty test service has no configured disk usage roots");
+        assert!(error.to_string().contains("missing field `host`"));
     }
 
     fn question() -> Value {
