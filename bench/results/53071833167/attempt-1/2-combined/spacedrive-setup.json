@@ -1,0 +1,68 @@
+{
+  "track": {
+    "id": "01a2cf09-d813-7a52-8a81-d1fde051a19e",
+    "root": "/home/runner/work/_temp/bench-work/corpus/cove",
+    "name": "cove",
+    "volume_uuid": "39b6c0ac-e8ad-5131-85c9-5e5a85897aa2",
+    "whole_volume": false,
+    "settings": {
+      "unfiltered": false,
+      "placement": "in_library",
+      "keep_offline_copy": true,
+      "identify_content": true,
+      "hidden": false
+    },
+    "store_path": "/home/runner/work/_temp/bench-work/2-combined/sd-data/sources/01a2cf09d8137a528a81d1fde051a19e",
+    "catalog_reused": false,
+    "job_id": "cf31f1ce-3ba4-4fcc-8606-ac3b52a07fbb"
+  },
+  "index_job": {
+    "id": "cf31f1ce-3ba4-4fcc-8606-ac3b52a07fbb",
+    "name": "indexer",
+    "status": "completed",
+    "progress": 0.9999,
+    "created_at": "2027-01-01T02:17:38.682249043Z",
+    "started_at": "2027-01-01T02:17:38.686476534Z",
+    "completed_at": "2027-01-01T02:17:38.710825173Z",
+    "error_message": null
+  },
+  "start": [
+    "--foreground",
+    "--no-default-sources"
+  ],
+  "source": "cove",
+  "library": "Benchmark",
+  "store": "in-library",
+  "sources": [
+    {
+      "id": "01a2cf09-d813-7a52-8a81-d1fde051a19e",
+      "name": "cove",
+      "data_type": "filesystem",
+      "adapter_id": null,
+      "item_count": 19,
+      "last_synced": null,
+      "status": "idle",
+      "root": "/home/runner/work/_temp/bench-work/corpus/cove",
+      "volume_uuid": "39b6c0ac-e8ad-5131-85c9-5e5a85897aa2",
+      "attached": true,
+      "volume_state": "Mounted",
+      "volume_type": "Primary",
+      "total_bytes": 697,
+      "last_seen_at": "2027-01-01T02:17:38.725570830+00:00",
+      "device_id": null,
+      "device_label": null,
+      "transfer": null,
+      "placement": "in_library",
+      "store_path": "/home/runner/work/_temp/bench-work/2-combined/sd-data/sources/01a2cf09d8137a528a81d1fde051a19e",
+      "settings": {
+        "unfiltered": false,
+        "placement": "in_library",
+        "keep_offline_copy": true,
+        "identify_content": true,
+        "hidden": false
+      },
+      "offline_copy": null,
+      "awaiting_permission": []
+    }
+  ]
+}
