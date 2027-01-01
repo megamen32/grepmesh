@@ -110,7 +110,7 @@ The built-in exclusions are operational rather than security policy: dependency/
 
 ### Finding where a password is written
 
-Type the password (or any other string) into the ordinary search. Credential files (`.env`, keys, `*secret*` and the like) stay out of the index, but the live scan reads them. There a hit gives only the place and the setting's name, for example `DB_PASS=[REDACTED]`, without neighbouring lines, and only when the whole value was typed: parts of a value and regular expressions find nothing in such files, so a value cannot be guessed piece by piece (a run of 8 or more letters and digits between punctuation counts as a value of its own). `limits.search_live_exclude_globs` still keeps a path out of the live scan too. The live scan first reads the files that changed and wait for the index, so a file written a moment ago is found even when the whole tree is too large to read within one search. Then come settings files (`.json`, `.toml`, `.yaml`, `.env`, `.conf` and the like, their saved copies such as `config.toml.bak`, and names that begin with a dot) of up to 1 MB and three levels deep, then everything on those levels, then the whole tree. `limits.search_live_threads` (2) is the number of threads of one ripgrep process; up to four such processes run at once. More threads help only when the service may use more processor time: under a limit of two processors, 16 threads found the same files as 2 on a home of 1.8 million files.
+Type the password (or any other string) into the ordinary search. Credential files (`.env`, keys, `*secret*` and the like) stay out of the index, but the live scan reads them. There a hit gives only the place and the setting's name, for example `DB_PASS=[REDACTED]`, without neighbouring lines, and only when the whole value was typed: parts of a value and regular expressions find nothing in such files, so a value cannot be guessed piece by piece (a run of 8 or more letters and digits between punctuation counts as a value of its own). `limits.search_live_exclude_globs` still keeps a path out of the live scan too. The live scan first checks recently changed files. For an ordinary literal query on Linux, a completed index query can also rule out unchanged plain-text files, so only the remaining files need to be opened. Without that index coverage, the live scan still searches the tree. Live-only searches prioritize settings files and the first three levels before going deeper. Poll a running search to collect later hits. `limits.search_live_threads` (2) is the number of threads of one ripgrep process; up to four live lanes run at once per search. A Linux inventory lane can run \`rg --files\` alongside one batch reader, so at most eight ripgrep processes run per search. More threads help only when the service may use more processor time: under a limit of two processors, 16 threads found the same files as 2 on a home of 1.8 million files.
 
 Every hit names its machine when several machines answered. `old_copy: true` marks a path that looks like a kept copy (`*.bak*`, `*.before-*`, dated folders); such rows come last on a page. `limit` may go up to 1000 when every place matters.
 
@@ -195,7 +195,28 @@ Image OCR is enabled by default because the bilingual model set is small. GrepMe
 
 For PDFs, AnyDoc remains the fast first path. If the extracted text layer contains fewer than 64 alphanumeric characters, GrepMesh renders pages with `pdftoppm` and runs OCR instead. The default cap is 200 pages at 180 DPI and can be changed under `ocr` settings.
 
-Extracted document, OCR, and STT bodies are cached persistently by file size and modification time. Watcher reconciliations reuse unchanged content instead of rerunning AnyDoc, OCR, or remote transcription. Incremental watcher updates remain immediate; full reconciliations are only a safety sweep and run at most once per `limits.full_rebuild_min_interval_ms` (seven days by default). The last successful pass is stored in the host's SQLite index, so restarts do not bypass the limit. Set a different value in each host's own config only when its storage or reconciliation requirements justify the extra work.
+GrepMesh serves a healthy persistent index immediately after restart. A clean
+restart reuses the previous scan marker and any interrupted scan's journal.
+During watch setup, GrepMesh reuses cached directory listings, only enumerating
+new or changed directories. A paced metadata check detects changes that might
+have occurred before watch attachment and requests a recovery pass when needed.
+The first build starts after watch setup so edits during that build reach the
+watcher. A missing or unreadable cache is rebuilt at the background pace.
+The regular scan (seven days by default, `limits.full_rebuild_min_interval_ms`)
+still catches older offline changes. Live search can find them before that scan.
+
+Background index workers share `limits.index_activity.background_read_bytes_per_second`
+(default **1,000,000**, decimal bytes/s; a positive 32-bit integer). Regular file
+content is read in chunks; directory/metadata operations and native decoder
+inputs are charged to the same budget. The budget limits application reads,
+not kernel read-ahead or physical device bandwidth. On Linux, workers pause at
+`full avg60 > 15%` and continue at or below 15%. They observe
+`limits.index_activity.background_io_pressure_path` (absolute path, defaults to
+`/proc/pressure/io`); if the PSI input is missing, the byte budget still applies.
+This replaces the old start-of-rebuild I/O pressure setting. The separate disk
+reserve is unchanged. Interactive searches use neither the background byte
+budget nor the PSI gate. Cached extracted bodies still avoid rerunning document,
+OCR and STT extraction.
 
 Persistent indexing is enabled by default. A relay-only node that should search
 locally with ripgrep must set top-level `"index_enabled": false`; omitting

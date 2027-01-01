@@ -193,12 +193,12 @@ pub(super) struct Job {
     pub event: PendingIndexEvent,
 }
 
-pub(super) fn stage<'a>(
-    index: &'a PersistentIndex,
+pub(super) fn stage(
+    index: &PersistentIndex,
     queue: &Mutex<Option<Connection>>,
     events: &mut BTreeMap<PathBuf, PendingIndexEvent>,
     now: u64,
-) -> Result<ReadSnapshot<'a>, String> {
+) -> Result<ReadSnapshot, String> {
     {
         let mut slot = queue.lock().unwrap_or_else(|e| e.into_inner());
         persist(index, &mut slot, events, now)?;
@@ -328,6 +328,12 @@ pub(super) fn backlog(c: &Connection) -> rusqlite::Result<(usize, Option<u64>)> 
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
+}
+
+pub(super) fn oldest(c: &Connection) -> rusqlite::Result<Option<u64>> {
+    c.query_row("SELECT min(created) FROM grepmesh_events", [], |row| {
+        row.get(0)
+    })
 }
 
 // Keep the last successful pair together when the periodic read fails.

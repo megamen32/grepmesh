@@ -517,15 +517,10 @@ mod tests {
         answer(&settings, &mut service).await.unwrap();
     }
 
-    async fn searched(socket: PathBuf, read_roots: Option<Vec<String>>) -> (Vec<String>, String) {
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::write(temp.path().join("notes.txt"), format!("{VALUE}\n")).unwrap();
-        let limits = LimitsConfig {
-            search_places_socket: Some(socket),
-            ..Default::default()
-        };
-        let mut backend = LocalBackend::new("test", temp.path(), limits);
-        backend.index = IndexManager::disabled();
+    async fn searched(
+        backend: &LocalBackend,
+        read_roots: Option<Vec<String>>,
+    ) -> (Vec<String>, String) {
         let found = backend
             .search_text_parallel(
                 VALUE,
@@ -535,16 +530,12 @@ mod tests {
                 SearchMode::Ranked,
                 vec![],
                 vec![],
-                Duration::from_secs(5),
+                Duration::from_millis(backend.limits.search_budget_ms),
                 read_roots,
             )
             .await
             .unwrap();
-        let mut paths: Vec<_> = found
-            .hits
-            .iter()
-            .map(|hit| hit.path.replace(&temp.path().display().to_string(), ""))
-            .collect();
+        let mut paths: Vec<_> = found.hits.into_iter().map(|hit| hit.path).collect();
         paths.sort();
         (paths, found.partial_error.unwrap_or_default())
     }
@@ -552,23 +543,30 @@ mod tests {
     #[tokio::test]
     async fn an_ordinary_search_includes_root_only_places_for_a_verified_caller() {
         let temp = tempfile::tempdir().unwrap();
-        let socket = temp.path().join("s");
+        let root = temp.path().canonicalize().unwrap();
+        let socket = root.join("s");
+        let files = root.join("files");
+        std::fs::create_dir(&files).unwrap();
+        let notes = files.join("notes.txt");
+        std::fs::write(&notes, format!("{VALUE}\n")).unwrap();
+        let notes = notes.to_str().unwrap().to_owned();
+        let root_only = root.join("unreadable/app.env").to_str().unwrap().to_owned();
+        let place = SearchHit {
+            path: root_only.clone(),
+            line_number: 2,
+            text: "PASS=[REDACTED]".into(),
+            live_rg: true,
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&Answer {
+            places: vec![place],
+            problems: vec![],
+        })
+        .unwrap();
         let listener = UnixListener::bind(&socket).unwrap();
         let service = tokio::spawn(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let place = SearchHit {
-                    path: "/no-such-root/app.env".into(),
-                    line_number: 2,
-                    text: "PASS=[REDACTED]".into(),
-                    live_rg: true,
-                    ..Default::default()
-                };
-                let answer = Answer {
-                    places: vec![place],
-                    problems: vec![],
-                };
-                let bytes = serde_json::to_vec(&answer).unwrap();
                 let mut line = String::new();
                 BufReader::new(&mut stream)
                     .read_line(&mut line)
@@ -577,19 +575,37 @@ mod tests {
                 stream.write_all(&bytes).await.unwrap();
             }
         });
-        let all = Some(vec!["/".to_owned()]);
-        let (paths, problem) = searched(socket.clone(), all.clone()).await;
-        assert_eq!(paths, ["/no-such-root/app.env", "/notes.txt"]);
-        assert_eq!(problem, "");
-        // The anonymous service has no verified roots and learns nothing.
-        assert_eq!(searched(socket, None).await.0, ["/notes.txt"]);
-        service.abort();
-        // A service that is down costs nothing but an honest note.
-        let (paths, problem) = searched("/no/socket".into(), all).await;
-        assert_eq!(paths, ["/notes.txt"]);
-        assert!(
-            problem.contains("root-only files were not searched"),
-            "{problem}"
+        // Construct a live-only backend without starting an index or watcher.
+        let mut backend = LocalBackend::from_config(
+            "test",
+            files,
+            LimitsConfig {
+                search_places_socket: Some(socket),
+                // This tests authorization and result merging, not latency.
+                // The full suite can contend for CPU while ripgrep starts,
+                // so use a watchdog rather than the production search budget.
+                search_budget_ms: 30_000,
+                // The fixture only has one file; avoid extra ripgrep workers.
+                search_live_threads: 1,
+                ..Default::default()
+            },
+            Default::default(),
+            vec![],
+            None,
         );
+        let all = Some(vec!["/".to_owned()]);
+        let (paths, problem) = searched(&backend, all.clone()).await;
+        assert_eq!(paths, [notes.clone(), root_only], "{problem}");
+        assert_eq!(problem, "");
+        // An unverified caller still finds the ordinary file but no root-only place.
+        let (paths, problem) = searched(&backend, None).await;
+        assert_eq!(paths, [notes.clone()], "{problem}");
+        assert_eq!(problem, "");
+        service.abort();
+        // An unavailable service must not suppress the ordinary live results.
+        backend.limits.search_places_socket = Some(root.join("not-listening"));
+        let (paths, problem) = searched(&backend, all).await;
+        assert_eq!(paths, [notes], "{problem}");
+        assert_eq!(problem, "root-only files were not searched");
     }
 }

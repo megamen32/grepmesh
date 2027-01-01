@@ -1,0 +1,12 @@
+{"arm":"rg","repeat":1,"index_ms":0,"index_cpu_s":0.0,"index_peak_mib":0.0,"index_bytes":0,"idle_ms":10000.881467,"idle_cpu_s":0.0,"idle_peak_mib":0.0}
+{"arm":"files","repeat":1,"index_ms":2683.4843190000015,"index_cpu_s":0.09,"index_peak_mib":79.8203125,"index_bytes":3246346,"idle_ms":10000.656958000007,"idle_cpu_s":0.010000000000000009,"idle_peak_mib":80.53515625}
+{"arm":"spacedrive","repeat":1,"index_ms":3041.738578999997,"index_cpu_s":0.46,"index_peak_mib":88.375,"index_bytes":4756974,"idle_ms":10000.809335000014,"idle_cpu_s":0.03999999999999998,"idle_peak_mib":88.6328125}
+{"arm":"combined","repeat":1,"index_ms":5614.496070000001,"index_cpu_s":0.52,"index_peak_mib":169.24609375,"index_bytes":7987499,"idle_ms":10000.939117999991,"idle_cpu_s":0.040000000000000036,"idle_peak_mib":170.02734375}
+{"arm":"files","repeat":2,"index_ms":2668.1258740000258,"index_cpu_s":0.09,"index_peak_mib":80.17578125,"index_bytes":3246346,"idle_ms":10000.822448999998,"idle_cpu_s":0.0,"idle_peak_mib":80.5703125}
+{"arm":"spacedrive","repeat":2,"index_ms":2906.957704999968,"index_cpu_s":0.43,"index_peak_mib":88.78515625,"index_bytes":4749330,"idle_ms":10000.787118999995,"idle_cpu_s":0.030000000000000027,"idle_peak_mib":89.1484375}
+{"arm":"combined","repeat":2,"index_ms":5588.561359000039,"index_cpu_s":0.53,"index_peak_mib":168.46484375,"index_bytes":7987489,"idle_ms":10000.855074000014,"idle_cpu_s":0.030000000000000027,"idle_peak_mib":169.5390625}
+{"arm":"rg","repeat":2,"index_ms":0,"index_cpu_s":0.0,"index_peak_mib":0.0,"index_bytes":0,"idle_ms":10000.50398099995,"idle_cpu_s":0.0,"idle_peak_mib":0.0}
+{"arm":"spacedrive","repeat":3,"index_ms":2970.96724000005,"index_cpu_s":0.44,"index_peak_mib":89.13671875,"index_bytes":4749337,"idle_ms":10000.895655000022,"idle_cpu_s":0.02999999999999997,"idle_peak_mib":89.53515625}
+{"arm":"combined","repeat":3,"index_ms":5595.6390960000135,"index_cpu_s":0.52,"index_peak_mib":168.72265625,"index_bytes":7987484,"idle_ms":10000.903083999958,"idle_cpu_s":0.04999999999999993,"idle_peak_mib":169.11328125}
+{"arm":"rg","repeat":3,"index_ms":0,"index_cpu_s":0.0,"index_peak_mib":0.0,"index_bytes":0,"idle_ms":10000.568236999981,"idle_cpu_s":0.0,"idle_peak_mib":0.0}
+{"arm":"files","repeat":3,"index_ms":2675.8261909999987,"index_cpu_s":0.09,"index_peak_mib":80.12109375,"index_bytes":3246346,"idle_ms":10000.642244000006,"idle_cpu_s":0.010000000000000009,"idle_peak_mib":80.640625}

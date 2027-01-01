@@ -175,7 +175,13 @@ fn deleted_worktree_rows_go_before_queue_or_full_scan_finishes() {
     assert_eq!(index.candidates("deletedworktreetoken").unwrap().len(), 192);
     // Model a previously indexed device whose now-empty mountpoint is on
     // the root device. A skipped mount may also reappear empty.
-    scan_journal::remember(&c, &detached_file, &format!("{}:1:0:0:0:0", device ^ 1)).unwrap();
+    scan_journal::remember(
+        &c,
+        &detached_file,
+        &format!("{}:1:0:0:0:0", device ^ 1),
+        false,
+    )
+    .unwrap();
     scan_journal::skip(&index, &c, &root, &skipped, "mount unavailable").unwrap();
     fs::remove_file(&skipped_file).unwrap();
     fs::remove_file(&detached_file).unwrap();
@@ -214,7 +220,6 @@ fn deleted_worktree_rows_go_before_queue_or_full_scan_finishes() {
         86_400_000,
         RebuildGuardConfig {
             min_free_percent: 100.,
-            max_io_pressure_percent: 0.,
         },
         Default::default(),
         Some(db),
@@ -361,7 +366,6 @@ fn the_sweep_goes_on_while_one_event_page_is_still_being_extracted() {
         86_400_000,
         RebuildGuardConfig {
             min_free_percent: 100.,
-            max_io_pressure_percent: 0.,
         },
         Default::default(),
         Some(db),

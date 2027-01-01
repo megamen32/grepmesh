@@ -57,6 +57,8 @@ pub fn default_exclude_globs_for(index_secret_files: bool) -> Vec<String> {
 
 fn base_exclude_globs() -> Vec<String> {
     [
+        "**/*.watch-dirs.json",
+        "**/.grepmesh-watch-dirs-*",
         "**/containerd/**",
         "**/herder-artifacts/**",
         "**/overlay2/**",
@@ -243,14 +245,25 @@ pub struct LimitsConfig {
     pub full_rebuild_min_interval_ms: u64,
     #[serde(default = "default_full_rebuild_min_free_percent")]
     pub full_rebuild_min_free_percent: f64,
-    #[serde(default = "default_full_rebuild_max_io_pressure_percent")]
-    pub full_rebuild_max_io_pressure_percent: f64,
     #[serde(default)]
     pub index_activity: IndexActivityConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct IndexActivityConfig {
+    /// Shared source-read budget for background indexing (decimal bytes/second).
+    #[serde(default = "default_background_read_bytes_per_second")]
+    pub background_read_bytes_per_second: std::num::NonZeroU32,
+    /// Linux PSI input. A missing file leaves only the byte budget active.
+    #[serde(
+        default = "default_background_io_pressure_path",
+        deserialize_with = "background_io_pressure_path"
+    )]
+    pub background_io_pressure_path: PathBuf,
+    /// Linux: maximum percentage of available per-user inotify watches.
+    /// Zero uses periodic reconciliation only.
+    #[serde(default = "default_linux_watch_budget_percent")]
+    pub linux_watch_budget_percent: u8,
     /// Optional subset of named search roots to watch and index locally.
     #[serde(default)]
     pub indexed_roots: Vec<String>,
@@ -278,6 +291,31 @@ pub struct IndexActivityConfig {
     pub activity_bucket_roots: Vec<PathBuf>,
 }
 
+fn default_background_read_bytes_per_second() -> std::num::NonZeroU32 {
+    std::num::NonZeroU32::new(1_000_000).unwrap()
+}
+
+fn default_background_io_pressure_path() -> PathBuf {
+    crate::disk_usage::pace::HOST_PRESSURE.into()
+}
+
+fn background_io_pressure_path<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<PathBuf, D::Error> {
+    let path = PathBuf::deserialize(input)?;
+    if !cfg!(target_os = "linux") || path.is_absolute() {
+        Ok(path)
+    } else {
+        Err(serde::de::Error::custom(
+            "background_io_pressure_path must be absolute",
+        ))
+    }
+}
+
+fn default_linux_watch_budget_percent() -> u8 {
+    50
+}
+
 fn default_activity_window_ms() -> u64 {
     60_000
 }
@@ -297,6 +335,9 @@ fn default_hot_cooldown_ms() -> u64 {
 impl Default for IndexActivityConfig {
     fn default() -> Self {
         Self {
+            background_read_bytes_per_second: default_background_read_bytes_per_second(),
+            background_io_pressure_path: default_background_io_pressure_path(),
+            linux_watch_budget_percent: default_linux_watch_budget_percent(),
             window_ms: default_activity_window_ms(),
             source_manifest: None,
             indexed_roots: Vec::new(),
@@ -381,9 +422,6 @@ fn default_full_rebuild_min_interval_ms() -> u64 {
 fn default_full_rebuild_min_free_percent() -> f64 {
     20.0
 }
-fn default_full_rebuild_max_io_pressure_percent() -> f64 {
-    20.0
-}
 
 impl Default for LimitsConfig {
     fn default() -> Self {
@@ -411,7 +449,6 @@ impl Default for LimitsConfig {
             search_job_store_max_bytes: default_search_job_store_max_bytes(),
             full_rebuild_min_interval_ms: default_full_rebuild_min_interval_ms(),
             full_rebuild_min_free_percent: default_full_rebuild_min_free_percent(),
-            full_rebuild_max_io_pressure_percent: default_full_rebuild_max_io_pressure_percent(),
             index_activity: IndexActivityConfig::default(),
         }
     }

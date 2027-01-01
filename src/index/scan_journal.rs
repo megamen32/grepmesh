@@ -25,10 +25,36 @@ pub(super) fn fingerprint(meta: &fs::Metadata) -> String {
     }
 }
 
-pub(super) fn remember(c: &Connection, path: &Path, stamp: &str) -> rusqlite::Result<()> {
+pub(super) fn ensure_body_stamp(c: &Connection) -> Result<(), String> {
+    let present = || {
+        table_columns(c, "grepmesh_file_versions")
+            .map(|columns| columns.iter().any(|name| name == "body_stamp"))
+    };
+    if !present()? {
+        if let Err(error) =
+            c.execute_batch("ALTER TABLE grepmesh_file_versions ADD COLUMN body_stamp TEXT")
+        {
+            if !present()? {
+                return Err(error.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn remember(
+    c: &Connection,
+    path: &Path,
+    stamp: &str,
+    body_read: bool,
+) -> rusqlite::Result<()> {
+    // A nullable stamp, rather than a flag, keeps a legacy application's
+    // update of stamp from lending old provenance to a new file version.
     c.execute(
-        "INSERT INTO grepmesh_file_versions(path,stamp) VALUES(?1,?2) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp WHERE stamp<>excluded.stamp",
-        params![name(path)?, stamp],
+        "INSERT INTO grepmesh_file_versions(path,stamp,body_stamp) VALUES(?1,?2,?3)
+         ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp, body_stamp=excluded.body_stamp
+         WHERE stamp<>excluded.stamp OR body_stamp IS NOT excluded.body_stamp",
+        params![name(path)?, stamp, body_read.then_some(stamp)],
     )?;
     Ok(())
 }
@@ -38,7 +64,7 @@ pub(super) fn unchanged(
     path: &Path,
     meta: &fs::Metadata,
 ) -> rusqlite::Result<bool> {
-    c.prepare_cached("SELECT EXISTS(SELECT 1 FROM grepmesh_file_versions v JOIN grepmesh_extraction_cache x ON x.path=v.path WHERE v.path=?1 AND v.stamp=?2 AND x.size=?3 AND x.mtime_ns=?4 AND NOT EXISTS(SELECT 1 FROM grepmesh_pending_ocr WHERE path=?1))")?.query_row(params![name(path)?,fingerprint(meta),meta.len(),metadata_mtime_ns(meta).to_string()],|r|r.get(0))
+    c.prepare_cached("SELECT EXISTS(SELECT 1 FROM grepmesh_file_versions v JOIN grepmesh_extraction_cache x ON x.path=v.path WHERE v.path=?1 AND v.stamp=?2 AND v.body_stamp=?2 AND x.size=?3 AND x.mtime_ns=?4 AND NOT EXISTS(SELECT 1 FROM grepmesh_pending_ocr WHERE path=?1))")?.query_row(params![name(path)?,fingerprint(meta),meta.len(),metadata_mtime_ns(meta).to_string()],|r|r.get(0))
 }
 
 fn name(path: &Path) -> rusqlite::Result<&str> {
@@ -53,6 +79,32 @@ pub(super) fn cycle_start(c: &Connection) -> rusqlite::Result<Option<u64>> {
         |r| r.get(0),
     )
     .optional()
+}
+
+pub(super) fn completed_scope(c: &Connection) -> rusqlite::Result<Option<String>> {
+    c.query_row(
+        "SELECT value FROM grepmesh_metadata WHERE key='last_scan_scope'",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+pub(super) fn has_active_cycle(c: &Connection) -> rusqlite::Result<bool> {
+    let exists: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='grepmesh_scan' AND type='table')",
+        [],
+        |r| r.get(0),
+    )?;
+    if exists {
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM grepmesh_scan WHERE id=1)",
+            [],
+            |r| r.get(0),
+        )
+    } else {
+        Ok(false)
+    }
 }
 
 pub(super) fn finish_cycle(c: &Connection) -> rusqlite::Result<()> {
@@ -224,6 +276,9 @@ pub(super) fn directory_step(
     let mut eof = false;
     let mut skipped = None;
     for i in 0..128 {
+        if let Some(io) = &index.background_io {
+            io.metadata();
+        }
         if i > 0 && page_full(i, bytes, clock.elapsed()) {
             break;
         }
@@ -434,7 +489,7 @@ mod tests {
         begin(&mut c, "scope", 42).unwrap();
         let meta = fs::metadata(&path).unwrap();
         let stamp = fingerprint(&meta);
-        remember(&c, &path, &stamp).unwrap();
+        remember(&c, &path, &stamp, true).unwrap();
         assert!(unchanged(&c, &path, &meta).unwrap());
         let other = dir.path().join("other");
         fs::write(&other, "new").unwrap();

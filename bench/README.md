@@ -85,3 +85,132 @@ not measurements of this fixture.
 The hosted PR unit job runs the benchmark's unit and fixture smoke tests with
 `python3 -m unittest discover -s bench -p test_bench_data.py`. They do not start
 GrepMesh or Spacedrive.
+
+## Public four-column machine benchmark
+
+See the [published reference run and its same-commit rerun](results/53071833167/README.md)
+for complete tables, raw observations, and the comparison.
+
+Run [Public machine benchmark](../.github/workflows/bench-machine.yml) via
+`workflow_dispatch` **after the workflow is on the default branch**:
+
+```sh
+gh workflow run bench-machine.yml
+# Save attempt 1's artifact when it completes, before requesting a rerun:
+gh run download RUN_ID -n machine-benchmark-RUN_ID-1 -D /tmp/bench-run-1
+gh run rerun RUN_ID
+# Download attempt 2's artifact when it completes:
+gh run download RUN_ID -n machine-benchmark-RUN_ID-2 -D /tmp/bench-run-2
+```
+
+Open `table.md` in the artifact. Use the artifact directory containing that
+file for comparison (when `gh run download` creates a subdirectory, use the
+subdirectory):
+
+```sh
+python3 bench/render_machine.py FIRST_ARTIFACT --compare SECOND_ARTIFACT > comparison.json
+```
+
+Compare per-question latency medians from successful, complete replies (cold
+and warm separately) and resource medians. Failed or incomplete replies are
+counted separately. A ratio of 10× or more is a different order; zero baselines
+and unavailable measurements are explicit. Also inspect the raw ranks and
+diagnostics: timings alone are not evidence of equivalent retrieval. Commit
+the two runs' `runner.json`, `versions.txt`, digest lists, `queries.jsonl`,
+`resources.jsonl`, `federation.jsonl`, `errors.jsonl`, and `table.md`, plus
+the comparison, under `bench/results/`. Do not commit logs or binary
+archives. Do not copy the files from failed runs as if they were successful.
+
+### Setup and comparability
+
+- One GitHub-hosted Ubuntu 24.04 x86-64 VM, one job, no builds, no fleet
+  execution. All measured programs run in one budgeted transient unit with
+  loopback-only network access. The workflow reuses the checksummed v0.2.38
+  GrepMesh release (including its packaged ripgrep). One GrepMesh indexer
+  finishes initial indexing before the next starts. All state is fresh and
+  private to the run; no Spacedrive project writes.
+- All arms use the unchanged data and questions from answer-key commit
+  `f796b6c`, pass the same literal query and return at most 100 results.
+  The corpus is identical; source access intentionally differs as specified
+  above. Ripgrep scans all three roots. GrepMesh's files source sees **only**
+  `alder` and `birch` via two loopback instances with separate indexes.
+  Spacedrive sees **only** `cove`. Neither single-source arm gets the other
+  arm's root as a fallback.
+- Ripgrep uses fixed-string, case-insensitive path and content matching.
+  It uses `rg --files` and `rg --null-data` for relative path matches, then
+  `rg --files-with-matches` for content. Both lists are path-sorted, with
+  unique name matches before unique content-only matches, not a relevance
+  model. It has no persistent index or idle process.
+- Spacedrive alone uses the newest Linux nightly identified by the upstream
+  [nightly release](https://github.com/spacedriveapp/spacedrive/releases/tag/nightly)
+  when this setup was frozen (2027-01-01 UTC, commit `c73c4d4f4308`). The
+  runner uses the checksummed Linux CI archive from that same successful
+  nightly run, not the stable 0.4.3 desktop release or a moving tag.
+  The combined arm uses the earlier Linux beta verified against the adapter
+  in [#216](https://github.com/megamen32/grepmesh/pull/216). Both use the
+  [upstream native CLI instructions](https://github.com/spacedriveapp/spacedrive/blob/628114d17c1789bdcccabf1991c5f14793d921a4/docs/cli/linux-deployment.mdx#native-binary-deployment):
+  install as adjacent `sd-cli` and `sd-daemon`, private `--data-dir`, `start --foreground
+  --no-default-sources`, a selected library named `Benchmark`, and
+  `sources track --in-library` for just `cove`. The artifact records saved
+  source settings and the index job result. Standalone uses `sd search
+  files --mode normal` with relevance descending; combined uses the
+  unchanged GrepMesh STDIO `search.files` adapter. This is a fixed file
+  retrieval comparison, not a sweep of each product's optional content,
+  OCR, semantic, visual, or query-rewriting features. OCR and STT are
+  disabled in GrepMesh, and no models are downloaded.
+- Versions and SHA-256 digests are recorded in `bench/fetch_machine.sh`.
+  The upstream Actions archives are public but download may require a token
+  with Actions read access to that repository. The workflow tries its
+  GitHub token (or an optional `SPACEDRIVE_ARTIFACT_READ_TOKEN`) first, then
+  uses the public nightly.link redirect to the same pinned run archive. Both
+  paths require the GitHub-published ZIP digest before extraction. These
+  archives expire upstream in March 2027; preserve the verified archives before expiration to replay
+  the exact binaries, or repin the setup and report a **new series**. An
+  expired archive is not silently replaced by a different version.
+
+### Measurements and checks
+
+- Three independent repeats with fresh indexes. Arm order rotates and query
+  order is deterministically shuffled by repeat. **Cold** means the Linux
+  filesystem page/dentry/inode caches were evicted on the disposable VM before
+  each query; the services and their in-process caches stay resident. **Warm**
+  is the immediate repeat through the same endpoint. These are not
+  cold-daemon-start query timings. Latency includes the caller's CLI startup
+  or loopback HTTP round trip and reply decoding, but not cache eviction or
+  rank scoring. A timeout is a flagged measurement, not a zero or an omission.
+- Index elapsed time is startup through observed search readiness on both
+  GrepMesh nodes, or Spacedrive's foreground startup through completion of the
+  tracked source's indexing job. The combined column includes all three
+  services in serial startup order. Polling adds up to roughly one poll
+  interval plus probe cost per service; this matters on the tiny v1 corpus.
+  Index size is logical bytes of GrepMesh's DB directory (including SQLite
+  sidecars) or Spacedrive's private catalog/state tree (excluding log
+  directories); combined sums both. This is not filesystem block usage.
+- CPU is process-group user+system seconds (including reaped child CPU);
+  peak RAM is maximum sampled summed RSS at a nominal 20 ms cadence (shared
+  pages may count more than once, and shorter transients can be missed).
+  Filesystem cache is not RSS. Resource scopes are the long-running service
+  groups, not the Python harness, short setup/status clients or the proxy.
+  Idle is a 10-second query-free window after index readiness. Ripgrep has
+  zero index and idle CPU/RAM by design; its query time includes process
+  creation. The artifact includes observed index readiness and separate
+  raw resource observations for every repeat.
+- Combined results are filtered to Spacedrive locators and compared with a
+  direct MCP call to the **same compatible** Spacedrive library at the same
+  depth. The comparison requires every unique locator, in source order,
+  with no extras (the merger can interleave sources and deduplicates IDs).
+  Unknown paths, truncation and partial responses cannot pass. The raw
+  check also lists hits unique to the newer standalone build, so version
+  differences are not reported as adapter losses. The four-column table
+  still exposes relevant rank changes caused by interleaving via the
+  untouched v1 gold key, including mixed decoys and all join legs.
+- To check other-source slowdown, compare files hit sequences against
+  GrepMesh alone, time Birch's peer request on the same loopback proxy
+  during both arms, and time a files-only request on the adapter-enabled
+  instance. Report the paired ratios by cache regime; a median >1.25× is
+  flagged as slower. Control order alternates relative to combined queries.
+  The proxy isolates the measured remote file leg from the time spent
+  **waiting** for Spacedrive; it does not instrument the local file leg
+  during a combined call. Check the combined end-to-end tables for the
+  caller-visible wait. Tiny-corpus ratios are descriptive, not a guarantee
+  about performance on other hardware or data.
