@@ -21,8 +21,8 @@ forwarding has not been established, so GrepMesh does not depend on them.
 
 On Unix, an ordinary unscoped-by-glob ASCII literal search (including the
 exact-text lane of ranked search) first asks FTS for its body matches. The
-database streams postings into indexed row-ID lookups rather than joining
-against a materialized copy of every path. Path-only hits still have their
+database walks the FTS postings once for the legacy and shared-body maps.
+Name-only misses read the covering path indexes without opening bodies. Path-only hits still have their
 own lookup; ranked search uses the same postings-first plan.
 
 The live lane searches recently changed files independently. Once a local

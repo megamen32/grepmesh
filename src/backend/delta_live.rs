@@ -24,9 +24,8 @@ fn inventory_path(bytes: Vec<u8>) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-// At most 64 Linux paths (4 KiB each) per process. The byte limit also
-// bounds batches on systems with a smaller combined argv/environment limit.
-const BATCH_FILES: usize = 64;
+// Bound both the inventory batch and the size of explicit ripgrep argv.
+const BATCH_FILES: usize = 1024;
 const BATCH_BYTES: usize = 64 * 1024;
 
 #[allow(clippy::too_many_arguments)]

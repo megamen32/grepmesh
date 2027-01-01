@@ -155,10 +155,14 @@ pub(super) fn question(round: Round, words: &[&str], scope: &Scope) -> (String, 
         // SQLite wants every numbered parameter used, so ?1 stands in a test that is always true.
         return (
             format!(
-                "SELECT d.fts_rowid,d.path FROM grepmesh_document_rows AS d
+                "SELECT
+                   (SELECT d.fts_rowid FROM grepmesh_document_rows AS d WHERE d.path=n.path),n.path
+                 FROM grepmesh_document_rows AS n
                  WHERE ?1 IS NOT NULL AND {IN_SCOPE} AND {clause}
-                 UNION ALL SELECT b.fts_rowid,p.path FROM grepmesh_path_bodies AS p
-                 CROSS JOIN grepmesh_body_refs AS b ON b.content_hash=p.content_hash
+                 UNION ALL SELECT
+                   (SELECT b.fts_rowid FROM grepmesh_path_bodies AS p
+                    JOIN grepmesh_body_refs AS b ON b.content_hash=p.content_hash WHERE p.path=n.path),n.path
+                 FROM grepmesh_path_bodies AS n
                  WHERE {IN_SCOPE} AND {clause}",
                 clause = path_clauses(words, " AND "),
             ),

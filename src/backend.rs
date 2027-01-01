@@ -1328,7 +1328,8 @@ impl LocalBackend {
         // Wait for this root's exact index answer before opening its bodies.
         // On an incomplete/indexless root there is no negative coverage to trust.
         let (delta_roots, full_roots): (Vec<_>, Vec<_>) = scan_roots
-            .into_iter()
+            .iter()
+            .copied()
             .partition(|root| live_coverage.contains_key(*root));
         for root in delta_roots {
             let coverage = live_coverage

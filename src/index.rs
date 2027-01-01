@@ -743,29 +743,29 @@ fn mark_document_rows_ready(connection: &Connection) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-/// Keep FTS on the outside of each join. Joining its postings to the UNION
-/// view lets SQLite materialize the entire path map, even for an absent needle.
-const INDEXED_BODY_QUESTION: &str = "SELECT f.rowid,d.path FROM grepmesh_documents AS f
-     CROSS JOIN grepmesh_document_rows AS d ON d.fts_rowid=f.rowid
-     WHERE f.body MATCH ?1 AND (d.path=?2 OR (d.path>=?3 AND d.path<?4))
-     UNION ALL
-     SELECT f.rowid,p.path FROM grepmesh_documents AS f
-     CROSS JOIN grepmesh_body_refs AS b ON b.fts_rowid=f.rowid
-     CROSS JOIN grepmesh_path_bodies AS p ON p.content_hash=b.content_hash
-     WHERE f.body MATCH ?1 AND (p.path=?2 OR (p.path>=?3 AND p.path<?4))";
+/// Stream one postings cursor. Each FTS row belongs either to the legacy
+/// row map or to the shared-body map; neither join walks the paths for a
+/// missing term, and the shared map no longer needs a second postings scan.
+const INDEXED_BODY_QUESTION: &str = "SELECT f.rowid,COALESCE(d.path,p.path)
+     FROM grepmesh_documents AS f
+     LEFT JOIN grepmesh_document_rows AS d
+       ON d.fts_rowid=f.rowid AND (d.path=?2 OR (d.path>=?3 AND d.path<?4))
+     LEFT JOIN grepmesh_body_refs AS b ON b.fts_rowid=f.rowid
+     LEFT JOIN grepmesh_path_bodies AS p
+       ON p.content_hash=b.content_hash AND (p.path=?2 OR (p.path>=?3 AND p.path<?4))
+     WHERE f.body MATCH ?1 AND (d.path IS NOT NULL OR p.path IS NOT NULL)";
 
-/// Keep substring checks on the covering path indexes, before resolving a
-/// shared rowid. In particular a miss must not join every path to its body.
-const INDEXED_PATH_QUESTION: &str = "SELECT d.fts_rowid,d.path FROM grepmesh_document_rows AS d
-     WHERE d.path>=?3 AND d.path<?4 AND d.path LIKE ?1 ESCAPE '\\'
-     UNION ALL SELECT d.fts_rowid,d.path FROM grepmesh_document_rows AS d
-     WHERE d.path=?2 AND d.path LIKE ?1 ESCAPE '\\'
-     UNION ALL SELECT b.fts_rowid,p.path FROM grepmesh_path_bodies AS p
-     CROSS JOIN grepmesh_body_refs AS b ON b.content_hash=p.content_hash
-     WHERE p.path>=?3 AND p.path<?4 AND p.path LIKE ?1 ESCAPE '\\'
-     UNION ALL SELECT b.fts_rowid,p.path FROM grepmesh_path_bodies AS p
-     CROSS JOIN grepmesh_body_refs AS b ON b.content_hash=p.content_hash
-     WHERE p.path=?2 AND p.path LIKE ?1 ESCAPE '\\'";
+/// Filename misses read only the covering path indexes. The scalar lookups
+/// in SELECT run only for names that survive the substring filter.
+const INDEXED_PATH_QUESTION: &str = "SELECT
+       (SELECT d.fts_rowid FROM grepmesh_document_rows AS d WHERE d.path=n.path),n.path
+     FROM grepmesh_document_rows AS n
+     WHERE (n.path=?2 OR (n.path>=?3 AND n.path<?4)) AND n.path LIKE ?1 ESCAPE '\\'
+     UNION ALL SELECT
+       (SELECT b.fts_rowid FROM grepmesh_path_bodies AS p
+        JOIN grepmesh_body_refs AS b ON b.content_hash=p.content_hash WHERE p.path=n.path),n.path
+     FROM grepmesh_path_bodies AS n
+     WHERE (n.path=?2 OR (n.path>=?3 AND n.path<?4)) AND n.path LIKE ?1 ESCAPE '\\'";
 
 fn indexed_root_has_documents(connection: &Connection, root: &Path) -> Result<bool, String> {
     let root_text = root.to_string_lossy();
@@ -937,7 +937,6 @@ fn can_use_raw_index_text(path: &Path) -> bool {
                         | "ini"
                         | "conf"
                         | "log"
-                        | "csv"
                         | "sql"
                 )
             })
@@ -945,7 +944,7 @@ fn can_use_raw_index_text(path: &Path) -> bool {
 
 #[cfg(test)]
 #[test]
-fn raw_index_text_never_claims_an_extracted_format() {
+fn delta_search_does_not_trust_extracted_formats() {
     for (name, raw) in [
         ("plain.txt", true),
         ("readme.md", true),
@@ -8991,6 +8990,50 @@ mod tests {
             .unwrap();
         assert_eq!(fts_body, "complete searchable transcript text");
         assert!(cache_body.is_empty());
+    }
+
+    #[test]
+    fn delta_search_uses_one_postings_cursor_for_legacy_and_shared_hits() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE VIRTUAL TABLE grepmesh_documents USING fts5(body, tokenize='trigram');
+             CREATE TABLE grepmesh_document_rows(path TEXT PRIMARY KEY, fts_rowid INTEGER UNIQUE);
+             CREATE TABLE grepmesh_body_refs(content_hash TEXT PRIMARY KEY, fts_rowid INTEGER);
+             CREATE INDEX body_rowid ON grepmesh_body_refs(fts_rowid);
+             CREATE TABLE grepmesh_path_bodies(path TEXT PRIMARY KEY, content_hash TEXT);
+             CREATE INDEX path_hash ON grepmesh_path_bodies(content_hash);
+             INSERT INTO grepmesh_documents(rowid,body) VALUES(1,'needle'),(2,'needle');
+             INSERT INTO grepmesh_document_rows VALUES('/docs/legacy',1);
+             INSERT INTO grepmesh_body_refs VALUES('shared',2);
+             INSERT INTO grepmesh_path_bodies VALUES
+                ('/docs/shared','shared'),('/docs/twin','shared'),('/docside/no','shared');",
+        )
+        .unwrap();
+        let args = ["needle", "/docs", "/docs/", "/docs0"];
+        let mut plan = c
+            .prepare(&format!("EXPLAIN QUERY PLAN {INDEXED_BODY_QUESTION}"))
+            .unwrap();
+        let scans = plan
+            .query_map(args, |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|line| line.contains("VIRTUAL TABLE INDEX"))
+            .count();
+        assert_eq!(scans, 1);
+        let mut query = c.prepare(INDEXED_BODY_QUESTION).unwrap();
+        let matches: BTreeSet<String> = query
+            .query_map(args, |r| r.get(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            matches,
+            BTreeSet::from([
+                "/docs/legacy".into(),
+                "/docs/shared".into(),
+                "/docs/twin".into()
+            ])
+        );
     }
 
     #[test]
