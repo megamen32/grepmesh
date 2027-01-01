@@ -469,7 +469,6 @@ impl LocalBackend {
             limits.full_rebuild_min_interval_ms,
             RebuildGuardConfig {
                 min_free_percent: limits.full_rebuild_min_free_percent,
-                max_io_pressure_percent: limits.full_rebuild_max_io_pressure_percent,
             },
             limits.index_activity.clone(),
             None,
@@ -571,7 +570,6 @@ impl LocalBackend {
                 limits.full_rebuild_min_interval_ms,
                 RebuildGuardConfig {
                     min_free_percent: limits.full_rebuild_min_free_percent,
-                    max_io_pressure_percent: limits.full_rebuild_max_io_pressure_percent,
                 },
                 limits.index_activity.clone(),
                 Some(index_path),
@@ -607,7 +605,6 @@ impl LocalBackend {
             self.limits.full_rebuild_min_interval_ms,
             RebuildGuardConfig {
                 min_free_percent: self.limits.full_rebuild_min_free_percent,
-                max_io_pressure_percent: self.limits.full_rebuild_max_io_pressure_percent,
             },
             self.limits.index_activity.clone(),
             None,
@@ -637,7 +634,6 @@ impl LocalBackend {
             self.limits.full_rebuild_min_interval_ms,
             RebuildGuardConfig {
                 min_free_percent: self.limits.full_rebuild_min_free_percent,
-                max_io_pressure_percent: self.limits.full_rebuild_max_io_pressure_percent,
             },
             self.limits.index_activity.clone(),
             None,

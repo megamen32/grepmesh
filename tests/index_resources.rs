@@ -87,9 +87,11 @@ fn overdue_guarded_index_stays_idle() {
         60000,
         RebuildGuardConfig {
             min_free_percent: 100.,
-            max_io_pressure_percent: 0.,
         },
-        Default::default(),
+        grepmesh::config::IndexActivityConfig {
+            background_io_pressure_path: base.join("test-io.pressure"),
+            ..Default::default()
+        },
         Some(db.clone()),
         Default::default(),
         Default::default(),
@@ -167,7 +169,7 @@ fn overdue_guarded_index_stays_idle() {
     }
 }
 #[test]
-fn recent_cycle_still_recovers_offline_files_on_reopen() {
+fn due_cycle_recovers_offline_files_after_reopen() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("files");
     fs::create_dir(&root).unwrap();
@@ -179,7 +181,7 @@ fn recent_cycle_still_recovers_offline_files_on_reopen() {
     drop(store);
     seed_quiet_guard(&db);
     let c = rusqlite::Connection::open(&db).unwrap();
-    c.execute_batch("INSERT OR REPLACE INTO grepmesh_metadata(key,value) VALUES ('last_full_rebuild_ms',strftime('%s','now')*1000),('last_scan_start_ms',strftime('%s','now')*1000)").unwrap();
+    c.execute_batch("INSERT OR REPLACE INTO grepmesh_metadata(key,value) VALUES ('last_full_rebuild_ms','1'),('last_scan_start_ms','1')").unwrap();
     let offline = root.join("offline.txt");
     fs::write(&offline, "offlineproof").unwrap();
     let index = IndexManager::start_with_guard(
@@ -187,11 +189,11 @@ fn recent_cycle_still_recovers_offline_files_on_reopen() {
         vec![],
         1 << 20,
         604_800_000,
-        RebuildGuardConfig {
-            max_io_pressure_percent: 0.,
+        RebuildGuardConfig::default(),
+        grepmesh::config::IndexActivityConfig {
+            background_io_pressure_path: temp.path().join("test-io.pressure"),
             ..Default::default()
         },
-        Default::default(),
         Some(db),
         Default::default(),
         Default::default(),

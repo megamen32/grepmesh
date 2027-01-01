@@ -32,7 +32,8 @@ def run(folder, provider):
         address = '127.0.0.1:%d' % port_socket.getsockname()[1]
     config.write_text(json.dumps(dict(host_id='isolated', bind=address, root=str(root),
         roots={'projects': [str(root)]}, index_path=str(db), search_job_store_root=str(folder),
-        limits=dict(full_rebuild_min_free_percent=0, full_rebuild_max_io_pressure_percent=0),
+        limits=dict(full_rebuild_min_free_percent=0,
+            index_activity=dict(background_io_pressure_path=str(folder / 'test-io.pressure'))),
         ocr=dict(enabled=True, backend='mesh'), stt=dict(enabled=False))))
 
     def start():

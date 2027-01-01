@@ -81,6 +81,32 @@ pub(super) fn cycle_start(c: &Connection) -> rusqlite::Result<Option<u64>> {
     .optional()
 }
 
+pub(super) fn completed_scope(c: &Connection) -> rusqlite::Result<Option<String>> {
+    c.query_row(
+        "SELECT value FROM grepmesh_metadata WHERE key='last_scan_scope'",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+pub(super) fn has_active_cycle(c: &Connection) -> rusqlite::Result<bool> {
+    let exists: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='grepmesh_scan' AND type='table')",
+        [],
+        |r| r.get(0),
+    )?;
+    if exists {
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM grepmesh_scan WHERE id=1)",
+            [],
+            |r| r.get(0),
+        )
+    } else {
+        Ok(false)
+    }
+}
+
 pub(super) fn finish_cycle(c: &Connection) -> rusqlite::Result<()> {
     c.execute("INSERT OR REPLACE INTO grepmesh_metadata(key,value) SELECT 'last_scan_start_ms',generation FROM grepmesh_scan WHERE id=1",[])?;
     // A resumed pass cannot cover notifications lost after it started.
@@ -250,6 +276,9 @@ pub(super) fn directory_step(
     let mut eof = false;
     let mut skipped = None;
     for i in 0..128 {
+        if let Some(io) = &index.background_io {
+            io.metadata();
+        }
         if i > 0 && page_full(i, bytes, clock.elapsed()) {
             break;
         }

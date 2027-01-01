@@ -220,7 +220,6 @@ fn deleted_worktree_rows_go_before_queue_or_full_scan_finishes() {
         86_400_000,
         RebuildGuardConfig {
             min_free_percent: 100.,
-            max_io_pressure_percent: 0.,
         },
         Default::default(),
         Some(db),
@@ -367,7 +366,6 @@ fn the_sweep_goes_on_while_one_event_page_is_still_being_extracted() {
         86_400_000,
         RebuildGuardConfig {
             min_free_percent: 100.,
-            max_io_pressure_percent: 0.,
         },
         Default::default(),
         Some(db),
