@@ -114,6 +114,20 @@ fn pin_root(_path: &Path) -> io::Result<fs::File> {
     Err(ErrorKind::Unsupported.into())
 }
 
+fn tree_fallback_for_pin_error(raw: Option<i32>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        // A missing or blocked openat2 is a capability failure, not an
+        // inventory result. Never fall back on path failures such as ELOOP.
+        matches!(raw, Some(libc::ENOSYS | libc::EPERM | libc::EINVAL))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = raw;
+        false
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn pin_member(root: &fs::File, relative: &Path) -> io::Result<fs::File> {
     pin_at(
@@ -195,7 +209,31 @@ pub(super) async fn scan_uncovered(
     sender: tokio::sync::mpsc::Sender<SearchHit>,
     mut coverage_receiver: tokio::sync::oneshot::Receiver<Option<LiveIndexCoverage>>,
 ) -> Result<SearchOutcome> {
-    let root_handle = Arc::new(pin_root(root).context("pin live search root")?);
+    let root_handle = match pin_root(root) {
+        Ok(handle) => Arc::new(handle),
+        Err(error) if tree_fallback_for_pin_error(error.raw_os_error()) => {
+            return run_live_rg(
+                host_id,
+                root,
+                query,
+                context_lines,
+                mode,
+                path_globs,
+                exclude_globs,
+                Target::Tree,
+                archived,
+                threads,
+                max_file_bytes,
+                max_output_bytes,
+                deadline,
+                sender,
+            )
+            .await;
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("pin live search root {}", root.display()));
+        }
+    };
     let mut command = rg_command().context("live rg unavailable: ripgrep missing")?;
     let archive_config = crate::live_args::archive_globs(root, archived, path_globs, exclude_globs)
         .map_err(anyhow::Error::msg)?;
@@ -498,6 +536,23 @@ mod tests {
     fn delta_search_keeps_batches_small_while_coverage_is_pending() {
         for (index_finished, expected) in [(false, 32), (true, BATCH_FILES)] {
             assert_eq!(inventory_batch_limit(index_finished), expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn delta_search_only_falls_back_to_tree_for_pin_capability_errors() {
+        for (error, expected) in [
+            (Some(libc::ENOSYS), true),
+            (Some(libc::EPERM), true),
+            (Some(libc::EINVAL), true),
+            (Some(libc::ELOOP), false),
+            (Some(libc::EXDEV), false),
+            (Some(libc::EACCES), false),
+            (Some(libc::ENOENT), false),
+            (None, false),
+        ] {
+            assert_eq!(tree_fallback_for_pin_error(error), expected, "{error:?}");
         }
     }
 

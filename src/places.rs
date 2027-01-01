@@ -530,7 +530,7 @@ mod tests {
                 SearchMode::Ranked,
                 vec![],
                 vec![],
-                Duration::from_secs(5),
+                Duration::from_millis(backend.limits.search_budget_ms),
                 read_roots,
             )
             .await
@@ -581,6 +581,10 @@ mod tests {
             files,
             LimitsConfig {
                 search_places_socket: Some(socket),
+                // This tests authorization and result merging, not latency.
+                // The full suite can contend for CPU while ripgrep starts,
+                // so use a watchdog rather than the production search budget.
+                search_budget_ms: 30_000,
                 // The fixture only has one file; avoid extra ripgrep workers.
                 search_live_threads: 1,
                 ..Default::default()
