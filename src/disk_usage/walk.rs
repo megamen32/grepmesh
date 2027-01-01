@@ -268,15 +268,13 @@ fn step(
     min_kib: u64,
 ) -> Result<()> {
     let frame = progress.stack.last_mut().expect("nonempty walk stack");
-    let list = lists
-        .entry(frame.path.clone())
-        .or_insert_with(|| {
-            let (names, observed) = children(frame);
-            let added = frame.listing_gaps.include(observed);
-            progress.totals.non_utf8 += added.non_utf8;
-            progress.totals.unreadable += added.unreadable;
-            names
-        });
+    let list = lists.entry(frame.path.clone()).or_insert_with(|| {
+        let (names, observed) = children(frame);
+        let added = frame.listing_gaps.include(observed);
+        progress.totals.non_utf8 += added.non_utf8;
+        progress.totals.unreadable += added.unreadable;
+        names
+    });
     let Some(name) = list.pop_front() else {
         let done = progress.stack.pop().expect("nonempty walk stack");
         lists.remove(&done.path);
