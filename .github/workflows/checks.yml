@@ -50,8 +50,11 @@ jobs:
       - name: Test public benchmark data and scoring
         if: matrix.check == 'unit'
         run: |
-          python3 -m unittest discover -s bench -p test_bench_data.py
-          python3 -m unittest discover -s bench -p test_bench_luna.py
+          sudo systemd-run --quiet --wait --collect --unit=grepmesh-bench-unit-tests \
+            -p WorkingDirectory="$GITHUB_WORKSPACE" \
+            -p CPUQuota=200% -p MemoryHigh=4G -p MemoryMax=6G \
+            -p MemorySwapMax=1G -p TasksMax=512 \
+            -- bash -c "python3 -m unittest discover -s bench -p test_bench_data.py && python3 -m unittest discover -s bench -p test_bench_luna.py"
       - name: Install unit test prerequisites
         if: matrix.check == 'unit'
         run: |

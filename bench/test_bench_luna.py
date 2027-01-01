@@ -7,7 +7,7 @@ import unittest
 from luna_protocol import (ARMS, CALL_LIMIT, MODEL, decode_call, grade, hard_questions,
                            request, schedule, table)
 from luna_proxy import admit, endpoint_ok
-from luna_tools import gm_args, normalize_hits, read_public, rg_args, sd_args, source_states
+from luna_tools import (gm_args, normalize_hits, read_public, rg_args, sd_args, source_failed, source_states)
 from run_luna import decision, invoke, totals, trial, verdict
 
 PATH = "alder/badges/card.png"
@@ -68,6 +68,13 @@ class LunaTests(unittest.TestCase):
         self.assertEqual(source_states({"files": {"state": "ok"}, "spacedrive": {"state": "timeout"},
                                         "unknown secret": {"state": "error"}}),
                          {"files": "ok", "spacedrive": "timeout"})
+        for arm, where, partial, states, expected in (
+                ("files", "files", False, {"files": "ok"}, False),
+                ("files", "files", True, {"files": "ok"}, True),
+                ("combined", "both", False, {"files": "ok"}, True),
+                ("combined", "both", False, {"files": "ok", "spacedrive": "error"}, True),
+                ("combined", "files", False, {"files": "ok", "spacedrive": "error"}, False)):
+            self.assertEqual(source_failed(arm, where, partial, states), expected)
         _, rejected = invoke("rg", {**CALL, "name": "arbitrary_command"}, docs, self.fail)
         self.assertEqual(rejected, {"name": None, "status": "invalid_call"})
 

@@ -51,6 +51,11 @@ def source_states(value):
             for name, v in value.items() if name in ("files", "spacedrive")}
 
 
+def source_failed(arm, where, partial, states):
+    # Pure benchmark policy: classify the observed reply against selected sources.
+    return bool(partial or any(states.get(name) != "ok" for name in selected_sources(arm, where)))
+
+
 @contextmanager
 def search_setup(arm, bins, work, corpus, documents):
     """One native setup per arm block, reused by independent model trials."""
@@ -95,8 +100,7 @@ def search_setup(arm, bins, work, corpus, documents):
                 reply = gm_search(value)
                 hits, incomplete = reply.hits, reply.incomplete
                 states = source_states(reply.diagnostics)
-                failed = value["partial"] or any(
-                    states.get(s) != "ok" for s in selected_sources(arm, args["where"]))
+                failed = source_failed(arm, args["where"], value["partial"], states)
             return {"hits": normalize_hits(hits, corpus, documents, arm),
                     "incomplete": incomplete, "source_states": states, "source_failed": failed}
 
