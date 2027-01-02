@@ -42,5 +42,5 @@ spacedrive() {
 spacedrive latest 18363922950 53045644176 f5215b61a6944004c53c919b20867ca5c9b984442a174e97775881b5a504ec92
 spacedrive compatible 18103349381 52424640159 37f05b148e9218a8db83126389173cbfcd04bf242b32a8b4a51f52370fbe9e18
 sha256sum bench/corpus.jsonl bench/questions.jsonl > "$logs/fixture-sha256.txt"
-sha256sum "$bins"/grepmesh/{grepmesh-mcp,rg} "$bins"/{latest,compatible}/{sd-linux-x86_64,sd-daemon} \
+(cd "$bins" && sha256sum grepmesh/{grepmesh-mcp,rg} {latest,compatible}/{sd-linux-x86_64,sd-daemon}) \
   > "$logs/binary-sha256.txt"
