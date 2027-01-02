@@ -273,7 +273,7 @@ fn publish(
         status.watched_folders = Some(watched);
         status.scanned_folders = Some(total.saturating_sub(watched));
         status.inaccessible_paths = gaps;
-        status.watch_coverage = Some(coverage(gaps, watched, total).into());
+        status.record_watch_coverage(coverage(gaps, watched, total));
     }
 }
 
