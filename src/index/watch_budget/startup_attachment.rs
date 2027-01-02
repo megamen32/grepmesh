@@ -7,6 +7,30 @@ fn may_attach(watched: usize, budget: usize, saturated: bool, known: bool) -> bo
     !saturated && !known && watched < budget
 }
 
+fn sample_due(remaining: Duration, lost: bool) -> bool {
+    !lost && remaining.is_zero()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SampleUpdate {
+    budget: usize,
+    sample_after: Duration,
+    saturated: bool,
+    remove: Vec<PathBuf>,
+}
+
+fn plan_sample(observed: Option<usize>, limit: usize, active: &Active) -> SampleUpdate {
+    // A slow inventory honours the latest allowance, but cannot grow
+    // past the original capacity of the ranked inventory.
+    let budget = observed.unwrap_or(0).min(limit);
+    SampleUpdate {
+        budget,
+        sample_after: SAMPLE_INTERVAL,
+        saturated: false,
+        remove: drop_lowest(active, budget),
+    }
+}
+
 pub(super) fn publish_partial(state: &RwLock<IndexSnapshot>, budget: usize, watched: usize) {
     if let Ok(mut snapshot) = state.write() {
         let status = &mut snapshot.maintenance;
@@ -31,22 +55,22 @@ pub(super) struct Progress<'a> {
 
 impl Progress<'_> {
     fn sample(&mut self) {
-        if self.lost || Instant::now() < *self.next_sample {
+        if !sample_due(
+            self.next_sample.saturating_duration_since(Instant::now()),
+            self.lost,
+        ) {
             return;
         }
-        // A slow inventory still honours the periodically observed allowance.
-        // Do not grow past the inventory's original rank capacity.
-        *self.budget = observed_allowance(self.percent)
-            .unwrap_or(0)
-            .min(self.limit);
-        *self.next_sample = Instant::now() + SAMPLE_INTERVAL;
-        *self.saturated = false;
-        for path in drop_lowest(self.active, *self.budget) {
-            if !remove(self.watcher, self.active, &path) {
-                self.lost = true;
-                break;
-            }
-        }
+        let observed = observed_allowance(self.percent).ok();
+        let sampled_at = Instant::now();
+        let update = plan_sample(observed, self.limit, self.active);
+        *self.budget = update.budget;
+        *self.next_sample = sampled_at + update.sample_after;
+        *self.saturated = update.saturated;
+        self.lost = !update
+            .remove
+            .iter()
+            .all(|path| remove(self.watcher, self.active, path));
         publish_partial(self.state, *self.budget, self.active.len());
     }
 
@@ -113,6 +137,43 @@ impl Progress<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resampling_waits_for_deadline_and_stops_when_watcher_is_lost() {
+        for (remaining, lost, expected) in [
+            (SAMPLE_INTERVAL, false, false),
+            (Duration::ZERO, false, true),
+            (Duration::ZERO, true, false),
+        ] {
+            assert_eq!(sample_due(remaining, lost), expected);
+        }
+    }
+
+    #[test]
+    fn resampling_caps_growth_and_removes_low_priority_marks_on_shrink() {
+        let low = PathBuf::from("low");
+        let high = PathBuf::from("high");
+        let active = Active::from([
+            (low.clone(), (priority(&low, (0, 0)), Identity(1, 1))),
+            (high.clone(), (priority(&high, (1, 0)), Identity(1, 2))),
+        ]);
+        for (observed, limit, budget, remove) in [
+            (Some(4), 2, 2, vec![]),
+            (Some(1), 2, 1, vec![low.clone()]),
+            (Some(4), 1, 1, vec![low.clone()]),
+            (None, 2, 0, vec![low, high]),
+        ] {
+            assert_eq!(
+                plan_sample(observed, limit, &active),
+                SampleUpdate {
+                    budget,
+                    sample_after: SAMPLE_INTERVAL,
+                    saturated: false,
+                    remove,
+                }
+            );
+        }
+    }
 
     #[test]
     fn provisional_admission_never_exceeds_sampled_allowance() {
