@@ -2074,6 +2074,9 @@ const NAMED_FILES: usize = 2_000;
 #[path = "backend/delta_live.rs"]
 mod delta_live;
 mod live_read_budget;
+#[cfg(test)]
+#[path = "backend/live_context_budget_tests.rs"]
+mod live_context_budget_tests;
 use delta_live::{delta_live_eligible, scan_uncovered};
 
 fn scan_order<'a, T>(
