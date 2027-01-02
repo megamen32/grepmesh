@@ -1,18 +1,43 @@
 //! Bounds for one interactive page on the local SQLite index.
 use rusqlite::{ffi, Connection};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, Ordering},
     Arc,
 };
 use std::time::Instant;
 
 const READ_BYTES: u64 = 64 * 1024 * 1024;
 
-pub(super) struct Stop(Arc<AtomicBool>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum StopReason {
+    None = 0,
+    Budget = 1,
+    Preference = 2,
+}
+
+pub(super) struct Stop(Arc<AtomicU8>);
 
 impl Stop {
+    pub(super) fn reason(&self) -> StopReason {
+        match self.0.load(Ordering::Relaxed) {
+            1 => StopReason::Budget,
+            2 => StopReason::Preference,
+            _ => StopReason::None,
+        }
+    }
+
     pub(super) fn stopped(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.reason() == StopReason::Budget
+    }
+}
+
+// A real deadline/read cutoff wins even when the preferred page is full.
+fn choose_stop(budget_reached: bool, preferred_full: bool) -> StopReason {
+    match (budget_reached, preferred_full) {
+        (true, _) => StopReason::Budget,
+        (false, true) => StopReason::Preference,
+        (false, false) => StopReason::None,
     }
 }
 
@@ -27,11 +52,16 @@ pub(super) enum Visit {
 pub(super) fn classify_visit(
     visited: Result<bool, String>,
     parse_deadline: bool,
-    budget_stopped: bool,
+    stop: StopReason,
 ) -> Visit {
     match visited {
         _ if parse_deadline => Visit::Limited,
-        Err(error) if budget_stopped || error == "indexed search deadline" => Visit::Limited,
+        Err(error) if stop == StopReason::Budget || error == "indexed search deadline" => {
+            Visit::Limited
+        }
+        Err(error) if stop == StopReason::Preference && error == "interrupted" => {
+            Visit::Finished { complete: false }
+        }
         Err(error) => Visit::Failed(error),
         Ok(complete) => Visit::Finished { complete },
     }
@@ -71,15 +101,20 @@ pub(super) fn install(
     // move threads between invocations, but cannot be used concurrently.
     let handle = unsafe { c.handle() } as usize;
     let before = misses(handle);
-    let stopped = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::new(AtomicU8::new(StopReason::None as u8));
     let observed = stopped.clone();
     c.progress_handler(
         256,
         Some(move || {
             let now = Instant::now();
-            let stop = reached(now, deadline, before, misses(handle), pages) || extra_stop(now);
-            observed.store(stop, Ordering::Relaxed);
-            stop
+            let reason = choose_stop(
+                reached(now, deadline, before, misses(handle), pages),
+                extra_stop(now),
+            );
+            if reason != StopReason::None {
+                observed.store(reason as u8, Ordering::Relaxed);
+            }
+            reason != StopReason::None
         }),
     );
     Ok(Stop(stopped))
@@ -92,23 +127,60 @@ mod tests {
 
     #[test]
     fn classify_complete_hit_limited_budget_limited_and_failed_visits() {
-        for (visited, parse_late, budget_stopped, expected) in [
-            (Ok(true), false, false, Visit::Finished { complete: true }),
-            (Ok(false), false, false, Visit::Finished { complete: false }),
-            (Ok(false), true, false, Visit::Limited),
-            (Err("interrupted"), false, true, Visit::Limited),
-            (Err("indexed search deadline"), false, false, Visit::Limited),
+        use StopReason::*;
+        for (visited, parse_late, stop, expected) in [
+            (Ok(true), false, None, Visit::Finished { complete: true }),
+            (Ok(false), false, None, Visit::Finished { complete: false }),
+            (Ok(false), true, Preference, Visit::Limited),
+            (Err("interrupted"), false, Budget, Visit::Limited),
+            (
+                Err("interrupted"),
+                false,
+                Preference,
+                Visit::Finished { complete: false },
+            ),
+            (
+                Err("indexed search deadline"),
+                false,
+                Preference,
+                Visit::Limited,
+            ),
+            (Err("indexed search deadline"), false, None, Visit::Limited),
             (
                 Err("malformed row"),
                 false,
-                false,
+                None,
                 Visit::Failed("malformed row".into()),
+            ),
+            (
+                Err("malformed row"),
+                false,
+                Preference,
+                Visit::Failed("malformed row".into()),
+            ),
+            (
+                Err("indexed search candidate budget"),
+                false,
+                None,
+                Visit::Failed("indexed search candidate budget".into()),
             ),
         ] {
             assert_eq!(
-                classify_visit(visited.map_err(str::to_owned), parse_late, budget_stopped),
+                classify_visit(visited.map_err(str::to_owned), parse_late, stop),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn budget_has_priority_over_full_preferred_page() {
+        for (budget, preferred, expected) in [
+            (false, false, StopReason::None),
+            (false, true, StopReason::Preference),
+            (true, false, StopReason::Budget),
+            (true, true, StopReason::Budget),
+        ] {
+            assert_eq!(choose_stop(budget, preferred), expected);
         }
     }
 
@@ -123,6 +195,37 @@ mod tests {
             (deadline, 25, 25, true),
         ] {
             assert_eq!(reached(now, deadline, before, current, 6), expected);
+        }
+    }
+    #[test]
+    fn preferred_full_page_is_not_an_incomplete_budget_result() {
+        for (budget_expired, extra_stop, expected) in [
+            (false, true, Visit::Finished { complete: false }),
+            (true, false, Visit::Limited),
+            (true, true, Visit::Limited),
+        ] {
+            let c = Connection::open_in_memory().unwrap();
+            let now = Instant::now();
+            let deadline = if budget_expired {
+                now
+            } else {
+                now + Duration::from_secs(60)
+            };
+            let budget = install(&c, deadline, move |_| extra_stop).unwrap();
+            let visited = c
+                .query_row(
+                    "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100000)
+                 SELECT sum(x) FROM n",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|_| true)
+                .map_err(|error| error.to_string());
+            assert!(
+                visited.is_err(),
+                "the progress stop did not interrupt SQLite"
+            );
+            assert_eq!(classify_visit(visited, false, budget.reason()), expected);
         }
     }
 }

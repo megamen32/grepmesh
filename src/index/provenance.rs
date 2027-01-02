@@ -36,12 +36,31 @@ impl Scope {
                 .policy
                 .as_ref()
                 .is_none_or(|policy| policy.allows_file(path))
-            && self.roots.iter().any(|root| {
-                path.starts_with(root)
-                    && !excluded(path, root, &self.excludes)
-                    && !excluded(path, root, &self.metadata_only)
-            })
+            && allowed_by_roots(path, &self.roots, &self.excludes, &self.metadata_only)
     }
+}
+
+// Backfill does not walk the tree: apply the same exclusion admission to
+// each ancestor a regular walk would have had to enter. A nested configured
+// root must not bypass an excluded ancestor under another admitted root.
+fn allowed_by_roots(
+    path: &Path,
+    roots: &[PathBuf],
+    excludes: &GlobSet,
+    metadata_only: &GlobSet,
+) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
+        && roots
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .all(|root| {
+                path.ancestors()
+                    .take_while(|ancestor| ancestor.starts_with(root))
+                    .all(|ancestor| {
+                        !excluded(ancestor, root, excludes)
+                            && !excluded(ancestor, root, metadata_only)
+                    })
+            })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -295,5 +314,107 @@ mod tests {
             );
         }
         assert_eq!(backfill.cursor, Some(Cursor::Done));
+    }
+    #[test]
+    fn ancestor_admission_uses_configured_root_boundaries() {
+        let root = PathBuf::from("/docs");
+        let roots = vec![root.clone(), root.join("blocked/sub")];
+        let excludes = compile_excludes(&["blocked".into(), "**/skip".into()]).unwrap();
+        let metadata_only = compile_excludes(&["metadata".into()]).unwrap();
+        for (path, expected) in [
+            ("/outside/note.txt", false),
+            ("/docs/blocked/sub/note.txt", false),
+            ("/docs/metadata/sub/note.txt", false),
+            ("/docs/other/skip/sub/note.txt", false),
+            ("/docs/blocked-sibling/note.txt", true),
+            ("/docs/allowed/note.txt", true),
+        ] {
+            assert_eq!(
+                allowed_by_roots(Path::new(path), &roots, &excludes, &metadata_only),
+                expected,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn backfill_never_reads_files_below_excluded_or_metadata_only_directories() {
+        let db = tempfile::tempdir().unwrap();
+        let db_path = db.path().join("index.sqlite");
+        let index = PersistentIndex::open(db_path.clone()).unwrap();
+        let mut c = index.connection().unwrap();
+        let root = db.path().canonicalize().unwrap().join("docs");
+        let names = [
+            "blocked/sub/note.txt",
+            "metadata/sub/note.txt",
+            "allowed/sub/note.txt",
+        ];
+        for name in names {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "fixture text").unwrap();
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            let stamp = scan_journal::fingerprint(&metadata);
+            let hash = body_content_hash("fixture text");
+            write_shared_body(&c, path.to_str().unwrap(), "fixture text").unwrap();
+            upsert_shared_fingerprint(
+                &c,
+                path.to_str().unwrap(),
+                metadata.len(),
+                metadata_mtime_ns(&metadata),
+                &hash,
+            )
+            .unwrap();
+            scan_journal::remember(&c, &path, &stamp, false).unwrap();
+        }
+        // On Linux, observe source opens directly, without relying on atime
+        // or file permissions (the hosted test user may be privileged).
+        #[cfg(target_os = "linux")]
+        let watched = {
+            use std::os::fd::{FromRawFd, OwnedFd};
+            use std::os::unix::ffi::OsStrExt;
+            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            assert!(fd >= 0);
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            for name in &names[..2] {
+                let path = root.join(name);
+                let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+                assert!(
+                    unsafe {
+                        libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_OPEN | libc::IN_ACCESS)
+                    } >= 0
+                );
+            }
+            fs::File::from(owned)
+        };
+        let scope = Scope::new(
+            vec![root.clone()],
+            &["blocked".into()],
+            &["metadata".into()],
+            None,
+        )
+        .unwrap();
+        let mut backfill = Backfill::new(scope);
+        backfill
+            .tick(&mut c, &index.writer, &db_path, None)
+            .unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let mut buffer = [0_u8; 1024];
+            let mut watched = watched;
+            assert!(
+                matches!(watched.read(&mut buffer), Err(error) if error.kind() == ErrorKind::WouldBlock),
+                "backfill opened an excluded or metadata-only source"
+            );
+        }
+        for (name, expected) in names.into_iter().zip([false, false, true]) {
+            let path = root.join(name);
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            assert_eq!(
+                scan_journal::unchanged(&c, &path, &metadata).unwrap(),
+                expected,
+                "{name}"
+            );
+        }
     }
 }
