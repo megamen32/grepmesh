@@ -17,6 +17,8 @@ pub mod scan;
 pub mod snapshot;
 pub mod snapshot_index;
 pub mod tool;
+#[cfg(unix)]
+pub mod walk;
 pub mod worktrees;
 
 use serde::{Deserialize, Serialize};
