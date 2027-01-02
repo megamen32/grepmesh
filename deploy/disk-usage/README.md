@@ -43,14 +43,16 @@ index to run the scanner. macOS schedules a low-priority attempt every 24
 hours while available; the LaunchAgent has no keepalive. Mac Intel is deferred
 to `mac-intel-grepmesh`.
 
-`*.tree-v1.in-progress` is the checkpoint, not a queryable snapshot. Keep it
+`*.walk-v1.in-progress` is the checkpoint, not a queryable snapshot. Keep it
 and its SQLite journal on timeout, pressure stop, or interruption. A new
 invocation resumes the committed work; if cut in a wide directory it may
 replay names without re-statting committed files. A changed root identity or
 changed traversal configuration starts a new checkpoint. Readers retain the
-last completed generation until publication. Plan room for the previous and
+last completed generation until publication. File counts include names below
+the list threshold. For a narrow, measured pilot set \`min_kib: 0\` to list
+all captured children; this increases publication size and memory. Plan room for the previous and
 new databases, rollback journal, and legacy candidates/name export; the
-per-root cap is for one tree database, not total disk use.
+per-root cap is for the walk checkpoint, not total disk use.
 
 ## Consumer acceptance
 

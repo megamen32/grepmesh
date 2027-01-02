@@ -3,6 +3,13 @@
 Status at 2027-01-01 14:30 UTC: **not complete**. These are observations,
 not a scanner rollout or a substitute for the acceptance test.
 
+The scanner candidate now builds on the indexed folder pages from #255.
+The scanner checkpoints the walk in a private SQLite database and keeps
+serving the previous published snapshot while it resumes. The candidate is
+not deployed. Existing first-page access by non-owner credentials still
+needs a caller-scoped private-path review; the cursor continues to require
+owner or trusted-peer credentials.
+
 | Target | Observed `disk_usage` result from server-100 |
 | --- | --- |
 | server-100 | `/` answered from the existing snapshot. |
@@ -26,7 +33,10 @@ walks one filesystem: `/srv/storage` is a separate mount, is not a configured
 root, and has no separate snapshot. Weekly coverage is therefore not verified.
 
 **Disk load during a scan: not measured.** No scan was started for this
-handoff, including on server-44, whose disk also serves etcd. A later
+handoff, including on server-44, whose disk also serves etcd. At 2027-01-01
+16:31 UTC a read-only server-44 baseline showed host IO PSI `full avg10=5.41%`
+and `avg60=4.07%`; this is not scan-time or etcd-device load and does not
+establish capacity for a new scan. A later
 acceptance run must record scan duration, per-device read/write throughput,
 latency and utilization during the scan, and the etcd device baseline; do not
 substitute idle figures for scan-time measurements. It must also measure a
@@ -47,26 +57,39 @@ do not add broad Mac roots before measuring a complete scan.
   budget-compliant rollout before adding scanner load. No unit was changed.
 - Configure and verify the missing peer routes, scanners and snapshot roots,
   including the separate `/srv/storage` filesystem, before claiming coverage.
-- On this machine the ordinary `cargo` from `PATH` is 1.75.0. The read-only
-  preflight `cargo metadata --offline --locked --format-version 1` failed
-  because Cargo.lock uses lockfile version 4. No build or test was run.
+- During the 14:30 handoff the ordinary `cargo` from its restricted `PATH`
+  was 1.75.0; offline metadata rejected lockfile version 4, so that handoff ran
+  no build or test. For the later code candidate, prepending the installed
+  build-lease and Rust toolchain directories to `PATH` selected Cargo 1.96.1.
 
-## Fresh server-100 observation, 2027-01-01 17:54 UTC
+## Candidate check on server-100
 
-The existing live MCP returned the legacy `/` folder in **0.171 s** with a
-reported age of **15 hours**. `/srv/storage` was absent from that snapshot.
-`server-88`, `mac-mini` and `mac-m1` still returned `unknown host`; `server-44`
-was reachable through the mesh but had no configured disk-usage roots.
-This verifies neither an indexed page nor five-machine acceptance.
+The narrow no-default-features tests ran in a transient systemd user unit
+(CPUQuota 200%, MemoryHigh 4 GiB, MemoryMax 6 GiB, swap max 1 GiB,
+TasksMax 512, Cargo jobs 2). The build-lease wrapper's nested scope was
+disabled inside that unit, keeping Cargo and its children inside the declared
+budget. The test target was on `/srv/storage`; its build directory was about
+1.5 GiB during the run.
 
-A read-only baseline on 44 (`iostat -dx -y 1 3`) mapped the etcd-labelled mount
-(`/var/lib/rancher/k3s/server/db`) to `/dev/nvme0n1p2`. The parent device showed
-0 KiB/s reads, 232–340 KiB/s writes, 0.19–0.59 ms write await and 1.2–4.1%
-utilization. The root device (`sda`) showed 1508–1884 KiB/s reads, 2744–4116
-KiB/s writes and 40.1–46.1% utilization. **This was not scan-time load.**
-The new scanner was not run or deployed; the effective API on 100 and 88 is
-still above the documented memory envelope, and 100 is also above CPU quota.
+- `cargo test --locked --no-default-features --test disk_usage_paging`: one
+  real-fixture test passed, including multiple pages, file counts, allocation,
+  a rejected stale cursor, and preserving the previous snapshot on index failure.
+- `cargo test --locked --no-default-features --lib disk_usage::snapshot`:
+  four snapshot/index tests passed.
+- `cargo test --locked --no-default-features --lib access::tests`: three tests
+  passed; `--lib disk_usage::walk::tests::reports_filesystem_kind_from_observed_type`:
+  one test passed.
 
-See [the scanner rollout and acceptance procedure](../deploy/disk-usage/README.md).
-A verified native artifact, approved runtime units, peer routes, first scan
-and scan-time load measurements are still needed.
+These are not a macOS build, full-feature package, deployment, big-folder
+latency measurement, or scan-time disk-load measurement. This note contains no
+successful scan-time load measurement and no five-machine acceptance claim.
+
+## 2027-01-02 server-100 rollout preflight
+
+\`findmnt --mountpoint /srv/storage\` confirmed a separate ext4 mount on
+\`/dev/sda1\`. The API still ran the previous native binary with CPU 1600%,
+MemoryHigh 8 GiB and MemoryMax 10 GiB. Its state directory was owned by the
+effective service user, \`roomhacker\`. No new package, unit, scan or route was
+activated. The published v0.2.38 artifacts predate this change. The
+five-host ages, large-folder page time and scan-time disk load remain open;
+the earlier latency and server-44 baseline above are not acceptance results.

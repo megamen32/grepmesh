@@ -1,7 +1,7 @@
 //! The `disk_usage` tool: answers from this host's snapshot. Peers answer for themselves.
 use super::{
     classify::{self, Kind},
-    cloud, inventory, query, snapshot, DiskUsageConfig,
+    cloud, query, snapshot, snapshot_index, DiskUsageConfig,
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Deserialize;
@@ -22,14 +22,14 @@ pub struct Question {
     pub idle_days: Option<i64>,
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Continue a folder page from the same completed local snapshot.
+    /// Continue a folder listing from the preceding response.
     #[serde(default)]
     pub cursor: Option<String>,
 }
 
 const DEFAULT_IDLE_DAYS: i64 = 7;
 const DEFAULT_LIMIT: usize = 15;
-const MAX_LIMIT: usize = 500;
+const MAX_LIMIT: usize = snapshot_index::MAX_PAGE_ITEMS;
 
 pub fn schema() -> Value {
     json!({
@@ -41,8 +41,8 @@ pub fn schema() -> Value {
             "name": {"type": "string", "description": "Part of a file or folder name, any letter case: list the matches, biggest first. Cloud disks know every file; local disks only big ones."},
             "kind": {"type": "string", "enum": ["build_output", "dependencies", "cache", "old_copy", "archive", "log", "worktree"]},
             "idle_days": {"type": "integer", "minimum": 0, "default": DEFAULT_IDLE_DAYS, "description": "Only candidates unchanged for this many days."},
-            "cursor": {"type": "string", "description": "next_cursor from a previous local folder page; omit to start over."},
-            "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT, "description": "Items per group."}
+            "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT, "description": "Items per group or folder page."},
+            "cursor": {"type": "string", "maxLength": 16384, "description": "The next_cursor from the previous page of this folder and snapshot."}
         }
     })
 }
@@ -61,14 +61,14 @@ pub fn answer(config: &DiskUsageConfig, question: &Question, now: i64) -> Result
         return Ok(json!({
             "disks": [], "folder": null,
             "measured": {"age_seconds": null, "hours_ago": null,
-                "missing": {"snapshot": true, "unconfigured": true}},
+                         "missing": {"snapshot": true, "unconfigured": true}},
         }));
     }
     let limit = question.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let path = question.path.as_deref().map(tidy);
     ensure!(
         question.cursor.is_none() || (path.is_some() && question.name.is_none()),
-        "cursor requires local folder mode"
+        "a cursor requires a folder path without a name filter"
     );
     if let Some(name) = &question.name {
         return find(config, &roots, name, path.as_deref(), limit, now);
@@ -76,35 +76,34 @@ pub fn answer(config: &DiskUsageConfig, question: &Question, now: i64) -> Result
     if let Some(path) = path.as_deref() {
         let root =
             root_of(&roots, path).ok_or_else(|| anyhow!("{path} is outside the measured roots"))?;
-        let local = config.roots.contains(root);
-        if local {
-            if let Some(answer) = inventory::folder(
-                &config.snapshot_dir,
-                root,
-                path,
-                limit,
-                question.cursor.as_deref(),
-                now,
-            )? {
-                return Ok(answer);
-            }
-        }
-        ensure!(
-            question.cursor.is_none(),
-            "pagination requires a completed local inventory"
-        );
         let file = snapshot::file_for(&config.snapshot_dir, root);
-        if !file.try_exists()? {
-            return Ok(
-                json!({"measured": missing(config, root)?, "folder": null, "missing_path": path}),
+        let Some(header) = read_header(&file)? else {
+            ensure!(
+                question.cursor.is_none(),
+                "no completed snapshot; request the first page after scanning"
             );
-        }
-        let header = read_header(&file, root)?;
-        let level = snapshot::read_entries(&file, |entry| query::is_level(&entry.path, path))?;
-        let folder = query::folder(&level, path, limit, now);
-        let missing_path = folder.is_none().then_some(path);
+            return Ok(json!({"measured": missing(config, root), "folder": null}));
+        };
+        let folder = if let Some(generation) = &header.generation {
+            let page =
+                snapshot_index::page(&file, generation, path, question.cursor.as_deref(), limit)?;
+            let children: Vec<_> = page.children.iter().collect();
+            query::page(&page.own, &children, now, page.next_cursor, "cursor")
+        } else {
+            ensure!(
+                question.cursor.is_none(),
+                "this legacy snapshot has no folder index; rescan before paging"
+            );
+            let level = snapshot::read_entries(&file, |entry| query::is_level(&entry.path, path))?;
+            query::folder(&level, path, limit, now).ok_or_else(|| {
+                anyhow!(
+                    "{path} is not in the snapshot: smaller than {} KiB, excluded, or newer",
+                    config.min_kib
+                )
+            })?
+        };
         return Ok(
-            json!({"measured": measured(&header, now), "folder": folder, "missing_path": missing_path}),
+            json!({"measured": measured(&header, now, scan_pending(config, root)), "folder": folder}),
         );
     }
     let filter = query::Filter {
@@ -116,12 +115,14 @@ pub fn answer(config: &DiskUsageConfig, question: &Question, now: i64) -> Result
     let disks: Vec<Value> = roots
         .iter()
         .map(
-            |root| match read_header(&snapshot::file_for(&config.snapshot_dir, root), root) {
-                Ok(header) => json!({
-                    "measured": measured(&header, now),
+            |root| match read_header(&snapshot::file_for(&config.snapshot_dir, root)) {
+                Ok(Some(header)) => json!({
+                    "measured": measured(&header, now, scan_pending(config, root)),
                     "rubbish": query::rubbish(&header.candidates, &filter, now),
                 }),
-                Err(error) => json!({"root": root, "error": error.to_string(), "measured": missing(config, root).unwrap_or_else(|_| inventory::missing_snapshot(root, false))}),
+                Ok(None) => json!({"root": root, "measured": missing(config, root),
+                                  "error": "no snapshot yet, run --disk-usage-scan"}),
+                Err(error) => json!({"root": root, "error": error.to_string()}),
             },
         )
         .collect();
@@ -156,13 +157,16 @@ fn find(
     let one = one.transpose()?;
     let search = |root: &PathBuf| -> Result<Value> {
         let file = snapshot::file_for(&config.snapshot_dir, root);
-        let header = read_header(&file, root)?;
+        let Some(header) = read_header(&file)? else {
+            return Ok(json!({"root": root, "measured": missing(config, root),
+                            "error": "no snapshot yet, run --disk-usage-scan"}));
+        };
         let entries = snapshot::read_entries(&file, |entry| {
             query::has_name(&entry.path, &name)
                 && inside.is_none_or(|folder| classify::is_inside(&entry.path, folder))
         })?;
         Ok(json!({
-            "measured": measured(&header, now),
+            "measured": measured(&header, now, scan_pending(config, root)),
             "count": entries.len(),
             "found": query::named(entries, limit, now),
         }))
@@ -171,37 +175,66 @@ fn find(
         .iter()
         .filter(|root| one.is_none_or(|only| only == *root))
         .map(|root| {
-            search(root).unwrap_or_else(|error| json!({"root": root, "error": error.to_string(), "measured": missing(config, root).unwrap_or_else(|_| inventory::missing_snapshot(root, false))}))
+            search(root).unwrap_or_else(|error| json!({"root": root, "error": error.to_string()}))
         })
         .collect();
     Ok(json!({"disks": disks}))
 }
 
-fn read_header(file: &Path, root: &Path) -> Result<snapshot::Header> {
-    snapshot::read_header(file).with_context(|| {
-        format!(
-            "no snapshot of {} yet, run --disk-usage-scan",
-            root.display()
-        )
+fn read_header(file: &Path) -> Result<Option<snapshot::Header>> {
+    match snapshot::read_header(file) {
+        Ok(header) => Ok(Some(header)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => {
+            Err(error).with_context(|| format!("reading disk snapshot {}", file.display()))
+        }
+    }
+}
+
+fn scan_pending(config: &DiskUsageConfig, root: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        config.roots.iter().any(|local| local == root)
+            && super::walk::pending(&config.snapshot_dir, root)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (config, root);
+        false
+    }
+}
+
+fn missing(config: &DiskUsageConfig, root: &Path) -> Value {
+    json!({
+        "root": root, "age_seconds": null, "hours_ago": null,
+        "missing": {"snapshot": true, "scan_pending": scan_pending(config, root)},
     })
 }
 
-fn missing(config: &DiskUsageConfig, root: &Path) -> Result<Value> {
-    Ok(inventory::missing_snapshot(
-        root,
-        inventory::pending(&config.snapshot_dir, root)?,
-    ))
-}
-
-fn measured(header: &snapshot::Header, now: i64) -> Value {
+fn measured(header: &snapshot::Header, now: i64, scan_pending: bool) -> Value {
     json!({
         "root": header.root,
-        "started_at": header.started,
-        "finished_at": header.finished,
+        "started": header.started,
+        "finished": header.finished,
         "age_seconds": now.saturating_sub(header.finished).max(0),
         "hours_ago": now.saturating_sub(header.finished).max(0) / 3600,
         "unreadable_folders": header.unreadable,
-        "missing": {"unreadable_or_changed": header.unreadable, "indexed_folder_coverage": false},
+        "missing": {
+            "unreadable_directories": header.unreadable,
+            "scan_pending": scan_pending,
+            "excluded_count": header.coverage.map(|coverage| coverage.excluded),
+            "other_filesystems_count": header.coverage.map(|coverage| coverage.other_filesystems),
+            "small_entries": "entries below the scan threshold are not listed",
+            "other_filesystems": "separate filesystems require their own configured root",
+            "excluded_entries": "configured exclusions are not listed",
+            "detailed_index": if header.generation.is_some() { "generation recorded" } else { "legacy snapshot" }
+        },
     })
 }
 
@@ -227,6 +260,7 @@ mod tests {
             kib,
             changed: 0,
             dir: true,
+            ..Default::default()
         };
         let entries = [
             entry("/", 4 << 20),
@@ -270,11 +304,7 @@ mod tests {
             )
         };
         assert_eq!(inside("/a/").unwrap()["folder"]["children"][0]["gib"], 3.0);
-        assert_eq!(
-            inside("/srv/storage/x").unwrap()["measured"]["missing"]["snapshot"],
-            true
-        );
-        let unconfigured = answer(&DiskUsageConfig::default(), &Question::default(), now).unwrap();
-        assert_eq!(unconfigured["measured"]["missing"]["unconfigured"], true);
+        assert!(inside("/srv/storage/x").is_err());
+        assert!(answer(&DiskUsageConfig::default(), &Question::default(), now).is_err());
     }
 }

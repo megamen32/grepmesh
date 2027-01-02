@@ -149,6 +149,10 @@ fn entry(path: String, bytes: u64, changed: i64, dir: bool) -> Entry {
         kib: bytes.div_ceil(1024),
         changed,
         dir,
+        // A cloud reports logical size, not allocated physical disk blocks.
+        allocated_bytes: None,
+        files: if dir { None } else { Some(1) },
+        filesystem_kind: Some(if dir { "directory" } else { "file" }.into()),
     }
 }
 

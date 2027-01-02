@@ -1,11 +1,69 @@
-use super::{child_id, files, full_path, SCHEMA};
-use crate::disk_usage::{DiskUsageConfig, Entry, Totals};
+//! Transactional progress for a single-filesystem walk.
+use super::{DiskUsageConfig, Entry, Totals};
 use anyhow::{bail, ensure, Context, Result};
 use globset::GlobSet;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::fs::{self, File, Metadata};
 use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
 use std::path::{Path, PathBuf};
+
+const SCHEMA: &str = "
+    CREATE TABLE scan (
+        id INTEGER PRIMARY KEY CHECK(id=1), settings TEXT NOT NULL,
+        started INTEGER NOT NULL, finished INTEGER,
+        unreadable INTEGER NOT NULL DEFAULT 0, excluded INTEGER NOT NULL DEFAULT 0,
+        other_filesystem INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE node (
+        id INTEGER PRIMARY KEY, parent INTEGER NOT NULL, name TEXT NOT NULL,
+        kind TEXT NOT NULL, phase INTEGER NOT NULL, blocks INTEGER NOT NULL,
+        changed INTEGER NOT NULL, files INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX lookup ON node(parent, name);
+    CREATE INDEX listing ON node(id) WHERE phase = 3;
+    CREATE INDEX todo ON node(id DESC) WHERE phase != 2;
+    CREATE TABLE hardlink (ino INTEGER PRIMARY KEY);
+    CREATE TABLE repo (path TEXT PRIMARY KEY);
+";
+
+fn checkpoint(dir: &Path, root: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let name = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
+    dir.join(format!("{name}.walk-v1.in-progress"))
+}
+
+pub fn pending(dir: &Path, root: &Path) -> bool {
+    checkpoint(dir, root).exists()
+}
+
+fn join(folder: &str, name: &str) -> String {
+    format!("{}/{name}", folder.trim_end_matches('/'))
+}
+
+fn child_id(db: &Connection, parent: i64, name: &str) -> Result<Option<i64>> {
+    Ok(db
+        .query_row(
+            "SELECT id FROM node WHERE parent=? AND name=?",
+            params![parent, name],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn full_path(db: &Connection, root: &str, mut id: i64) -> Result<String> {
+    let mut names = Vec::new();
+    let mut stmt = db.prepare_cached("SELECT parent,name FROM node WHERE id=?")?;
+    while id != 1 {
+        let (parent, name) = stmt.query_row([id], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?;
+        names.push(name);
+        id = parent;
+    }
+    if names.is_empty() {
+        return Ok(root.into());
+    }
+    names.reverse();
+    Ok(join(root, &names.join("/")))
+}
 
 /// One writer across all roots in this snapshot directory. The kernel releases
 /// the advisory lock on exit (including SIGKILL); never unlink the lock file.
@@ -26,19 +84,17 @@ pub fn lock(dir: &Path) -> Result<File> {
 
 pub struct Completed {
     db: Connection,
-    published: PathBuf,
     staging: PathBuf,
     root: String,
     pub started: i64,
 }
 
 impl Completed {
-    /// Keep the established name/rubbish API and worktree inspection. The
-    /// paged map does not read this legacy export.
-    pub fn legacy(&self, min_kib: u64) -> Result<(Vec<Entry>, Totals)> {
+    /// Materialize the entries for the existing snapshot publisher.
+    pub fn entries(&self, min_kib: u64) -> Result<(Vec<Entry>, Totals)> {
         let mut stmt = self
             .db
-            .prepare("SELECT id,blocks,changed,kind FROM node WHERE blocks>=?")?;
+            .prepare("SELECT id,blocks,changed,kind,files FROM node WHERE id=1 OR blocks>=?")?;
         let rows = stmt.query_map(
             [min_kib.saturating_mul(2).min(i64::MAX as u64) as i64],
             |r| {
@@ -47,28 +103,38 @@ impl Completed {
                     r.get::<_, u64>(1)?,
                     r.get(2)?,
                     r.get::<_, String>(3)?,
+                    r.get(4)?,
                 ))
             },
         )?;
         let mut entries = Vec::new();
         for row in rows {
-            let (id, blocks, changed, kind) = row?;
+            let (id, blocks, changed, kind, files) = row?;
             entries.push(Entry {
                 path: full_path(&self.db, &self.root, id)?,
                 kib: blocks / 2,
                 changed,
                 dir: kind == "directory",
+                allocated_bytes: Some(blocks.saturating_mul(512)),
+                files: Some(files),
+                filesystem_kind: Some(kind),
             });
         }
-        let mut totals: Totals =
-            self.db
-                .query_row("SELECT seen,unreadable FROM scan", [], |r| {
-                    Ok(Totals {
-                        seen: r.get(0)?,
-                        unreadable: r.get(1)?,
-                        git: Vec::new(),
-                    })
-                })?;
+        let mut totals: Totals = self.db.query_row(
+            "SELECT seen,unreadable,excluded,other_filesystem FROM scan",
+            [],
+            |r| {
+                Ok(Totals {
+                    seen: r.get(0)?,
+                    unreadable: r.get(1)?,
+                    git: Vec::new(),
+                    coverage: Some(super::ScanCoverage {
+                        excluded: r.get(2)?,
+                        other_filesystems: r.get(3)?,
+                    }),
+                })
+            },
+        )?;
         let mut repos = self.db.prepare("SELECT path FROM repo ORDER BY path")?;
         totals.git = repos
             .query_map([], |r| r.get::<_, String>(0))?
@@ -77,19 +143,20 @@ impl Completed {
         Ok((entries, totals))
     }
 
-    pub fn publish(self, finished: i64) -> Result<()> {
-        self.db
-            .execute("UPDATE scan SET finished=? WHERE id=1", [finished])?;
-        // DELETE journalling leaves no WAL to move. Readers already holding the
-        // old inode finish on it; new readers see only the completed database.
+    pub fn finish_at(&self, finished: i64) -> Result<i64> {
+        self.db.execute(
+            "UPDATE scan SET finished=? WHERE id=1 AND finished IS NULL",
+            [finished],
+        )?;
+        Ok(self
+            .db
+            .query_row("SELECT finished FROM scan", [], |row| row.get(0))?)
+    }
+
+    /// Only discard the checkpoint after the snapshot pointer is published.
+    pub fn clear(self) -> Result<()> {
         self.db.close().map_err(|(_, error)| error)?;
-        fs::rename(&self.staging, &self.published)?;
-        File::open(
-            self.published
-                .parent()
-                .context("missing snapshot directory")?,
-        )?
-        .sync_all()?;
+        fs::remove_file(self.staging)?;
         Ok(())
     }
 }
@@ -124,7 +191,7 @@ pub fn build(
         !canonical.starts_with(&storage),
         "cannot inventory the snapshot directory"
     );
-    let (published, staging) = files(&config.snapshot_dir, root);
+    let staging = checkpoint(&config.snapshot_dir, root);
     let inputs = serde_json::to_string(&(
         &canonical,
         meta.dev(),
@@ -181,7 +248,6 @@ pub fn build(
     }
     Ok(Completed {
         db,
-        published,
         staging,
         root: root_name.into(),
         started,
@@ -230,13 +296,10 @@ fn open_staging(path: &Path, max_mib: u32) -> Result<Connection> {
 }
 
 fn initialize(db: &mut Connection, inputs: &str, meta: &Metadata, now: i64) -> Result<()> {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("snapshot ID: {error}"))?;
-    let generation = format!("{:032x}", u128::from_ne_bytes(bytes));
     let tx = db.transaction()?;
     tx.execute(
-        "INSERT INTO scan(id,settings,generation,started) VALUES(1,?,?,?)",
-        params![inputs, generation, now],
+        "INSERT INTO scan(id,settings,started) VALUES(1,?,?)",
+        params![inputs, now],
     )?;
     tx.execute(
         "INSERT INTO node VALUES(1,0,'','directory',0,?,?,0)",
@@ -369,7 +432,7 @@ impl Scanner<'_> {
         if child_id(tx, parent, name)?.is_some() {
             return Ok(());
         }
-        let visible = super::join(folder, name);
+        let visible = join(folder, name);
         let path = Path::new(&visible);
         if self.exclude.is_match(path) || entry.path() == self.storage {
             coverage.excluded += 1;
@@ -429,7 +492,7 @@ fn kind(meta: &Metadata) -> &'static str {
     } else if meta.file_type().is_symlink() {
         "symlink"
     } else {
-        "special"
+        "other"
     }
 }
 

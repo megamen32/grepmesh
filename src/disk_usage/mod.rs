@@ -7,36 +7,54 @@
 //! Nothing in this module deletes anything.
 pub mod classify;
 pub mod cloud;
-mod inventory;
-#[cfg(all(test, unix))]
-mod inventory_tests;
 pub mod pace;
+#[cfg(all(test, unix))]
+mod paging_tests;
 pub mod query;
 #[cfg(unix)]
 pub mod scan;
 pub mod snapshot;
+pub mod snapshot_index;
 pub mod tool;
+#[cfg(unix)]
+pub mod walk;
 pub mod worktrees;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// One folder or file that is at least `min_kib` big.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub path: String,
     pub kib: u64,
     /// Newest change anywhere inside, unix seconds.
     pub changed: i64,
     pub dir: bool,
+    /// Filesystem-reported local allocation in 512-byte blocks; unknown for old snapshots/clouds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocated_bytes: Option<u64>,
+    /// Number of regular-file directory entries in this subtree, including small files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<u64>,
+    /// Filesystem type; older snapshots did not record this distinction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filesystem_kind: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Totals {
     pub seen: u64,
     pub unreadable: u64,
+    pub coverage: Option<ScanCoverage>,
     /// Every `.git` (folder or file) and bare repository, however small.
     pub git: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanCoverage {
+    pub excluded: u64,
+    pub other_filesystems: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,7 +71,7 @@ pub struct DiskUsageConfig {
     /// Never measured and never shown.
     pub exclude_globs: Vec<String>,
     pub min_kib: u64,
-    /// Per-root cap for one indexed snapshot, in MiB (old and staging can coexist).
+    /// Per-root cap for one scan checkpoint database, in MiB.
     pub snapshot_max_mib: u32,
     /// The scan pauses above this share of time stalled on IO, percent.
     pub pause_io_pressure: u32,
