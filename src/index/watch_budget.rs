@@ -1,5 +1,6 @@
 //! Linux inotify admission. Nonrecursive registrations cost at most one mark.
 use super::{visit_watch_pages, BackgroundIo, IndexSnapshot, SourcePolicy, StartupWatch};
+mod startup_attachment;
 use globset::GlobSet;
 use notify::{ErrorKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
@@ -222,6 +223,7 @@ fn inventory(
                 }
                 if limit != 0 {
                     let (rank, id) = entry(path, root, meta);
+                    discovered(total, path, rank, id);
                     keep_best(&mut ranked, (rank, path.to_path_buf(), id), limit);
                 }
                 Ok(true)
@@ -231,10 +233,6 @@ fn inventory(
             startup.as_deref_mut(),
         );
         gaps += failures.len();
-    }
-    // The original inventory exposes candidates only after all directory reads.
-    for (rank, path, id) in ranked.iter().rev() {
-        discovered(total, path, *rank, *id);
     }
     (ranked, total, gaps)
 }
@@ -296,7 +294,7 @@ pub(super) fn run<'a>(
     mut watcher: RecommendedWatcher,
     events: mpsc::Receiver<PathBuf>,
     settings: Settings<'_>,
-    mut startup: Option<StartupWatch<'a>>,
+    load_startup: impl FnOnce() -> Option<StartupWatch<'a>>,
     finish_startup: impl FnOnce(bool, Option<StartupWatch<'a>>, bool),
 ) {
     let Settings {
@@ -309,6 +307,8 @@ pub(super) fn run<'a>(
         io,
     } = settings;
     let mut finish_startup = Some(finish_startup);
+    let mut load_startup = Some(load_startup);
+    let mut startup = None;
     // Inventory and watch attachment must not race the first full scan.
     // Wait for PSI before touching the source tree or taking a watch census.
     io.wait_for_pressure();
@@ -339,19 +339,52 @@ pub(super) fn run<'a>(
         }
 
         if Instant::now() >= next_inventory {
-            // Reuse cached directory listings for the startup inventory.
-            // Audit only after the marks are installed: a write during
-            // ranking cannot be observed by inotify yet.
-            let audit_since = startup.as_mut().and_then(|s| s.audit_since.take());
-            let (ranked, count, inaccessible) = inventory(
-                &roots,
-                &excludes,
-                source,
-                budget,
-                Some(io),
-                startup.as_mut(),
-                |_, _, _, _| {},
-            );
+            // Attach roots before even loading the paced listing cache. As
+            // inventory discovers more directories, attach provisional marks
+            // without waiting for the final rank order or publishing complete.
+            let initial = finish_startup.is_some();
+            let limit = budget;
+            let (ranked, count, inaccessible, audit_since, lost) = {
+                let mut progress = startup_attachment::Progress {
+                    watcher: &mut watcher,
+                    active: &mut active,
+                    budget: &mut budget,
+                    saturated: &mut saturated,
+                    next_sample: &mut next_sample,
+                    limit,
+                    percent,
+                    state,
+                    io,
+                    lost: false,
+                };
+                if let Some(load) = load_startup.take() {
+                    progress.roots(&roots, &excludes, source);
+                    startup = load();
+                }
+                let audit_since = startup.as_mut().and_then(|s| s.audit_since.take());
+                let (ranked, count, inaccessible) = inventory(
+                    &roots,
+                    &excludes,
+                    source,
+                    limit,
+                    Some(io),
+                    startup.as_mut(),
+                    |_, path, rank, id| {
+                        if initial {
+                            progress.attach(path, rank, id);
+                        }
+                    },
+                );
+                (ranked, count, inaccessible, audit_since, progress.lost)
+            };
+            if lost {
+                drop(watcher);
+                startup_attachment::publish_partial(state, budget, 0);
+                if let Some(finish) = finish_startup.take() {
+                    finish(true, None, false);
+                }
+                return;
+            }
             (total, gaps) = (count, inaccessible);
             // Inventory can take a while; re-sample before making new allocations.
             budget = observed_allowance(percent).unwrap_or(0).min(budget);
