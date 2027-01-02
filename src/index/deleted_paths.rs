@@ -9,6 +9,8 @@ use std::{
     },
 };
 
+mod retry_events;
+
 const PAGE_SIZE: usize = 256;
 /// Rows removed per transaction; the writer lease is held that long.
 const BATCH: usize = 32;
@@ -21,8 +23,10 @@ const CURSOR: &str = "deleted_path_cursor_v1";
 pub(super) fn spawn(index: PersistentIndex, roots: Vec<PathBuf>) -> mpsc::Sender<()> {
     let (alive, stopped) = mpsc::channel();
     thread::spawn(move || {
+        let mut retries = retry_events::Sweeper::new(roots.clone());
         let mut sweeper = Sweeper::new(roots);
         while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(PAGE_INTERVAL) {
+            retries.tick(&index, Instant::now());
             sweeper.tick(&index, Instant::now());
         }
     });
@@ -388,7 +392,7 @@ fn open_root(root: &Path) -> std::io::Result<fs::File> {
 
 fn holds_something(directory: &fs::File) -> bool {
     fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))
-        .is_ok_and(|mut entries| entries.next().is_some())
+        .is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_))))
 }
 
 fn missing_on_device(root: &Path, path: &Path, evidence: Evidence) -> bool {
