@@ -1740,3 +1740,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod startup_tests;
