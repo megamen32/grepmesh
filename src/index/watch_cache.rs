@@ -112,9 +112,11 @@ impl WatchCache {
                 continue;
             };
             io.metadata();
-            if fs::symlink_metadata(&dir).is_ok_and(|meta| {
-                meta.is_dir() && reusable(&dir, &scan_journal::fingerprint(&meta), &listing)
-            }) {
+            let before_stamp = fs::symlink_metadata(&dir)
+                .ok()
+                .filter(|meta| meta.is_dir())
+                .map(|meta| scan_journal::fingerprint(&meta));
+            if hold_for_replacement(&dir, before_stamp.as_deref(), &listing) {
                 candidates.push((dir, listing));
             }
         }
@@ -178,10 +180,33 @@ fn matching_directory_stamp(
     let stamp = scan_journal::fingerprint(&after);
     // A user addition/deletion/type change must stay invalidated, and a
     // listing that moved while we read it is not evidence of anything.
-    (after.is_dir()
-        && scan_journal::fingerprint(&before) == stamp
-        && same_entries(&listing.entries, &entries, cache_path))
-    .then_some(stamp)
+    restore_replacement_stamp(
+        after.is_dir(),
+        &scan_journal::fingerprint(&before),
+        stamp,
+        &listing.entries,
+        &entries,
+        cache_path,
+    )
+}
+
+/// A removed parent listing may be held outside the initial write only if the
+/// pre-write directory observation still proves it reusable. Otherwise discard.
+fn hold_for_replacement(dir: &Path, before_stamp: Option<&str>, listing: &Listing) -> bool {
+    before_stamp.is_some_and(|stamp| reusable(dir, stamp, listing))
+}
+
+/// Restore a held listing only with stable, matching post-write evidence.
+fn restore_replacement_stamp(
+    after_is_dir: bool,
+    before_stamp: &str,
+    after_stamp: String,
+    expected: &DirectoryEntries,
+    actual: &DirectoryEntries,
+    cache_path: &Path,
+) -> Option<String> {
+    (after_is_dir && before_stamp == after_stamp && same_entries(expected, actual, cache_path))
+        .then_some(after_stamp)
 }
 
 fn same_entries(expected: &DirectoryEntries, actual: &DirectoryEntries, cache_path: &Path) -> bool {
@@ -309,6 +334,58 @@ mod tests {
         assert!(recovered
             .unchanged(&root, &fs::symlink_metadata(&root).unwrap())
             .is_some());
+    }
+
+    #[test]
+    fn only_proved_parent_listings_are_held_for_replacement() {
+        let dir = Path::new("root");
+        for (before_stamp, child, hold) in [
+            (None, "root/child", false),
+            (Some("stale"), "root/child", false),
+            (Some("current"), "other/child", false),
+            (Some("current"), "root/child", true),
+        ] {
+            let listing = Listing {
+                stamp: "current".into(),
+                entries: DirectoryEntries {
+                    children: vec![child.into()],
+                    files: vec![dir.join("file")],
+                },
+            };
+            assert_eq!(hold_for_replacement(dir, before_stamp, &listing), hold);
+        }
+    }
+
+    #[test]
+    fn restore_requires_stable_directory_and_matching_entries() {
+        let dir = Path::new("root");
+        let sidecar = dir.join("index.watch-dirs.json");
+        let expected = DirectoryEntries {
+            children: vec![dir.join("child")],
+            files: vec![dir.join("file")],
+        };
+        let mut same = expected.clone();
+        same.files.push(sidecar.clone());
+        let mut changed = same.clone();
+        changed.files.push(dir.join("unexpected"));
+        for (is_dir, before, after, actual, restore) in [
+            (false, "current", "current", &same, false),
+            (true, "old", "current", &same, false),
+            (true, "current", "current", &changed, false),
+            (true, "current", "current", &same, true),
+        ] {
+            assert_eq!(
+                restore_replacement_stamp(
+                    is_dir,
+                    before,
+                    after.into(),
+                    &expected,
+                    actual,
+                    &sidecar,
+                ),
+                restore.then(|| after.to_owned())
+            );
+        }
     }
 
     #[test]

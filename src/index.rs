@@ -4582,12 +4582,15 @@ impl IndexManager {
                 // Drain durable events during the audit, but do not replace the
                 // activity guard yet: that would change the audited directory's
                 // timestamp. Persist the latest activity on this worker afterward.
-                if activity_guard_path.is_none()
-                    && persistent_state.is_some()
+                let guard_pending = startup_window::activity_guard_pending(
+                    activity_guard_path.is_some(),
+                    persistent_state.is_some(),
+                );
+                let audit_finished = guard_pending
                     && state
                         .read()
-                        .is_ok_and(|snapshot| snapshot.maintenance.startup_watch_audit_finished)
-                {
+                        .is_ok_and(|snapshot| snapshot.maintenance.startup_watch_audit_finished);
+                if startup_window::publish_activity_guard(guard_pending, audit_finished) {
                     if let Some(index) = &persistent_state {
                         let path = index.activity_guard_path();
                         if let Err(error) = save_initial_activity_guard(
