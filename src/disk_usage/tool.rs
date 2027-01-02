@@ -1,7 +1,7 @@
 //! The `disk_usage` tool: answers from this host's snapshot. Peers answer for themselves.
 use super::{
     classify::{self, Kind},
-    cloud, copies, query, snapshot, DiskUsageConfig,
+    cloud, copies, query, snapshot, snapshot_index, DiskUsageConfig,
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Deserialize;
@@ -28,11 +28,14 @@ pub struct Question {
     /// Internal staged request used by the mesh comparison; not part of the public query.
     #[serde(default, skip_serializing)]
     pub(crate) copy_stage: Option<copies::Stage>,
+    /// Continue a folder listing from the preceding response.
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 const DEFAULT_IDLE_DAYS: i64 = 7;
 const DEFAULT_LIMIT: usize = 15;
-const MAX_LIMIT: usize = 500;
+const MAX_LIMIT: usize = snapshot_index::MAX_PAGE_ITEMS;
 
 pub fn schema() -> Value {
     json!({
@@ -44,8 +47,9 @@ pub fn schema() -> Value {
             "name": {"type": "string", "description": "Part of a file or folder name, any letter case: list the matches, biggest first. Cloud disks know every file; local disks only big ones."},
             "kind": {"type": "string", "enum": ["build_output", "dependencies", "cache", "old_copy", "archive", "log", "worktree"]},
             "idle_days": {"type": "integer", "minimum": 0, "default": DEFAULT_IDLE_DAYS, "description": "Only candidates unchanged for this many days."},
-            "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT, "description": "Items per group."},
-            "copies": {"type": "boolean", "default": false, "description": "Group equal files and whole folders above the configured 10 MB threshold."}
+            "copies": {"type": "boolean", "default": false, "description": "Group equal files and whole folders above the configured 10 MB threshold."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT, "description": "Items per group or folder page."},
+            "cursor": {"type": "string", "maxLength": 16384, "description": "The next_cursor from the previous page of this folder and snapshot."}
         }
     })
 }
@@ -82,6 +86,10 @@ pub fn answer(config: &DiskUsageConfig, question: &Question, now: i64) -> Result
     let roots = config.all_roots();
     let limit = question.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let path = question.path.as_deref().map(tidy);
+    ensure!(
+        question.cursor.is_none() || (path.is_some() && question.name.is_none()),
+        "a cursor requires a folder path without a name filter"
+    );
     if let Some(name) = &question.name {
         return find(config, &roots, name, path.as_deref(), limit, now);
     }
@@ -90,13 +98,24 @@ pub fn answer(config: &DiskUsageConfig, question: &Question, now: i64) -> Result
             root_of(&roots, path).ok_or_else(|| anyhow!("{path} is outside the measured roots"))?;
         let file = snapshot::file_for(&config.snapshot_dir, root);
         let header = read_header(&file, root)?;
-        let level = snapshot::read_entries(&file, |entry| query::is_level(&entry.path, path))?;
-        let folder = query::folder(&level, path, limit, now).ok_or_else(|| {
-            anyhow!(
-                "{path} is not in the snapshot: smaller than {} KiB, excluded, or newer",
-                config.min_kib
-            )
-        })?;
+        let folder = if let Some(generation) = &header.generation {
+            let page =
+                snapshot_index::page(&file, generation, path, question.cursor.as_deref(), limit)?;
+            let children: Vec<_> = page.children.iter().collect();
+            query::page(&page.own, &children, now, page.next_cursor, "cursor")
+        } else {
+            ensure!(
+                question.cursor.is_none(),
+                "this legacy snapshot has no folder index; rescan before paging"
+            );
+            let level = snapshot::read_entries(&file, |entry| query::is_level(&entry.path, path))?;
+            query::folder(&level, path, limit, now).ok_or_else(|| {
+                anyhow!(
+                    "{path} is not in the snapshot: smaller than {} KiB, excluded, or newer",
+                    config.min_kib
+                )
+            })?
+        };
         return Ok(json!({"measured": measured(&header, now), "folder": folder}));
     }
     let filter = query::Filter {
@@ -181,8 +200,18 @@ fn read_header(file: &Path, root: &Path) -> Result<snapshot::Header> {
 fn measured(header: &snapshot::Header, now: i64) -> Value {
     json!({
         "root": header.root,
-        "hours_ago": (now - header.finished).max(0) / 3600,
+        "started": header.started,
+        "finished": header.finished,
+        "age_seconds": now.saturating_sub(header.finished).max(0),
+        "hours_ago": now.saturating_sub(header.finished).max(0) / 3600,
         "unreadable_folders": header.unreadable,
+        "missing": {
+            "unreadable_directories": header.unreadable,
+            "small_entries": "entries below the scan threshold are not listed",
+            "other_filesystems": "separate filesystems require their own configured root",
+            "excluded_entries": "configured exclusions are not listed",
+            "detailed_index": if header.generation.is_some() { "generation recorded" } else { "legacy snapshot" }
+        },
     })
 }
 
@@ -208,6 +237,7 @@ mod tests {
             kib,
             changed: 0,
             dir: true,
+            ..Default::default()
         };
         let entries = [
             entry("/", 4 << 20),

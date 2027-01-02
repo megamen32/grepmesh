@@ -133,8 +133,12 @@ The beginning that all keys of one kind share (`gptk_`, `ghp_`, `sk-ant-`, `AKIA
 The search index skips `node_modules`, build output and caches, and those are often the biggest folders. So disk usage has its own small snapshot: `grepmesh-mcp --config … --disk-usage-scan` measures each filesystem in `disk_usage.roots` and saves every folder and file from 1 MiB up. The `disk_usage` tool only reads that file.
 
 - `disk_usage {host}`: rubbish candidates grouped by kind (build output, installed packages, caches, old copies, archives, logs, git worktrees), unchanged for `idle_days` (7).
-- `disk_usage {host, path}`: the biggest children of a folder, like GDU.
+- `disk_usage {host, path}`: the biggest children of a folder, like GDU. A fresh snapshot returns at most `limit` children and a `next_cursor` when more remain; send that cursor with the same host and path. If the snapshot changes, start again.
 - `disk_usage {host, name}`: files and folders with this text in their name, biggest first; add `path` to look inside one folder.
+
+Fresh local folder pages include filesystem-reported allocated bytes (`st_blocks` in 512-byte units), the number of regular-file directory entries in the subtree, newest modification time and filesystem kind. The count includes small files and counts hard-linked names as separate entries; the existing allocated-space accounting counts hard-linked blocks only once. Shared copy-on-write extents can still be counted more than once. An answer also reports the scan time, age and known coverage gaps. Cloud storage and older snapshots cannot report physical allocated bytes; missing details are `null`, not zero. Old snapshots remain readable but mark folder pagination `legacy_unavailable` until a new scan is saved. Existing first-page access is unchanged, but only owner or trusted-peer credentials can use the new cursor until caller-scoped path authorization is in place.
+
+The scanner writes a separate immutable folder index before atomically switching the snapshot to it. Its maximum size is 1 GiB; if it cannot be built, the previous snapshot stays. This improves folder lookup but does **not** make an interrupted walk resumable. `name` and rubbish-candidate queries are not paged by this cursor.
 
 A worktree is offered only when its branch is merged (squash merges count) or fully pushed, and nothing is uncommitted. Worktrees with unsaved work are listed apart and never enter the total; the same goes for a `trash` folder that contains one. Folders used by a running program, a mount or a unit file are left out. Nothing is ever deleted.
 

@@ -39,8 +39,8 @@ pub fn walk(
 }
 
 impl Walk<'_> {
-    /// Returns 512-byte blocks and the newest change.
-    fn visit(&mut self, path: &Path, meta: &fs::Metadata) -> Result<(u64, i64)> {
+    /// Returns 512-byte blocks, newest change and the number of regular-file entries.
+    fn visit(&mut self, path: &Path, meta: &fs::Metadata) -> Result<(u64, i64, u64)> {
         self.totals.seen += 1;
         if self.totals.seen.is_multiple_of(CHECK_EVERY) && !(self.may_continue)() {
             bail!("stopped: the host is busy");
@@ -52,6 +52,7 @@ impl Walk<'_> {
         let counted = !shared || self.hard_links.insert(meta.ino());
         let mut blocks = if counted { meta.blocks() } else { 0 };
         let mut changed = meta.mtime();
+        let mut files = u64::from(meta.is_file());
         if meta.is_dir() {
             match fs::read_dir(path) {
                 Ok(children) => {
@@ -64,9 +65,10 @@ impl Walk<'_> {
                         if meta.dev() != self.device || self.exclude.is_match(&child) {
                             continue;
                         }
-                        let (inside, newest) = self.visit(&child, &meta)?;
+                        let (inside, newest, count) = self.visit(&child, &meta)?;
                         blocks += inside;
                         changed = changed.max(newest);
+                        files += count;
                     }
                 }
                 Err(_) => self.totals.unreadable += 1,
@@ -78,9 +80,27 @@ impl Walk<'_> {
                 kib: blocks / 2,
                 changed,
                 dir: meta.is_dir(),
+                allocated_bytes: Some(blocks.saturating_mul(512)),
+                files: Some(files),
+                filesystem_kind: Some(
+                    filesystem_kind(meta.is_dir(), meta.is_file(), meta.file_type().is_symlink())
+                        .to_owned(),
+                ),
             });
         }
-        Ok((blocks, changed))
+        Ok((blocks, changed, files))
+    }
+}
+
+fn filesystem_kind(dir: bool, file: bool, symlink: bool) -> &'static str {
+    if dir {
+        "directory"
+    } else if file {
+        "file"
+    } else if symlink {
+        "symlink"
+    } else {
+        "other"
     }
 }
 
@@ -121,6 +141,18 @@ mod tests {
         assert_eq!(kib("private"), None);
         assert_eq!(kib("small"), None);
         assert_eq!(totals.unreadable, 0);
+    }
+
+    #[test]
+    fn reports_filesystem_kind_from_observed_type() {
+        for (dir, file, link, expected) in [
+            (true, false, false, "directory"),
+            (false, true, false, "file"),
+            (false, false, true, "symlink"),
+            (false, false, false, "other"),
+        ] {
+            assert_eq!(filesystem_kind(dir, file, link), expected);
+        }
     }
 
     #[test]
