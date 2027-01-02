@@ -126,6 +126,44 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn oversized_fts_body_is_rejected_without_fetching_overflow_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("bodies.sqlite");
+        {
+            let writer = Connection::open(&db).unwrap();
+            writer
+                .execute_batch(
+                    "CREATE VIRTUAL TABLE grepmesh_documents
+                 USING fts5(path UNINDEXED, body, tokenize='trigram');",
+                )
+                .unwrap();
+            writer.execute(
+                "INSERT INTO grepmesh_documents (rowid,path,body) VALUES (1,'large',?1), (2,'small','é')",
+                ["x".repeat(512 * 1024)],
+            ).unwrap();
+        }
+        let c = Connection::open(&db).unwrap();
+        let mut query = c.prepare(super::super::INDEXED_BODY_WITHIN_LIMIT).unwrap();
+        let before = misses(unsafe { c.handle() } as usize);
+        assert!(matches!(
+            query.query_row([1, 64 * 1024], |r| r.get::<_, String>(0)),
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        ));
+        let read = misses(unsafe { c.handle() } as usize).wrapping_sub(before);
+        assert!(read < 8, "read {read} pages to reject a 512 KiB record");
+        for (limit, expected) in [(1, None), (2, Some("é".to_owned()))] {
+            use rusqlite::OptionalExtension;
+            assert_eq!(
+                query
+                    .query_row([2, limit], |r| r.get(0))
+                    .optional()
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn classify_complete_hit_limited_budget_limited_and_failed_visits() {
         use StopReason::*;
         for (visited, parse_late, stop, expected) in [

@@ -25,7 +25,11 @@ database walks the FTS postings once for the legacy and shared-body maps.
 A completed body pass can rule out live byte matches even if the separate
 filename pass is truncated. Ranked conjunctions omit literal substrings
 already implied by a longer phrase (for example, `write` in `paced_write`);
-the terms used for scoring do not change.
+the terms used for scoring do not change. A ranked body round streams one
+global postings cursor for a batch of authorized roots, rather than reopening
+it for each root. The exact and ranked readers check byte limits on stored
+bodies before fetching their text, so an oversized body doesn't spend the
+page budget just to be rejected.
 
 Each interactive local SQLite page can stop at its time budget or about
 64 MiB in SQLite page-cache misses. Limits are cooperative: one SQLite
