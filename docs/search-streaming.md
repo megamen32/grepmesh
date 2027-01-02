@@ -22,8 +22,21 @@ forwarding has not been established, so GrepMesh does not depend on them.
 On Linux, an ordinary unscoped-by-glob ASCII literal search (including the
 exact-text lane of ranked search) first asks FTS for its body matches. The
 database walks the FTS postings once for the legacy and shared-body maps.
-Name-only misses read the covering path indexes without opening bodies. Path-only hits still have their
-own lookup; ranked search uses the same postings-first plan.
+A completed body pass can rule out live byte matches even if the separate
+filename pass is truncated. Ranked conjunctions omit literal substrings
+already implied by a longer phrase (for example, `write` in `paced_write`);
+the terms used for scoring do not change.
+
+Each interactive local SQLite page can stop at its time budget or about
+64 MiB in SQLite page-cache misses. Limits are cooperative: one SQLite
+operation can finish before the next check. A planned stop preserves hits
+and marks them `truncated`; database failures are still reported as partial.
+On Linux, local ripgrep children share a roughly 1 GiB read allowance per
+search, including short batches. The allowance is sampled (`rchar`, with
+mmap disabled), so in-flight reads can overshoot; it is not a block-device
+quota. If a counter cannot be sampled, the local ripgrep scans stop and
+report partial coverage instead of treating those reads as zero. Other platforms retain the existing ripgrep time and output limits.
+Neither allowance limits remote index or peer reads.
 
 The live lane searches recently changed files independently. Ripgrep starts
 listing eligible paths without waiting for the index or reading file contents.
@@ -41,9 +54,17 @@ still gets a live tree scan. Short literals, regular expressions,
 case-insensitive literals, and searches with path globs keep their existing
 live path. If Linux cannot use `openat2` to pin an otherwise eligible root,
 the search falls back to its ordinary live tree scan for that root on
-capability errors. Both paths use the same live deadline. If the live work
-cannot finish, the host reports incomplete coverage;
-there is no fixed byte cap that silently omits the rest of the tree.
+capability errors. Both paths use the same live deadline. If the live work cannot finish, the host reports incomplete coverage or
+marks a budget-limited result `truncated`.
+
+## Legacy body provenance
+
+The existing paced index maintenance worker checks a small keyset window
+of legacy version rows every five seconds. It only promotes a small, raw
+text file when its stable source bytes match the existing FTS body and the
+version is still current. No FTS rebuild, corpus-wide sampling query, or
+metadata-only trust is used. It saves progress with the stamp updates and
+leaves larger, changed, excluded or unverifiable files to normal indexing.
 
 ## One live index and the archive
 

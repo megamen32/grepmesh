@@ -42,9 +42,41 @@ fn within_startup_window(started: SystemTime, changed: Option<SystemTime>) -> bo
     })
 }
 
+/// Only an uninitialized guard for a persistent index needs an audit read.
+/// Keep this separate so the worker never takes an unnecessary snapshot lock.
+pub(super) fn activity_guard_pending(initialized: bool, persistent: bool) -> bool {
+    !initialized && persistent
+}
+
+/// Publish a pending guard only after the durable startup audit was acknowledged.
+pub(super) fn publish_activity_guard(pending: bool, audit_finished: bool) -> bool {
+    pending && audit_finished
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_guard_publication_waits_for_the_durable_ack() {
+        for (initialized, persistent, audit_finished, pending, publish) in [
+            (false, false, false, false, false),
+            (false, false, true, false, false),
+            (false, true, false, true, false),
+            (false, true, true, true, true),
+            (true, false, false, false, false),
+            (true, false, true, false, false),
+            (true, true, false, false, false),
+            (true, true, true, false, false),
+        ] {
+            let observed_pending = activity_guard_pending(initialized, persistent);
+            assert_eq!(observed_pending, pending);
+            assert_eq!(
+                publish_activity_guard(observed_pending, audit_finished),
+                publish
+            );
+        }
+    }
 
     #[test]
     fn only_recent_changes_request_startup_recovery() {

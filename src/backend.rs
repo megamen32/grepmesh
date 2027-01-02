@@ -1259,6 +1259,7 @@ impl LocalBackend {
             .boxed()
             .shared()
         };
+        let live_read_budget = &live_read_budget::Budget::default();
         let mut pending_scans = Vec::new();
         #[cfg(unix)]
         if let (Some(socket), Some(question), Some(places_roots)) = (
@@ -1282,6 +1283,7 @@ impl LocalBackend {
             pending_scans.push(
                 async move {
                     self.scan_recent_changes(
+                        live_read_budget,
                         query,
                         context_lines,
                         mode,
@@ -1307,6 +1309,7 @@ impl LocalBackend {
                         return Ok(SearchOutcome::default());
                     }
                     self.scan_selected_file(
+                        live_read_budget,
                         file,
                         query,
                         context_lines,
@@ -1337,6 +1340,7 @@ impl LocalBackend {
                 let end = lane_end();
                 if let Some(coverage) = coverage {
                     return scan_uncovered(
+                        live_read_budget,
                         &self.host_id,
                         root,
                         query,
@@ -1355,6 +1359,7 @@ impl LocalBackend {
                     .await;
                 }
                 run_live_rg(
+                    live_read_budget,
                     &self.host_id,
                     root,
                     query,
@@ -1509,6 +1514,7 @@ impl LocalBackend {
     #[allow(clippy::too_many_arguments)]
     async fn scan_selected_file(
         &self,
+        read_budget: &live_read_budget::Budget,
         file: &Path,
         query: &str,
         context_lines: usize,
@@ -1533,6 +1539,7 @@ impl LocalBackend {
         );
         let path = file.to_str().context("selected file path is not UTF-8")?;
         run_live_rg(
+            read_budget,
             &self.host_id,
             parent,
             query,
@@ -1555,6 +1562,7 @@ impl LocalBackend {
     #[allow(clippy::too_many_arguments)]
     async fn scan_recent_changes(
         &self,
+        read_budget: &live_read_budget::Budget,
         query: &str,
         context_lines: usize,
         mode: &SearchMode,
@@ -1569,6 +1577,9 @@ impl LocalBackend {
         let wanted = std::sync::Arc::new(wanted);
         let mut progress = Progress::default();
         loop {
+            if let Some(stop) = read_budget.stop_reason() {
+                return Ok(stop.mark(SearchOutcome::default()));
+            }
             let index = self.index.clone();
             let wanted = wanted.clone();
             let page = tokio::task::spawn_blocking(move || {
@@ -1581,7 +1592,8 @@ impl LocalBackend {
                 .filter(|file| !archived.contains(Path::new(file)))
                 .collect();
             for files in files.chunks(NAMED_FILES) {
-                run_live_rg(
+                let page = run_live_rg(
+                    read_budget,
                     &self.host_id,
                     Path::new("/"),
                     query,
@@ -1598,6 +1610,9 @@ impl LocalBackend {
                     sender.clone(),
                 )
                 .await?;
+                if page.truncated {
+                    return Ok(page);
+                }
             }
             let Some(next) = next else {
                 return Ok(SearchOutcome::default());
@@ -2058,6 +2073,7 @@ const NAMED_FILES: usize = 2_000;
 
 #[path = "backend/delta_live.rs"]
 mod delta_live;
+mod live_read_budget;
 use delta_live::{delta_live_eligible, scan_uncovered};
 
 fn scan_order<'a, T>(
@@ -2083,6 +2099,7 @@ fn scan_order<'a, T>(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_live_rg(
+    read_budget: &live_read_budget::Budget,
     host_id: &str,
     root: &Path,
     query: &str,
@@ -2099,6 +2116,7 @@ async fn run_live_rg(
     sender: tokio::sync::mpsc::Sender<SearchHit>,
 ) -> Result<SearchOutcome> {
     run_live_rg_counted(
+        read_budget,
         host_id,
         root,
         query,
@@ -2121,6 +2139,7 @@ async fn run_live_rg(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_live_rg_counted(
+    read_budget: &live_read_budget::Budget,
     host_id: &str,
     root: &Path,
     query: &str,
@@ -2137,6 +2156,9 @@ async fn run_live_rg_counted(
     sender: tokio::sync::mpsc::Sender<SearchHit>,
     pinned: &[delta_live::PinnedFile],
 ) -> Result<(SearchOutcome, usize)> {
+    if let Some(stop) = read_budget.stop_reason() {
+        return Ok((stop.mark(SearchOutcome::default()), 0));
+    }
     let mut command = rg_command().context("live rg unavailable: ripgrep missing")?;
     if matches!(target, Target::InventoryFiles) {
         anyhow::ensure!(!pinned.is_empty(), "empty pinned live search");
@@ -2165,6 +2187,9 @@ async fn run_live_rg_counted(
     } else {
         (path_globs, exclude_globs)
     };
+    // On Linux the read counter cannot account for mmap faults.
+    #[cfg(target_os = "linux")]
+    command.arg("--no-mmap");
     command.args(crate::live_args::live_args(
         mode,
         path_globs,
@@ -2183,6 +2208,7 @@ async fn run_live_rg_counted(
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("start rg search in {}", root.display()))?;
+    let mut read_sample = live_read_budget::Sample::open(child.id());
     if let Some(mut stdin) = child.stdin.take() {
         // rg may stop reading early on a bad pattern; its own diagnostic explains that.
         let patterns = crate::secret_search::pattern_lines(query);
@@ -2228,6 +2254,9 @@ async fn run_live_rg_counted(
     let mut stopped_early = false;
     let mut sent_hits = false;
     let mut buffer = [0u8; 8192];
+    let period = Duration::from_millis(25);
+    let mut meter = tokio::time::interval_at(Instant::now() + period, period);
+    meter.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     while !stopped_early {
         let read_size = match byte_limit {
@@ -2241,21 +2270,26 @@ async fn run_live_rg_counted(
             }
             None => buffer.len(),
         };
-        let read = match timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            stdout.read(&mut buffer[..read_size]),
-        )
-        .await
-        {
-            Ok(Ok(read)) => read,
-            Ok(Err(err)) => {
-                terminate_child(&mut child).await;
-                return Err(err).context("read rg search output");
-            }
-            Err(_) => {
+        let read = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => {
+                read_sample.observe(read_budget);
                 terminate_child(&mut child).await;
                 return Err(anyhow!("rg search timed out"));
             }
+            _ = meter.tick(), if cfg!(target_os = "linux") => {
+                read_sample.observe(read_budget);
+                stopped_early = read_budget.stop_reason().is_some();
+                continue;
+            }
+            read = stdout.read(&mut buffer[..read_size]) => match read {
+                Ok(read) => read,
+                Err(err) => {
+                    read_sample.observe(read_budget);
+                    terminate_child(&mut child).await;
+                    return Err(err).context("read rg search output");
+                }
+            },
         };
         if read == 0 {
             break;
@@ -2286,6 +2320,7 @@ async fn run_live_rg_counted(
             {
                 Ok(hit) => hit,
                 Err(err) => {
+                    read_sample.observe(read_budget);
                     terminate_child(&mut child).await;
                     return Err(err);
                 }
@@ -2312,6 +2347,7 @@ async fn run_live_rg_counted(
         {
             Ok(hit) => hit,
             Err(err) => {
+                read_sample.observe(read_budget);
                 terminate_child(&mut child).await;
                 return Err(err);
             }
@@ -2322,6 +2358,9 @@ async fn run_live_rg_counted(
         }
     }
 
+    // Polling alone misses short-lived inventory batches. Before wait() can
+    // reap rg, charge any unobserved reads as well (including on early stop).
+    read_sample.observe(read_budget);
     drop(stdout);
     let mut partial = false;
     let mut partial_error = None;
@@ -2373,16 +2412,18 @@ async fn run_live_rg_counted(
             ));
         }
     }
-    Ok((
-        SearchOutcome {
-            hits: Vec::new(),
-            truncated: stopped_early,
-            partial,
-            partial_error,
-            failed: partial && !sent_hits,
-        },
-        stdout_bytes,
-    ))
+    let page = SearchOutcome {
+        hits: Vec::new(),
+        truncated: stopped_early,
+        partial,
+        partial_error,
+        failed: partial && !sent_hits,
+    };
+    let page = match read_budget.stop_reason() {
+        Some(stop) => stop.mark(page),
+        None => page,
+    };
+    Ok((page, stdout_bytes))
 }
 
 fn non_readable_traversal_diagnostic(stderr: &[u8]) -> Option<String> {
@@ -2654,6 +2695,45 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn live_read_budget_charges_short_rg_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plain.txt");
+        std::fs::write(&file, "some text without the token\n".repeat(8192)).unwrap();
+        let budget = super::live_read_budget::Budget::new(64 * 1024);
+        let (sender, _hits) = tokio::sync::mpsc::channel(16);
+        let (page, _) = super::run_live_rg_counted(
+            &budget,
+            "fixture",
+            dir.path(),
+            "absent-token",
+            0,
+            &super::SearchMode::Literal,
+            &[],
+            &[],
+            super::Target::ExactFile(file.to_string_lossy().into_owned()),
+            &Default::default(),
+            1,
+            1 << 20,
+            1 << 20,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            sender,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            budget.stop_reason(),
+            Some(super::live_read_budget::Stop::Limit)
+        );
+        assert!(page.truncated && page.partial && !page.failed);
+        assert_eq!(
+            page.partial_error.as_deref(),
+            Some("live rg read budget reached")
+        );
+    }
+
     use super::*;
 
     #[test]

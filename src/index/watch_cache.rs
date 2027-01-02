@@ -99,20 +99,27 @@ impl WatchCache {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        // If the cache lives inside a watched directory, creating the temporary
-        // file and persisting it changes that directory's stamp. Only a listing
-        // still current before this write can be considered for restamping.
+        // Creating and persisting the temporary file changes its parent stamp.
+        // Omit the parent's listing from the first write: an old fingerprint
+        // can recur in the same filesystem timestamp tick, so leaving an
+        // invalidated listing serialized with that stamp is unsafe.
         io.metadata();
         let mut parents = BTreeSet::from([parent.to_path_buf()]);
         parents.extend(fs::canonicalize(parent).ok());
-        parents.retain(|dir| {
-            self.listings.get(dir).is_some_and(|listing| {
-                io.metadata();
-                fs::symlink_metadata(dir).is_ok_and(|meta| {
-                    meta.is_dir() && scan_journal::fingerprint(&meta) == listing.stamp
-                })
-            })
-        });
+        let mut candidates = Vec::new();
+        for dir in parents {
+            let Some(listing) = self.listings.remove(&dir) else {
+                continue;
+            };
+            io.metadata();
+            let before_stamp = fs::symlink_metadata(&dir)
+                .ok()
+                .filter(|meta| meta.is_dir())
+                .map(|meta| scan_journal::fingerprint(&meta));
+            if hold_for_replacement(&dir, before_stamp.as_deref(), &listing) {
+                candidates.push((dir, listing));
+            }
+        }
         let mut temp = tempfile::Builder::new()
             .prefix(".grepmesh-watch-dirs-")
             .tempfile_in(parent)?;
@@ -122,19 +129,17 @@ impl WatchCache {
         drop(writer);
         let mut saved = temp.persist(&path)?;
 
-        let mut restamped = false;
+        let mut restored = false;
         if let Some(name) = path.file_name() {
-            for dir in parents {
-                let Some(listing) = self.listings.get_mut(&dir) else {
-                    continue;
-                };
-                if let Some(stamp) = matching_directory_stamp(&dir, &dir.join(name), listing, io) {
-                    restamped |= listing.stamp != stamp;
+            for (dir, mut listing) in candidates {
+                if let Some(stamp) = matching_directory_stamp(&dir, &dir.join(name), &listing, io) {
                     listing.stamp = stamp;
+                    self.listings.insert(dir, listing);
+                    restored = true;
                 }
             }
         }
-        if restamped {
+        if restored {
             // Do not replace the directory entry a second time. Write through
             // our retained inode, never reopen an existing untrusted sidecar.
             // An interrupted write leaves invalid JSON, which load discards.
@@ -175,10 +180,33 @@ fn matching_directory_stamp(
     let stamp = scan_journal::fingerprint(&after);
     // A user addition/deletion/type change must stay invalidated, and a
     // listing that moved while we read it is not evidence of anything.
-    (after.is_dir()
-        && scan_journal::fingerprint(&before) == stamp
-        && same_entries(&listing.entries, &entries, cache_path))
-    .then_some(stamp)
+    restore_replacement_stamp(
+        after.is_dir(),
+        &scan_journal::fingerprint(&before),
+        stamp,
+        &listing.entries,
+        &entries,
+        cache_path,
+    )
+}
+
+/// A removed parent listing may be held outside the initial write only if the
+/// pre-write directory observation still proves it reusable. Otherwise discard.
+fn hold_for_replacement(dir: &Path, before_stamp: Option<&str>, listing: &Listing) -> bool {
+    before_stamp.is_some_and(|stamp| reusable(dir, stamp, listing))
+}
+
+/// Restore a held listing only with stable, matching post-write evidence.
+fn restore_replacement_stamp(
+    after_is_dir: bool,
+    before_stamp: &str,
+    after_stamp: String,
+    expected: &DirectoryEntries,
+    actual: &DirectoryEntries,
+    cache_path: &Path,
+) -> Option<String> {
+    (after_is_dir && before_stamp == after_stamp && same_entries(expected, actual, cache_path))
+        .then_some(after_stamp)
 }
 
 fn same_entries(expected: &DirectoryEntries, actual: &DirectoryEntries, cache_path: &Path) -> bool {
@@ -265,14 +293,27 @@ mod tests {
 
         // A real user change between discovery and the save must not receive the
         // new stamp. A later successful enumeration can repair that stale entry.
+        let old_metadata = fs::symlink_metadata(&root).unwrap();
         let new_file = root.join("new.txt");
         fs::write(&new_file, "more").unwrap();
         set_directory_time(SystemTime::UNIX_EPOCH + Duration::from_secs(30));
         loaded.save(&index, &io).unwrap();
         let mut loaded = WatchCache::load(&index, &io);
+        // Replay the original fingerprint to model a cache replacement in the
+        // same filesystem timestamp tick. Once stale, this entry must not be
+        // accepted even when a later stat happens to match its old fingerprint.
+        assert!(loaded.unchanged(&root, &old_metadata).is_none());
         assert!(loaded
             .unchanged(&root, &fs::symlink_metadata(&root).unwrap())
             .is_none());
+
+        // Simulate aliasing even before the cache write: the observed stamp
+        // matches, but an added file is missing from the recorded listing.
+        let aliased_metadata = fs::symlink_metadata(&root).unwrap();
+        loaded.record(root.clone(), &aliased_metadata, entries);
+        loaded.save(&index, &io).unwrap();
+        let mut loaded = WatchCache::load(&index, &io);
+        assert!(loaded.unchanged(&root, &aliased_metadata).is_none());
 
         // An interrupted/corrupt cache is discarded, never trusted as coverage.
         fs::write(path_for(&index), b"not JSON").unwrap();
@@ -293,6 +334,58 @@ mod tests {
         assert!(recovered
             .unchanged(&root, &fs::symlink_metadata(&root).unwrap())
             .is_some());
+    }
+
+    #[test]
+    fn only_proved_parent_listings_are_held_for_replacement() {
+        let dir = Path::new("root");
+        for (before_stamp, child, hold) in [
+            (None, "root/child", false),
+            (Some("stale"), "root/child", false),
+            (Some("current"), "other/child", false),
+            (Some("current"), "root/child", true),
+        ] {
+            let listing = Listing {
+                stamp: "current".into(),
+                entries: DirectoryEntries {
+                    children: vec![child.into()],
+                    files: vec![dir.join("file")],
+                },
+            };
+            assert_eq!(hold_for_replacement(dir, before_stamp, &listing), hold);
+        }
+    }
+
+    #[test]
+    fn restore_requires_stable_directory_and_matching_entries() {
+        let dir = Path::new("root");
+        let sidecar = dir.join("index.watch-dirs.json");
+        let expected = DirectoryEntries {
+            children: vec![dir.join("child")],
+            files: vec![dir.join("file")],
+        };
+        let mut same = expected.clone();
+        same.files.push(sidecar.clone());
+        let mut changed = same.clone();
+        changed.files.push(dir.join("unexpected"));
+        for (is_dir, before, after, actual, restore) in [
+            (false, "current", "current", &same, false),
+            (true, "old", "current", &same, false),
+            (true, "current", "current", &changed, false),
+            (true, "current", "current", &same, true),
+        ] {
+            assert_eq!(
+                restore_replacement_stamp(
+                    is_dir,
+                    before,
+                    after.into(),
+                    &expected,
+                    actual,
+                    &sidecar,
+                ),
+                restore.then(|| after.to_owned())
+            );
+        }
     }
 
     #[test]
