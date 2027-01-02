@@ -1068,7 +1068,8 @@ pub(crate) async fn call_tool(
         }
         "disk_usage" => {
             let args = serde_json::from_value(arguments.clone())?;
-            service.call_disk_usage(args, arguments).await?
+            let result = service.call_disk_usage(args, arguments).await?;
+            return tool_content_with(result.data, service, bound_disk_usage_data);
         }
         "search_status" => {
             if let Some(job_id) = arguments.get("job_id").and_then(Value::as_str) {
@@ -1123,10 +1124,18 @@ fn compact_job_search_data(data: Value) -> Result<Value> {
 }
 
 fn tool_content(data: Value, service: &MeshService) -> Result<Value> {
+    tool_content_with(data, service, bound_tool_data)
+}
+
+fn tool_content_with(
+    data: Value,
+    service: &MeshService,
+    bound: fn(Value, usize) -> Result<Value>,
+) -> Result<Value> {
     // Indexed homes contain credential files; never return secrets in clear.
     let policy = service.redaction_policy_snapshot();
     let data = crate::redact::redact_mcp_value(data, &policy);
-    let bounded = bound_tool_data(data, service.local.limits.max_response_bytes)?;
+    let bounded = bound(data, service.local.limits.max_response_bytes)?;
     Ok(json!({
         "resultType": "complete",
         "content": [{"type": "text", "text": serde_json::to_string(&bounded)?}],
@@ -1353,6 +1362,58 @@ fn validate_origin(headers: &HeaderMap) -> anyhow::Result<()> {
     }
 }
 
+/// Keep the entire host roster and status states. Under pressure, prefer
+/// retaining more complete host answers over filling the budget with one.
+fn bound_disk_usage_data(mut data: Value, max_bytes: usize) -> Result<Value> {
+    if !data["hosts"].is_array() {
+        return bound_tool_data(data, max_bytes);
+    }
+    if max_bytes == 0 || serde_json::to_vec(&data)?.len() <= max_bytes {
+        return Ok(data);
+    }
+
+    data["partial"] = json!(true);
+    data["truncated"] = json!(true);
+    let mut hosts = data["hosts"].take();
+    let mut statuses = data["host_status"].take();
+    let mut details = Vec::new();
+    if let (Some(hosts), Some(statuses)) = (hosts.as_array_mut(), statuses.as_array_mut()) {
+        for (index, (host, status)) in hosts.iter_mut().zip(statuses).enumerate() {
+            let placeholder = json!({"host": host["host"], "truncated": true});
+            let host_base = serde_json::to_vec(&placeholder)?.len();
+            let original = std::mem::replace(host, placeholder);
+            let error = status["error"].take();
+            let original_size =
+                serde_json::to_vec(&original)?.len() + serde_json::to_vec(&error)?.len();
+            let compact_size = host_base + b"null".len();
+            if original_size <= compact_size {
+                *host = original;
+                status["error"] = error;
+            } else {
+                details.push((original_size - compact_size, index, original, error));
+            }
+        }
+    }
+
+    data["hosts"] = hosts;
+    data["host_status"] = statuses;
+    let mut used = serde_json::to_vec(&data)?.len();
+    anyhow::ensure!(
+        used <= max_bytes,
+        "disk_usage host roster exceeds max_response_bytes ({max_bytes})"
+    );
+    details.sort_unstable_by_key(|(extra, index, _, _)| (*extra, *index));
+    for (extra, index, answer, error) in details {
+        if extra > max_bytes - used {
+            break;
+        }
+        used += extra;
+        data["hosts"][index] = answer;
+        data["host_status"][index]["error"] = error;
+    }
+    Ok(data)
+}
+
 fn bound_tool_data(mut data: Value, max_bytes: usize) -> anyhow::Result<Value> {
     if max_bytes == 0 || serde_json::to_vec(&data)?.len() <= max_bytes {
         return Ok(data);
@@ -1394,6 +1455,62 @@ fn bound_tool_data(mut data: Value, max_bytes: usize) -> anyhow::Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn disk_usage_budget_preserves_statuses_and_some_payload() {
+        use super::{bound_disk_usage_data, json};
+
+        let large = "x".repeat(70 * 1024);
+        let full = json!({
+            "partial": true,
+            "hosts": [
+                {"host": "a", "folder": large},
+                {"host": "b", "folder": large},
+                {"host": "c", "error": "snapshot missing"}
+            ],
+            "host_status": [
+                {"host_id": "a", "ok": true, "state": "ok", "error": null},
+                {"host_id": "b", "ok": true, "state": "ok", "error": null},
+                {"host_id": "c", "ok": false, "state": "failed", "error": "snapshot missing"}
+            ]
+        });
+        let (unlimited, limit) = (0, 128 * 1024);
+        assert_eq!(
+            bound_disk_usage_data(full.clone(), unlimited).unwrap(),
+            full
+        );
+        assert!(bound_disk_usage_data(full.clone(), 32).is_err());
+        let bounded = bound_disk_usage_data(full.clone(), limit).unwrap();
+        assert!(serde_json::to_vec(&bounded).unwrap().len() <= limit);
+        assert_eq!(bounded["partial"], true);
+        assert_eq!(bounded["truncated"], true);
+        assert_eq!(bounded["hosts"][0], full["hosts"][0]);
+        assert_eq!(bounded["hosts"][1], json!({"host": "b", "truncated": true}));
+        assert_eq!(bounded["hosts"][2], full["hosts"][2]);
+        assert_eq!(bounded["host_status"], full["host_status"]);
+    }
+
+    #[test]
+    fn disk_usage_budget_flags_truncation_even_when_every_host_replied() {
+        use super::{bound_disk_usage_data, json};
+
+        let full = json!({
+            "partial": false,
+            "hosts": [{"host": "a", "folder": "x".repeat(1024)}],
+            "host_status": [{"host_id": "a", "ok": true, "state": "ok", "error": null}]
+        });
+        let exact = serde_json::to_vec(&full).unwrap().len();
+        assert_eq!(bound_disk_usage_data(full.clone(), exact).unwrap(), full);
+        let bounded = bound_disk_usage_data(full.clone(), 200).unwrap();
+        assert_eq!(bounded["partial"], true);
+        assert_eq!(bounded["truncated"], true);
+        assert_eq!(bounded["hosts"][0], json!({"host": "a", "truncated": true}));
+        assert_eq!(bounded["host_status"], full["host_status"]);
+
+        let named = json!({"host": "a", "folder": "x".repeat(1024)});
+        assert!(bound_disk_usage_data(named.clone(), 200).is_err());
+        assert_eq!(bound_disk_usage_data(named.clone(), 2048).unwrap(), named);
+    }
+
     #[test]
     fn retrieval_tools_declare_read_only_annotations() {
         for name in [
