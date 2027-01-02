@@ -6,7 +6,7 @@ import unittest
 
 from luna_protocol import (ARMS, CALL_LIMIT, MODEL, decode_call, grade, hard_questions,
                            request, schedule, table)
-from luna_proxy import admit, endpoint_ok
+from luna_proxy import admit, endpoint_ok, probe_result
 from luna_tools import (gm_args, normalize_hits, read_public, rg_args, sd_args, source_failed, source_states)
 from run_luna import decision, invoke, totals, trial, verdict
 
@@ -133,6 +133,14 @@ class LunaTests(unittest.TestCase):
         self.assertNotIn("base64", json.dumps(result))
         limited = trial("rg", QUESTION, {PATH: b"png"}, lambda _: response(CALL), self.fail, lambda: 0)
         self.assertEqual((limited["status"], limited["tool_calls"]), ("call_limit", CALL_LIMIT + 1))
+
+    def test_probe_classification_table(self):
+        rows = ((REPLY, True), ({**REPLY, "status": "failed"}, False),
+                ({**REPLY, "model": "other"}, False),
+                ({**REPLY, "usage": None}, False), ([], False))
+        for candidate, expected in rows:
+            with self.subTest(candidate=candidate):
+                self.assertEqual(probe_result(candidate), expected)
 
     def test_public_table_and_proxy_admission(self):
         plan = schedule([QUESTION])

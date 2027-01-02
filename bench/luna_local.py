@@ -101,12 +101,26 @@ def exchange(path, payload=None):
         conn.close()
 
 
+def pressure_action(is_ok, now, deadline):
+    if is_ok:
+        return "continue"
+    return "abort" if now >= deadline else "retry"
+
+
 def wait_for_io():
     deadline = monotonic() + PRESSURE_WAIT
-    while not pressure_ok(Path("/proc/pressure/io").read_text()):
-        if monotonic() >= deadline:
+    while True:
+        action = pressure_action(pressure_ok(Path("/proc/pressure/io").read_text()), monotonic(), deadline)
+        if action == "continue":
+            return
+        if action == "abort":
             raise PressureHigh("Host disk pressure: full avg10 still >=1% (or unavailable).")
         sleep(2)
+
+
+def isolation_ok(hidden_exists, interfaces, home, key_present):
+    return (not any(hidden_exists) and set(interfaces) == {"lo"}
+            and home == "/home/bench" and not key_present)
 
 
 def isolated(home):
@@ -114,9 +128,9 @@ def isolated(home):
     hidden = (home, "/etc/passwd", "/run/user", "/var/lib/grepmesh-mcp",
               "/proc/1/root/var/lib/grepmesh-mcp", "/sys/fs/cgroup")
     interfaces = Path("/proc/net/dev").read_text().splitlines()[2:]
-    if (any(Path(p).exists() for p in hidden)
-            or {line.split(":")[0].strip() for line in interfaces} != {"lo"}
-            or os.environ.get("HOME") != "/home/bench" or "LUNA_API_KEY" in os.environ):
+    if not isolation_ok([Path(p).exists() for p in hidden],
+                        [line.split(":")[0].strip() for line in interfaces],
+                        os.environ.get("HOME"), "LUNA_API_KEY" in os.environ):
         raise SystemExit("Local sandbox isolation check failed")
 
 

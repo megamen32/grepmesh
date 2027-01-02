@@ -9,7 +9,8 @@ from threading import Thread
 import unittest
 from unittest.mock import patch
 
-from luna_local import CODE, budget_ok, local_endpoint_ok, pressure_ok, sandbox_command
+from luna_local import (CODE, budget_ok, isolation_ok, local_endpoint_ok,
+                        pressure_action, pressure_ok, sandbox_command)
 from luna_protocol import MODEL
 from luna_proxy import handler_for
 
@@ -29,6 +30,23 @@ class LocalPolicyTests(unittest.TestCase):
                 ("runner", "grepmesh-bench-luna-local.service", {"memory.high": "max"}, False)):
             with self.subTest(host=host, patch=patch):
                 self.assertEqual(budget_ok(host, group, {**limits, **patch}), ok)
+
+    def test_pressure_policy_table(self):
+        rows = ((True, 1, 10, "continue"), (False, 1, 10, "retry"),
+                (False, 10, 10, "abort"), (False, 11, 10, "abort"))
+        for ok, now, deadline, expected in rows:
+            with self.subTest(ok=ok, now=now):
+                self.assertEqual(pressure_action(ok, now, deadline), expected)
+
+    def test_isolation_policy_table(self):
+        rows = (([False], ["lo"], "/home/bench", False, True),
+                ([True], ["lo"], "/home/bench", False, False),
+                ([False], ["lo", "eth0"], "/home/bench", False, False),
+                ([False], ["lo"], "/root", False, False),
+                ([False], ["lo"], "/home/bench", True, False))
+        for hidden, interfaces, home, key, expected in rows:
+            with self.subTest(hidden=hidden, interfaces=interfaces, home=home, key=key):
+                self.assertEqual(isolation_ok(hidden, interfaces, home, key), expected)
 
     def test_pressure_and_endpoints(self):
         for line, ok in (

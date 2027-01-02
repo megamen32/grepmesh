@@ -95,16 +95,19 @@ def handler_for(url, key, gate=None):
     return Handler
 
 
+def probe_result(response):
+    return bool(isinstance(response, dict) and reported_model(response)
+                and usage(response) is not None
+                and response.get("status") in {"completed", "incomplete"})
+
+
 def probe(url, key):
     try:
         body = json.dumps({"model": MODEL, "input": "Reply OK.", "store": False,
                            "max_output_tokens": 128}).encode()
-        response = json.loads(relay(url, key, body, 20))
-        return bool(reported_model(response) and usage(response) is not None
-                  and response.get("status") in {"completed", "incomplete"})
+        return probe_result(json.loads(relay(url, key, body, 20)))
     except (OSError, ValueError, AttributeError):
         return False
-
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
