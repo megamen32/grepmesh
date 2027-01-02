@@ -5277,7 +5277,7 @@ impl IndexManager {
             },
             &mut body_complete,
         );
-        let visited = search_read_budget::classify_visit(visited, parse_deadline, budget.stopped());
+        let visited = search_read_budget::classify_visit(visited, parse_deadline, budget.reason());
         let cut = hits.len() + service.len() > limit || service_full.get();
         hits.extend(service);
         hits.truncate(limit);

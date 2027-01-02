@@ -36,12 +36,31 @@ impl Scope {
                 .policy
                 .as_ref()
                 .is_none_or(|policy| policy.allows_file(path))
-            && self.roots.iter().any(|root| {
-                path.starts_with(root)
-                    && !excluded(path, root, &self.excludes)
-                    && !excluded(path, root, &self.metadata_only)
-            })
+            && allowed_by_roots(path, &self.roots, &self.excludes, &self.metadata_only)
     }
+}
+
+// Backfill does not walk the tree: apply the same exclusion admission to
+// each ancestor a regular walk would have had to enter. A nested configured
+// root must not bypass an excluded ancestor under another admitted root.
+fn allowed_by_roots(
+    path: &Path,
+    roots: &[PathBuf],
+    excludes: &GlobSet,
+    metadata_only: &GlobSet,
+) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
+        && roots
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .all(|root| {
+                path.ancestors()
+                    .take_while(|ancestor| ancestor.starts_with(root))
+                    .all(|ancestor| {
+                        !excluded(ancestor, root, excludes)
+                            && !excluded(ancestor, root, metadata_only)
+                    })
+            })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -296,6 +315,28 @@ mod tests {
         }
         assert_eq!(backfill.cursor, Some(Cursor::Done));
     }
+    #[test]
+    fn ancestor_admission_uses_configured_root_boundaries() {
+        let root = PathBuf::from("/docs");
+        let roots = vec![root.clone(), root.join("blocked/sub")];
+        let excludes = compile_excludes(&["blocked".into(), "**/skip".into()]).unwrap();
+        let metadata_only = compile_excludes(&["metadata".into()]).unwrap();
+        for (path, expected) in [
+            ("/outside/note.txt", false),
+            ("/docs/blocked/sub/note.txt", false),
+            ("/docs/metadata/sub/note.txt", false),
+            ("/docs/other/skip/sub/note.txt", false),
+            ("/docs/blocked-sibling/note.txt", true),
+            ("/docs/allowed/note.txt", true),
+        ] {
+            assert_eq!(
+                allowed_by_roots(Path::new(path), &roots, &excludes, &metadata_only),
+                expected,
+                "{path}"
+            );
+        }
+    }
+
     #[test]
     fn backfill_never_reads_files_below_excluded_or_metadata_only_directories() {
         let db = tempfile::tempdir().unwrap();
