@@ -4158,13 +4158,15 @@ impl IndexManager {
                         return;
                     }
                 };
-                let startup = cache_index.as_deref().map(|index| StartupWatch {
-                    index,
-                    previous: watch_cache::WatchCache::load(index, &watch_io),
-                    discovered: watch_cache::WatchCache::default(),
-                    audit_since,
-                    dirty: false,
-                });
+                let load_startup = || {
+                    cache_index.as_deref().map(|index| StartupWatch {
+                        index,
+                        previous: watch_cache::WatchCache::load(index, &watch_io),
+                        discovered: watch_cache::WatchCache::default(),
+                        audit_since,
+                        dirty: false,
+                    })
+                };
                 #[cfg(target_os = "linux")]
                 watch_budget::run(
                     watcher,
@@ -4178,14 +4180,14 @@ impl IndexManager {
                         scan_interval_ms: full_rebuild_min_interval_ms,
                         io: &watch_io,
                     },
-                    startup,
+                    load_startup,
                     finish_startup,
                 );
 
                 #[cfg(not(target_os = "linux"))]
                 {
                     let mut watcher = watcher;
-                    let mut startup = startup;
+                    let mut startup = load_startup();
                     let mut missing = VecDeque::new();
                     let mut register = |path: &Path, mode| {
                         watch_with_capacity_retry(path, |p| watcher.watch(p, mode), || {}).or_else(
