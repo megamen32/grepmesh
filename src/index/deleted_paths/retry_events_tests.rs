@@ -99,6 +99,8 @@ fn confirmed_missing_retry_retires_while_event_extraction_is_held() {
 
     // Now the event page is definitely in flight. Insert the old retries and a
     // large synthetic durable backlog without scanning or touching real files.
+    // Their backoff is in the future: normal event consumption must not
+    // obscure the independent retirement behavior.
     let paths = [
         &gone,
         &empty_event,
@@ -117,7 +119,7 @@ fn confirmed_missing_retry_retires_while_event_extraction_is_held() {
         for path in paths {
             tx.execute(
                 "INSERT INTO grepmesh_events(path,count,subtree,renamed,priority,created,attempts,due)
-                 VALUES(?1,1,0,0,1,1,26,1)",
+                 VALUES(?1,1,0,0,1,1,26,9223372036854775806)",
                 [path.to_str()],
             )
             .unwrap();
@@ -125,7 +127,7 @@ fn confirmed_missing_retry_retires_while_event_extraction_is_held() {
         tx.execute(
             "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<300500)
              INSERT INTO grepmesh_events(path,count,subtree,renamed,priority,created,attempts,due)
-             SELECT ?1||i,1,0,0,1,2,26,2 FROM n",
+             SELECT ?1||i,1,0,0,1,2,26,9223372036854775806 FROM n",
             [empty.join("old-lock-").to_str()],
         )
         .unwrap();
