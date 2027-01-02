@@ -76,3 +76,25 @@ fn restart_drain_advances_through_ineligible_rows_without_interrupting() {
         "reading is not an acknowledgement"
     );
 }
+
+#[test]
+fn sweep_wrap_revisits_future_events_but_not_retries_or_subtrees() {
+    let c = Connection::open_in_memory().unwrap();
+    init(&c).unwrap();
+    c.execute_batch(
+        "INSERT INTO grepmesh_events VALUES
+         (1,'future',1,0,0,0,1,0,90000),
+         (2,'retry',1,0,0,0,1,1,1),
+         (3,'subtree',1,1,0,0,1,0,1),
+         (4,'ready',1,0,0,0,1,0,1)",
+    )
+    .unwrap();
+    let sweep = |cutoff, after| {
+        let (page, next) = transient_candidates(&c, cutoff, after).unwrap();
+        (page.into_keys().collect::<Vec<_>>(), next)
+    };
+    assert_eq!(sweep(70000, 0), (vec![4], 4));
+    assert_eq!(sweep(70000, 4), (vec![4], 0));
+    assert_eq!(sweep(100000, 0), (vec![1, 4], 4));
+    assert_eq!(backlog(&c).unwrap().0, 4);
+}

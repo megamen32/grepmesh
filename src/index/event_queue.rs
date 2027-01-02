@@ -474,32 +474,14 @@ pub(super) enum Outcome {
     Retry,
 }
 
+mod transient_window;
+
 pub(super) fn transient_candidates(
     c: &Connection,
     cutoff: u64,
     after: i64,
 ) -> rusqlite::Result<(BTreeMap<i64, PathBuf>, i64)> {
-    // Advance past inaccessible parents even if no event can be acknowledged.
-    let mut stmt = c.prepare(
-        "WITH eligible AS NOT MATERIALIZED (
-            SELECT version,path,due FROM grepmesh_events
-            WHERE due<=?1 AND attempts=0 AND subtree=0),
-         page AS (SELECT version,path FROM eligible WHERE version>?2 ORDER BY version LIMIT 128),
-         newest AS (SELECT version,path FROM eligible ORDER BY due DESC,version DESC LIMIT 128)
-         SELECT version,path,1 FROM page UNION ALL SELECT version,path,0 FROM newest",
-    )?;
-    let mut rows = stmt.query(params![cutoff, after])?;
-    let mut page = BTreeMap::new();
-    let mut next = 0;
-    while let Some(row) = rows.next()? {
-        let version = row.get::<_, i64>(0)?;
-        if row.get::<_, bool>(2)? {
-            next = next.max(version);
-        }
-        let path = PathBuf::from(row.get::<_, String>(1)?);
-        page.insert(version, path);
-    }
-    Ok((page, next))
+    transient_window::read(c, cutoff, after)
 }
 
 #[derive(Clone)]
