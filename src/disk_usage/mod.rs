@@ -7,6 +7,7 @@
 //! Nothing in this module deletes anything.
 pub mod classify;
 pub mod cloud;
+pub(crate) mod copies;
 pub mod pace;
 pub mod query;
 #[cfg(unix)]
@@ -60,6 +61,10 @@ pub struct DiskUsageConfig {
     /// Never measured and never shown.
     pub exclude_globs: Vec<String>,
     pub min_kib: u64,
+    /// Explicit local subtrees of `roots` that may be read to look for copies. Off by default.
+    pub copy_roots: Vec<PathBuf>,
+    /// Only standalone files and whole folders strictly larger than this are candidates.
+    pub copy_min_bytes: u64,
     /// The scan pauses above this share of time stalled on IO, percent.
     pub pause_io_pressure: u32,
     /// The scan gives up above this share and keeps the previous snapshot.
@@ -83,6 +88,8 @@ impl Default for DiskUsageConfig {
             snapshot_dir: PathBuf::from("/var/lib/grepmesh-mcp/disk-usage"),
             exclude_globs: Vec::new(),
             min_kib: 1024,
+            copy_roots: Vec::new(),
+            copy_min_bytes: 10_000_000,
             pause_io_pressure: 25,
             stop_io_pressure: 50,
         }
