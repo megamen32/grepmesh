@@ -202,6 +202,7 @@ fn inventory(
     limit: usize,
     io: Option<&BackgroundIo>,
     mut startup: Option<&mut StartupWatch<'_>>,
+    mut discovered: impl FnMut(usize, &Path, Priority, Identity),
 ) -> (Ranked, usize, usize) {
     let mut ranked = Ranked::new();
     let mut total = 0;
@@ -230,6 +231,10 @@ fn inventory(
             startup.as_deref_mut(),
         );
         gaps += failures.len();
+    }
+    // The original inventory exposes candidates only after all directory reads.
+    for (rank, path, id) in ranked.iter().rev() {
+        discovered(total, path, *rank, *id);
     }
     (ranked, total, gaps)
 }
@@ -345,6 +350,7 @@ pub(super) fn run<'a>(
                 budget,
                 Some(io),
                 startup.as_mut(),
+                |_, _, _, _| {},
             );
             (total, gaps) = (count, inaccessible);
             // Inventory can take a while; re-sample before making new allocations.
@@ -587,6 +593,7 @@ mod tests {
             budget,
             None,
             None,
+            |_, _, _, _| {},
         );
         let (send, receive) = mpsc::channel();
         let mut watcher =
@@ -670,3 +677,6 @@ mod tests {
         assert_eq!(index.candidates("cooledtoken").unwrap(), [cold_file]);
     }
 }
+
+#[cfg(test)]
+mod startup_tests;
