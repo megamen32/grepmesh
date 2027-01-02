@@ -125,4 +125,35 @@ mod tests {
             assert_eq!(reached(now, deadline, before, current, 6), expected);
         }
     }
+    #[test]
+    fn preferred_full_page_is_not_an_incomplete_budget_result() {
+        for (budget_expired, extra_stop, expected) in [
+            (false, true, Visit::Finished { complete: false }),
+            (true, false, Visit::Limited),
+            (true, true, Visit::Limited),
+        ] {
+            let c = Connection::open_in_memory().unwrap();
+            let now = Instant::now();
+            let deadline = if budget_expired {
+                now
+            } else {
+                now + Duration::from_secs(60)
+            };
+            let budget = install(&c, deadline, move |_| extra_stop).unwrap();
+            let visited = c
+                .query_row(
+                    "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<100000)
+                 SELECT sum(x) FROM n",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|_| true)
+                .map_err(|error| error.to_string());
+            assert!(
+                visited.is_err(),
+                "the progress stop did not interrupt SQLite"
+            );
+            assert_eq!(classify_visit(visited, false, budget.stopped()), expected);
+        }
+    }
 }

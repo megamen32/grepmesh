@@ -296,4 +296,84 @@ mod tests {
         }
         assert_eq!(backfill.cursor, Some(Cursor::Done));
     }
+    #[test]
+    fn backfill_never_reads_files_below_excluded_or_metadata_only_directories() {
+        let db = tempfile::tempdir().unwrap();
+        let db_path = db.path().join("index.sqlite");
+        let index = PersistentIndex::open(db_path.clone()).unwrap();
+        let mut c = index.connection().unwrap();
+        let root = db.path().canonicalize().unwrap().join("docs");
+        let names = [
+            "blocked/sub/note.txt",
+            "metadata/sub/note.txt",
+            "allowed/sub/note.txt",
+        ];
+        for name in names {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "fixture text").unwrap();
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            let stamp = scan_journal::fingerprint(&metadata);
+            let hash = body_content_hash("fixture text");
+            write_shared_body(&c, path.to_str().unwrap(), "fixture text").unwrap();
+            upsert_shared_fingerprint(
+                &c,
+                path.to_str().unwrap(),
+                metadata.len(),
+                metadata_mtime_ns(&metadata),
+                &hash,
+            )
+            .unwrap();
+            scan_journal::remember(&c, &path, &stamp, false).unwrap();
+        }
+        // On Linux, observe source opens directly, without relying on atime
+        // or file permissions (the hosted test user may be privileged).
+        #[cfg(target_os = "linux")]
+        let watched = {
+            use std::os::fd::{FromRawFd, OwnedFd};
+            use std::os::unix::ffi::OsStrExt;
+            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            assert!(fd >= 0);
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            for name in &names[..2] {
+                let path = root.join(name);
+                let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+                assert!(
+                    unsafe {
+                        libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_OPEN | libc::IN_ACCESS)
+                    } >= 0
+                );
+            }
+            fs::File::from(owned)
+        };
+        let scope = Scope::new(
+            vec![root.clone()],
+            &["blocked".into()],
+            &["metadata".into()],
+            None,
+        )
+        .unwrap();
+        let mut backfill = Backfill::new(scope);
+        backfill
+            .tick(&mut c, &index.writer, &db_path, None)
+            .unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let mut buffer = [0_u8; 1024];
+            let mut watched = watched;
+            assert!(
+                matches!(watched.read(&mut buffer), Err(error) if error.kind() == ErrorKind::WouldBlock),
+                "backfill opened an excluded or metadata-only source"
+            );
+        }
+        for (name, expected) in names.into_iter().zip([false, false, true]) {
+            let path = root.join(name);
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            assert_eq!(
+                scan_journal::unchanged(&c, &path, &metadata).unwrap(),
+                expected,
+                "{name}"
+            );
+        }
+    }
 }
