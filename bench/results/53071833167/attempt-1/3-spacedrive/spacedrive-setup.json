@@ -1,0 +1,68 @@
+{
+  "track": {
+    "id": "01a2cf0a-b84c-7c03-842e-b8323be99774",
+    "root": "/home/runner/work/_temp/bench-work/corpus/cove",
+    "name": "cove",
+    "volume_uuid": "d7034726-8bd8-53ed-8668-7b5c5982c488",
+    "whole_volume": false,
+    "settings": {
+      "unfiltered": false,
+      "placement": "in_library",
+      "keep_offline_copy": true,
+      "identify_content": true,
+      "hidden": false
+    },
+    "store_path": "/home/runner/work/_temp/bench-work/3-spacedrive/sd-data/sources/01a2cf0ab84c7c03842eb8323be99774",
+    "catalog_reused": false,
+    "job_id": "865279d7-a6a2-48d3-b24c-4712338630a7"
+  },
+  "index_job": {
+    "id": "865279d7-a6a2-48d3-b24c-4712338630a7",
+    "name": "indexer",
+    "status": "completed",
+    "progress": 0.9999,
+    "created_at": "2027-01-01T02:18:36.085678674Z",
+    "started_at": "2027-01-01T02:18:36.089914165Z",
+    "completed_at": "2027-01-01T02:18:36.114150377Z",
+    "error_message": null
+  },
+  "start": [
+    "--foreground",
+    "--no-default-sources"
+  ],
+  "source": "cove",
+  "library": "Benchmark",
+  "store": "in-library",
+  "sources": [
+    {
+      "id": "01a2cf0a-b84c-7c03-842e-b8323be99774",
+      "name": "cove",
+      "data_type": "filesystem",
+      "adapter_id": null,
+      "item_count": 19,
+      "last_synced": null,
+      "status": "idle",
+      "root": "/home/runner/work/_temp/bench-work/corpus/cove",
+      "volume_uuid": "d7034726-8bd8-53ed-8668-7b5c5982c488",
+      "attached": true,
+      "volume_state": "Mounted",
+      "volume_type": "Primary",
+      "total_bytes": 697,
+      "last_seen_at": "2027-01-01T02:18:36.127756569+00:00",
+      "device_id": null,
+      "device_label": null,
+      "transfer": null,
+      "placement": "in_library",
+      "store_path": "/home/runner/work/_temp/bench-work/3-spacedrive/sd-data/sources/01a2cf0ab84c7c03842eb8323be99774",
+      "settings": {
+        "unfiltered": false,
+        "placement": "in_library",
+        "keep_offline_copy": true,
+        "identify_content": true,
+        "hidden": false
+      },
+      "offline_copy": null,
+      "awaiting_permission": []
+    }
+  ]
+}

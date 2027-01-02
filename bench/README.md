@@ -86,36 +86,120 @@ The hosted PR unit job runs the benchmark's unit and fixture smoke tests with
 `python3 -m unittest discover -s bench -p test_bench_data.py`. They do not start
 GrepMesh or Spacedrive.
 
+## Public four-column Luna benchmark
+
+[Public Luna benchmark](../.github/workflows/bench-luna.yml) runs
+`gpt-6-luna` on the **18 hard questions** from the frozen key: all mixed-source
+decoy, meaning, media and join cases. There are three fresh model conversations
+per question per column (216 trials). Prompts use `question` verbatim, not the
+machine benchmark's suggested `query`, gold answers, evidence or reach labels.
+Each trial has the same instructions, 75-second wall deadline, eight tool
+calls, nine model turns, 2,048 output tokens per turn and 20 search hits per
+call. The schedule shuffles questions consistently across columns and rotates
+column blocks between repeats. Index setup is outside the trial timer; the
+timed interval includes model requests and tool work.
+
+| ripgrep | GrepMesh | Spacedrive | GrepMesh + Spacedrive |
+| --- | --- | --- | --- |
+| Packaged `rg`: [recursive regex search and `--files` with glob](https://github.com/BurntSushi/ripgrep/blob/master/GUIDE.md). Scans all three roots. | [GrepMesh `federated_search`](../docs/search-sources.md) with only `files`; two loopback instances index only Alder and Birch. | [Spacedrive `sd search files`](https://github.com/spacedriveapp/spacedrive/blob/c73c4d4f43082f60abc30dd35fa23521d6fe9a1a/apps/cli/src/domains/search/args.rs) on the latest pinned standalone nightly, with only Cove tracked. | Same GrepMesh and roots, with the compatible pinned Spacedrive nightly connected via `search.files` for Cove. The agent may select either or both sources. |
+
+These are the machine benchmark's search entry points and version pins, not
+every command in each product. The adapter differences and source scopes are
+intentional; this is a comparison of the four published setups, not a
+same-version or same-index ablation. Search replies preserve native ordering
+and map locators to public fixture IDs. A common read-only `read_fixture` tool
+returns text or a PNG from the current setup's roots; no shell, arbitrary
+file reads, external search or additional product is exposed. OCR is off:
+the model may inspect a PNG itself. The machine benchmark's reach labels are
+not exclusions from agent scoring.
+
+### Run and repeat
+
+Use the GitHub-hosted workflow on a trusted ref; never run it on a fleet
+machine. The repository needs Actions secrets `LUNA_RESPONSES_URL` (the
+usual model proxy's full HTTPS Responses API URL ending in `/responses`) and
+`LUNA_API_KEY` (its bearer credential). The proxy must accept stateless
+Responses function calling, including image function outputs, and report
+Luna usage and model identity. A fixture-free preflight verifies the model
+and usage before fetching any tools. The native processes run in a
+loopback-only transient systemd unit; only the separate model relay has the
+proxy credential and external model access. The workflow reuses the
+checksummed native binaries from the machine benchmark, not a build. Repeat
+runs require those pinned upstream archives to remain available; the fetch
+step fails rather than substituting a newer Spacedrive binary.
+
+After the workflow is on the default branch:
+
+```sh
+gh workflow run bench-luna.yml
+gh run list --workflow bench-luna.yml
+gh run download RUN_ID -n luna-benchmark-RUN_ID-1 -D /tmp/luna-run-1
+# Same workflow commit, new model conversations; save attempt 1 first:
+gh run rerun RUN_ID
+gh run download RUN_ID -n luna-benchmark-RUN_ID-2 -D /tmp/luna-run-2
+# Offline re-render (artifact directory containing plan.json):
+python3 -B bench/run_luna.py /tmp/luna-run-1
+```
+
+Open the artifact's `table.md` for four-column solved shares, coverage, median
+input/output tokens, tool calls and elapsed time, and per-question counts.
+`trials.jsonl` is the raw **structured** log: trial status, returned per-turn
+token usage, tool attempts, result IDs in native order, source states, timing
+and scoring decisions. `plan.json`, `settings.json`, version pins and hashes
+record what was run. Free-form model text, query strings, native paths, raw
+service logs and HTTP bodies/headers are not uploaded. Queries and final
+answers are represented by SHA-256, and evidence IDs are checked against the
+public fixture before logging. This log can regenerate the table, but cannot
+reconstruct model transcripts.
+
+A solve requires a matching path or accepted factual phrase plus all required
+evidence cited and observed. For these hard cases the agent must read the
+cited evidence, including both join legs and the relevant PNG. The factual
+matcher in `luna_protocol.py` is deliberately conservative, not a semantic
+judge. An incorrect answer, abstention, malformed final answer, or exhausted
+agent limit is not solved. Setup/provider errors and unsolved attempts with
+native source failures are shown as unscored; use coverage to distinguish
+partial runs from a complete comparison. Time and call medians use scored
+trials. Call counts include rejected attempts (a ninth attempt is recorded but
+not executed). Token medians also require complete provider usage for the entire
+trial: sums of reported input/output counts across turns, including
+replayed context, not tokenizer estimates. Publish the table and structured
+artifact together only after reviewing coverage; never substitute a fixture
+or mock transcript for a Luna measurement.
+
 ## Public four-column machine benchmark
 
+See the [published reference run and its same-commit rerun](results/53071833167/README.md)
+for complete tables, raw observations, and the comparison.
+
 Run [Public machine benchmark](../.github/workflows/bench-machine.yml) via
-\`workflow_dispatch\` **after the workflow is on the default branch**:
+`workflow_dispatch` **after the workflow is on the default branch**:
 
-\`\`\`sh
+```sh
 gh workflow run bench-machine.yml
-# After attempt 1 completes, rerun the same dispatch at the same commit:
-gh run rerun RUN_ID
-# After attempt 2 completes, download each attempt separately:
+# Save attempt 1's artifact when it completes, before requesting a rerun:
 gh run download RUN_ID -n machine-benchmark-RUN_ID-1 -D /tmp/bench-run-1
+gh run rerun RUN_ID
+# Download attempt 2's artifact when it completes:
 gh run download RUN_ID -n machine-benchmark-RUN_ID-2 -D /tmp/bench-run-2
-\`\`\`
+```
 
-Open \`table.md\` in the artifact. Use the artifact directory containing that
-file for comparison (when \`gh run download\` creates a subdirectory, use the
+Open `table.md` in the artifact. Use the artifact directory containing that
+file for comparison (when `gh run download` creates a subdirectory, use the
 subdirectory):
 
-\`\`\`sh
+```sh
 python3 bench/render_machine.py FIRST_ARTIFACT --compare SECOND_ARTIFACT > comparison.json
-\`\`\`
+```
 
 Compare per-question latency medians from successful, complete replies (cold
 and warm separately) and resource medians. Failed or incomplete replies are
 counted separately. A ratio of 10× or more is a different order; zero baselines
 and unavailable measurements are explicit. Also inspect the raw ranks and
 diagnostics: timings alone are not evidence of equivalent retrieval. Commit
-the two runs' \`runner.json\`, \`versions.txt\`, digest lists, \`queries.jsonl\`,
-\`resources.jsonl\`, \`federation.jsonl\`, \`errors.jsonl\`, and \`table.md\`, plus
-the comparison, under \`bench/results/\`. Do not commit logs or binary
+the two runs' `runner.json`, `versions.txt`, digest lists, `queries.jsonl`,
+`resources.jsonl`, `federation.jsonl`, `errors.jsonl`, and `table.md`, plus
+the comparison, under `bench/results/`. Do not commit logs or binary
 archives. Do not copy the files from failed runs as if they were successful.
 
 ### Setup and comparability
@@ -127,15 +211,15 @@ archives. Do not copy the files from failed runs as if they were successful.
   finishes initial indexing before the next starts. All state is fresh and
   private to the run; no Spacedrive project writes.
 - All arms use the unchanged data and questions from answer-key commit
-  \`f796b6c\`, pass the same literal query and return at most 100 results.
+  `f796b6c`, pass the same literal query and return at most 100 results.
   The corpus is identical; source access intentionally differs as specified
   above. Ripgrep scans all three roots. GrepMesh's files source sees **only**
-  \`alder\` and \`birch\` via two loopback instances with separate indexes.
-  Spacedrive sees **only** \`cove\`. Neither single-source arm gets the other
+  `alder` and `birch` via two loopback instances with separate indexes.
+  Spacedrive sees **only** `cove`. Neither single-source arm gets the other
   arm's root as a fallback.
 - Ripgrep uses fixed-string, case-insensitive path and content matching.
-  It uses \`rg --files\` and \`rg --null-data\` for relative path matches, then
-  \`rg --files-with-matches\` for content. Both lists are path-sorted, with
+  It uses `rg --files` and `rg --null-data` for relative path matches, then
+  `rg --files-with-matches` for content. Both lists are path-sorted, with
   unique name matches before unique content-only matches, not a relevance
   model. It has no persistent index or idle process.
 - Spacedrive alone uses the newest Linux nightly identified by the upstream
@@ -146,19 +230,19 @@ archives. Do not copy the files from failed runs as if they were successful.
   The combined arm uses the earlier Linux beta verified against the adapter
   in [#216](https://github.com/megamen32/grepmesh/pull/216). Both use the
   [upstream native CLI instructions](https://github.com/spacedriveapp/spacedrive/blob/628114d17c1789bdcccabf1991c5f14793d921a4/docs/cli/linux-deployment.mdx#native-binary-deployment):
-  install as adjacent \`sd-cli\` and \`sd-daemon\`, private \`--data-dir\`, \`start --foreground
-  --no-default-sources\`, a selected library named \`Benchmark\`, and
-  \`sources track --in-library\` for just \`cove\`. The artifact records saved
-  source settings and the index job result. Standalone uses \`sd search
-  files --mode normal\` with relevance descending; combined uses the
-  unchanged GrepMesh STDIO \`search.files\` adapter. This is a fixed file
+  install as adjacent `sd-cli` and `sd-daemon`, private `--data-dir`, `start --foreground
+  --no-default-sources`, a selected library named `Benchmark`, and
+  `sources track --in-library` for just `cove`. The artifact records saved
+  source settings and the index job result. Standalone uses `sd search
+  files --mode normal` with relevance descending; combined uses the
+  unchanged GrepMesh STDIO `search.files` adapter. This is a fixed file
   retrieval comparison, not a sweep of each product's optional content,
   OCR, semantic, visual, or query-rewriting features. OCR and STT are
   disabled in GrepMesh, and no models are downloaded.
-- Versions and SHA-256 digests are recorded in \`bench/fetch_machine.sh\`.
+- Versions and SHA-256 digests are recorded in `bench/fetch_machine.sh`.
   The upstream Actions archives are public but download may require a token
   with Actions read access to that repository. The workflow tries its
-  GitHub token (or an optional \`SPACEDRIVE_ARTIFACT_READ_TOKEN\`) first, then
+  GitHub token (or an optional `SPACEDRIVE_ARTIFACT_READ_TOKEN`) first, then
   uses the public nightly.link redirect to the same pinned run archive. Both
   paths require the GitHub-published ZIP digest before extraction. These
   archives expire upstream in March 2027; preserve the verified archives before expiration to replay

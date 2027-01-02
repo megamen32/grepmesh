@@ -1,0 +1,18 @@
+{
+  "host_id": "alder",
+  "bind": "127.0.0.1:59925",
+  "root": "/home/runner/work/_temp/bench-work/corpus/alder",
+  "index_path": "/home/runner/work/_temp/bench-work/1-combined/alder/db/index.sqlite",
+  "search_job_store_root": "/home/runner/work/_temp/bench-work/1-combined/alder",
+  "ocr": {
+    "enabled": false
+  },
+  "stt": {
+    "enabled": false
+  },
+  "limits": {
+    "max_results": 100,
+    "max_response_bytes": 1048576,
+    "full_rebuild_min_free_percent": 0
+  }
+}

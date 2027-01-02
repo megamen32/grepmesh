@@ -1,5 +1,10 @@
 //! Turns a snapshot into an answer: what is in a folder, or what looks like rubbish.
-use super::{classify::Kind, snapshot::Candidate, worktrees::Verdict, Entry};
+use super::{
+    classify::{self, Kind},
+    snapshot::Candidate,
+    worktrees::Verdict,
+    Entry,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -18,6 +23,11 @@ pub struct Item {
     pub path: String,
     pub gib: f64,
     pub idle_days: i64,
+    pub allocated_bytes: Option<u64>,
+    pub files: Option<u64>,
+    pub changed: i64,
+    pub kind: String,
+    pub category: Option<Kind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<serde_json::Value>,
 }
@@ -46,15 +56,12 @@ pub fn gib(kib: u64) -> f64 {
 }
 
 fn item(candidate: &Candidate, now: i64) -> Item {
-    Item {
-        path: candidate.entry.path.clone(),
-        gib: gib(candidate.entry.kib),
-        idle_days: idle(&candidate.entry, now),
-        worktree: candidate
-            .worktree
-            .as_ref()
-            .and_then(|state| serde_json::to_value(state).ok()),
-    }
+    let mut result = plain(&candidate.entry, now);
+    result.worktree = candidate
+        .worktree
+        .as_ref()
+        .and_then(|state| serde_json::to_value(state).ok());
+    result
 }
 
 /// Biggest first: files and folders whose own name contains the text, any letter case.
@@ -74,6 +81,14 @@ fn plain(entry: &Entry, now: i64) -> Item {
         path: entry.path.clone(),
         gib: gib(entry.kib),
         idle_days: idle(entry, now),
+        allocated_bytes: entry.allocated_bytes,
+        files: entry.files,
+        changed: entry.changed,
+        kind: entry
+            .filesystem_kind
+            .clone()
+            .unwrap_or_else(|| if entry.dir { "directory" } else { "unknown" }.into()),
+        category: classify::kind(&entry.path, entry.dir),
         worktree: None,
     }
 }
@@ -147,9 +162,16 @@ pub struct Folder {
     pub path: String,
     pub gib: f64,
     pub idle_days: i64,
+    pub allocated_bytes: Option<u64>,
+    pub files: Option<u64>,
+    pub changed: i64,
+    pub kind: String,
     pub children: Vec<Item>,
-    /// Small files and children below the limit.
+    /// Allocated space not represented by the children on this page.
     pub other_gib: f64,
+    pub next_cursor: Option<String>,
+    /// Legacy snapshots lack a folder index and cannot provide subsequent pages.
+    pub pagination: &'static str,
 }
 
 /// Is this entry the folder itself or directly inside it?
@@ -157,7 +179,7 @@ pub fn is_level(path: &str, folder: &str) -> bool {
     path == folder || parent(path) == Some(folder)
 }
 
-fn parent(path: &str) -> Option<&str> {
+pub(crate) fn parent(path: &str) -> Option<&str> {
     match path.rfind('/') {
         Some(0) if path.len() > 1 => Some("/"),
         Some(index) if index > 0 => Some(&path[..index]),
@@ -169,19 +191,33 @@ fn parent(path: &str) -> Option<&str> {
 pub fn folder(entries: &[Entry], path: &str, limit: usize, now: i64) -> Option<Folder> {
     let own = entries.iter().find(|entry| entry.path == path)?;
     let mut children: Vec<&Entry> = entries.iter().filter(|entry| entry.path != path).collect();
-    children.sort_by_key(|entry| std::cmp::Reverse(entry.kib));
+    children.sort_by(|a, b| b.kib.cmp(&a.kib).then(a.path.cmp(&b.path)));
     children.truncate(limit);
+    Some(page(own, &children, now, None, "legacy_unavailable"))
+}
+
+pub fn page(
+    own: &Entry,
+    children: &[&Entry],
+    now: i64,
+    next_cursor: Option<String>,
+    pagination: &'static str,
+) -> Folder {
     let shown: u64 = children.iter().map(|entry| entry.kib).sum();
-    Some(Folder {
-        path: path.to_owned(),
-        gib: gib(own.kib),
-        idle_days: idle(own, now),
+    let own_item = plain(own, now);
+    Folder {
+        path: own.path.clone(),
+        gib: own_item.gib,
+        idle_days: own_item.idle_days,
+        allocated_bytes: own_item.allocated_bytes,
+        files: own_item.files,
+        changed: own_item.changed,
+        kind: own_item.kind,
         other_gib: gib(own.kib.saturating_sub(shown)),
-        children: children
-            .into_iter()
-            .map(|entry| plain(entry, now))
-            .collect(),
-    })
+        children: children.iter().map(|entry| plain(entry, now)).collect(),
+        next_cursor,
+        pagination,
+    }
 }
 
 #[cfg(test)]
@@ -198,6 +234,7 @@ mod tests {
                 kib,
                 changed: 0,
                 dir: true,
+                ..Default::default()
             },
             kind,
             in_use: path.contains("live"),
@@ -247,6 +284,7 @@ mod tests {
             kib,
             changed: 0,
             dir: true,
+            ..Default::default()
         };
         let all = [
             entry("/", 10 * G),
@@ -288,6 +326,7 @@ mod tests {
             kib,
             changed: 0,
             dir: false,
+            ..Default::default()
         };
         let entries = vec![one("/b", 5), one("/small", 1), one("/a", 5), one("/big", 9)];
         let found = named(entries, 3, 2 * DAY);

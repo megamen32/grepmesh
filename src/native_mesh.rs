@@ -203,9 +203,8 @@ async fn dispatch(
             limits.overall_timeout_ms = time_to_look(limits.overall_timeout_ms);
             crate::server::call_tool(&hurried, jobs, body.clone()).await
         }
-        "search_text" | "search_status" | "read_text" | "list_locations" | "list_directory" => {
-            crate::server::call_tool(local, jobs, body.clone()).await
-        }
+        "search_text" | "search_status" | "read_text" | "list_locations" | "list_directory"
+        | "disk_usage" => crate::server::call_tool(local, jobs, body.clone()).await,
         _ => anyhow::bail!("not a peer read operation"),
     }
 }
@@ -372,6 +371,23 @@ pub(crate) mod tests {
         MeshService::new(local, Topology::new(host, peers))
     }
 
+    #[tokio::test]
+    async fn dispatches_disk_usage_for_a_granted_mesh_peer() {
+        let root = tempfile::tempdir().unwrap();
+        let local = service("A", root.path(), vec![]);
+        let jobs = SearchJobs::default();
+        let grants = BTreeMap::from([("id-b".to_owned(), "B".to_owned())]);
+        let request = json!({
+            "peer": "id-b",
+            "body": {"name": "disk_usage", "arguments": {}}
+        });
+
+        let error = dispatch(&local, &jobs, &grants, request)
+            .await
+            .expect_err("empty test service has no configured disk usage roots");
+        assert!(error.to_string().contains("missing field `host`"));
+    }
+
     fn question() -> Value {
         json!({"query":"cedar_needle","hosts":["B"],"mode":"literal","limit":1000})
     }
@@ -401,6 +417,13 @@ pub(crate) mod tests {
     pub(crate) async fn machine_a(
         faults: Faults,
     ) -> ([tempfile::TempDir; 3], MeshService, SearchJobs) {
+        machine_a_with(faults, |service, _| service).await
+    }
+
+    async fn machine_a_with(
+        faults: Faults,
+        configure: fn(MeshService, &Path) -> MeshService,
+    ) -> ([tempfile::TempDir; 3], MeshService, SearchJobs) {
         let (files_a, files_b, wire) = (
             tempfile::tempdir().unwrap(),
             tempfile::tempdir().unwrap(),
@@ -425,26 +448,96 @@ pub(crate) mod tests {
         let environment = ENVIRONMENT.lock().await;
         std::env::set_var("GREPMESH_MESHD_SOCKET", &meshd);
         std::env::set_var("GREPMESH_TRUSTED_READERS", r#"{"id-a":"A"}"#);
-        let mut b = service("B", files_b.path(), vec![]);
+        let mut b = configure(service("B", files_b.path(), vec![]), files_b.path());
         let jobs_of_b = SearchJobs::default();
         attach(&mut b, jobs_of_b.clone()).await.unwrap();
         drop(environment);
 
         let url = "meshd://id-b".to_owned();
-        let mut a = service(
-            "A",
+        let mut a = configure(
+            service(
+                "A",
+                files_a.path(),
+                vec![PeerConfig {
+                    host_id: "B".into(),
+                    local_url: url.clone(),
+                    routable_url: url,
+                    gptadmin_proxy_url: None,
+                    gptadmin_relay_url: None,
+                }],
+            ),
             files_a.path(),
-            vec![PeerConfig {
-                host_id: "B".into(),
-                local_url: url.clone(),
-                routable_url: url,
-                gptadmin_proxy_url: None,
-                gptadmin_relay_url: None,
-            }],
         );
         a.native_full_access = true;
         a.mesh = b.mesh.clone();
         ([files_a, files_b, wire], a, jobs_of_b)
+    }
+
+    /// A synthetic snapshot, not a real disk scan. Each fixture node gets its own
+    /// receipt so a local answer cannot masquerade as the peer's answer.
+    fn with_disk_snapshot(service: MeshService, root: &Path) -> MeshService {
+        use crate::disk_usage::{snapshot, DiskUsageConfig, Entry, Totals};
+
+        let finished = if service.local.host_id == "A" {
+            110
+        } else {
+            220
+        };
+        let config = DiskUsageConfig {
+            roots: vec![root.to_path_buf()],
+            snapshot_dir: root.join("snapshots"),
+            ..Default::default()
+        };
+        let header = snapshot::Header::new(root, 1, finished, &Totals::default(), vec![]);
+        let entries = [Entry {
+            path: root.to_string_lossy().into_owned(),
+            kib: 4096,
+            changed: 0,
+            dir: true,
+            ..Default::default()
+        }];
+        snapshot::write(
+            &snapshot::file_for(&config.snapshot_dir, root),
+            &header,
+            &entries,
+        )
+        .unwrap();
+        service.with_disk_usage(config)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wildcard_disk_usage_crosses_native_mesh_and_keeps_partial_answers() {
+        let cases: [(Faults, bool); 2] = [
+            (|_, _| Fault::None, false),
+            (|_, _| Fault::BadGateway, true),
+        ];
+        for (faults, partial) in cases {
+            let (_files, a, _jobs_of_b) = machine_a_with(faults, with_disk_snapshot).await;
+            let answer = crate::server::call_tool(
+                &a,
+                &SearchJobs::default(),
+                json!({"name":"disk_usage", "arguments":{"host":"*"}}),
+            )
+            .await
+            .unwrap();
+            let data: Value = crate::mcp::decode_tool_result(answer).unwrap();
+            assert_eq!(data["partial"], partial, "{data}");
+            let hosts = data["hosts"].as_array().unwrap();
+            let statuses = data["host_status"].as_array().unwrap();
+            assert_eq!(hosts.len(), 2, "{data}");
+            assert_eq!(statuses.len(), 2, "{data}");
+            let host = |id: &str| hosts.iter().find(|row| row["host"] == id).unwrap();
+            let status = |id: &str| statuses.iter().find(|row| row["host_id"] == id).unwrap();
+            assert_eq!(host("A")["disks"][0]["measured"]["finished"], 110, "{data}");
+            assert_eq!(status("A")["state"], "ok");
+            if partial {
+                assert!(host("B")["error"].is_string(), "{data}");
+                assert_eq!(status("B")["state"], "failed");
+            } else {
+                assert_eq!(host("B")["disks"][0]["measured"]["finished"], 220, "{data}");
+                assert_eq!(status("B")["state"], "ok");
+            }
+        }
     }
 
     fn assert_whole(data: &Value) {
