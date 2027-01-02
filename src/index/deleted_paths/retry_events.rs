@@ -134,29 +134,40 @@ struct Candidate<'a> {
     identity: Identity,
 }
 
+fn retry_page_due(next: Option<Instant>, now: Instant) -> bool {
+    next.is_none_or(|deadline| now >= deadline)
+}
+
+fn retry_page_delay(outcome: PageOutcome) -> Duration {
+    match outcome {
+        PageOutcome::Progress(Progress::Done) => IDLE_INTERVAL,
+        PageOutcome::Progress(Progress::More) | PageOutcome::Failed => PAGE_INTERVAL,
+    }
+}
+
 impl Sweeper {
     pub(super) fn new(roots: Vec<PathBuf>) -> Self {
         Self { roots, next: None }
     }
 
     pub(super) fn tick(&mut self, index: &PersistentIndex, now: Instant) {
-        if self.next.is_some_and(|deadline| now < deadline)
+        if !retry_page_due(self.next, now)
             || index.background_io.as_ref().is_some_and(|io| io.paused())
         {
             return;
         }
-        let outcome = index
+        let result = index
             .connection()
             .and_then(|mut c| self.page(index, &mut c));
-        let delay = match outcome {
-            Ok(Progress::Done) => IDLE_INTERVAL,
-            Ok(Progress::More) => PAGE_INTERVAL,
+        let outcome = match result {
+            Ok(progress) => PageOutcome::Progress(progress),
             Err(error) => {
                 tracing::warn!(%error, "old retry retirement deferred");
-                PAGE_INTERVAL
+                PageOutcome::Failed
             }
         };
-        self.next = Some(Instant::now() + delay);
+        let finished_at = Instant::now();
+        self.next = Some(finished_at + retry_page_delay(outcome));
     }
 
     fn page(&self, index: &PersistentIndex, c: &mut Connection) -> Result<Progress, String> {
@@ -277,6 +288,31 @@ impl Sweeper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_page_is_due_at_its_deadline() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(2);
+        for (next, now, due) in [
+            (None, start, true),
+            (Some(deadline), start, false),
+            (Some(deadline), deadline, true),
+            (Some(start), deadline, true),
+        ] {
+            assert_eq!(retry_page_due(next, now), due);
+        }
+    }
+
+    #[test]
+    fn retry_page_resumes_soon_after_more_work_or_an_error() {
+        for (outcome, seconds) in [
+            (PageOutcome::Progress(Progress::More), 2),
+            (PageOutcome::Failed, 2),
+            (PageOutcome::Progress(Progress::Done), 10),
+        ] {
+            assert_eq!(retry_page_delay(outcome), Duration::from_secs(seconds));
+        }
+    }
 
     #[test]
     fn only_plain_retries_and_exact_cursor_are_eligible() {
