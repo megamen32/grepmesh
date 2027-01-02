@@ -421,3 +421,6 @@ fn missing_on_device(root: &Path, path: &Path, evidence: Evidence) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod retry_events_tests;
