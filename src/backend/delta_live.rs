@@ -58,19 +58,20 @@ pub(super) struct PinnedFile {
 }
 
 impl PinnedFile {
-    pub(super) async fn read_text(&self) -> Result<String> {
+    pub(super) async fn open_context(&self) -> Result<tokio::fs::File> {
         #[cfg(target_os = "linux")]
         {
             let handle = self.handle.clone();
             let arg = self.arg.clone();
-            // The blocking read can outlive a cancelled context future. Keep
-            // the fd pinned until the actual open and read have both finished.
-            Ok(tokio::task::spawn_blocking(move || {
-                let body = fs::read_to_string(arg);
+            // The blocking open can outlive a cancelled context future. Keep
+            // the fd pinned until the actual open has finished.
+            let file = tokio::task::spawn_blocking(move || {
+                let file = fs::File::open(arg);
                 drop(handle);
-                body
+                file
             })
-            .await??)
+            .await??;
+            Ok(tokio::fs::File::from_std(file))
         }
         #[cfg(not(target_os = "linux"))]
         {

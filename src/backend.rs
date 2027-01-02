@@ -2073,10 +2073,11 @@ const NAMED_FILES: usize = 2_000;
 
 #[path = "backend/delta_live.rs"]
 mod delta_live;
-mod live_read_budget;
-#[cfg(test)]
+mod live_context;
+#[cfg(all(test, target_os = "linux"))]
 #[path = "backend/live_context_budget_tests.rs"]
 mod live_context_budget_tests;
+mod live_read_budget;
 use delta_live::{delta_live_eligible, scan_uncovered};
 
 fn scan_order<'a, T>(
@@ -2256,6 +2257,7 @@ async fn run_live_rg_counted(
     let byte_limit = (max_output_bytes != 0).then_some(max_output_bytes);
     let mut stopped_early = false;
     let mut sent_hits = false;
+    let mut context_partial = false;
     let mut buffer = [0u8; 8192];
     let period = Duration::from_millis(25);
     let mut meter = tokio::time::interval_at(Instant::now() + period, period);
@@ -2309,7 +2311,10 @@ async fn run_live_rg_counted(
         {
             unread = 0;
             let line = pending.drain(..=line_end).collect::<Vec<_>>();
-            let hit = match search_hit_from_rg_line(
+            if context_lines != 0 {
+                read_sample.observe(read_budget);
+            }
+            let (hit, unavailable) = search_hit_from_rg_line(
                 host_id,
                 root,
                 query,
@@ -2318,25 +2323,27 @@ async fn run_live_rg_counted(
                 &line,
                 deadline,
                 pinned,
+                read_budget,
+                max_file_bytes,
             )
-            .await
-            {
-                Ok(hit) => hit,
-                Err(err) => {
-                    read_sample.observe(read_budget);
-                    terminate_child(&mut child).await;
-                    return Err(err);
-                }
-            };
+            .await;
+            context_partial |= unavailable;
             if let Some(hit) = hit {
                 sent_hits = true;
                 sender.send(hit).await.context("live search cancelled")?;
+            }
+            if read_budget.stop_reason().is_some() {
+                stopped_early = true;
+                break;
             }
         }
     }
 
     if !stopped_early && !pending.is_empty() {
-        let hit = match search_hit_from_rg_line(
+        if context_lines != 0 {
+            read_sample.observe(read_budget);
+        }
+        let (hit, unavailable) = search_hit_from_rg_line(
             host_id,
             root,
             query,
@@ -2345,20 +2352,16 @@ async fn run_live_rg_counted(
             &pending,
             deadline,
             pinned,
+            read_budget,
+            max_file_bytes,
         )
-        .await
-        {
-            Ok(hit) => hit,
-            Err(err) => {
-                read_sample.observe(read_budget);
-                terminate_child(&mut child).await;
-                return Err(err);
-            }
-        };
+        .await;
+        context_partial |= unavailable;
         if let Some(hit) = hit {
             sent_hits = true;
             sender.send(hit).await.context("live search cancelled")?;
         }
+        stopped_early |= read_budget.stop_reason().is_some();
     }
 
     // Polling alone misses short-lived inventory batches. Before wait() can
@@ -2414,6 +2417,14 @@ async fn run_live_rg_counted(
                 String::from_utf8_lossy(&stderr).trim()
             ));
         }
+    }
+    if context_partial {
+        partial = true;
+        let reason = "live match context unavailable";
+        partial_error = Some(match partial_error {
+            Some(problem) => format!("{problem}, {reason}"),
+            None => reason.into(),
+        });
     }
     let page = SearchOutcome {
         hits: Vec::new(),
@@ -2493,12 +2504,14 @@ async fn search_hit_from_rg_line(
     raw_line: &[u8],
     deadline: Instant,
     pinned: &[delta_live::PinnedFile],
-) -> Result<Option<SearchHit>> {
+    read_budget: &live_read_budget::Budget,
+    max_file_bytes: u64,
+) -> (Option<SearchHit>, bool) {
     let line = String::from_utf8_lossy(raw_line);
     let line = line.strip_suffix('\n').unwrap_or(&line);
     let line = line.strip_suffix('\r').unwrap_or(line);
     let Some((rel_path, line_no, text)) = parse_rg_line(line) else {
-        return Ok(None);
+        return (None, false);
     };
     let file = pinned.iter().find(|file| file.arg == rel_path);
     let Some(abs) = rg_result_path(
@@ -2507,7 +2520,7 @@ async fn search_hit_from_rg_line(
         file.map(|file| file.path.as_path()),
         !pinned.is_empty(),
     ) else {
-        return Ok(None);
+        return (None, false);
     };
     let remaining = deadline.saturating_duration_since(Instant::now());
     let own_line = || {
@@ -2516,15 +2529,34 @@ async fn search_hit_from_rg_line(
             text: text.to_owned(),
         }]
     };
-    let context =
+    let (context, context_partial) =
         if context_lines == 0 || crate::secret_search::is_secret_file(&abs.display().to_string()) {
-            own_line()
+            (own_line(), false)
         } else {
-            // A file that is not UTF-8 or has just gone must not end the search of the rest.
-            timeout(remaining, read_context(&abs, line_no, context_lines, file))
-                .await
-                .map_err(|_| anyhow!("rg search timed out"))?
-                .unwrap_or_else(|_| own_line())
+            // The rg line is already known. Missing or limited context cannot
+            // erase it, including when the read deadline expires.
+            match timeout(
+                remaining,
+                live_context::read_context(
+                    &abs,
+                    line_no,
+                    context_lines,
+                    file,
+                    read_budget,
+                    max_file_bytes,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(context))
+                    if context
+                        .iter()
+                        .any(|line| line.line_number == line_no && line.text == text) =>
+                {
+                    (context, false)
+                }
+                _ => (own_line(), true),
+            }
         };
     let hit = SearchHit {
         live_rg: true,
@@ -2537,7 +2569,10 @@ async fn search_hit_from_rg_line(
         ..Default::default()
     };
     let hit = hit.with_column(query, mode);
-    Ok(crate::secret_search::visible_hit(hit, query, mode))
+    (
+        crate::secret_search::visible_hit(hit, query, mode),
+        context_partial,
+    )
 }
 
 fn parse_rg_line(line: &str) -> Option<(&str, usize, &str)> {
@@ -2560,32 +2595,6 @@ fn rg_result_path(
         return inventory_path.map(Path::to_path_buf);
     }
     Some(root.join(strip_current_dir_prefix(label)))
-}
-
-async fn read_context(
-    path: &Path,
-    line_number: usize,
-    context_lines: usize,
-    pinned: Option<&delta_live::PinnedFile>,
-) -> Result<Vec<MatchLine>> {
-    // Use the display path for redaction and attribution, never to reopen a
-    // pinned result. Other search modes keep their existing context reader.
-    let text = match pinned {
-        Some(file) => file.read_text().await,
-        None => tokio::fs::read_to_string(path).await.map_err(Into::into),
-    }
-    .with_context(|| format!("read {}", path.display()))?;
-    let lines: Vec<_> = text.lines().collect();
-    let start = line_number.saturating_sub(context_lines).max(1);
-    let end = std::cmp::min(lines.len(), line_number + context_lines);
-    let mut out = Vec::new();
-    for idx in start..=end {
-        out.push(MatchLine {
-            line_number: idx,
-            text: lines[idx - 1].to_string(),
-        });
-    }
-    Ok(out)
 }
 
 fn normalize_absolute_path_any(roots: &[PathBuf], path: &Path) -> Result<PathBuf> {
