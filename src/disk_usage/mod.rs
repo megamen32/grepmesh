@@ -2,11 +2,14 @@
 //!
 //! The text index skips `node_modules`, build output and caches, which are often the
 //! biggest folders. A scan (`grepmesh-mcp --disk-usage-scan`) walks one filesystem,
-//! writes a small snapshot file, and the `disk_usage` tool only reads that file. Cloud disks
+//! writes an indexed snapshot, and the `disk_usage` tool only reads the published version. Cloud disks
 //! are listed through rclone into the same kind of file.
 //! Nothing in this module deletes anything.
+pub(crate) mod catalog;
 pub mod classify;
 pub mod cloud;
+#[cfg(unix)]
+mod local_scan;
 pub mod pace;
 pub mod query;
 #[cfg(unix)]
@@ -64,6 +67,8 @@ pub struct DiskUsageConfig {
     pub pause_io_pressure: u32,
     /// The scan gives up above this share and keeps the previous snapshot.
     pub stop_io_pressure: u32,
+    /// Per-root elapsed time before yielding with a durable checkpoint. Zero disables it.
+    pub scan_slice_seconds: u64,
 }
 
 impl DiskUsageConfig {
@@ -85,6 +90,7 @@ impl Default for DiskUsageConfig {
             min_kib: 1024,
             pause_io_pressure: 25,
             stop_io_pressure: 50,
+            scan_slice_seconds: 7200,
         }
     }
 }

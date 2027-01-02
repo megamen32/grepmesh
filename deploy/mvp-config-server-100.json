@@ -1,4 +1,8 @@
 {
+  "disk_usage": {
+    "roots": ["/srv/storage", "/"],
+    "scan_slice_seconds": 7200
+  },
   "host_id": "server-100",
   "bind": "192.168.2.100:9419",
   "local_bind": "127.0.0.1:9419",

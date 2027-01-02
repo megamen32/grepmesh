@@ -63,7 +63,7 @@ do not add broad Mac roots before measuring a complete scan.
   no build or test. For the later code candidate, prepending the installed
   build-lease and Rust toolchain directories to `PATH` selected Cargo 1.96.1.
 
-## Candidate check on server-100
+## Candidate check on server-100 (main #255 candidate)
 
 The narrow no-default-features tests ran in a transient systemd user unit
 (CPUQuota 200%, MemoryHigh 4 GiB, MemoryMax 6 GiB, swap max 1 GiB,
@@ -81,6 +81,22 @@ budget. The test target was on `/srv/storage`; its build directory was about
   passed; `--lib disk_usage::walk::tests::reports_filesystem_kind_from_observed_type`:
   one test passed.
 
-These are not a macOS build, full-feature package, deployment, big-folder
-latency measurement, or scan-time disk-load measurement. This note contains no
-successful scan-time load measurement and no five-machine acceptance claim.
+These checks predate the integration of PR #256's resumable local scanner; they
+are not a macOS build, full-feature package, deployment, big-folder latency
+measurement, or scan-time disk-load measurement.
+
+## Follow-up from the scanner implementation (2027-01-01)
+
+The repository now has resumable local catalogs and systemd/LaunchAgent rollout
+instructions at [`deploy/disk-usage`](../deploy/disk-usage/README.md). This is
+not deployed evidence. A read-only preflight reached server-44, server-88, the
+Intel Mac Mini (`mac-mini-2012.lan`), and the arm64 Mac M1. Server-44 reported
+host I/O PSI `full avg10=14.67`, `full avg60=9.69`; this was **before any new
+scan**, not an etcd-device measurement or admission to start a scan.
+Server-100's `/srv/storage` was mounted on `/dev/sda1` (ext4), but mounting it
+is not evidence of weekly coverage. No live service or peer registration was
+changed. The five-host paged latency and scan-time device/etcd measurements
+remain rollout acceptance work.
+
+This note contains no successful scan-time load measurement and no
+five-machine acceptance claim.

@@ -1,9 +1,8 @@
 //! The scan itself: measure, ask git about worktrees, save. Reads only; writes one snapshot.
 use super::{
     classify::{self, Kind},
-    cloud, pace,
+    cloud, local_scan, pace,
     snapshot::{self, Candidate, Header, WorktreeState},
-    walk,
     worktrees::{self, Verdict},
     DiskUsageConfig, Entry, Totals,
 };
@@ -13,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const UNIT_FOLDERS: &[&str] = &[
@@ -29,29 +28,35 @@ pub fn run(config: &DiskUsageConfig) -> Result<()> {
         "disk_usage.roots and disk_usage.remotes are empty"
     );
     let exclude = globs(&config.exclude_globs)?;
+    let mut local_excludes = config.exclude_globs.clone();
+    local_excludes.push(globset::escape(&config.snapshot_dir.to_string_lossy()));
+    let local_exclude = globs(&local_excludes)?;
     let named = |(name, result): (String, Result<()>)| Some(format!("{name}: {:#}", result.err()?));
     // One disk that fails must not cost the others their fresh snapshot. The clouds have a
     // thread of their own: they wait for answers and don't touch the disks.
     let failed: Vec<String> = std::thread::scope(|scope| {
-        let clouds = scope.spawn(|| {
-            let scans = config
-                .remotes
-                .iter()
-                .map(|remote| (remote.clone(), scan_cloud(config, remote, &exclude)));
-            scans.filter_map(named).collect::<Vec<_>>()
+        let clouds = (!config.remotes.is_empty()).then(|| {
+            scope.spawn(|| {
+                let scans = config
+                    .remotes
+                    .iter()
+                    .map(|remote| (remote.clone(), scan_cloud(config, remote, &exclude)));
+                scans.filter_map(named).collect::<Vec<_>>()
+            })
         });
         let disks: Vec<_> = config
             .roots
             .iter()
             .map(|root| {
                 let name = root.display().to_string();
-                (name, scan_disk(config, root, &exclude))
+                (name, scan_disk(config, root, &local_exclude))
             })
             .filter_map(named)
             .collect();
-        let clouds = clouds
-            .join()
-            .unwrap_or_else(|_| vec!["clouds: the scan crashed".into()]);
+        let clouds = clouds.map_or_else(Vec::new, |job| {
+            job.join()
+                .unwrap_or_else(|_| vec!["clouds: the scan crashed".into()])
+        });
         clouds.into_iter().chain(disks).collect()
     });
     if !failed.is_empty() {
@@ -61,13 +66,61 @@ pub fn run(config: &DiskUsageConfig) -> Result<()> {
 }
 
 fn scan_disk(config: &DiskUsageConfig, root: &Path, exclude: &GlobSet) -> Result<()> {
-    let host = Path::new(pace::HOST_PRESSURE);
-    let mut turn = || pace::wait_for_turn(host, config.pause_io_pressure, config.stop_io_pressure);
-    ensure!(turn(), "stopped: the host is busy");
-    let started = now();
-    let (entries, totals) = walk::walk(root, exclude, config.min_kib, &mut turn)?;
-    let candidates = find(&entries, &totals.git, &paths_in_use());
-    save(config, root, started, &entries, &totals, candidates)
+    let start = Instant::now();
+    let mut turn = || loop {
+        let time_left =
+            Duration::from_secs(config.scan_slice_seconds).saturating_sub(start.elapsed());
+        ensure!(
+            config.scan_slice_seconds == 0 || !time_left.is_zero(),
+            "yielded at the end of the scan slice"
+        );
+        let pressure = fs::read_to_string(pace::HOST_PRESSURE)
+            .ok()
+            .and_then(|text| pace::parse_full_avg60(&text));
+        match pace::decide(pressure, config.pause_io_pressure, config.stop_io_pressure) {
+            pace::Pace::Go => return Ok(()),
+            pace::Pace::Stop => bail!("stopped: the host is busy"),
+            pace::Pace::Pause => std::thread::sleep(if config.scan_slice_seconds == 0 {
+                Duration::from_secs(15)
+            } else {
+                time_left.min(Duration::from_secs(15))
+            }),
+        }
+    };
+    scan_disk_with(config, root, exclude, local_scan::BATCH, &mut turn)
+}
+
+fn scan_disk_with(
+    config: &DiskUsageConfig,
+    root: &Path,
+    exclude: &GlobSet,
+    batch: usize,
+    turn: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    turn()?;
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_nanos()
+        .try_into()?;
+    let mut scan = local_scan::LocalScan::open(config, root, started)?;
+    scan.walk(exclude, config.min_kib, batch, turn)?;
+    turn()?;
+    let candidates = find(
+        &scan.candidates_input(config.min_kib)?,
+        &scan.git()?,
+        &paths_in_use(),
+    );
+    let header = scan.measured(now(), config.min_kib)?;
+    scan.publish(&header, &candidates)?;
+    eprintln!(
+        "disk usage of {}: {} filesystem entries in {} s, {} candidates, {} unreadable",
+        root.display(),
+        header.seen,
+        header.finished - header.started / 1_000_000_000,
+        candidates.len(),
+        header.missing.unreadable
+    );
+    Ok(())
 }
 
 /// Small files are kept too: the list is the only way to find a cloud file by name.
@@ -436,10 +489,13 @@ mod tests {
             ..Default::default()
         };
         run(&config).unwrap();
-        let header =
-            snapshot::read_header(&snapshot::file_for(&config.snapshot_dir, &root)).unwrap();
-        let verdicts: Vec<_> = header
-            .candidates
+        let catalog = super::super::catalog::Catalog::open(&super::super::catalog::file_for(
+            &config.snapshot_dir,
+            &root,
+        ))
+        .unwrap();
+        let candidates = catalog.candidates().unwrap();
+        let verdicts: Vec<_> = candidates
             .iter()
             .map(|c| (c.kind, c.worktree.as_ref().map(|state| state.verdict)))
             .collect();
@@ -489,7 +545,7 @@ mod tests {
         let script = format!(
             "#!/bin/sh\nfor i in 1 2 3 4 5 6 7 8 9 10; do\n\
              [ -e '{}' ] && echo '[]' && exit 0\nsleep 1\ndone\nexit 3\n",
-            snapshot::file_for(&snapshot_dir, &root).display()
+            super::super::catalog::file_for(&snapshot_dir, &root).display()
         );
         fs::write(&rclone, script).unwrap();
         fs::set_permissions(&rclone, fs::Permissions::from_mode(0o755)).unwrap();
@@ -514,22 +570,90 @@ mod tests {
     }
 
     #[test]
-    fn a_scan_publishes_a_snapshot_that_the_reader_understands() {
+    fn interrupted_folder_scan_keeps_the_old_answer_and_resumes_with_paged_counts() {
+        use serde_json::json;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("disk");
         fs::create_dir_all(root.join("app/node_modules")).unwrap();
-        fs::write(root.join("app/node_modules/x"), vec![1u8; 2 << 20]).unwrap();
+        fs::create_dir_all(root.join("other")).unwrap();
+        fs::create_dir_all(root.join("excluded")).unwrap();
+        let file = root.join("app/node_modules/x");
+        fs::write(&file, vec![1u8; 2 << 20]).unwrap();
+        fs::hard_link(&file, root.join("y")).unwrap();
         let config = DiskUsageConfig {
             roots: vec![root.clone()],
             snapshot_dir: temp.path().join("out"),
+            exclude_globs: vec![root.join("excluded").display().to_string()],
             pause_io_pressure: 101,
             stop_io_pressure: 102,
             ..Default::default()
         };
+        let ask = |cursor: serde_json::Value| {
+            let question = serde_json::from_value(json!({
+                "path": root, "limit": 1, "cursor": cursor,
+            }))
+            .unwrap();
+            super::super::tool::answer(&config, &question, now()).unwrap()
+        };
         run(&config).unwrap();
-        let header =
-            snapshot::read_header(&snapshot::file_for(&config.snapshot_dir, &root)).unwrap();
-        assert_eq!(header.candidates.len(), 1);
-        assert_eq!(header.candidates[0].kind, Kind::Dependencies);
+        let old = ask(json!(null));
+        assert_eq!(old["folder"]["file_count"], 2);
+        use std::os::unix::fs::MetadataExt;
+        let expected_blocks: u64 = [
+            &root,
+            &root.join("app"),
+            &root.join("app/node_modules"),
+            &root.join("other"),
+            &file,
+        ]
+        .iter()
+        .map(|path| fs::metadata(path).unwrap().blocks())
+        .sum();
+        assert_eq!(old["folder"]["allocated_bytes"], expected_blocks * 512);
+        assert_eq!(old["measured"]["missing"]["excluded"], 1);
+        assert_eq!(old["measured"]["missing"]["mount_boundaries"], 0);
+        let cursor = old["folder"]["next_cursor"].clone();
+        assert!(!cursor.is_null());
+        let next = ask(cursor);
+        assert_ne!(
+            old["folder"]["children"][0]["path"],
+            next["folder"]["children"][0]["path"]
+        );
+        assert!(old["folder"]["children"][0]["allocated_bytes"].is_u64());
+        assert!(old["folder"]["children"][0]["last_change_unix"].is_i64());
+        assert!(old["folder"]["children"][0]["kind"].is_string());
+
+        let exclude = globs(&config.exclude_globs).unwrap();
+        let mut turns = 0;
+        assert!(scan_disk_with(&config, &root, &exclude, 1, &mut || {
+            turns += 1;
+            ensure!(turns <= 3, "interrupted test scan");
+            Ok(())
+        })
+        .is_err());
+        let working =
+            super::super::catalog::file_for(&config.snapshot_dir, &root).with_extension("partial");
+        let started: i64 = rusqlite::Connection::open(&working)
+            .unwrap()
+            .query_row("SELECT started FROM progress", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            ask(json!(null))["measured"]["started_at_unix"],
+            old["measured"]["started_at_unix"]
+        );
+        run(&config).unwrap();
+        let catalog = super::super::catalog::Catalog::open(&super::super::catalog::file_for(
+            &config.snapshot_dir,
+            &root,
+        ))
+        .unwrap();
+        assert_eq!(catalog.header().unwrap().started, started);
+        let resumed = ask(json!(null));
+        assert_eq!(resumed["folder"]["file_count"], 2);
+        assert_eq!(
+            resumed["folder"]["allocated_bytes"],
+            old["folder"]["allocated_bytes"]
+        );
+        assert!(!working.exists());
     }
 }

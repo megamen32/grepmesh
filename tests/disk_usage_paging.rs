@@ -4,6 +4,7 @@
 // and pages never repeat or silently stop at the first page.
 use globset::GlobSet;
 use grepmesh::disk_usage::{snapshot, tool, walk, DiskUsageConfig};
+use serde_json::Value;
 use std::{
     collections::BTreeSet,
     fs,
@@ -58,8 +59,8 @@ fn folders_report_allocated_space_file_counts_and_bounded_pages() {
         snapshot::read_entries(&snapshot::file_for(&config.snapshot_dir, &root), |_| true).unwrap();
     assert_eq!(legacy_rows.len(), entries.len()); // old readers still accept these rows
 
-    let mut cursor = None;
-    let mut first_cursor = None;
+    let mut cursor: Option<Value> = None;
+    let mut first_cursor: Option<Value> = None;
     let mut names = BTreeSet::new();
     loop {
         let reply = tool::answer(
@@ -88,7 +89,9 @@ fn folders_report_allocated_space_file_counts_and_bounded_pages() {
             }
             assert!(names.insert(child["path"].as_str().unwrap().to_owned()));
         }
-        cursor = reply["folder"]["next_cursor"].as_str().map(str::to_owned);
+        cursor = reply["folder"]["next_cursor"]
+            .as_str()
+            .map(|cursor| Value::String(cursor.to_owned()));
         if first_cursor.is_none() {
             first_cursor = cursor.clone();
         }
