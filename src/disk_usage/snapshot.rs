@@ -34,6 +34,8 @@ pub struct Header {
     pub finished: i64,
     pub seen: u64,
     pub unreadable: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<super::ScanCoverage>,
     pub candidates: Vec<Candidate>,
     /// Identifies the matching folder index; absent in legacy snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -54,6 +56,7 @@ impl Header {
             finished,
             seen: totals.seen,
             unreadable: totals.unreadable,
+            coverage: totals.coverage,
             candidates,
             generation: None,
         }

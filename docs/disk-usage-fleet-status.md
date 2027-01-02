@@ -3,13 +3,12 @@
 Status at 2027-01-01 14:30 UTC: **not complete**. These are observations,
 not a scanner rollout or a substitute for the acceptance test.
 
-A subsequent code candidate adds generation-bound indexed folder pages and
-local file counts; it does not add interrupted-walk recovery or deploy the
-candidate. None of the five-machine acceptance or scan-load results below
-should be inferred from that code change. Existing first-page access by
-non-owner credentials still needs a caller-scoped private-path review; the new
-cursor requires owner or trusted-peer credentials. Do not treat this partial change as a
-fleet-ready authorization or rollout.
+The scanner candidate now builds on the indexed folder pages from #255.
+The scanner checkpoints the walk in a private SQLite database and keeps
+serving the previous published snapshot while it resumes. The candidate is
+not deployed. Existing first-page access by non-owner credentials still
+needs a caller-scoped private-path review; the cursor continues to require
+owner or trusted-peer credentials.
 
 | Target | Observed `disk_usage` result from server-100 |
 | --- | --- |
@@ -84,3 +83,13 @@ budget. The test target was on `/srv/storage`; its build directory was about
 These are not a macOS build, full-feature package, deployment, big-folder
 latency measurement, or scan-time disk-load measurement. This note contains no
 successful scan-time load measurement and no five-machine acceptance claim.
+
+## 2027-01-02 server-100 rollout preflight
+
+\`findmnt --mountpoint /srv/storage\` confirmed a separate ext4 mount on
+\`/dev/sda1\`. The API still ran the previous native binary with CPU 1600%,
+MemoryHigh 8 GiB and MemoryMax 10 GiB. Its state directory was owned by the
+effective service user, \`roomhacker\`. No new package, unit, scan or route was
+activated. The published v0.2.38 artifacts predate this change. The
+five-host ages, large-folder page time and scan-time disk load remain open;
+the earlier latency and server-44 baseline above are not acceptance results.

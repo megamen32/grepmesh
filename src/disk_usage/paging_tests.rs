@@ -1,9 +1,7 @@
-#![cfg(unix)]
-
 // One real scan-to-answer path: small files count, allocated blocks are retained,
 // and pages never repeat or silently stop at the first page.
+use super::{snapshot, tool, walk, DiskUsageConfig};
 use globset::GlobSet;
-use grepmesh::disk_usage::{snapshot, tool, walk, DiskUsageConfig};
 use std::{
     collections::BTreeSet,
     fs,
@@ -23,7 +21,33 @@ fn folders_report_allocated_space_file_counts_and_bounded_pages() {
     fs::write(root.join("tiny2"), b"y").unwrap();
     symlink("alpha", root.join("shortcut")).unwrap();
 
-    let (entries, totals) = walk::walk(&root, &GlobSet::empty(), 0, &mut || true).unwrap();
+    let config = DiskUsageConfig {
+        roots: vec![root.clone()],
+        snapshot_dir: snapshots,
+        min_kib: 0,
+        ..Default::default()
+    };
+    let _lock = walk::lock(&config.snapshot_dir).unwrap();
+    let mut turns = 0;
+    let interrupted = walk::build(&config, &root, &GlobSet::empty(), 10, 1, &mut || {
+        turns += 1;
+        turns == 1
+    });
+    assert!(interrupted.is_err());
+    let question = tool::Question {
+        path: Some(root.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let pending = tool::answer(&config, &question, 15).unwrap();
+    assert!(pending["measured"]["age_seconds"].is_null());
+    assert_eq!(pending["measured"]["missing"]["scan_pending"], true);
+    // The cut committed the root listing. This name should not be re-statted.
+    fs::remove_file(root.join("tiny2")).unwrap();
+    let completed = walk::build(&config, &root, &GlobSet::empty(), 16, 1, &mut || true).unwrap();
+    assert_eq!(completed.started, 10);
+    assert_eq!(completed.finish_at(20).unwrap(), 20);
+    assert_eq!(completed.finish_at(21).unwrap(), 20);
+    let (entries, totals) = completed.entries(config.min_kib).unwrap();
     let own = entries
         .iter()
         .find(|entry| entry.path == root.to_string_lossy())
@@ -40,12 +64,6 @@ fn folders_report_allocated_space_file_counts_and_bounded_pages() {
     assert_eq!(alpha.allocated_bytes, Some(blocks * 512));
     assert_eq!(alpha.files, Some(1));
 
-    let config = DiskUsageConfig {
-        roots: vec![root.clone()],
-        snapshot_dir: snapshots,
-        min_kib: 0,
-        ..Default::default()
-    };
     let header = snapshot::Header::new(&root, 10, 20, &totals, vec![]);
     snapshot::write(
         &snapshot::file_for(&config.snapshot_dir, &root),
@@ -53,6 +71,11 @@ fn folders_report_allocated_space_file_counts_and_bounded_pages() {
         &entries,
     )
     .unwrap();
+
+    completed.clear().unwrap();
+    assert!(!walk::pending(&config.snapshot_dir, &root));
+    // A replacement may be pending without making the old generation unreadable.
+    assert!(walk::build(&config, &root, &GlobSet::empty(), 25, 1, &mut || false).is_err());
 
     let legacy_rows =
         snapshot::read_entries(&snapshot::file_for(&config.snapshot_dir, &root), |_| true).unwrap();
@@ -74,6 +97,8 @@ fn folders_report_allocated_space_file_counts_and_bounded_pages() {
         )
         .unwrap();
         assert_eq!(reply["measured"]["finished"], 20);
+        assert_eq!(reply["measured"]["age_seconds"], 10);
+        assert_eq!(reply["measured"]["missing"]["scan_pending"], true);
         assert_eq!(reply["folder"]["files"], 4);
         let children = reply["folder"]["children"].as_array().unwrap();
         assert!(children.len() <= 1);

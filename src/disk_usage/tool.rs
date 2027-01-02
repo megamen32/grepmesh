@@ -56,11 +56,14 @@ fn root_of<'a>(roots: &'a [PathBuf], path: &str) -> Option<&'a PathBuf> {
 }
 
 pub fn answer(config: &DiskUsageConfig, question: &Question, now: i64) -> Result<Value> {
-    ensure!(
-        !config.roots.is_empty() || !config.remotes.is_empty(),
-        "this host has no disk_usage.roots or remotes in its config"
-    );
     let roots = config.all_roots();
+    if roots.is_empty() {
+        return Ok(json!({
+            "disks": [], "folder": null,
+            "measured": {"age_seconds": null, "hours_ago": null,
+                         "missing": {"snapshot": true, "unconfigured": true}},
+        }));
+    }
     let limit = question.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let path = question.path.as_deref().map(tidy);
     ensure!(
@@ -74,7 +77,13 @@ pub fn answer(config: &DiskUsageConfig, question: &Question, now: i64) -> Result
         let root =
             root_of(&roots, path).ok_or_else(|| anyhow!("{path} is outside the measured roots"))?;
         let file = snapshot::file_for(&config.snapshot_dir, root);
-        let header = read_header(&file, root)?;
+        let Some(header) = read_header(&file)? else {
+            ensure!(
+                question.cursor.is_none(),
+                "no completed snapshot; request the first page after scanning"
+            );
+            return Ok(json!({"measured": missing(config, root), "folder": null}));
+        };
         let folder = if let Some(generation) = &header.generation {
             let page =
                 snapshot_index::page(&file, generation, path, question.cursor.as_deref(), limit)?;
@@ -93,7 +102,9 @@ pub fn answer(config: &DiskUsageConfig, question: &Question, now: i64) -> Result
                 )
             })?
         };
-        return Ok(json!({"measured": measured(&header, now), "folder": folder}));
+        return Ok(
+            json!({"measured": measured(&header, now, scan_pending(config, root)), "folder": folder}),
+        );
     }
     let filter = query::Filter {
         kind: question.kind,
@@ -104,11 +115,13 @@ pub fn answer(config: &DiskUsageConfig, question: &Question, now: i64) -> Result
     let disks: Vec<Value> = roots
         .iter()
         .map(
-            |root| match read_header(&snapshot::file_for(&config.snapshot_dir, root), root) {
-                Ok(header) => json!({
-                    "measured": measured(&header, now),
+            |root| match read_header(&snapshot::file_for(&config.snapshot_dir, root)) {
+                Ok(Some(header)) => json!({
+                    "measured": measured(&header, now, scan_pending(config, root)),
                     "rubbish": query::rubbish(&header.candidates, &filter, now),
                 }),
+                Ok(None) => json!({"root": root, "measured": missing(config, root),
+                                  "error": "no snapshot yet, run --disk-usage-scan"}),
                 Err(error) => json!({"root": root, "error": error.to_string()}),
             },
         )
@@ -144,13 +157,16 @@ fn find(
     let one = one.transpose()?;
     let search = |root: &PathBuf| -> Result<Value> {
         let file = snapshot::file_for(&config.snapshot_dir, root);
-        let header = read_header(&file, root)?;
+        let Some(header) = read_header(&file)? else {
+            return Ok(json!({"root": root, "measured": missing(config, root),
+                            "error": "no snapshot yet, run --disk-usage-scan"}));
+        };
         let entries = snapshot::read_entries(&file, |entry| {
             query::has_name(&entry.path, &name)
                 && inside.is_none_or(|folder| classify::is_inside(&entry.path, folder))
         })?;
         Ok(json!({
-            "measured": measured(&header, now),
+            "measured": measured(&header, now, scan_pending(config, root)),
             "count": entries.len(),
             "found": query::named(entries, limit, now),
         }))
@@ -165,16 +181,43 @@ fn find(
     Ok(json!({"disks": disks}))
 }
 
-fn read_header(file: &Path, root: &Path) -> Result<snapshot::Header> {
-    snapshot::read_header(file).with_context(|| {
-        format!(
-            "no snapshot of {} yet, run --disk-usage-scan",
-            root.display()
-        )
+fn read_header(file: &Path) -> Result<Option<snapshot::Header>> {
+    match snapshot::read_header(file) {
+        Ok(header) => Ok(Some(header)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => {
+            Err(error).with_context(|| format!("reading disk snapshot {}", file.display()))
+        }
+    }
+}
+
+fn scan_pending(config: &DiskUsageConfig, root: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        config.roots.iter().any(|local| local == root)
+            && super::walk::pending(&config.snapshot_dir, root)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (config, root);
+        false
+    }
+}
+
+fn missing(config: &DiskUsageConfig, root: &Path) -> Value {
+    json!({
+        "root": root, "age_seconds": null, "hours_ago": null,
+        "missing": {"snapshot": true, "scan_pending": scan_pending(config, root)},
     })
 }
 
-fn measured(header: &snapshot::Header, now: i64) -> Value {
+fn measured(header: &snapshot::Header, now: i64, scan_pending: bool) -> Value {
     json!({
         "root": header.root,
         "started": header.started,
@@ -184,6 +227,9 @@ fn measured(header: &snapshot::Header, now: i64) -> Value {
         "unreadable_folders": header.unreadable,
         "missing": {
             "unreadable_directories": header.unreadable,
+            "scan_pending": scan_pending,
+            "excluded_count": header.coverage.map(|coverage| coverage.excluded),
+            "other_filesystems_count": header.coverage.map(|coverage| coverage.other_filesystems),
             "small_entries": "entries below the scan threshold are not listed",
             "other_filesystems": "separate filesystems require their own configured root",
             "excluded_entries": "configured exclusions are not listed",

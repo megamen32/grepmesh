@@ -28,6 +28,7 @@ pub fn run(config: &DiskUsageConfig) -> Result<()> {
         !config.roots.is_empty() || !config.remotes.is_empty(),
         "disk_usage.roots and disk_usage.remotes are empty"
     );
+    let _lock = walk::lock(&config.snapshot_dir)?;
     let exclude = globs(&config.exclude_globs)?;
     let named = |(name, result): (String, Result<()>)| Some(format!("{name}: {:#}", result.err()?));
     // One disk that fails must not cost the others their fresh snapshot. The clouds have a
@@ -63,11 +64,13 @@ pub fn run(config: &DiskUsageConfig) -> Result<()> {
 fn scan_disk(config: &DiskUsageConfig, root: &Path, exclude: &GlobSet) -> Result<()> {
     let host = Path::new(pace::HOST_PRESSURE);
     let mut turn = || pace::wait_for_turn(host, config.pause_io_pressure, config.stop_io_pressure);
-    ensure!(turn(), "stopped: the host is busy");
-    let started = now();
-    let (entries, totals) = walk::walk(root, exclude, config.min_kib, &mut turn)?;
+    let done = walk::build(config, root, exclude, now(), 128, &mut turn)?;
+    let finished = done.finish_at(now())?;
+    let (entries, totals) = done.entries(config.min_kib)?;
     let candidates = find(&entries, &totals.git, &paths_in_use());
-    save(config, root, started, &entries, &totals, candidates)
+    let header = Header::new(root, done.started, finished, &totals, candidates);
+    save(config, root, &header, &entries)?;
+    done.clear()
 }
 
 /// Small files are kept too: the list is the only way to find a cloud file by name.
@@ -76,30 +79,23 @@ fn scan_cloud(config: &DiskUsageConfig, remote: &str, exclude: &GlobSet) -> Resu
     let (entries, totals) = cloud::list(&config.rclone, remote, exclude)?;
     let candidates = cloud::candidates(&entries, config.min_kib);
     let root = PathBuf::from(cloud::root(remote));
-    save(config, &root, started, &entries, &totals, candidates)
+    let header = Header::new(&root, started, now(), &totals, candidates);
+    save(config, &root, &header, &entries)
 }
 
-fn save(
-    config: &DiskUsageConfig,
-    root: &Path,
-    started: i64,
-    entries: &[Entry],
-    totals: &Totals,
-    candidates: Vec<Candidate>,
-) -> Result<()> {
-    let header = Header::new(root, started, now(), totals, candidates);
+fn save(config: &DiskUsageConfig, root: &Path, header: &Header, entries: &[Entry]) -> Result<()> {
     snapshot::write(
         &snapshot::file_for(&config.snapshot_dir, root),
-        &header,
+        header,
         entries,
     )?;
     eprintln!(
         "disk usage of {}: {} files and folders in {} s, {} candidates, {} unreadable",
         root.display(),
-        totals.seen,
-        header.finished - started,
+        header.seen,
+        header.finished - header.started,
         header.candidates.len(),
-        totals.unreadable
+        header.unreadable
     );
     Ok(())
 }
