@@ -547,7 +547,7 @@ fn transient_missing(
 
 // The same state check is used for the transient sweep and the confirmed
 // missing-ancestor retry. It never reads file bodies or scans indexed paths.
-const UNINDEXED_EVENT: &str =
+pub(super) const UNINDEXED_EVENT: &str =
     "AND NOT EXISTS(SELECT 1 FROM grepmesh_extraction_cache WHERE path=grepmesh_events.path)
     AND NOT EXISTS(SELECT 1 FROM grepmesh_document_rows WHERE path=grepmesh_events.path)
     AND NOT EXISTS(SELECT 1 FROM grepmesh_path_bodies WHERE path=grepmesh_events.path)
@@ -629,7 +629,11 @@ fn missing_ancestor_root(root: &Path, path: &Path) -> Option<(u64, u64)> {
 /// path-prefix lookup and executes under the same writer transaction as the
 /// versioned event acknowledgement.
 #[cfg(unix)]
-fn subtree_has_evidence(c: &Connection, root: &Path, path: &Path) -> rusqlite::Result<bool> {
+pub(super) fn subtree_has_evidence(
+    c: &Connection,
+    root: &Path,
+    path: &Path,
+) -> rusqlite::Result<bool> {
     let name = path
         .to_str()
         .ok_or_else(|| rusqlite::Error::InvalidPath(path.to_owned()))?;
