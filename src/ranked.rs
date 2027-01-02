@@ -262,11 +262,16 @@ impl LocalBackend {
             match result {
                 Ok(Some(crate::index::RankedIndexVisit::Complete)) => {}
                 Ok(Some(crate::index::RankedIndexVisit::Limited { incomplete })) => {
-                    outcome.partial |= incomplete;
+                    outcome.partial = true;
                     outcome.truncated = true;
                     outcome
                         .warnings
                         .push("ranked index read budget reached".into());
+                    if incomplete {
+                        outcome
+                            .warnings
+                            .push("some ranked indexed documents could not be verified".into());
+                    }
                 }
                 Ok(Some(crate::index::RankedIndexVisit::Incomplete)) => {
                     outcome.partial = true;

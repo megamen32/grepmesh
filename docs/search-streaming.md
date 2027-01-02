@@ -34,7 +34,8 @@ and marks them `truncated`; database failures are still reported as partial.
 On Linux, local ripgrep children share a roughly 1 GiB read allowance per
 search, including short batches. The allowance is sampled (`rchar`, with
 mmap disabled), so in-flight reads can overshoot; it is not a block-device
-quota. Other platforms retain the existing ripgrep time and output limits.
+quota. If a counter cannot be sampled, the local ripgrep scans stop and
+report partial coverage instead of treating those reads as zero. Other platforms retain the existing ripgrep time and output limits.
 Neither allowance limits remote index or peer reads.
 
 The live lane searches recently changed files independently. Ripgrep starts

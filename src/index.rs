@@ -5277,11 +5277,7 @@ impl IndexManager {
             },
             &mut body_complete,
         );
-        let visited = match visited {
-            _ if parse_deadline => Ok(false),
-            Err(error) if budget.stopped() || error == "indexed search deadline" => Ok(false),
-            visited => visited,
-        };
+        let visited = search_read_budget::classify_visit(visited, parse_deadline, budget.stopped());
         let cut = hits.len() + service.len() > limit || service_full.get();
         hits.extend(service);
         hits.truncate(limit);
@@ -5294,14 +5290,18 @@ impl IndexManager {
                 });
             }
         }
-        match visited {
-            Err(problem) if hits.is_empty() => Err(problem),
-            visited => Ok(Some(IndexedSearch {
-                hits,
-                truncated: cut || visited == Ok(false),
-                problem: visited.err(),
-            })),
-        }
+        use search_read_budget::Visit;
+        let (truncated, problem) = match visited {
+            Visit::Finished { complete } => (cut || !complete, None),
+            Visit::Limited => (true, Some("indexed search budget reached".into())),
+            Visit::Failed(problem) if hits.is_empty() => return Err(problem),
+            Visit::Failed(problem) => (cut, Some(problem)),
+        };
+        Ok(Some(IndexedSearch {
+            hits,
+            truncated,
+            problem,
+        }))
     }
 
     pub fn candidate_paths(&self, query: &str, root: &Path) -> Option<Vec<PathBuf>> {

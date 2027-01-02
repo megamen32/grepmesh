@@ -210,6 +210,9 @@ pub(super) async fn scan_uncovered(
     sender: tokio::sync::mpsc::Sender<SearchHit>,
     mut coverage_receiver: tokio::sync::oneshot::Receiver<Option<LiveIndexCoverage>>,
 ) -> Result<SearchOutcome> {
+    if let Some(stop) = read_budget.stop_reason() {
+        return Ok(stop.mark(SearchOutcome::default()));
+    }
     let root_handle = match pin_root(root) {
         Ok(handle) => Arc::new(handle),
         Err(error) if tree_fallback_for_pin_error(error.raw_os_error()) => {
@@ -276,11 +279,8 @@ pub(super) async fn scan_uncovered(
     let mut remaining = max_output_bytes;
     let mut result = SearchOutcome::default();
     loop {
-        if read_budget.exhausted() {
-            return Ok(SearchOutcome {
-                truncated: true,
-                ..result
-            });
+        if let Some(stop) = read_budget.stop_reason() {
+            return Ok(stop.mark(result));
         }
         let mut paths = Vec::new();
         let mut bytes = 0;
@@ -370,15 +370,12 @@ pub(super) async fn scan_uncovered(
                 )
                 .await?;
                 remaining = remaining.saturating_sub(read);
+                if read_budget.stop_reason().is_some() && page.truncated {
+                    return Ok(page);
+                }
                 if page.partial {
                     result.partial = true;
-                    result.partial_error = page.partial_error;
-                }
-                if read_budget.exhausted() {
-                    return Ok(SearchOutcome {
-                        truncated: true,
-                        ..result
-                    });
+                    result.partial_error = page.partial_error.clone();
                 }
                 if page.truncated || (max_output_bytes != 0 && remaining == 0) {
                     return Ok(SearchOutcome {

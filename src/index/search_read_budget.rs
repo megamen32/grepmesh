@@ -16,6 +16,27 @@ impl Stop {
     }
 }
 
+/// A visit that met a time/read budget is not a failed query, even with no hits.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Visit {
+    Finished { complete: bool },
+    Limited,
+    Failed(String),
+}
+
+pub(super) fn classify_visit(
+    visited: Result<bool, String>,
+    parse_deadline: bool,
+    budget_stopped: bool,
+) -> Visit {
+    match visited {
+        _ if parse_deadline => Visit::Limited,
+        Err(error) if budget_stopped || error == "indexed search deadline" => Visit::Limited,
+        Err(error) => Visit::Failed(error),
+        Ok(complete) => Visit::Finished { complete },
+    }
+}
+
 fn reached(now: Instant, deadline: Instant, before: u32, current: u32, pages: u32) -> bool {
     now >= deadline || current.wrapping_sub(before) >= pages
 }
@@ -68,6 +89,28 @@ pub(super) fn install(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn classify_complete_hit_limited_budget_limited_and_failed_visits() {
+        for (visited, parse_late, budget_stopped, expected) in [
+            (Ok(true), false, false, Visit::Finished { complete: true }),
+            (Ok(false), false, false, Visit::Finished { complete: false }),
+            (Ok(false), true, false, Visit::Limited),
+            (Err("interrupted"), false, true, Visit::Limited),
+            (Err("indexed search deadline"), false, false, Visit::Limited),
+            (
+                Err("malformed row"),
+                false,
+                false,
+                Visit::Failed("malformed row".into()),
+            ),
+        ] {
+            assert_eq!(
+                classify_visit(visited.map_err(str::to_owned), parse_late, budget_stopped),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn page_budget_counts_this_page_not_the_connections_lifetime() {
