@@ -915,6 +915,13 @@ const INDEXED_BODY_QUESTION: &str = "SELECT f.rowid,COALESCE(d.path,p.path)
        ON p.content_hash=b.content_hash AND (p.path=?2 OR (p.path>=?3 AND p.path<?4))
      WHERE f.body MATCH ?1 AND (d.path IS NOT NULL OR p.path IS NOT NULL)";
 
+/// This internal-content FTS5 table stores `(id, c0=path, c1=body)` in its
+/// content table. On a regular SQLite column, octet_length can get the byte
+/// length from the record header without fetching overflow pages. Through
+/// the virtual column accessor, even a rejected body is read in full.
+const INDEXED_BODY_WITHIN_LIMIT: &str =
+    "SELECT c1 FROM grepmesh_documents_content WHERE id=?1 AND octet_length(c1)<=?2";
+
 /// Filename misses read only the covering path indexes. The scalar lookups
 /// in SELECT run only for names that survive the substring filter.
 const INDEXED_PATH_QUESTION: &str = "SELECT
@@ -3130,8 +3137,8 @@ impl PersistentIndex {
                 }
             }
         }
-        let mut body = connection.prepare(
-            "SELECT body FROM grepmesh_documents WHERE rowid=?1 AND length(CAST(body AS BLOB))<=?2")
+        let mut body = connection
+            .prepare(INDEXED_BODY_WITHIN_LIMIT)
             .map_err(|e| e.to_string())?;
         let recent_count = queries.len() - normal_queries;
         // Reads one file and shows it; false ends the search.
@@ -5013,29 +5020,24 @@ impl IndexManager {
         let result = (|| {
             let mut seen = BTreeSet::new();
             let mut bytes = 0usize;
-            let mut body = connection.prepare("SELECT body FROM grepmesh_documents WHERE rowid=?1 AND length(CAST(body AS BLOB))<=?2").map_err(|e| e.to_string())?;
+            let mut body = connection
+                .prepare(INDEXED_BODY_WITHIN_LIMIT)
+                .map_err(|e| e.to_string())?;
             let words = ranked_plan::words(terms);
             let mut scopes = Vec::new();
             for root in roots {
                 if indexed_root_has_documents(&connection, root)? {
                     let scope = ranked_plan::Scope::new(&root.to_string_lossy());
                     let named = ranked_plan::named_files(&connection, &words, &scope, &positive)?;
-                    scopes.push((root, scope, named));
+                    scopes.push(ranked_plan::ScopedRoot { root, scope, named });
                 }
             }
             let mut found = 0usize;
-            let questions = ranked_plan::ROUNDS
-                .iter()
-                .flat_map(|round| scopes.iter().map(move |scope| (*round, scope)));
-            for (round, (root, scope, named)) in questions {
-                let (sql, arguments) = match named {
-                    Some(named) if round == ranked_plan::Round::AllWords => named.clone(),
-                    Some(_) => continue,
-                    None if round.is_needed(words.len(), found, limit) => {
-                        ranked_plan::question(round, &words, scope)
-                    }
-                    None => continue,
-                };
+            for question in ranked_plan::questions(&words, scopes) {
+                if !question.round.is_needed(words.len(), found, limit) {
+                    continue;
+                }
+                let (sql, arguments) = question.sql;
                 let mut statement = connection.prepare(&sql).map_err(|e| e.to_string())?;
                 let mut rows = statement
                     .query(rusqlite::params_from_iter(arguments))
@@ -5048,6 +5050,16 @@ impl IndexManager {
                     }
                     let id: i64 = row.get(0).map_err(|e| e.to_string())?;
                     let path = PathBuf::from(row.get::<_, String>(1).map_err(|e| e.to_string())?);
+                    let root = if let [root] = question.roots.as_slice() {
+                        *root
+                    } else {
+                        let ordinal: usize = row.get(2).map_err(|e| e.to_string())?;
+                        question
+                            .roots
+                            .get(ordinal)
+                            .copied()
+                            .ok_or("invalid ranked root ordinal")?
+                    };
                     let relative = path.strip_prefix(root).unwrap_or(&path);
                     let matches = |set: &GlobSet| set.is_match(&path) || set.is_match(relative);
                     if !path.starts_with(root)
