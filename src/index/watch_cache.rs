@@ -265,14 +265,27 @@ mod tests {
 
         // A real user change between discovery and the save must not receive the
         // new stamp. A later successful enumeration can repair that stale entry.
+        let old_metadata = fs::symlink_metadata(&root).unwrap();
         let new_file = root.join("new.txt");
         fs::write(&new_file, "more").unwrap();
         set_directory_time(SystemTime::UNIX_EPOCH + Duration::from_secs(30));
         loaded.save(&index, &io).unwrap();
         let mut loaded = WatchCache::load(&index, &io);
+        // Replay the original fingerprint to model a cache replacement in the
+        // same filesystem timestamp tick. Once stale, this entry must not be
+        // accepted even when a later stat happens to match its old fingerprint.
+        assert!(loaded.unchanged(&root, &old_metadata).is_none());
         assert!(loaded
             .unchanged(&root, &fs::symlink_metadata(&root).unwrap())
             .is_none());
+
+        // Simulate aliasing even before the cache write: the observed stamp
+        // matches, but an added file is missing from the recorded listing.
+        let aliased_metadata = fs::symlink_metadata(&root).unwrap();
+        loaded.record(root.clone(), &aliased_metadata, entries);
+        loaded.save(&index, &io).unwrap();
+        let mut loaded = WatchCache::load(&index, &io);
+        assert!(loaded.unchanged(&root, &aliased_metadata).is_none());
 
         // An interrupted/corrupt cache is discarded, never trusted as coverage.
         fs::write(path_for(&index), b"not JSON").unwrap();
