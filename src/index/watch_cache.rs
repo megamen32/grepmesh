@@ -99,20 +99,25 @@ impl WatchCache {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        // If the cache lives inside a watched directory, creating the temporary
-        // file and persisting it changes that directory's stamp. Only a listing
-        // still current before this write can be considered for restamping.
+        // Creating and persisting the temporary file changes its parent stamp.
+        // Omit the parent's listing from the first write: an old fingerprint
+        // can recur in the same filesystem timestamp tick, so leaving an
+        // invalidated listing serialized with that stamp is unsafe.
         io.metadata();
         let mut parents = BTreeSet::from([parent.to_path_buf()]);
         parents.extend(fs::canonicalize(parent).ok());
-        parents.retain(|dir| {
-            self.listings.get(dir).is_some_and(|listing| {
-                io.metadata();
-                fs::symlink_metadata(dir).is_ok_and(|meta| {
-                    meta.is_dir() && scan_journal::fingerprint(&meta) == listing.stamp
-                })
-            })
-        });
+        let mut candidates = Vec::new();
+        for dir in parents {
+            let Some(listing) = self.listings.remove(&dir) else {
+                continue;
+            };
+            io.metadata();
+            if fs::symlink_metadata(&dir).is_ok_and(|meta| {
+                meta.is_dir() && reusable(&dir, &scan_journal::fingerprint(&meta), &listing)
+            }) {
+                candidates.push((dir, listing));
+            }
+        }
         let mut temp = tempfile::Builder::new()
             .prefix(".grepmesh-watch-dirs-")
             .tempfile_in(parent)?;
@@ -122,19 +127,17 @@ impl WatchCache {
         drop(writer);
         let mut saved = temp.persist(&path)?;
 
-        let mut restamped = false;
+        let mut restored = false;
         if let Some(name) = path.file_name() {
-            for dir in parents {
-                let Some(listing) = self.listings.get_mut(&dir) else {
-                    continue;
-                };
-                if let Some(stamp) = matching_directory_stamp(&dir, &dir.join(name), listing, io) {
-                    restamped |= listing.stamp != stamp;
+            for (dir, mut listing) in candidates {
+                if let Some(stamp) = matching_directory_stamp(&dir, &dir.join(name), &listing, io) {
                     listing.stamp = stamp;
+                    self.listings.insert(dir, listing);
+                    restored = true;
                 }
             }
         }
-        if restamped {
+        if restored {
             // Do not replace the directory entry a second time. Write through
             // our retained inode, never reopen an existing untrusted sidecar.
             // An interrupted write leaves invalid JSON, which load discards.
