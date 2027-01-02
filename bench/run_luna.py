@@ -168,12 +168,12 @@ def render(out):
                                        read_jsonl(out / "trials.jsonl")))
 
 
-def run(opt):
-    _, limits = unit()
+def run(opt, limits, model, before_work=lambda: None, local=False):
     work, out, bins = (p.resolve() for p in (opt.work, opt.out, opt.bins))
     work.mkdir(mode=0o700)
     out.mkdir(exist_ok=True)
     (out / "trials.jsonl").touch(exist_ok=False)
+    before_work()
     documents = generated_files(decode_rows((HERE / "corpus.jsonl").read_text()))
     corpus = work / "corpus"
     for doc, data in documents.items():
@@ -189,12 +189,14 @@ def run(opt):
         "repeats": REPEATS, "wall_seconds": TRIAL_SECONDS, "model_turns": TURN_LIMIT,
         "max_tool_calls": CALL_LIMIT, "max_results": RESULT_LIMIT, "max_query_bytes": QUERY_BYTES,
         "max_output_tokens_per_turn": OUTPUT_TOKENS, "cgroup": limits, "os": platform.platform(),
+        "execution": "local-sandbox" if local else "github-hosted",
         "run_id": os.environ.get("GITHUB_RUN_ID"), "attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
         "sha": os.environ.get("GITHUB_SHA"), "image": os.environ.get("ImageVersion"),
     })
     signal.signal(signal.SIGALRM, expire)
     unscored = 0
     for (repeat, arm), block in groupby(plan, key=lambda x: (x["repeat"], x["arm"])):
+        before_work()
         print(f"Repeat {repeat}: {arm}", flush=True)
         with ExitStack() as stack:
             try:
@@ -206,10 +208,10 @@ def run(opt):
                 if search is None:
                     result = {"status": "setup_failure", "solved": None}
                 else:
+                    before_work()
                     signal.setitimer(signal.ITIMER_REAL, TRIAL_SECONDS)
                     try:
-                        result = trial(arm, questions[key["id"]], documents,
-                                       lambda payload: local_model(opt.model_port, payload), search)
+                        result = trial(arm, questions[key["id"]], documents, model, search)
                     finally:
                         signal.setitimer(signal.ITIMER_REAL, 0)
                 unscored += result["solved"] is None
@@ -230,7 +232,8 @@ def main():
         return 0
     if opt.work is None or opt.bins is None or not opt.model_port:
         parser.error("--work, --bins and --model-port are required for measurements")
-    return run(opt)
+    _, limits = unit()
+    return run(opt, limits, lambda payload: local_model(opt.model_port, payload))
 
 
 if __name__ == "__main__":

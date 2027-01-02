@@ -38,7 +38,10 @@ def admit(payload):
 def relay(url, key, body, timeout):
     # No redirects, ambient proxy configuration, or forwarding of caller headers.
     opener = build_opener(ProxyHandler({}), NoRedirect())
-    req = Request(url, body, {"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    req = Request(url, body, headers)
     with opener.open(req, timeout=timeout) as response:
         raw = response.read(BODY_LIMIT + 1)
     if len(raw) > BODY_LIMIT:
@@ -46,8 +49,20 @@ def relay(url, key, body, timeout):
     return raw
 
 
-def handler_for(url, key):
+def handler_for(url, key, gate=None):
     class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if gate is None or self.path != "/ready":
+                self.send_error(404)
+                return
+            try:
+                gate()
+            except OSError:
+                self.send_error(503)
+                return
+            self.send_response(204)
+            self.end_headers()
+
         def do_POST(self):
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -59,6 +74,8 @@ def handler_for(url, key):
                 if not admit(json.loads(body)):
                     self.send_error(400)
                     return
+                if gate is not None:
+                    gate()
                 raw = relay(url, key, body, TRIAL_SECONDS)
             except (OSError, ValueError):
                 self.send_error(502)
@@ -78,6 +95,20 @@ def handler_for(url, key):
     return Handler
 
 
+def probe_result(response):
+    return bool(isinstance(response, dict) and reported_model(response)
+                and usage(response) is not None
+                and response.get("status") in {"completed", "incomplete"})
+
+
+def probe(url, key):
+    try:
+        body = json.dumps({"model": MODEL, "input": "Reply OK.", "store": False,
+                           "max_output_tokens": 128}).encode()
+        return probe_result(json.loads(relay(url, key, body, 20)))
+    except (OSError, ValueError, AttributeError):
+        return False
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", action="store_true")
@@ -90,15 +121,7 @@ def main():
     if not key or not endpoint_ok(url):
         parser.exit(1, "Configure the two Luna workflow secrets before dispatch.\n")
     if opts.probe:
-        try:
-            body = json.dumps({"model": MODEL, "input": "Reply OK.", "store": False,
-                               "max_output_tokens": 128}).encode()
-            response = json.loads(relay(url, key, body, 20))
-            ok = bool(reported_model(response) and usage(response) is not None
-                      and response.get("status") in {"completed", "incomplete"})
-        except (OSError, ValueError, AttributeError):
-            ok = False
-        if not ok:
+        if not probe(url, key):
             parser.exit(1, "Luna proxy did not return the requested model and usage.\n")
         return 0
     command = opts.command[1:] if opts.command[:1] == ["--"] else opts.command

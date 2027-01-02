@@ -141,6 +141,54 @@ gh run download RUN_ID -n luna-benchmark-RUN_ID-2 -D /tmp/luna-run-2
 python3 -B bench/run_luna.py /tmp/luna-run-1
 ```
 
+### Local Linux with an existing proxy
+
+The hosted workflow remains the default. Use this alternative only on a
+runner approved for benchmark execution; it does not authorize fleet use.
+Server-88 and server-44 are excluded. The one-off server-100 exception
+requires low disk pressure, small generated data, and no builds or default
+service/index. No GitHub secrets, GitHub runner variables or new proxy
+credentials are necessary for the local path.
+
+Check `cat /proc/pressure/io` first: `full avg10` must be below 1% before
+preparing tools. Set `RESPONSES_URL` to an existing authorized proxy's
+`/responses` endpoint (numeric loopback HTTP or HTTPS). If the proxy needs a
+bearer credential, add `--key-file /path/to/existing-credential` to the launch
+command; don't put a credential in the URL or in the report. The launcher
+accepts an already-budgeted systemd unit; it does not invoke sudo. The
+example uses the system manager from a shell authorized to create that unit.
+A delegated user manager works only if all listed controllers are effective,
+including I/O weight; use `systemd-run --user` and omit `--uid` in that case.
+
+```sh
+session=$(mktemp -d)
+bash bench/fetch_machine.sh "$session/bins" "$session/pins"
+git rev-parse HEAD > "$session/pins/harness-commit.txt"
+systemd-run --wait --collect --pipe --uid="$(id -u)" \
+  --unit=grepmesh-bench-luna-local-run --working-directory="$PWD" \
+  -p CPUQuota=200% -p MemoryHigh=4G -p MemoryMax=6G -p MemorySwapMax=1G \
+  -p TasksMax=384 -p IOWeight=20 -p RuntimeMaxSec=310min \
+  /usr/bin/python3 -B bench/luna_local.py "$session/report" \
+    --bins "$session/bins" --responses-url "$RESPONSES_URL"
+# Re-render existing complete receipts even if the run stopped early:
+python3 -B bench/run_luna.py "$session/report"
+```
+
+The sandbox checks that it cannot see host home, host configuration, or the
+production index before probing the proxy. Its own loopback network cannot
+contact host services. The serial relay uses a private Unix socket;
+credentials and host filesystem access stay outside the measurement worker.
+Only pinned tools, generated fixtures, and benchmark code/data are available
+to the constrained tool adapters. Indexes and raw service logs are temporary
+and are not part of the report. The launcher waits up to 60 seconds for disk
+pressure to subside before starting new work; sustained pressure aborts or
+leaves partial receipts. Trial limits are unchanged, so waiting during a
+model turn counts against its wall limit.
+
+Publish only the four files in `report` (`plan.json`, `settings.json`,
+`trials.jsonl`, and `table.md`) together with the commit, version and checksum files
+in `pins`. Do not publish the session directory or its binaries.
+
 Open the artifact's `table.md` for four-column solved shares, coverage, median
 input/output tokens, tool calls and elapsed time, and per-question counts.
 `trials.jsonl` is the raw **structured** log: trial status, returned per-turn
