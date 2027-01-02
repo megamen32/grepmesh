@@ -545,10 +545,12 @@ mod deleted_paths;
 mod document_count;
 mod event_queue;
 mod handover;
+mod provenance;
 mod ranked_plan;
 pub(crate) mod recent;
 mod rename;
 mod scan_journal;
+mod search_read_budget;
 mod startup_window;
 #[cfg(target_os = "linux")]
 mod watch_budget;
@@ -1025,6 +1027,13 @@ pub(crate) struct LiveIndexCoverage {
 
 const LIVE_CANDIDATES: usize = 20_000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RankedIndexVisit {
+    Complete,
+    Limited { incomplete: bool },
+    Incomplete,
+}
+
 impl LiveIndexCoverage {
     pub(crate) fn set_deadline(&self, deadline: Instant) {
         self.snapshot
@@ -1296,13 +1305,15 @@ impl PersistentIndex {
         Ok((log, done))
     }
 
-    fn start_fts_maintenance(&self, c: Connection) {
+    fn start_fts_maintenance(&self, mut c: Connection, scope: Option<provenance::Scope>) {
         let writer = Arc::downgrade(&self.writer);
         let path = self.path.clone();
         let background_io = self.background_io.clone();
         thread::spawn(move || {
             let mut delay = Duration::from_secs(1);
             let mut checkpoint = Instant::now();
+            let mut backfill = scope.map(provenance::Backfill::new);
+            let mut last_backfill = Instant::now();
             loop {
                 thread::sleep(delay);
                 if writer.strong_count() == 0 {
@@ -1343,6 +1354,17 @@ impl PersistentIndex {
                 if crate::rebuild_guard::disk_block(&path).is_some() {
                     delay = Duration::from_secs(5);
                     continue;
+                }
+                if let Some(backfill) = backfill
+                    .as_mut()
+                    .filter(|_| last_backfill.elapsed() >= provenance::INTERVAL)
+                {
+                    if let Err(error) =
+                        backfill.tick(&mut c, &writer, &path, background_io.as_deref())
+                    {
+                        tracing::warn!(%error, "raw body provenance backfill deferred");
+                    }
+                    last_backfill = Instant::now();
                 }
                 // A busy event stream can otherwise skip every maintenance turn.
                 let Ok(_lease) = writer.lock() else {
@@ -3034,6 +3056,7 @@ impl PersistentIndex {
             allow,
             visit,
             |_| {},
+            &mut false,
         )
     }
 
@@ -3048,6 +3071,7 @@ impl PersistentIndex {
         mut allow: impl FnMut(&Path) -> bool,
         mut visit: impl FnMut(PathBuf, String) -> bool,
         mut candidate: impl FnMut(i64),
+        body_complete: &mut bool,
     ) -> Result<bool, String> {
         let root_text = root.to_string_lossy().into_owned();
         let separator = std::path::MAIN_SEPARATOR;
@@ -3089,6 +3113,9 @@ impl PersistentIndex {
             ]
         };
         let normal_queries = queries.len();
+        let has_postings_pass = queries
+            .first()
+            .is_some_and(|(sql, _)| *sql == INDEXED_BODY_QUESTION);
         // Check a bounded set of freshly committed paths before cold FTS postings.
         // Only paths are cached; content and access checks use the same read snapshot.
         if path_globs.is_empty() {
@@ -3171,14 +3198,17 @@ impl PersistentIndex {
                 } else {
                     Turn::Usual
                 };
-                // Recent probes include unrelated text. A completed usual
-                // pass has the real body/path candidates for the query.
-                if turn == Turn::Usual {
+                // Live rg searches bytes, not filenames. Only the complete
+                // postings pass can tell it which files may contain the query.
+                if has_postings_pass && position == recent_count {
                     candidate(id);
                 }
                 if !read(id, path, turn)? {
                     return Ok(false);
                 }
+            }
+            if has_postings_pass && position == recent_count {
+                *body_complete = true;
             }
         }
         if too_large {
@@ -3915,7 +3945,14 @@ impl IndexManager {
                 if let Err(error) = configured {
                     tracing::warn!(%error, "could not switch FTS to incremental maintenance");
                 }
-                index.start_fts_maintenance(c);
+                let scope = provenance::Scope::new(
+                    configured_roots.iter().cloned().collect(),
+                    &excludes,
+                    &activity_config.metadata_only_globs,
+                    index.source_policy.clone(),
+                )
+                .ok();
+                index.start_fts_maintenance(c, scope);
             }
             let index_storage_path = persistent_state.as_ref().map(|index| index.path.clone());
             let mut directory_activity = persistent_state
@@ -4902,7 +4939,7 @@ impl IndexManager {
         limit: usize,
         deadline: Instant,
         mut visit: impl FnMut(PathBuf, String) -> bool,
-    ) -> Result<Option<bool>, String> {
+    ) -> Result<Option<RankedIndexVisit>, String> {
         let Some(store) = self.persistent.as_ref() else {
             return Ok(None);
         };
@@ -4937,80 +4974,97 @@ impl IndexManager {
             .collect();
         let includes = compile_excludes(&positive).map_err(|e| e.to_string())?;
         let rejects = compile_excludes(&negative).map_err(|e| e.to_string())?;
-        let mut seen = BTreeSet::new();
-        let mut bytes = 0usize;
+        let budget = search_read_budget::install(&connection, deadline, |_| false)?;
         let mut complete = true;
-        let mut body = connection.prepare("SELECT body FROM grepmesh_documents WHERE rowid=?1 AND length(CAST(body AS BLOB))<=?2").map_err(|e| e.to_string())?;
-        let words = ranked_plan::words(terms);
-        let mut scopes = Vec::new();
-        for root in roots {
-            if indexed_root_has_documents(&connection, root)? {
-                let scope = ranked_plan::Scope::new(&root.to_string_lossy());
-                let named = ranked_plan::named_files(&connection, &words, &scope, &positive)?;
-                scopes.push((root, scope, named));
+        let result = (|| {
+            let mut seen = BTreeSet::new();
+            let mut bytes = 0usize;
+            let mut body = connection.prepare("SELECT body FROM grepmesh_documents WHERE rowid=?1 AND length(CAST(body AS BLOB))<=?2").map_err(|e| e.to_string())?;
+            let words = ranked_plan::words(terms);
+            let mut scopes = Vec::new();
+            for root in roots {
+                if indexed_root_has_documents(&connection, root)? {
+                    let scope = ranked_plan::Scope::new(&root.to_string_lossy());
+                    let named = ranked_plan::named_files(&connection, &words, &scope, &positive)?;
+                    scopes.push((root, scope, named));
+                }
             }
-        }
-        let mut found = 0usize;
-        let questions = ranked_plan::ROUNDS
-            .iter()
-            .flat_map(|round| scopes.iter().map(move |scope| (*round, scope)));
-        for (round, (root, scope, named)) in questions {
-            let (sql, arguments) = match named {
-                Some(named) if round == ranked_plan::Round::AllWords => named.clone(),
-                Some(_) => continue,
-                None if round.is_needed(words.len(), found, limit) => {
-                    ranked_plan::question(round, &words, scope)
-                }
-                None => continue,
-            };
-            let mut statement = connection.prepare(&sql).map_err(|e| e.to_string())?;
-            let mut rows = statement
-                .query(rusqlite::params_from_iter(arguments))
-                .map_err(|e| e.to_string())?;
-            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                if Instant::now() >= deadline {
-                    return Err("ranked indexed search deadline".into());
-                }
-                let id: i64 = row.get(0).map_err(|e| e.to_string())?;
-                let path = PathBuf::from(row.get::<_, String>(1).map_err(|e| e.to_string())?);
-                let relative = path.strip_prefix(root).unwrap_or(&path);
-                let matches = |set: &GlobSet| set.is_match(&path) || set.is_match(relative);
-                if !path.starts_with(root)
-                    || !store.source_allows_file(&path)
-                    || excluded(&path, root, &excludes)
-                    || (!positive.is_empty() && !matches(&includes))
-                    || matches(&rejects)
-                    || !seen.insert(id)
-                {
-                    continue;
-                }
-                // A canonical source path must remain inside the admitted root.
-                let Ok(canonical) = fs::canonicalize(&path) else {
-                    complete = false;
-                    continue;
+            let mut found = 0usize;
+            let questions = ranked_plan::ROUNDS
+                .iter()
+                .flat_map(|round| scopes.iter().map(move |scope| (*round, scope)));
+            for (round, (root, scope, named)) in questions {
+                let (sql, arguments) = match named {
+                    Some(named) if round == ranked_plan::Round::AllWords => named.clone(),
+                    Some(_) => continue,
+                    None if round.is_needed(words.len(), found, limit) => {
+                        ranked_plan::question(round, &words, scope)
+                    }
+                    None => continue,
                 };
-                if !canonical.starts_with(root) {
-                    complete = false;
-                    continue;
-                }
-                if seen.len() > RANKED_DOCUMENTS || bytes >= 16 * 1024 * 1024 {
-                    return Ok(Some(false));
-                }
-                let remaining = (16 * 1024 * 1024 - bytes).min(1024 * 1024);
-                let text: Option<String> = body
-                    .query_row(params![id, remaining as i64], |r| r.get(0))
-                    .optional()
+                let mut statement = connection.prepare(&sql).map_err(|e| e.to_string())?;
+                let mut rows = statement
+                    .query(rusqlite::params_from_iter(arguments))
                     .map_err(|e| e.to_string())?;
-                let Some(text) = text else {
-                    // One large document says nothing about those after it.
-                    complete = false;
-                    continue;
-                };
-                bytes += text.len();
-                found += usize::from(visit(path, text));
+                while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                    if Instant::now() >= deadline {
+                        return Ok(Some(RankedIndexVisit::Limited {
+                            incomplete: !complete,
+                        }));
+                    }
+                    let id: i64 = row.get(0).map_err(|e| e.to_string())?;
+                    let path = PathBuf::from(row.get::<_, String>(1).map_err(|e| e.to_string())?);
+                    let relative = path.strip_prefix(root).unwrap_or(&path);
+                    let matches = |set: &GlobSet| set.is_match(&path) || set.is_match(relative);
+                    if !path.starts_with(root)
+                        || !store.source_allows_file(&path)
+                        || excluded(&path, root, &excludes)
+                        || (!positive.is_empty() && !matches(&includes))
+                        || matches(&rejects)
+                        || !seen.insert(id)
+                    {
+                        continue;
+                    }
+                    // A canonical source path must remain inside the admitted root.
+                    let Ok(canonical) = fs::canonicalize(&path) else {
+                        complete = false;
+                        continue;
+                    };
+                    if !canonical.starts_with(root) {
+                        complete = false;
+                        continue;
+                    }
+                    if seen.len() > RANKED_DOCUMENTS || bytes >= 16 * 1024 * 1024 {
+                        return Ok(Some(RankedIndexVisit::Limited {
+                            incomplete: !complete,
+                        }));
+                    }
+                    let remaining = (16 * 1024 * 1024 - bytes).min(1024 * 1024);
+                    let text: Option<String> = body
+                        .query_row(params![id, remaining as i64], |r| r.get(0))
+                        .optional()
+                        .map_err(|e| e.to_string())?;
+                    let Some(text) = text else {
+                        // One large document says nothing about those after it.
+                        complete = false;
+                        continue;
+                    };
+                    bytes += text.len();
+                    found += usize::from(visit(path, text));
+                }
             }
+            Ok(Some(if complete {
+                RankedIndexVisit::Complete
+            } else {
+                RankedIndexVisit::Incomplete
+            }))
+        })();
+        if result.is_err() && budget.stopped() {
+            return Ok(Some(RankedIndexVisit::Limited {
+                incomplete: !complete,
+            }));
         }
-        Ok(Some(complete))
+        result
     }
 
     pub fn search_text_hits_filtered(
@@ -5163,23 +5217,19 @@ impl IndexManager {
         // What programs write for themselves fills an answer only after a while: until then
         // the reading goes on for something better.
         let filled = Arc::new(AtomicBool::new(false));
-        if preference.is_some() {
-            let filled = filled.clone();
-            connection.progress_handler(
-                256,
-                Some(move || {
-                    let now = Instant::now();
-                    now >= deadline
-                        || filled.load(Ordering::Relaxed)
-                            && crate::standing::is_patience_over(now - started)
-                }),
-            );
-        }
+        let prefer = preference.is_some();
+        let stopped = filled.clone();
+        let budget = search_read_budget::install(&connection, deadline, move |now| {
+            prefer
+                && stopped.load(Ordering::Relaxed)
+                && crate::standing::is_patience_over(now - started)
+        })?;
         let mut hits = Vec::new();
         let mut service = Vec::new();
         let service_full = std::cell::Cell::new(false);
         let mut parse_deadline = false;
         let mut candidates = BTreeSet::new();
+        let mut body_complete = false;
         let visited = persistent.visit_matching_documents_with_paths(
             &connection,
             query,
@@ -5225,17 +5275,14 @@ impl IndexManager {
                     candidates.insert(id);
                 }
             },
+            &mut body_complete,
         );
-        let visited = match visited {
-            _ if parse_deadline => Err("indexed search deadline".to_owned()),
-            Err(_) if filled.load(Ordering::Relaxed) && Instant::now() < deadline => Ok(false),
-            visited => visited,
-        };
+        let visited = search_read_budget::classify_visit(visited, parse_deadline, budget.stopped());
         let cut = hits.len() + service.len() > limit || service_full.get();
         hits.extend(service);
         hits.truncate(limit);
         if let Some(coverage) = coverage {
-            if visited == Ok(true) && candidates.len() <= LIVE_CANDIDATES {
+            if body_complete && candidates.len() <= LIVE_CANDIDATES {
                 *coverage = Some(LiveIndexCoverage {
                     snapshot: connection,
                     candidates,
@@ -5243,14 +5290,18 @@ impl IndexManager {
                 });
             }
         }
-        match visited {
-            Err(problem) if hits.is_empty() => Err(problem),
-            visited => Ok(Some(IndexedSearch {
-                hits,
-                truncated: cut || visited == Ok(false),
-                problem: visited.err(),
-            })),
-        }
+        use search_read_budget::Visit;
+        let (truncated, problem) = match visited {
+            Visit::Finished { complete } => (cut || !complete, None),
+            Visit::Limited => (true, Some("indexed search budget reached".into())),
+            Visit::Failed(problem) if hits.is_empty() => return Err(problem),
+            Visit::Failed(problem) => (cut, Some(problem)),
+        };
+        Ok(Some(IndexedSearch {
+            hits,
+            truncated,
+            problem,
+        }))
     }
 
     pub fn candidate_paths(&self, query: &str, root: &Path) -> Option<Vec<PathBuf>> {
@@ -9858,6 +9909,7 @@ mod tests {
                         true
                     },
                     |_| {},
+                    &mut false,
                 )
                 .unwrap();
             (found, steps.load(std::sync::atomic::Ordering::Relaxed))

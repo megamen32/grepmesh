@@ -194,6 +194,7 @@ fn inventory_batch_limit(index_finished: bool) -> usize {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn scan_uncovered(
+    read_budget: &live_read_budget::Budget,
     host_id: &str,
     root: &Path,
     query: &str,
@@ -209,10 +210,14 @@ pub(super) async fn scan_uncovered(
     sender: tokio::sync::mpsc::Sender<SearchHit>,
     mut coverage_receiver: tokio::sync::oneshot::Receiver<Option<LiveIndexCoverage>>,
 ) -> Result<SearchOutcome> {
+    if let Some(stop) = read_budget.stop_reason() {
+        return Ok(stop.mark(SearchOutcome::default()));
+    }
     let root_handle = match pin_root(root) {
         Ok(handle) => Arc::new(handle),
         Err(error) if tree_fallback_for_pin_error(error.raw_os_error()) => {
             return run_live_rg(
+                read_budget,
                 host_id,
                 root,
                 query,
@@ -274,6 +279,9 @@ pub(super) async fn scan_uncovered(
     let mut remaining = max_output_bytes;
     let mut result = SearchOutcome::default();
     loop {
+        if let Some(stop) = read_budget.stop_reason() {
+            return Ok(stop.mark(result));
+        }
         let mut paths = Vec::new();
         let mut bytes = 0;
         let mut eof = false;
@@ -343,6 +351,7 @@ pub(super) async fn scan_uncovered(
                 let (batch, tail) = rest.split_at(take);
                 rest = tail;
                 let (page, read) = run_live_rg_counted(
+                    read_budget,
                     host_id,
                     root,
                     query,
@@ -361,9 +370,12 @@ pub(super) async fn scan_uncovered(
                 )
                 .await?;
                 remaining = remaining.saturating_sub(read);
+                if read_budget.stop_reason().is_some() && page.truncated {
+                    return Ok(page);
+                }
                 if page.partial {
                     result.partial = true;
-                    result.partial_error = page.partial_error;
+                    result.partial_error = page.partial_error.clone();
                 }
                 if page.truncated || (max_output_bytes != 0 && remaining == 0) {
                     return Ok(SearchOutcome {
@@ -722,6 +734,7 @@ mod tests {
         let coverage = coverage.unwrap();
         for (path, negative) in [
             (&cold, true),
+            (&name_hit, true),
             (&edited, false),
             (&created, false),
             (&indexed_hit, false),
