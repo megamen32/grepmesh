@@ -15,6 +15,7 @@ pub mod query;
 #[cfg(unix)]
 pub mod scan;
 pub mod snapshot;
+pub mod snapshot_index;
 pub mod tool;
 pub mod worktrees;
 
@@ -22,13 +23,22 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// One folder or file that is at least `min_kib` big.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub path: String,
     pub kib: u64,
     /// Newest change anywhere inside, unix seconds.
     pub changed: i64,
     pub dir: bool,
+    /// Filesystem-reported local allocation in 512-byte blocks; unknown for old snapshots/clouds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocated_bytes: Option<u64>,
+    /// Number of regular-file directory entries in this subtree, including small files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<u64>,
+    /// Filesystem type; older snapshots did not record this distinction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filesystem_kind: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

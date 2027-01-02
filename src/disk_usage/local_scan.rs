@@ -176,15 +176,20 @@ impl LocalScan {
     }
 
     pub fn candidates_input(&self, min_kib: u64) -> Result<Vec<Entry>> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT path, bytes, changed, node_type FROM entries WHERE bytes>=?1")?;
+        let mut stmt = self.db.prepare(
+            "SELECT path, bytes, changed, files, node_type FROM entries WHERE bytes>=?1",
+        )?;
         let rows = stmt.query_map([min_kib.saturating_mul(1024).min(i64::MAX as u64)], |row| {
+            let bytes = row.get(1)?;
+            let node_type: String = row.get(4)?;
             Ok(Entry {
                 path: row.get(0)?,
-                kib: row.get::<_, u64>(1)? / 1024,
+                kib: bytes / 1024,
                 changed: row.get(2)?,
-                dir: row.get::<_, String>(3)? == "directory",
+                dir: node_type == "directory",
+                allocated_bytes: Some(bytes),
+                files: Some(row.get(3)?),
+                filesystem_kind: Some(node_type),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

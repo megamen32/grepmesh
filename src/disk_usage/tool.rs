@@ -2,7 +2,7 @@
 use super::{
     catalog::{self, Catalog, Cursor},
     classify::{self, Kind},
-    cloud, query, snapshot, DiskUsageConfig,
+    cloud, query, snapshot, snapshot_index, DiskUsageConfig,
 };
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Deserialize;
@@ -23,27 +23,27 @@ pub struct Question {
     pub idle_days: Option<i64>,
     #[serde(default)]
     pub limit: Option<usize>,
-    /// A page token returned by the same folder and completed scan.
+    /// Opaque continuation token from the same folder and scan or snapshot.
     #[serde(default)]
-    pub(crate) cursor: Option<Cursor>,
+    pub cursor: Option<Value>,
 }
 
 const DEFAULT_IDLE_DAYS: i64 = 7;
 const DEFAULT_LIMIT: usize = 15;
-const MAX_LIMIT: usize = 500;
+const MAX_LIMIT: usize = snapshot_index::MAX_PAGE_ITEMS;
 
 pub fn schema() -> Value {
     json!({
         "type": "object",
         "required": ["host"],
         "properties": {
-            "host": {"type": "string"},
+            "host": {"type": "string", "description": "Host id, or \"*\" to collect every connected machine."},
             "path": {"type": "string", "description": "Absolute folder, or a cloud folder such as yadisk:/photos: list its biggest children. Omit it to get rubbish candidates grouped by kind."},
             "name": {"type": "string", "description": "Part of a file or folder name, any letter case: list the matches, biggest first. Cloud disks know every file; local disks only big ones."},
             "kind": {"type": "string", "enum": ["build_output", "dependencies", "cache", "old_copy", "archive", "log", "worktree"]},
             "idle_days": {"type": "integer", "minimum": 0, "default": DEFAULT_IDLE_DAYS, "description": "Only candidates unchanged for this many days."},
-            "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT, "description": "Items per page or group."},
-            "cursor": {"type": "object", "description": "Pass folder.next_cursor unchanged to get the next page from the same local folder and scan."}
+            "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT, "description": "Items per folder page or group."},
+            "cursor": {"oneOf": [{"type": "object"}, {"type": "string", "maxLength": 16384}], "description": "Pass folder.next_cursor unchanged. Resumable local catalogs return an object; immutable snapshot indexes return a string."}
         }
     })
 }
@@ -124,26 +124,52 @@ fn folder_answer(
     root: &Path,
     path: &str,
     limit: usize,
-    cursor: Option<&Cursor>,
+    cursor: Option<&Value>,
     now: i64,
 ) -> Result<Value> {
     let (measured, folder) = if let Some(scan) = local_catalog(config, root)? {
         let header = scan.header()?;
+        let local_cursor = cursor
+            .cloned()
+            .map(|value| {
+                serde_json::from_value::<Cursor>(value).context("invalid local catalog cursor")
+            })
+            .transpose()?;
         (
             local_measured(root, &header, now),
-            scan.folder(path, header.started, limit, cursor, now)?,
+            scan.folder(path, header.started, limit, local_cursor.as_ref(), now)?,
         )
     } else {
-        ensure!(cursor.is_none(), "this snapshot does not support a cursor");
         let file = snapshot::file_for(&config.snapshot_dir, root);
         let header = match read_header(&file, root) {
             Ok(header) => header,
             Err(error) => return Ok(unavailable(root, &error.to_string())),
         };
-        let level = snapshot::read_entries(&file, |entry| query::is_level(&entry.path, path))?;
-        let folder = query::folder(&level, path, limit, now)
-            .map(serde_json::to_value)
-            .transpose()?;
+        let folder = if let Some(generation) = &header.generation {
+            ensure!(
+                cursor.is_none_or(Value::is_string),
+                "snapshot index cursors must be strings; restart from the first page"
+            );
+            let raw_cursor = cursor.and_then(Value::as_str);
+            let page = snapshot_index::page(&file, generation, path, raw_cursor, limit)?;
+            let children: Vec<_> = page.children.iter().collect();
+            Some(serde_json::to_value(query::page(
+                &page.own,
+                &children,
+                now,
+                page.next_cursor,
+                "cursor",
+            ))?)
+        } else {
+            ensure!(
+                cursor.is_none(),
+                "this legacy snapshot has no folder index; rescan before paging"
+            );
+            let level = snapshot::read_entries(&file, |entry| query::is_level(&entry.path, path))?;
+            query::folder(&level, path, limit, now)
+                .map(serde_json::to_value)
+                .transpose()?
+        };
         (measured(&header, now), folder)
     };
     match folder {
@@ -243,14 +269,27 @@ fn measured(header: &snapshot::Header, now: i64) -> Value {
     let age = now.saturating_sub(header.finished).max(0);
     json!({
         "root": header.root,
-        "status": "legacy_unpaged_snapshot",
+        "status": if header.generation.is_some() {
+            "indexed_snapshot"
+        } else {
+            "legacy_unpaged_snapshot"
+        },
+        "started": header.started,
+        "finished": header.finished,
         "started_at_unix": header.started,
         "finished_at_unix": header.finished,
         "entries_seen": header.seen,
         "age_seconds": age,
         "hours_ago": age / 3600,
         "unreadable_folders": header.unreadable,
-        "missing": {"unreadable": header.unreadable, "other_coverage": "not recorded by this snapshot format"},
+        "missing": {
+            "unreadable_directories": header.unreadable,
+            "small_entries": "entries below the scan threshold are not listed",
+            "other_filesystems": "separate filesystems require their own configured root",
+            "excluded_entries": "configured exclusions are not listed",
+            "detailed_index": if header.generation.is_some() { "generation recorded" } else { "legacy snapshot" },
+            "other_coverage": "not recorded by this snapshot format"
+        },
     })
 }
 
@@ -258,6 +297,34 @@ fn measured(header: &snapshot::Header, now: i64) -> Value {
 mod tests {
     use super::super::{classify, snapshot::Header, Entry, Totals};
     use super::*;
+
+    #[test]
+    fn cursor_input_preserves_local_object_and_snapshot_string_tokens() {
+        for cursor in [
+            serde_json::json!({
+                "started": "123",
+                "folder": "/root",
+                "after_bytes": 2048,
+                "after_path": "/root/child"
+            }),
+            serde_json::json!("opaque-index-token"),
+        ] {
+            let question: Question = serde_json::from_value(serde_json::json!({
+                "path": "/root",
+                "cursor": cursor.clone()
+            }))
+            .unwrap();
+            assert_eq!(question.cursor, Some(cursor));
+        }
+        let input_schema = schema();
+        let cursor_types: Vec<_> = input_schema["properties"]["cursor"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|shape| shape["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(cursor_types, vec!["object", "string"]);
+    }
 
     fn config(dir: &Path) -> DiskUsageConfig {
         DiskUsageConfig {
@@ -276,6 +343,7 @@ mod tests {
             kib,
             changed: 0,
             dir: true,
+            ..Default::default()
         };
         let entries = [
             entry("/", 4 << 20),

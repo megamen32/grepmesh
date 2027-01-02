@@ -376,6 +376,7 @@ mod tests {
             kib: 2048,
             changed: 0,
             dir: true,
+            ..Default::default()
         }
     }
 
