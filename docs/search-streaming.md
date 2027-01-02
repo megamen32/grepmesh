@@ -32,10 +32,15 @@ Each interactive local SQLite page can stop at its time budget or about
 operation can finish before the next check. A planned stop preserves hits
 and marks them `truncated`; database failures are still reported as partial.
 On Linux, local ripgrep children share a roughly 1 GiB read allowance per
-search, including short batches. The allowance is sampled (`rchar`, with
-mmap disabled), so in-flight reads can overshoot; it is not a block-device
-quota. If a counter cannot be sampled, the local ripgrep scans stop and
-report partial coverage instead of treating those reads as zero. Other platforms retain the existing ripgrep time and output limits.
+search, including short batches and the server's reads for match context.
+Before opening file contents for context, the server reserves the exact
+opened file's size plus one bounded growth-probe byte. A failed reservation
+retains the known matching line and reports partial coverage. The allowance
+charges the children by sampling (`rchar`, with mmap disabled), so in-flight
+child reads can overshoot; it is not a block-device quota. If a counter cannot
+be sampled, local ripgrep scans stop and report partial coverage rather than
+treat those reads as zero. Other platforms bound context reads by the same
+allowance and retain the existing ripgrep time and output limits.
 Neither allowance limits remote index or peer reads.
 
 The live lane searches recently changed files independently. Ripgrep starts

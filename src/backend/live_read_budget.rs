@@ -55,6 +55,31 @@ impl Budget {
             self.limit,
         )
     }
+
+    /// Reserve parent-process context reads before touching file contents.
+    /// No refund on failure/cancellation: a blocking read may still be in flight.
+    pub(super) fn reserve_context(&self, bytes: u64) -> bool {
+        if self.missing.load(Ordering::Relaxed) {
+            return false;
+        }
+        let previous = self
+            .read
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |read| {
+                Some(reserve(read, bytes, self.limit).0)
+            })
+            .expect("reservation always returns a counter");
+        reserve(previous, bytes, self.limit).1
+    }
+}
+
+fn reserve(read: u64, bytes: u64, limit: u64) -> (u64, bool) {
+    if read >= limit || bytes > limit - read {
+        // The remaining allowance cannot supply this context. Make the
+        // cooperative cutoff visible to all other live lanes.
+        (read.max(limit), false)
+    } else {
+        (read + bytes, true)
+    }
 }
 
 fn stop_reason(missing: bool, read: u64, limit: u64) -> Option<Stop> {
@@ -160,6 +185,20 @@ mod tests {
             (true, BYTES - 1, Some(Stop::Unavailable)),
         ] {
             assert_eq!(stop_reason(missing, bytes, BYTES), expected);
+        }
+    }
+
+    #[test]
+    fn context_reservations_share_the_live_limit_without_wrapping() {
+        for (read, bytes, limit, expected) in [
+            (0, 5, 10, (5, true)),
+            (5, 5, 10, (10, true)),
+            (5, 6, 10, (10, false)),
+            (10, 1, 10, (10, false)),
+            (11, 1, 10, (11, false)),
+            (u64::MAX - 1, 2, u64::MAX, (u64::MAX, false)),
+        ] {
+            assert_eq!(reserve(read, bytes, limit), expected);
         }
     }
 
